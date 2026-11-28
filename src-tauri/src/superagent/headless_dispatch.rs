@@ -658,13 +658,43 @@ pub(super) fn settle_poll_failure(
     } else {
         reason
     };
-    settle_pending(store, request, rejection, busy)
+    poll_after_settlement(store, request, settle_pending(store, request, rejection, busy))
 }
 
 /// Rejection is terminal for this key. Return whether the poll may continue
 /// without exceeding its one-native-reservation budget.
 pub(super) fn reject_pending(store: &Store, request: &DispatchRequest, reason: &str) -> Result<bool> {
-    settle_pending(store, request, reason, false)
+    poll_after_settlement(store, request, settle_pending(store, request, reason, false))
+}
+
+/// A failed settlement transaction leaves its receipt untouched. Do not let
+/// one Ticket's failed audit starve every independent pending intent. Re-read
+/// the exact durable identity after rollback; only an unadmitted receipt may
+/// allow this poll to continue. Missing/ambiguous evidence remains fail-closed.
+fn poll_after_settlement(
+    store: &Store, request: &DispatchRequest, settlement: Result<bool>,
+) -> Result<bool> {
+    let error = match settlement {
+        Ok(proceed) => return Ok(proceed),
+        Err(error) => error,
+    };
+    let receipt: Option<(String, Option<String>)> = store.db.query_row(
+        "SELECT state,assignment_id FROM sa_headless_dispatch_requests
+         WHERE id=?1 AND ticket_id=?2 AND expected_revision=?3 AND kind=?4 AND created_at=?5",
+        params![request.id, request.ticket_id, request.expected_revision, request.kind, request.created_at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    match receipt {
+        Some((state, None)) if matches!(state.as_str(), "pending" | "rejected") => {
+            eprintln!("SuperAgent dispatch settlement failed before native admission; receipt preserved for recovery.");
+            Ok(true)
+        }
+        Some((state, Some(_))) if state == "admitted" => {
+            eprintln!("SuperAgent dispatch settlement failed after native admission; stopping this poll.");
+            Ok(false)
+        }
+        _ => Err(error),
+    }
 }
 
 fn settle_pending(
@@ -870,8 +900,20 @@ mod stale_capacity_tests {
              WHEN NEW.kind='headless_dispatch_rejected'
              BEGIN SELECT RAISE(ABORT,'test audit failure'); END;"
         ).unwrap();
-        assert!(settle_poll_failure(&store, &live, super::super::RETRY_WORKER_OCCUPIED).is_err());
+        assert!(settle_pending(&store, &live, "test busy settlement", true).is_err());
+        // Both host poll paths must continue past a failed rejection only
+        // after independently re-reading an unadmitted durable receipt.
+        assert!(settle_poll_failure(&store, &live, super::super::RETRY_WORKER_OCCUPIED).unwrap());
+        assert!(reject_pending(&store, &live, "test expiry settlement").unwrap());
         assert_eq!(by_key(&store, &current, "live").unwrap().unwrap().state, "pending");
+        assert_eq!(by_key(&store, &fresh, "new").unwrap().unwrap().state, "pending");
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            [&current], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        let mut mismatched = live.clone();
+        mismatched.created_at = live.created_at.saturating_add(1);
+        assert!(poll_after_settlement(&store, &mismatched, Err("test settlement failure".into())).is_err());
         store.db.execute_batch("DROP TRIGGER fail_busy_audit;").unwrap();
 
         assert!(settle_poll_failure(&store, &live, super::super::RETRY_WORKER_OCCUPIED).unwrap());
@@ -949,6 +991,10 @@ mod stale_capacity_tests {
         let replay = enqueue_desktop_plan(&store, &ticket.id, revision, "first").unwrap();
         assert_eq!(replay.id, original.id);
         assert_eq!(replay.state, "admitted");
+        // Even an ambiguous failure after a committed reservation must stop
+        // the current poll instead of spending another admission budget.
+        assert!(!poll_after_settlement(&store, &original,
+            Err("test failure after reservation".into())).unwrap());
 
         // A spent Ticket must not consume queue capacity or another Demand's budget.
         let (other, launched) = super::super::admit_role_with_staging(

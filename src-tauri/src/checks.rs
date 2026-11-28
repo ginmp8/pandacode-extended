@@ -142,12 +142,16 @@ pub(crate) fn eligible_turn_check_project(
     // Recovery detaches retired child reviewer grants from architect_workers.
     // The session survives for audit and must never become a normal task with
     // project-level execution rights. Also recognize pre-marker retired leaves
-    // through their original child TeamSnapshot.
-    let retired: i64 = store.db.query_row(
+    // through their original child TeamSnapshot. A durable child reservation
+    // also restricts its coordinator if the scheduler ownership row is missing.
+    let restricted: i64 = store.db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM architect_requests
             WHERE parent_session_id=?1 AND key='native-council-revoked-leaf'
               AND kind='council_revoked_leaf' AND worker_id=?1
+         ) OR EXISTS(
+            SELECT 1 FROM architect_requests
+            WHERE kind='council_child' AND worker_id=?1
          ) OR EXISTS(
             SELECT 1 FROM architect_teams AS team,
                  json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
@@ -155,8 +159,8 @@ pub(crate) fn eligible_turn_check_project(
          )",
         [session_id], |row| row.get(0),
     ).map_err(|error| error.to_string())?;
-    if retired != 0 {
-        return Err("reviewer_policy_denied: retired task-owned reviewers cannot run project checks.".into());
+    if restricted != 0 {
+        return Err("reviewer_policy_denied: task-owned or retired reviewers cannot run project checks.".into());
     }
     Ok(session.project_id)
 }
@@ -702,6 +706,32 @@ mod tests {
         let denied = eligible_turn_check_project(&store, &leaf.id).unwrap_err();
         assert!(denied.contains("reviewer_policy_denied"), "{denied}");
         assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+    }
+
+    #[test]
+    fn native_turn_checks_deny_reserved_child_without_scheduler_owner() {
+        let temp = Scratch::new("reserved-child-check-denial");
+        let store = crate::storage::Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(temp.path()).unwrap();
+        let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let ordinary = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-child:123:bot','council_child','{}',?2)",
+            rusqlite::params![&root.id, &child.id],
+        ).unwrap();
+        // A missing scheduler owner cannot make a reserved child a user task.
+        assert!(crate::architect::parent_of(&store, &child.id).unwrap().is_none());
+        let denied = eligible_turn_check_project(&store, &child.id).unwrap_err();
+        assert!(denied.contains("reviewer_policy_denied"), "{denied}");
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'ordinary-dispatch','dispatch','{}',?2)",
+            rusqlite::params![&root.id, &ordinary.id],
+        ).unwrap();
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+        assert_eq!(eligible_turn_check_project(&store, &ordinary.id).unwrap(), project.id);
     }
 
     #[test]

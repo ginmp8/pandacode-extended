@@ -6446,7 +6446,26 @@ fn native_child_reservation_preflights_conflicting_kind_before_allocating_missin
         "UPDATE architect_requests SET kind='council_child' WHERE parent_session_id=?1 AND key=?2",
         rusqlite::params![sid, second],
     ).unwrap();
+    // A foreign key in the same reservation namespace is not a missing seat,
+    // even when the total row count happens to match the configured roster.
+    let foreign = format!("native-council-child:{}:unselected", started.council_since);
+    record_request(&store, &sid, &foreign, "dispatch", "{}", "").unwrap();
+    let before_foreign = counts();
+    let error = child_council::reserve(&store, &started).unwrap_err();
+    assert!(error.contains("child reservation roster changed"), "{error}");
+    assert_eq!(counts(), before_foreign, "foreign key must not allocate a missing seat");
     record_request(&store, &sid, &first, "council_child", &first_record.0, &first_record.1).unwrap();
+    let complete_with_foreign = counts();
+    let error = child_council::reserve(&store, &started).unwrap_err();
+    assert!(error.contains("child reservation roster changed"), "{error}");
+    let error = child_council::require_total_attempt_capacity(&store, &started, 1).unwrap_err();
+    assert!(error.contains("child reservation roster changed"), "{error}");
+    assert_eq!(counts(), complete_with_foreign, "foreign reservation must deny admission without mutation");
+    store.db.execute(
+        "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, foreign],
+    ).unwrap();
+    child_council::require_total_attempt_capacity(&store, &started, 1).unwrap();
     let restored = counts();
     child_council::reserve(&store, &started).unwrap();
     assert_eq!(counts(), restored);

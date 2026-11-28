@@ -2489,6 +2489,9 @@ pub(super) fn require_total_attempt_capacity(
 ) -> Result<()> {
     let Some(config) = root.config.council.as_ref() else { return Ok(()) };
     if config.nested_bot_reviewers.is_empty() { return Ok(()); }
+    // Root reviewer dispatch must reject the same stale roster as child
+    // admission; otherwise it can spend a new attempt before discovering it.
+    require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;
     let mut current_attempts = 0usize;
     for choice in &config.nested_bot_reviewers {
         let record = read(store, root, choice)?
@@ -3208,6 +3211,11 @@ pub(super) fn reserve(store: &Store, root: &TeamSnapshot) -> Result<()> {
             missing.push(child);
         }
     }
+    // Reject any occupied reservation key outside the selected roster before
+    // allocating missing sessions, including foreign request kinds.
+    require_current_child_reservation_roster(
+        store, root, council.nested_bot_reviewers.len() - missing.len(),
+    )?;
     for child in missing {
         let bot = bots::get(store, &child.bot_id)
             .map_err(|_| "child_council_unavailable: selected bot no longer exists.")?;

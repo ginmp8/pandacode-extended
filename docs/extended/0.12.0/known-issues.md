@@ -553,3 +553,8 @@ Attachment rollback and moodboard atomic mutation are ported; full storage/schem
 ## 2026-11-28 — attachment regression build compatibility
 
 Parent CI reports E0596 in the imported busy-lock regression fixture. The fixture binding is adapted for the existing dependency; candidate compilation and test execution remain unverified. See the [parity contract](../upstream/parity-contract.md).
+
+
+## 2026-11-28 — subagent snapshot transaction checkpoint
+
+The subagent transaction slice is imported; compiled regression tests and candidate CI are pending. The broader schema recovery, model audit, Connect rooms, Web/Tailscale and application version alignment are not completed. See the [parity contract](../upstream/parity-contract.md).

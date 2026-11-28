@@ -837,3 +837,8 @@ Parent push/PR CI passed 22/22 jobs; 11 complementary SQLite assertions passed. 
 ## 2026-11-28 — attachment regression build compatibility
 
 Parent push and PR CI each failed 7/11 jobs; the one-line fixture adaptation preserves all assertions. New-SHA Rust and CI verification are pending. No release approval.
+
+
+## 2026-11-28 — subagent snapshot transaction checkpoint
+
+Parent Linux Rust check/tests succeeded in both workflows; the macOS Clippy jobs were still running at inspection. Four complementary SQLite scenarios passed; candidate Rust/build and native acceptance remain unverified. No release approval. See the [parity contract](../upstream/parity-contract.md).

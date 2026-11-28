@@ -435,3 +435,8 @@ The 0.12.0 candidate includes upstream transactional attachment linking and mood
 ## 2026-11-28 — attachment regression build compatibility
 
 The 0.12.0 candidate remains DRAFT. See [the parity contract](upstream/parity-contract.md) for the attachment test compatibility checkpoint and exact-SHA CI evidence.
+
+
+## 2026-11-28 — subagent snapshot transaction checkpoint
+
+The 0.12.0 candidate remains DRAFT. See the [parity contract](upstream/parity-contract.md) for the subagent snapshot transaction checkpoint and its validation limits.

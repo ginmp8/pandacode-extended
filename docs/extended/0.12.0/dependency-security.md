@@ -477,3 +477,8 @@ No dependency or lockfile changes. Parent npm and RustSec audits passed; candida
 ## 2026-11-28 — attachment regression build compatibility
 
 The existing rusqlite 0.41.1 hardening is retained; the imported test is adapted to its mutable busy-handler API. No dependency or lockfile change. See the [parity contract](../upstream/parity-contract.md) for exact-SHA CI evidence.
+
+
+## 2026-11-28 — subagent snapshot transaction checkpoint
+
+Existing dependency hardening, including rusqlite 0.41.1, remains unchanged. The batch uses the existing transaction/savepoint helpers; no manifest, lockfile or schema version changes. See the [parity contract](../upstream/parity-contract.md).

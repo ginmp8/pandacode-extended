@@ -413,3 +413,8 @@ No feature controls or permission defaults change. Attachment and moodboard scop
 ## 2026-11-28 — attachment regression build compatibility
 
 No control, permission, default or runtime code changed. Native Settings acceptance remains pending.
+
+
+## 2026-11-28 — subagent snapshot transaction checkpoint
+
+No Settings, control defaults, permission or approval changes. Live terminal snapshots are preserved independently of database persistence errors. Native Settings acceptance remains unexecuted. See the [parity contract](../upstream/parity-contract.md).

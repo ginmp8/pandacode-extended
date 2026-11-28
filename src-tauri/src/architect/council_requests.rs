@@ -464,6 +464,11 @@ fn native_task_candidate(
     {
         return Err("council_task_denied: an active root Council cycle is required.".into());
     }
+    // A detached child or retired reviewer is still task-owned. Reuse the
+    // same durable ownership check as native host command admission; a missing
+    // scheduler row cannot turn a Council reviewer into an independent root.
+    crate::checks::eligible_turn_check_project(store, session_id)
+        .map_err(|_| "council_task_denied: task-owned or retired reviewers cannot admit native root tasks.")?;
     // Any Channel-owned task has a different per-message authority boundary,
     // even when the original channel delivery did not opt into Council.
     let channel_count: i64 = store.db.query_row(
@@ -585,6 +590,20 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
                AND status NOT IN ('interrupted','error','completed','stopped','paused')
          )
          AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?1)
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_requests
+             WHERE kind='council_child' AND worker_id=?1
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_requests
+             WHERE parent_session_id=?1 AND key='native-council-revoked-leaf'
+               AND kind='council_revoked_leaf' AND worker_id=?1
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_teams AS team,
+                  json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
+             WHERE json_extract(worker.value, '$.sessionId')=?1
+         )
          AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)";
 
 /// Existing architect_requests provides task-scoped, cascade-deleted storage.

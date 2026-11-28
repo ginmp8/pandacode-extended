@@ -10325,10 +10325,51 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
         assert_eq!(insert(), 0, "a newly accepted cycle revokes the stale preflight");
         store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
             rusqlite::params![sid, snapshot]).unwrap();
+        // Durable ownership can appear after preflight even without a
+        // scheduler owner. Both fresh admission and the atomic INSERT must deny.
+        let parent = store.create_session(&project, "codex", "default", "plan").unwrap();
+        for (owner, key, kind) in [
+            (parent.id.as_str(), "native-council-child:123:bot", "council_child"),
+            (sid.as_str(), "native-council-revoked-leaf", "council_revoked_leaf"),
+        ] {
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,?2,?3,'{}',?4)",
+                rusqlite::params![owner, key, kind, sid],
+            ).unwrap();
+            assert!(parent_of(&store, &sid).unwrap().is_none());
+            let denied = council_requests::admit_native_task(
+                &store, &sid, &project, "racing-task", &"a".repeat(64),
+            ).unwrap_err();
+            assert!(denied.contains("task-owned or retired reviewers"), "{denied}");
+            assert_eq!(insert(), 0, "durable ownership revokes the stale admission preflight");
+            store.db.execute(
+                "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![owner, key],
+            ).unwrap();
+        }
         // Positive control: the same immutable candidate and unchanged root
         // still admit exactly once through the production SQL.
         assert_eq!(insert(), 1);
         assert_eq!(insert(), 0);
+        // An existing request also loses read/receipt authority while a
+        // durable child reservation owns the session.
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-child:123:bot','council_child','{}',?2)",
+            rusqlite::params![parent.id, sid],
+        ).unwrap();
+        let denied = council_requests::inspect_native_task(
+            &store, &sid, &project, "racing-task", &"a".repeat(64), &request.request_id,
+        ).unwrap_err();
+        assert!(denied.contains("task-owned or retired reviewers"), "{denied}");
+        store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key='native-council-child:123:bot'",
+            [&parent.id],
+        ).unwrap();
+        assert!(council_requests::inspect_native_task(
+            &store, &sid, &project, "racing-task", &"a".repeat(64), &request.request_id,
+        ).is_ok());
         assert_eq!(store.db.execute(
             "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
             rusqlite::params![sid, "native-council-task:racing-task"],

@@ -548,3 +548,8 @@ Local SQLite 3.46.1 checks passed 12 assertions on the exact admission and looku
 ## 2026-11-28 — attachment and moodboard transaction checkpoint
 
 Attachment rollback and moodboard atomic mutation are ported; full storage/schema reconciliation, model audit, Connect rooms, Web/Tailscale and app-version alignment remain pending. See the [parity contract](../upstream/parity-contract.md) for the pinned evidence.
+
+
+## 2026-11-28 — attachment regression build compatibility
+
+Parent CI reports E0596 in the imported busy-lock regression fixture. The fixture binding is adapted for the existing dependency; candidate compilation and test execution remain unverified. See the [parity contract](../upstream/parity-contract.md).

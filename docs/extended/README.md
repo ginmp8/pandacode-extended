@@ -430,3 +430,8 @@ Local SQLite 3.46.1 checks passed 12 assertions on the exact admission and looku
 ## 2026-11-28 — attachment and moodboard transaction checkpoint
 
 The 0.12.0 candidate includes upstream transactional attachment linking and moodboard mutation; the inherited app version remains 0.3.154 pending full reconciliation. See the [parity contract](upstream/parity-contract.md) for the pinned evidence.
+
+
+## 2026-11-28 — attachment regression build compatibility
+
+The 0.12.0 candidate remains DRAFT. See [the parity contract](upstream/parity-contract.md) for the attachment test compatibility checkpoint and exact-SHA CI evidence.

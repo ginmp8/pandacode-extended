@@ -472,3 +472,8 @@ Local SQLite 3.46.1 checks passed 12 assertions on the exact admission and looku
 ## 2026-11-28 — attachment and moodboard transaction checkpoint
 
 No dependency or lockfile changes. Parent npm and RustSec audits passed; candidate audits remain unverified. See the [parity contract](../upstream/parity-contract.md) for the pinned evidence.
+
+
+## 2026-11-28 — attachment regression build compatibility
+
+The existing rusqlite 0.41.1 hardening is retained; the imported test is adapted to its mutable busy-handler API. No dependency or lockfile change. See the [parity contract](../upstream/parity-contract.md) for exact-SHA CI evidence.

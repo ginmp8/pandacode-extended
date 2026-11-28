@@ -247,7 +247,7 @@ fn fail_first_busy(attempt: i32) -> bool {
 fn a_busy_write_lock_falls_back_to_linking_row_by_row() {
     let root = temp_dir("attachment-busy");
     let db_path = root.join("db.sqlite3");
-    let store = Store::open(&db_path).unwrap();
+    let mut store = Store::open(&db_path).unwrap();
     let session = task(&store, &root);
     let message = store.start_turn_message(&session, "Two images").unwrap();
     let captures = root.join("cache");

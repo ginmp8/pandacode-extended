@@ -832,3 +832,8 @@ Local SQLite 3.46.1 checks passed 12 assertions on the exact admission and looku
 ## 2026-11-28 — attachment and moodboard transaction checkpoint
 
 Parent push/PR CI passed 22/22 jobs; 11 complementary SQLite assertions passed. Candidate Rust, native integration, Settings and exact-SHA CI are pending. No release approval. See the [parity contract](../upstream/parity-contract.md) for the pinned evidence.
+
+
+## 2026-11-28 — attachment regression build compatibility
+
+Parent push and PR CI each failed 7/11 jobs; the one-line fixture adaptation preserves all assertions. New-SHA Rust and CI verification are pending. No release approval.

@@ -408,3 +408,8 @@ Local SQLite 3.46.1 checks passed 12 assertions on the exact admission and looku
 ## 2026-11-28 — attachment and moodboard transaction checkpoint
 
 No feature controls or permission defaults change. Attachment and moodboard scoping is preserved; native Settings acceptance remains unexecuted. See the [parity contract](../upstream/parity-contract.md) for the pinned evidence.
+
+
+## 2026-11-28 — attachment regression build compatibility
+
+No control, permission, default or runtime code changed. Native Settings acceptance remains pending.

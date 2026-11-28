@@ -560,7 +560,7 @@ fn task_usage_from_matching_cache_with_prices(
                 }
             }
             if let Some(book) = book {
-                let estimate = usage.cost_estimate.get_or_insert_with(|| CostEstimate {
+                let estimate = usage.cost_estimate.get_or_insert(CostEstimate {
                     estimated_usd: None,
                     priced_records: 0,
                     unpriced_records: 0,

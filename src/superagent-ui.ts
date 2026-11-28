@@ -1406,7 +1406,7 @@ let demandArchived = false;
       teamUsage.policyRevision !== chosen.policyRevision)) teamUsage = null;
     const teamUsagePanel = '<section role="region" aria-label="Team usage"><h4>Team usage</h4>' +
       '<p>Last loaded observation across historical Demands, including archived work. ' +
-      'Scan limited to 100 Demands and 100 assignments; missing logs and financial costs are unknown.</p>' +
+      'Scan limited to 100 assignments; missing logs and financial costs are unknown.</p>' +
       '<button type="button" data-sa-load-team-usage>Load Team usage</button>' +
       (teamUsage ? '<p>' + (teamUsage.usage ?
         safe(teamUsage.usage.input) + ' input · ' + safe(teamUsage.usage.output) + ' output · ' +
@@ -2445,7 +2445,7 @@ let demandArchived = false;
         const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
         if (!result || result.orchestrationId !== chosen.id ||
             result.policyRevision !== current()?.policyRevision ||
-            !count(result.demandCount) || result.demandCount > 100 ||
+            !count(result.demandCount) ||
             !count(result.assignmentCount) || result.assignmentCount > 100 ||
             !count(result.observedAssignmentCount) || result.observedAssignmentCount > result.assignmentCount ||
             (result.usage === null ? result.observedAssignmentCount !== 0 :

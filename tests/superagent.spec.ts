@@ -101,7 +101,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
       if(command==='superagent_team_usage') return {
         orchestrationId:(window as unknown as {saTamperTeamUsage?:boolean}).saTamperTeamUsage
           ? 'another-team' : 'team',
-        policyRevision:2,demandCount:2,assignmentCount:3,observedAssignmentCount:1,
+        policyRevision:2,demandCount:102,assignmentCount:3,observedAssignmentCount:1,
         usage:{input:30,cacheRead:0,cacheWrite:0,output:7},
       } as never;
       if(command==='superagent_demand_usage') return {
@@ -145,6 +145,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   });
   await host.getByRole('button',{name:'Load Team usage'}).click();
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('30 input');
+  await expect(host.getByRole('region',{name:'Team usage'})).toContainText('102 Demands');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('1 / 3');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('Cost unknown');
   await host.getByRole('button',{name:'Demands / Runs'}).click();

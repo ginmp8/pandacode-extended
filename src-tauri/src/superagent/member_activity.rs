@@ -370,6 +370,7 @@ pub(crate) async fn superagent_demand_usage(
 #[derive(Debug, PartialEq, Eq)]
 struct TeamUsageSnapshot {
     policy_revision: i64,
+    demand_count: usize,
     demands: Vec<(String, i64)>,
     assignments: Vec<(String, String, AssignmentUsageScope)>,
 }
@@ -381,18 +382,23 @@ fn team_usage_snapshot(store: &Store, orchestration_id: &str) -> Result<TeamUsag
         [orchestration_id], |r| r.get::<_, i64>(0),
     ).optional().map_err(|e| e.to_string())?
         .ok_or("Team does not exist.")?;
+    // Count all native Demands, including those that never acquired an
+    // Assignment. Only Demands with attempts can contribute log identities.
+    let demand_count = tx.query_row(
+        "SELECT COUNT(*) FROM sa_tickets WHERE orchestration_id=?1",
+        [orchestration_id], |r| r.get::<_, usize>(0),
+    ).map_err(|e| e.to_string())?;
     let demands = {
         let mut stmt = tx.prepare(
-            "SELECT id,revision FROM sa_tickets WHERE orchestration_id=?1 ORDER BY id LIMIT 101",
+            "SELECT DISTINCT t.id,t.revision FROM sa_assignments a
+             JOIN sa_tickets t ON t.id=a.ticket_id
+             WHERE t.orchestration_id=?1 ORDER BY t.id LIMIT 101",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([orchestration_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
-    if demands.len() > 100 {
-        return Err("Team usage exceeds the 100-Demand scan limit; totals unavailable.".into());
-    }
     let attempts = {
         let mut stmt = tx.prepare(
             "SELECT a.id,a.session_id,a.ticket_id FROM sa_assignments a
@@ -419,7 +425,7 @@ fn team_usage_snapshot(store: &Store, orchestration_id: &str) -> Result<TeamUsag
         assignments.push((id, session_id, scope));
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(TeamUsageSnapshot { policy_revision, demands, assignments })
+    Ok(TeamUsageSnapshot { policy_revision, demand_count, demands, assignments })
 }
 
 #[derive(Debug, Serialize)]
@@ -464,7 +470,7 @@ pub(crate) async fn superagent_team_usage(
     }
     Ok(TeamUsage {
         orchestration_id, policy_revision: snapshot.policy_revision,
-        demand_count: snapshot.demands.len(), assignment_count: snapshot.assignments.len(),
+        demand_count: snapshot.demand_count, assignment_count: snapshot.assignments.len(),
         observed_assignment_count, usage: usage.last_used.map(|_| usage),
     })
 }
@@ -869,6 +875,24 @@ mod tests {
         let recovered_team = team_usage_snapshot(&reopened, &team.id).unwrap();
         assert_eq!(recovered_team.assignments, team_snapshot.assignments);
         assert_ne!(recovered_team, team_snapshot, "Restart invalidates a prior Team scan");
+        // Historical Demands without attempts consume no log scan capacity.
+        for index in 0..101 {
+            reopened.db.execute(
+                "INSERT INTO sa_tickets
+                 (id,orchestration_id,request_key,objective,actor,source,project_id,
+                  worker_bot_id,policy_revision,state,created_at,updated_at)
+                 SELECT ?1,orchestration_id,?1,'Historical unassigned work',actor,source,project_id,
+                        worker_bot_id,policy_revision,'blocked',created_at,updated_at
+                 FROM sa_tickets WHERE id=?2",
+                params![format!("historical-usage-{index}"), &ticket.id],
+            ).unwrap();
+        }
+        let large_team = team_usage_snapshot(&reopened, &team.id).unwrap();
+        assert_eq!(large_team.demand_count, 102);
+        assert_eq!(large_team.demands, recovered_team.demands);
+        assert_eq!(large_team.assignments, recovered_team.assignments);
+        assert_ne!(large_team, recovered_team, "Total Demand count must invalidate stale observations");
+        assert_eq!(team_usage_snapshot(&reopened, &foreign.id).unwrap().demand_count, 0);
         let audit_before: i64 = reopened.db.query_row(
             "SELECT COUNT(*) FROM sa_audit", [], |row| row.get(0),
         ).unwrap();

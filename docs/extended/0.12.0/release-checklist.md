@@ -847,3 +847,10 @@ Parent Linux Rust check/tests succeeded in both workflows; the macOS Clippy jobs
 ## 2026-11-28 — schedule query and transaction checkpoint
 
 Parent push and PR CI each passed all 11 jobs. Supplementary SQLite checks are not execution of the three new Rust regressions; candidate CI remains unverified. No release approval.
+
+
+## 2026-11-28 — damaged Architect profile snapshot recovery
+
+Supplementary SQLite 3.46.1 checks passed four assertions: malformed JSONB validity, reproduction of the old query failure, exclusion by the new query, and valid/JSON5 selection ordering with malformed and missing entries excluded. This is not compiled Rust execution. Local Git DNS failed; Cargo and GH CLI unavailable. Exact parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46194369094) passed 11/11; [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46194374363) had 10 successes and one Linux Rust failure (Colab stalled error bodies, 4,028 passed, one failed, 107 ignored). The [parent Release build](https://github.com/ginmp8/pandacode-extended/actions/runs/46199187713) had successful preparation and six builds in progress at inspection; no publication claim. Candidate Rust/build, native Settings and CI are unverified. PR #119 remains open and draft. No full parity or release approval claimed.
+
+Remaining: schema recovery/split, model audit, Connect rooms, Web/Tailscale, dependency-compatible application metadata reconciliation; investigate the recurring Colab deadline test without weakening its assertions.

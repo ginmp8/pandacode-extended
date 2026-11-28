@@ -487,3 +487,8 @@ Existing dependency hardening, including rusqlite 0.41.1, remains unchanged. The
 ## 2026-11-28 — schedule query and transaction checkpoint
 
 The hardened rusqlite 0.41.1 dependency and lockfiles remain unchanged. An additive partial index is repaired on existing databases without replaying the provenance migration. No new vulnerability remediation claimed.
+
+
+## 2026-11-28 — damaged Architect profile snapshot recovery
+
+No dependencies, lockfiles or security overrides changed. The source-exact profile query prevents malformed JSONB extraction from aborting recovery; four supplementary SQLite assertions passed. RustSec and npm audit passed on the exact parent only. See [candidate details](README.md).

@@ -423,3 +423,8 @@ No Settings, control defaults, permission or approval changes. Live terminal sna
 ## 2026-11-28 — schedule query and transaction checkpoint
 
 The upstream schedule controls and remote provenance semantics are retained; no Settings, defaults or permission changes. The failure threshold is unchanged. Native Settings acceptance remains pending.
+
+
+## 2026-11-28 — damaged Architect profile snapshot recovery
+
+No Settings or admission-control behavior is changed by this source-exact profile recovery checkpoint. The existing library is not overwritten; native On/Off acceptance is not executed. See [candidate details](README.md).

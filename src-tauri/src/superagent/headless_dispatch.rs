@@ -119,21 +119,23 @@ fn valid_key(key: &str) -> bool {
 /// Expired intents never reserved an Assignment. Settle their receipts and
 /// audit together before counting pending capacity, even without a live
 /// serve host. Never touch an admitted intent or refresh an old key's lifetime.
-fn expire_pending(tx: &Transaction<'_>, now: i64) -> Result<()> {
+fn expire_pending(tx: &Transaction<'_>, ticket_id: Option<&str>, now: i64) -> Result<()> {
     let cutoff = now.saturating_sub(MAX_REQUEST_AGE_MS);
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          SELECT ticket_id,'headless_dispatch_rejected',
             'Dispatch request ' || id || ' rejected: expired or invalid creation time',?1
          FROM sa_headless_dispatch_requests
-         WHERE state='pending' AND (created_at<=?2 OR created_at>?1 OR created_at<=0)",
-        params![now,cutoff],
+         WHERE (?3 IS NULL OR ticket_id=?3) AND state='pending'
+           AND (created_at<=?2 OR created_at>?1 OR created_at<=0)",
+        params![now,cutoff,ticket_id],
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE sa_headless_dispatch_requests
          SET state='rejected',rejection='expired or invalid creation time',updated_at=?1
-         WHERE state='pending' AND (created_at<=?2 OR created_at>?1 OR created_at<=0)",
-        params![now,cutoff],
+         WHERE (?3 IS NULL OR ticket_id=?3) AND state='pending'
+           AND (created_at<=?2 OR created_at>?1 OR created_at<=0)",
+        params![now,cutoff,ticket_id],
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -351,14 +353,23 @@ fn enqueue_mode(
 fn enqueue_in_transaction(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64, key: &str, now: i64,
 ) -> Result<DispatchRequest> {
-    expire_pending(tx,now)?;
-    retire_stale_pending(tx,None,now)?;
     if let Some(prior) = by_key(store, ticket_id, key)? {
         if prior.expected_revision != revision {
             return Err("Dispatch request key is already bound to another Ticket revision.".into());
         }
-        return Ok(prior);
+        // Existing keys recover a receipt, not capacity or new authority.
+        // Keep terminal history independent of unrelated maintenance. Pending
+        // keys still require atomic, audited retirement of their own intent.
+        if prior.state != "pending" {
+            return Ok(prior);
+        }
+        expire_pending(tx,Some(ticket_id),now)?;
+        retire_stale_pending(tx,Some(ticket_id),now)?;
+        return by_key(store,ticket_id,key)?
+            .ok_or_else(||"Dispatch request was not persisted.".into());
     }
+    expire_pending(tx,None,now)?;
+    retire_stale_pending(tx,None,now)?;
     let ticket = get_ticket(store, ticket_id)?;
     let kind = match ticket.state.as_str() {
         "blocked" => "retry",
@@ -451,7 +462,7 @@ pub(super) fn advance_after_acceptance(
         || ticket.revision!=accepted_revision.saturating_add(1) {
         return Ok(());
     }
-    expire_pending(tx,now)?;
+    expire_pending(tx,None,now)?;
     retire_stale_pending(tx,None,now)?;
     let occupied:bool=tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')
@@ -865,6 +876,14 @@ mod stale_capacity_tests {
              WHEN NEW.kind='headless_dispatch_rejected'
              BEGIN SELECT RAISE(ABORT,'test audit failure'); END;"
         ).unwrap();
+        // A retry of an existing live key is receipt recovery, not a new
+        // reservation. An unrelated failed audit must not hide that receipt.
+        let replay = enqueue(&store, &current, current_rev, "live").unwrap();
+        assert_eq!(replay.id, live.id);
+        assert_eq!(replay.state, "pending");
+        assert!(enqueue(&store, &current, current_rev + 1, "live").is_err());
+        // The stale request itself still requires its own durable rejection.
+        assert!(enqueue(&store, &stale, stale_rev, "old").is_err());
         assert!(enqueue(&store, &fresh, fresh_rev, "new").is_err());
         assert_eq!(by_key(&store, &stale, "old").unwrap().unwrap().state, "pending");
         assert!(by_key(&store, &fresh, "new").unwrap().is_none());
@@ -900,6 +919,11 @@ mod stale_capacity_tests {
              WHEN NEW.kind='headless_dispatch_rejected'
              BEGIN SELECT RAISE(ABORT,'test audit failure'); END;"
         ).unwrap();
+        // A terminal receipt remains inspectable even while another Ticket
+        // cannot settle. Its original rejection is never relabeled.
+        let replay = enqueue(&store, &stale, stale_rev, "old").unwrap();
+        assert_eq!(replay.id, old.id);
+        assert_eq!(replay.rejection.as_deref(), Some("Ticket revision changed"));
         assert!(settle_pending(&store, &live, "test busy settlement", true).is_err());
         // Both host poll paths must continue past a failed rejection only
         // after independently re-reading an unadmitted durable receipt.

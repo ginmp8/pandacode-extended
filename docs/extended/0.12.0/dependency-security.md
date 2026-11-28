@@ -482,3 +482,8 @@ The existing rusqlite 0.41.1 hardening is retained; the imported test is adapted
 ## 2026-11-28 — subagent snapshot transaction checkpoint
 
 Existing dependency hardening, including rusqlite 0.41.1, remains unchanged. The batch uses the existing transaction/savepoint helpers; no manifest, lockfile or schema version changes. See the [parity contract](../upstream/parity-contract.md).
+
+
+## 2026-11-28 — schedule query and transaction checkpoint
+
+The hardened rusqlite 0.41.1 dependency and lockfiles remain unchanged. An additive partial index is repaired on existing databases without replaying the provenance migration. No new vulnerability remediation claimed.

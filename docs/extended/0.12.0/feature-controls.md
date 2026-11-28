@@ -418,3 +418,8 @@ No control, permission, default or runtime code changed. Native Settings accepta
 ## 2026-11-28 — subagent snapshot transaction checkpoint
 
 No Settings, control defaults, permission or approval changes. Live terminal snapshots are preserved independently of database persistence errors. Native Settings acceptance remains unexecuted. See the [parity contract](../upstream/parity-contract.md).
+
+
+## 2026-11-28 — schedule query and transaction checkpoint
+
+The upstream schedule controls and remote provenance semantics are retained; no Settings, defaults or permission changes. The failure threshold is unchanged. Native Settings acceptance remains pending.

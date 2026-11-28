@@ -842,3 +842,8 @@ Parent push and PR CI each failed 7/11 jobs; the one-line fixture adaptation pre
 ## 2026-11-28 — subagent snapshot transaction checkpoint
 
 Parent Linux Rust check/tests succeeded in both workflows; the macOS Clippy jobs were still running at inspection. Four complementary SQLite scenarios passed; candidate Rust/build and native acceptance remain unverified. No release approval. See the [parity contract](../upstream/parity-contract.md).
+
+
+## 2026-11-28 — schedule query and transaction checkpoint
+
+Parent push and PR CI each passed all 11 jobs. Supplementary SQLite checks are not execution of the three new Rust regressions; candidate CI remains unverified. No release approval.

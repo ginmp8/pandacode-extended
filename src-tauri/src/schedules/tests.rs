@@ -488,3 +488,49 @@ fn an_agents_remote_message_and_its_mark_land_together_or_not_at_all() {
     let count: i64 = store.db.query_row("SELECT COUNT(*) FROM task_schedules", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 0, "no unmarked schedule left behind");
 }
+
+#[test]
+fn existing_extended_v38_recreates_schedule_creator_index_without_changing_provenance() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let id = {
+        let store = store_at(&path);
+        let schedule = once(&store);
+        mark_saved_remotely(&store, &schedule.id, false).unwrap();
+        store.db.execute_batch("DROP INDEX task_schedules_creator;").unwrap();
+        schedule.id
+    };
+    let store = Store::open(&path).unwrap();
+    let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_schedules_creator')", [], |r| r.get(0)).unwrap();
+    assert!(exists);
+    assert!(!saved_remotely(&store, &id).unwrap());
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_run_retention_rolls_back_the_new_history_row() {
+    let store = store();
+    let schedule = once(&store);
+    for at in 0..RUNS_PER_SESSION {
+        record_run(&store, &schedule, NOW + at, "started", "", false).unwrap();
+    }
+    store.db.execute_batch("CREATE TRIGGER fail_run_prune BEFORE DELETE ON task_schedule_runs BEGIN SELECT RAISE(ABORT,'prune failed'); END;").unwrap();
+    assert!(record_run(&store, &schedule, NOW + RUNS_PER_SESSION, "started", "", false).unwrap_err().contains("prune failed"));
+    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM task_schedule_runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, RUNS_PER_SESSION);
+    assert_eq!(runs(&store, Some("a"), None, RUNS_PER_SESSION).unwrap()[0].at, NOW + RUNS_PER_SESSION - 1);
+}
+
+#[test]
+fn failed_schedule_disable_rolls_back_the_failure_counter() {
+    let store = store();
+    let schedule = once(&store);
+    note_outcome(&store, &schedule, Some("Boom.")).unwrap();
+    note_outcome(&store, &schedule, Some("Boom.")).unwrap();
+    store.db.execute_batch("CREATE TRIGGER fail_schedule_disable BEFORE UPDATE OF enabled ON task_schedules BEGIN SELECT RAISE(ABORT,'disable failed'); END;").unwrap();
+    assert!(note_outcome(&store, &schedule, Some("Boom.")).unwrap_err().contains("disable failed"));
+    let failures: i64 = store.db.query_row("SELECT consecutive_failures FROM task_schedules WHERE id=?1", [&schedule.id], |r| r.get(0)).unwrap();
+    assert_eq!(failures, FAILURE_LIMIT - 1);
+    assert!(get(&store, &schedule.id).unwrap().enabled);
+}

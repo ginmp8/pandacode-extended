@@ -558,3 +558,8 @@ Parent CI reports E0596 in the imported busy-lock regression fixture. The fixtur
 ## 2026-11-28 — subagent snapshot transaction checkpoint
 
 The subagent transaction slice is imported; compiled regression tests and candidate CI are pending. The broader schema recovery, model audit, Connect rooms, Web/Tailscale and application version alignment are not completed. See the [parity contract](../upstream/parity-contract.md).
+
+
+## 2026-11-28 — schedule query and transaction checkpoint
+
+The schedule runtime slice is imported; full schema recovery and native regression acceptance remain pending. Both exact parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46189267786) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46189274118) completed with 11/11 jobs successful. Supplementary SQLite model checks: 16 filter comparisons, two rollback scenarios (old nontransactional behavior reproduced), and one idempotent index repair passed. This is not compiled Rust execution. Local Git DNS failed, Cargo and GH CLI are unavailable. Candidate Rust/build, native Settings and CI remain unverified; full storage/schema recovery, Connect rooms, Web/Tailscale and application metadata reconciliation remain pending. No full parity or distribution approval claimed.

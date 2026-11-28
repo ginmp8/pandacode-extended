@@ -440,3 +440,10 @@ The 0.12.0 candidate remains DRAFT. See [the parity contract](upstream/parity-co
 ## 2026-11-28 — subagent snapshot transaction checkpoint
 
 The 0.12.0 candidate remains DRAFT. See the [parity contract](upstream/parity-contract.md) for the subagent snapshot transaction checkpoint and its validation limits.
+
+
+## 2026-11-28 — schedule query and transaction checkpoint
+
+Frozen [fork main d88f561b1e5f](https://github.com/ginmp8/pandacode/commit/d88f561b1e5fa95e63ebedbad566973f80f7a3e7) declares app 0.3.165; Extended [parent 8e1f3e7922c5](https://github.com/ginmp8/pandacode-extended/commit/8e1f3e7922c5dcb6c4c331ae3a44fd041e7fda5b) retains app 0.3.154. Planned distribution 0.12.0 remains DRAFT. The upstream schedules runtime is imported byte/mode-exact against the pinned 0.3.154 source baseline. Cached statements and distinct history/list filter shapes preserve existing scope and ordering; run history insertion and pruning, and failure counting and schedule disabling, are atomic. Existing schedule provenance and Settings are unchanged. The additive creator index is also installed on existing Extended v38 databases without replaying remote provenance migrations or changing user_version. Existing Extended tests are retained and three Rust regression cases added. No dependency, workflow or release publication changes. Expected inventory: 2,214 source paths, 2,080 exact, 108 divergent, 26 missing, 58 Extended-only.
+
+Both exact parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46189267786) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46189274118) completed with 11/11 jobs successful. Supplementary SQLite model checks: 16 filter comparisons, two rollback scenarios (old nontransactional behavior reproduced), and one idempotent index repair passed. This is not compiled Rust execution. Local Git DNS failed, Cargo and GH CLI are unavailable. Candidate Rust/build, native Settings and CI remain unverified; full storage/schema recovery, Connect rooms, Web/Tailscale and application metadata reconciliation remain pending. No full parity or distribution approval claimed.

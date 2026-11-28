@@ -883,6 +883,9 @@ impl Store {
         }
         Self::prepare_team_status(&mut db)?;
         let recovery = db.transaction().map_err(|e| e.to_string())?;
+        // Existing Extended v38 databases predate the upstream schedule creator index.
+        // Install the additive index without replaying provenance migrations or changing user_version.
+        recovery.execute_batch("CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;").map_err(|e| e.to_string())?;
         // Only rows from before typed coordination existed are eligible for the
         // narrowly scoped legacy display projection. New user copies stay user text.
         Self::record_legacy_prompt_cutoff(&recovery)?;

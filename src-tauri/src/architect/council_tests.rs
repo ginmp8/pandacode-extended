@@ -12760,6 +12760,28 @@ fn run_nested_mixed_root_callbacks(
     assert_native_task_root_liveness(
         &store, &sid, &project, assignment, &artifact, &task.request_id, &terminal,
     );
+    for reviewer in saved.workers.iter().filter(|worker|
+        worker.council.as_ref().is_some_and(|seat| seat.score.is_some())
+    ) {
+        for (insert, delete) in [
+            ("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'quality-direct')",
+             "DELETE FROM bot_tasks WHERE session_id=?1"),
+            ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+              VALUES('quality-direct','direct','foreign-root-review',?1,0)",
+             "DELETE FROM bot_threads WHERE session_id=?1"),
+        ] {
+            store.db.execute(insert, [&reviewer.session_id]).unwrap();
+            assert!(!verified_council_pass(&store, &saved),
+                "a root reviewer attached to ordinary bot work cannot approve");
+            assert!(council_requests::read_native_terminal(
+                &store, &sid, &project, assignment, &artifact, &task.request_id,
+            ).is_err(), "foreign bot ownership cannot replay a terminal receipt");
+            store.db.execute(delete, [&reviewer.session_id]).unwrap();
+            assert_eq!(council_requests::read_native_terminal(
+                &store, &sid, &project, assignment, &artifact, &task.request_id,
+            ).unwrap(), terminal, "restoring isolated ownership revalidates the same receipt");
+        }
+    }
     let inspected = council_inspection_state(&store, &sid).unwrap().unwrap();
     assert_eq!(inspected.usage.unique_attempts, if include_automatic { 2 } else { 1 });
     assert_eq!(inspected.composed_usage.unwrap().unique_attempts,

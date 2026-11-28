@@ -752,8 +752,14 @@ fn native_root_reviewer_session_is_current(
     {
         return false;
     }
+    // A scheduled review session cannot also belong to an ordinary bot chat
+    // or task. Native ownership and recorded grants alone cannot prove isolation.
     let owners: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM architect_workers WHERE session_id=?1",
+        "SELECT COUNT(*) FROM architect_workers WHERE session_id=?1
+         AND NOT EXISTS (
+            SELECT 1 FROM bot_threads WHERE session_id=?1
+            UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
+         )",
         [&worker.session_id], |row| row.get(0),
     ).unwrap_or(0);
     if owners != 1 {

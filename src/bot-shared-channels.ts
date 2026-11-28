@@ -162,6 +162,26 @@ export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[
   </section>`;
 }
 
+/** Refresh native history without detaching an unchanged Channel settings control. */
+export function replaceSharedChannelThread(transcript: HTMLElement, markup: string): void {
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const current = transcript.querySelector<HTMLElement>(':scope > .bc-channel');
+  const next = template.content.querySelector<HTMLElement>('.bc-channel');
+  const currentHeader = current?.querySelector<HTMLElement>(':scope > .bc-header');
+  const nextHeader = next?.querySelector<HTMLElement>(':scope > .bc-header');
+  if (current && next && currentHeader && nextHeader
+    && current.dataset.channelId === next.dataset.channelId
+    && currentHeader.outerHTML === nextHeader.outerHTML) {
+    // Keep the live settings button connected, including an in-flight click.
+    // The history and archive notice still come from the latest native detail.
+    while (currentHeader.nextSibling) currentHeader.nextSibling.remove();
+    while (nextHeader.nextSibling) current.append(nextHeader.nextSibling);
+    return;
+  }
+  transcript.replaceChildren(template.content);
+}
+
 export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot[]): string {
   if (channel.archived) return '<div class="bc-channel-actions"><span role="status">Deleted channel · preview only</span></div>';
   // A stopped or failed post can run again; the thread above already says who is working.

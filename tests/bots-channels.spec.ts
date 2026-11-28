@@ -44,6 +44,24 @@ async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | '
 
 test.describe('shared bot channels', () => {
 
+  test('keeps the Channel settings button connected through a native detail refresh', async ({ page }) => {
+    test.setTimeout(60_000);
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const settings = page.locator('.bc-channel').getByRole('button', { name: 'Channel settings' });
+    await expect(settings).toBeVisible();
+    const original = await settings.elementHandle();
+    expect(original).not.toBeNull();
+    await settings.focus();
+    await settings.hover();
+    await page.mouse.down();
+    await refreshUnchangedChannel(page, 'sample-launch');
+    const retained = await page.evaluate(old => document.querySelector('.bc-channel .bc-settings') === old, original);
+    await page.mouse.up();
+    expect(retained).toBe(true);
+    await expect(page.getByRole('dialog', { name: 'Channel settings' })).toBeVisible();
+  });
+
   test('bot collaboration: Council opens from the channel footer, keeps settings in the form and closes with Escape', async ({ page }) => {
     // The full preview initializes channel state before exercising the Council controls.
     test.setTimeout(60_000);

@@ -2456,6 +2456,9 @@ pub(super) fn bounded_s3_report(
     if complete_reported_findings(&report).is_none() {
         return Err("S3 challenge handoff rejected malformed or duplicate structured findings.".into());
     }
+    if matching_report_findings(&report, seat, true).is_none() {
+        return Err("S3 challenge handoff rejected changed native escalation claims.".into());
+    }
     Ok((message_id, report))
 }
 
@@ -2536,7 +2539,7 @@ pub(super) fn phase_one_challenge_handoff(
         let binding = worker.reviewer_binding.as_ref()
             .ok_or("S3 challenge handoff requires frozen native reviewer authority.")?;
         binding.validate(team, worker)?;
-        super::reviewer_security::validate_issued_authority(store, &team.session_id, binding)?;
+        super::reviewer_security::validate_recorded_authority(store, &team.session_id, binding)?;
         // A grant for one Council seat does not authorize reading an arbitrary
         // session's private report. Check the durable native owner link before
         // constructing the challenge handoff, including after a restart.

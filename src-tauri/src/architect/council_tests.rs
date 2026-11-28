@@ -2626,6 +2626,30 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
         rusqlite::params![&sid, &team.workers[0].id, &sessions[0]],
     ).unwrap();
     assert!(council::phase_one_challenge_handoff(&store, &team, 2, None).is_ok());
+    // A native-shaped automatic binding is not a recorded S3 grant.
+    let binding = team.workers[0].reviewer_binding.as_ref().unwrap();
+    store.db.execute(
+        "DELETE FROM architect_requests WHERE parent_session_id=?1
+         AND kind='reviewer_authority' AND worker_id=?2",
+        rusqlite::params![&sid, &team.workers[0].id],
+    ).unwrap();
+    assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+        .unwrap_err().contains("no recorded native authority"));
+    reviewer_security::record_native_authority(&store, &sid, binding).unwrap();
+    // A replacement report with the same numeric score cannot hide a new
+    // high-severity finding or conflict from the first-phase admission gate.
+    for changed in [
+        reports[0].replace("\"medium\"", "\"high\""),
+        reports[0].replace("\"correctness\"", "\"conflict\""),
+    ] {
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![report_id, changed]).unwrap();
+        assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+            .unwrap_err().contains("changed native escalation claims"));
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![report_id, reports[0]]).unwrap();
+    }
+    assert!(council::phase_one_challenge_handoff(&store, &team, 2, None).is_ok());
     // Even with persisted passing scores, abandoned or writable work cannot
     // become a phase-two challenge handoff. A conflicting first-phase report
     // must be resolved before fresh reviewers consume its findings.

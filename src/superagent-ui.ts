@@ -48,10 +48,33 @@ interface EffectReceipt {
   effectKey: string; payloadSha256: string; state: 'pending' | 'uncertain' | 'applied';
   createdAt: number; updatedAt: number;
 }
+interface UsageCostEstimate {
+  estimatedUsd: number | null; pricedRecords: number; unpricedRecords: number;
+  source: 'saved' | 'bundled' | 'live'; fetchedAt: number | null;
+}
 interface DemandUsage {
   orchestrationId: string; ticketId: string; ticketRevision: number;
   assignmentCount: number; observedAssignmentCount: number;
-  usage: {input:number; cacheRead:number; cacheWrite:number; output:number} | null;
+  usage: {input:number; cacheRead:number; cacheWrite:number; output:number;
+    costEstimate?: UsageCostEstimate} | null;
+}
+function usageCostLabel(result: Pick<DemandUsage, 'usage' | 'assignmentCount' | 'observedAssignmentCount'>): string {
+  const cost = result.usage?.costEstimate;
+  if (!cost || !Number.isSafeInteger(cost.pricedRecords) || cost.pricedRecords < 0 ||
+      !Number.isSafeInteger(cost.unpricedRecords) || cost.unpricedRecords < 0 ||
+      !['saved','bundled','live'].includes(cost.source) ||
+      (cost.fetchedAt !== null && (!Number.isSafeInteger(cost.fetchedAt) ||
+        cost.fetchedAt < 0 || cost.fetchedAt > 8.64e15))) return 'Cost unknown';
+  const source = 'LiteLLM ' + cost.source + ' prices' +
+    (cost.fetchedAt === null ? ' (price date unavailable)' : ' (fetched ' +
+      new Date(cost.fetchedAt).toISOString().slice(0,10) + ')');
+  const coverage = ' · ' + cost.unpricedRecords + ' unpriced records · ' + source;
+  if (cost.estimatedUsd === null || !Number.isFinite(cost.estimatedUsd) ||
+      cost.estimatedUsd < 0 || cost.pricedRecords === 0) return 'Cost unknown' + coverage;
+  const partial = cost.unpricedRecords > 0 ||
+    result.observedAssignmentCount < result.assignmentCount;
+  return (partial ? 'Partial estimated API cost: $' : 'Estimated API cost: $') +
+    String(Number(cost.estimatedUsd.toPrecision(6))) + coverage + ' · Not billed cost';
 }
 interface TeamUsage {
   orchestrationId: string; policyRevision: number; demandCount: number;
@@ -693,14 +716,14 @@ let demandArchived = false;
               ? 'Manual decision possible only after native authorization recheck.'
               : 'No finalization decision pending.') + '</dd></dl>' +
         '<section role="region" aria-label="Demand usage"><h5>Demand usage</h5>' +
-        '<p>Observed provider log tokens only; missing logs and financial costs are unknown.</p>' +
+        '<p>Observed provider log tokens and public API-rate estimates; missing logs or prices remain unknown.</p>' +
         '<button type="button" data-sa-load-demand-usage>Load observed usage</button>' +
         (usage ? '<p>' + (usage.usage ?
           safe(usage.usage.input) + ' input · ' + safe(usage.usage.output) + ' output · ' +
           safe(usage.usage.cacheRead) + ' cache read · ' + safe(usage.usage.cacheWrite) + ' cache write'
           : 'Token usage unknown') + '</p><p>Linked log evidence: ' +
           safe(usage.observedAssignmentCount) + ' / ' + safe(usage.assignmentCount) +
-          ' assignments · Cost unknown</p>' : '') + '</section>' +
+          ' assignments · ' + safe(usageCostLabel(usage)) + '</p>' : '') + '</section>' +
         '<section class="sa-admitted-profile" role="region" aria-label="Admitted Team configuration">' +
         '<h5>Team configuration at Demand admission</h5>' +
         '<p>Historical native configuration, not provider capability, a tool grant, Skill invocation or Council approval. ' +
@@ -1406,14 +1429,14 @@ let demandArchived = false;
       teamUsage.policyRevision !== chosen.policyRevision)) teamUsage = null;
     const teamUsagePanel = '<section role="region" aria-label="Team usage"><h4>Team usage</h4>' +
       '<p>Last loaded observation across historical Demands, including archived work. ' +
-      'Scan limited to 100 assignments; missing logs and financial costs are unknown.</p>' +
+      'Scan limited to 100 assignments; missing logs or public API prices remain unknown.</p>' +
       '<button type="button" data-sa-load-team-usage>Load Team usage</button>' +
       (teamUsage ? '<p>' + (teamUsage.usage ?
         safe(teamUsage.usage.input) + ' input · ' + safe(teamUsage.usage.output) + ' output · ' +
         safe(teamUsage.usage.cacheRead) + ' cache read · ' + safe(teamUsage.usage.cacheWrite) + ' cache write'
         : 'Token usage unknown') + '</p><p>' + safe(teamUsage.demandCount) + ' Demands · Linked log evidence: ' +
         safe(teamUsage.observedAssignmentCount) + ' / ' + safe(teamUsage.assignmentCount) +
-        ' assignments · Cost unknown</p>' : '') + '</section>';
+        ' assignments · ' + safe(usageCostLabel(teamUsage)) + '</p>' : '') + '</section>';
     const overview = chosen
       ? '<section class="sa-pane" aria-label="Team overview"><h3>Selected Team</h3>' +
         '<p>' + safe(chosen.name) + ' · ' + (chosen.enabled ? 'Manual read-only' : 'Disabled / Off') +

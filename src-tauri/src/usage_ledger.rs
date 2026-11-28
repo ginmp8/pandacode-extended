@@ -477,9 +477,22 @@ pub(crate) async fn usage_ledger(app: tauri::AppHandle, window: tauri::WebviewWi
 
 /// Token totals for the harness sessions one task has run under, summed from the
 /// cached log records.
+/// Public API-rate estimate for observed log records, never a billing receipt.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CostEstimate {
+    estimated_usd: Option<f64>,
+    priced_records: usize,
+    unpriced_records: usize,
+    source: pricing::Source,
+    fetched_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaskUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_estimate: Option<CostEstimate>,
     pub input: u64,
     pub cache_read: u64,
     pub cache_write: u64,
@@ -522,6 +535,13 @@ fn assignment_log_matches(expected: Agent, links: &[String], agent: Agent, path:
 fn task_usage_from_matching_cache(
     cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
 ) -> TaskUsage {
+    task_usage_from_matching_cache_with_prices(cache, since_hour, keep, None)
+}
+
+fn task_usage_from_matching_cache_with_prices(
+    cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
+    book: Option<&pricing::PriceBook>,
+) -> TaskUsage {
     let mut usage = TaskUsage::default();
     let mut replies = HashSet::new();
     for (path, entry) in &cache.files {
@@ -537,6 +557,25 @@ fn task_usage_from_matching_cache(
             if let Some(key) = record.key {
                 if !replies.insert(key) {
                     continue;
+                }
+            }
+            if let Some(book) = book {
+                let estimate = usage.cost_estimate.get_or_insert_with(|| CostEstimate {
+                    estimated_usd: None,
+                    priced_records: 0,
+                    unpriced_records: 0,
+                    source: book.source,
+                    fetched_at: book.fetched_at,
+                });
+                let priced_total = book.cost(record).map(|(cost, _)| cost)
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    .map(|cost| estimate.estimated_usd.unwrap_or(0.0) + cost)
+                    .filter(|total| total.is_finite());
+                if let Some(total) = priced_total {
+                    estimate.estimated_usd = Some(total);
+                    estimate.priced_records += 1;
+                } else {
+                    estimate.unpriced_records += 1;
                 }
             }
             usage.input += record.input;
@@ -555,13 +594,13 @@ fn task_usage_from_matching_cache(
 /// Do not add independent Assignment totals: resumed Claude replies may be
 /// present in more than one log. The existing ledger deduplicates reply keys.
 fn demand_usage_from_cache(
-    cache: &Cache, assignments: &[(Agent, Vec<String>)],
+    cache: &Cache, assignments: &[(Agent, Vec<String>)], book: &pricing::PriceBook,
 ) -> (TaskUsage, usize) {
-    let usage = task_usage_from_matching_cache(cache, 0, &|agent, path| {
+    let usage = task_usage_from_matching_cache_with_prices(cache, 0, &|agent, path| {
         assignments.iter().any(|(expected, links)| {
             assignment_log_matches(*expected, links, agent, path)
         })
-    });
+    }, Some(book));
     let observed = assignments.iter().filter(|(expected, links)| {
         !links.is_empty() && links.iter().all(|link| {
             cache.files.iter().any(|(path, entry)| {
@@ -580,6 +619,7 @@ pub(crate) async fn demand_task_usage(
     if assignments.is_empty() {
         return Ok((TaskUsage::default(), 0));
     }
+    let dir_for_prices = dir.clone();
     let mut state = state().lock().await;
     let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
     with_cache(&mut state, &dir, move |cache| {
@@ -587,7 +627,11 @@ pub(crate) async fn demand_task_usage(
             assignment_log_matches(*agent, links, actual, path)
         });
         let changed = refresh_matching(cache, &agent_roots(), since_scan, &keep);
-        (changed, demand_usage_from_cache(cache, &assignments))
+        // Reuse the existing public price cache, with offline bundled fallback.
+        // Inspecting a Team or Demand must not initiate a price-list network request.
+        let book = pricing::load_saved(&dir_for_prices.join("usage-prices.json"))
+            .unwrap_or_else(pricing::PriceBook::bundled);
+        (changed, demand_usage_from_cache(cache, &assignments, &book))
     }).await
 }
 

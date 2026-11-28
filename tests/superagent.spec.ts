@@ -102,13 +102,15 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
         orchestrationId:(window as unknown as {saTamperTeamUsage?:boolean}).saTamperTeamUsage
           ? 'another-team' : 'team',
         policyRevision:2,demandCount:102,assignmentCount:3,observedAssignmentCount:1,
-        usage:{input:30,cacheRead:0,cacheWrite:0,output:7},
+        usage:{input:30,cacheRead:0,cacheWrite:0,output:7,
+          costEstimate:{estimatedUsd:null,pricedRecords:0,unpricedRecords:2,source:"bundled",fetchedAt:null}},
       } as never;
       if(command==='superagent_demand_usage') return {
         orchestrationId: (window as unknown as {saTamperUsage?:boolean}).saTamperUsage
           ? 'another-team' : 'team',
         ticketId:'task', ticketRevision:1, assignmentCount:2, observedAssignmentCount:1,
-        usage:{input:25,cacheRead:0,cacheWrite:0,output:5},
+        usage:{input:25,cacheRead:0,cacheWrite:0,output:5,
+          costEstimate:{estimatedUsd:0.125,pricedRecords:1,unpricedRecords:1,source:"saved",fetchedAt:1767225600000}},
       } as never;
       if(command==='superagent_roster') return {
         orchestrationId:(args as {orchestrationId:string}).orchestrationId,
@@ -148,6 +150,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('102 Demands');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('1 / 3');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('Cost unknown');
+  await expect(host.getByRole('region',{name:'Team usage'})).toContainText('2 unpriced records');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
   await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
   await host.getByRole('button',{name:'Load configured Workers'}).click();
@@ -196,7 +199,9 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   await host.getByRole('button',{name:'Load observed usage'}).click();
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('25 input');
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('1 / 2');
-  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('Cost unknown');
+  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('Partial estimated API cost: $0.125');
+  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('LiteLLM saved prices');
+  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('1 unpriced records');
   const calls=await page.evaluate(()=>
     (window as unknown as {saDirectCalls:Array<{command:string;args:unknown}>}).saDirectCalls);
   expect(calls.filter(call=>call.command==='superagent_demand_usage').map(call=>call.args))

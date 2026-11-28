@@ -231,12 +231,32 @@ fn demand_usage_deduplicates_resumed_replies_and_reports_missing_links() {
         (Agent::Claude, vec![second.into(), missing.into()]),
         (Agent::Codex, vec![first.into()]),
     ];
-    let (usage, observed) = demand_usage_from_cache(&cache, &assignments);
+    let price_book = PriceBook::from_prices(parse_prices(&json!({
+        "m": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (usage, observed) = demand_usage_from_cache(&cache, &assignments, &price_book);
+    let estimate = usage.cost_estimate.as_ref().unwrap();
+    assert_eq!(estimate.estimated_usd, Some(8.5));
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (2, 0));
+    assert_eq!(estimate.source, super::pricing::Source::Bundled);
+    assert_eq!(estimate.fetched_at, None);
+    let unpriced = PriceBook::from_prices(HashMap::new());
+    let (unknown_price, _) = demand_usage_from_cache(&cache, &assignments, &unpriced);
+    let estimate = unknown_price.cost_estimate.unwrap();
+    assert_eq!(estimate.estimated_usd, None);
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (0, 2));
     assert_eq!((usage.input, usage.output), (30, 2), "Copied reply counts only once");
     assert_eq!(observed, 1, "Missing links and wrong provider are not complete evidence");
-    let (unknown, count) = demand_usage_from_cache(&cache, &[]);
+    let (unknown, count) = demand_usage_from_cache(&cache, &[], &price_book);
+    assert!(unknown.cost_estimate.is_none());
     assert!(unknown.last_used.is_none());
     assert_eq!(count, 0);
+    cache.files.get_mut(&format!("/logs/{second}.jsonl")).unwrap().records[1].model = "unlisted".into();
+    let (mixed, _) = demand_usage_from_cache(&cache, &assignments, &price_book);
+    let estimate = mixed.cost_estimate.unwrap();
+    assert_eq!(estimate.estimated_usd, Some(3.0));
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (1, 1));
+    assert!(task_usage_from_cache(&cache, &[first.into()], 0).cost_estimate.is_none());
 }
 
 #[test]

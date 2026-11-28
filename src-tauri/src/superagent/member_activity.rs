@@ -386,8 +386,10 @@ fn team_usage_snapshot(store: &Store, orchestration_id: &str) -> Result<TeamUsag
     // Assignment. Only Demands with attempts can contribute log identities.
     let demand_count = tx.query_row(
         "SELECT COUNT(*) FROM sa_tickets WHERE orchestration_id=?1",
-        [orchestration_id], |r| r.get::<_, usize>(0),
+        [orchestration_id], |r| r.get::<_, i64>(0),
     ).map_err(|e| e.to_string())?;
+    let demand_count = usize::try_from(demand_count)
+        .map_err(|_| "Team Demand count exceeds the supported range.")?;
     let demands = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT t.id,t.revision FROM sa_assignments a

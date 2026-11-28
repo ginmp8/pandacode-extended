@@ -2449,13 +2449,24 @@ where
         // enabled sources. Never report the overall batch as a success if any
         // source failed; a caller can safely retry through durable deduplication.
         let result = (|| -> Result<AuthenticatedPoll> {
-            let since: i64 = store.db.query_row(
-                "SELECT updated_at FROM sa_event_sources WHERE id=?1",
-                [&selected.id], |row| row.get(0),
-            ).map_err(|e| e.to_string())?;
-            // Deny corrupted/filled receipt sources before any authenticated
-            // request. Receipt admission repeats the authoritative checks.
-            require_observe_preflight(store, &selected)?;
+            // A separate serve process can advance this source while an
+            // earlier source in the batch is being fetched. Refresh its cursor
+            // and activation timestamp together, but never acquire a newer
+            // policy revision than the explicitly selected Team batch.
+            let (selected, since) = {
+                let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+                let current = observe_poll_snapshot(
+                    store, &selected.id, Some(selected.policy_revision),
+                )?;
+                let since: i64 = tx.query_row(
+                    "SELECT updated_at FROM sa_event_sources WHERE id=?1",
+                    [&current.id], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+                (current, since)
+            };
+            // Do not hold a SQLite transaction across network IO.
+            // Native receipt admission rechecks policy and cursor continuity.
             let fetched = fetch(&selected, since);
             if let Err(failure) = &fetched {
                 record_observe_fetch_failure(store, &selected, failure)?;
@@ -8375,6 +8386,72 @@ mod tests {
         assert!(observe_team_sources_with(&reopened, "not-a-team", |_, _| {
             panic!("Unknown Team must fail before GitHub access");
         }).is_err());
+    }
+
+    #[test]
+    fn headless_team_observe_refreshes_peer_cursor_without_acquiring_new_policy() {
+        let (store, path) = fixture();
+        let first = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        let revoked = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.closed").unwrap();
+        let peer = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issue_comment.created").unwrap();
+        for (index, selected) in [&first, &revoked, &peer].iter().enumerate() {
+            set_mode(&store, &selected.id, selected.policy_revision, "observe").unwrap();
+            store.db.execute(
+                "UPDATE sa_event_sources SET created_at=?2,updated_at=0 WHERE id=?1",
+                params![&selected.id, (index + 1) as i64],
+            ).unwrap();
+        }
+        let other = super::super::open_headless_transition_store(&path).unwrap();
+        let make_feed = |kind: &str, id: &str, action: &str| serde_json::json!([{
+            "id":id, "created_at":chrono::Utc::now().to_rfc3339(),
+            "type":kind, "repo":{"name":"test/fixture","id":101},
+            "actor":{"login":"trusted-bot","id":202},
+            "payload":{"action":action,"issue":{"number":42}}
+        }]);
+        let first_feed = make_feed("IssuesEvent", "5000098001", "opened");
+        let peer_feed = make_feed("IssueCommentEvent", "5000098002", "created");
+        let mut visited = Vec::new();
+        let error = observe_team_sources_with(&store, "orch", |selected, since| {
+            visited.push(selected.id.clone());
+            assert_eq!(since, 0);
+            if selected.id == first.id {
+                // Another connection settles a native poll for a later
+                // source after the Team batch has already selected it.
+                let current = source(&other, &peer.id).unwrap();
+                let recorded = poll_authenticated_events_with_repository_id_scoped(
+                    &other, &current, 0, &peer_feed, "operator", 1,
+                    ObserveFeedContext {
+                        repository_id:101, operator_id:Some(999),
+                        background_team_revision:None,
+                    },
+                ).unwrap();
+                assert_eq!(recorded.recorded, 1);
+                assert_eq!(recorded.last_sequence, 5_000_098_002);
+                let current = source(&other, &revoked.id).unwrap();
+                let off = set_mode(&other, &current.id, current.policy_revision, "off").unwrap();
+                set_mode(&other, &off.id, off.policy_revision, "observe").unwrap();
+                return Ok(("operator".into(), first_feed.clone(), 1, 101, 999));
+            }
+            assert_eq!(selected.id, peer.id, "Reactivated source must not contact GitHub");
+            assert_eq!(selected.last_sequence, 5_000_098_002,
+                "Later source must fetch from the latest durable cursor");
+            Ok(("operator".into(), peer_feed.clone(), 1, 101, 999))
+        }).unwrap_err();
+        assert_eq!(visited, vec![first.id.clone(), peer.id.clone()]);
+        assert!(error.contains(&revoked.id) && error.contains("Source policy changed"));
+        drop(other);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(list_decisions(&reopened, &first.id, 10).unwrap().len(), 1);
+        assert_eq!(list_decisions(&reopened, &peer.id, 10).unwrap().len(), 1);
+        assert!(list_decisions(&reopened, &revoked.id, 10).unwrap().is_empty());
+        assert_eq!(source(&reopened, &peer.id).unwrap().last_sequence, 5_000_098_002);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets", [], |row| row.get::<_,i64>(0),
+        ).unwrap(), 0);
     }
 
     #[test]

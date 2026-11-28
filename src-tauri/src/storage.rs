@@ -1093,6 +1093,16 @@ impl Store {
         self.attach_links(&mut sessions)?;
         Ok(sessions)
     }
+    /// `Ok` when the task has a row; the same error as `session` otherwise.
+    pub(crate) fn require_session(&self, sid: &str) -> Result<()> {
+        let exists: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)")
+            .and_then(|mut statement| statement.query_row([sid], |r| r.get(0)))
+            .map_err(|e| e.to_string())?;
+        if exists { Ok(()) } else { Err(SESSION_NOT_FOUND.into()) }
+    }
+
     pub fn session(&self, sid: &str) -> Result<Session> {
         let mut session = self.db.query_row("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1",[sid],Self::session_row).optional().map_err(|e|e.to_string())?.ok_or_else(||String::from("Conversation not found."))?;
         self.attach_links(std::slice::from_mut(&mut session))?;

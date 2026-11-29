@@ -492,3 +492,8 @@ The hardened rusqlite 0.41.1 dependency and lockfiles remain unchanged. An addit
 ## 2026-11-28 — damaged Architect profile snapshot recovery
 
 No dependencies, lockfiles or security overrides changed. The source-exact profile query prevents malformed JSONB extraction from aborting recovery; four supplementary SQLite assertions passed. RustSec and npm audit passed on the exact parent only. See [candidate details](README.md).
+
+
+## 2026-11-28 — bot model-switch history index reconciliation
+
+No manifest, lockfile, dependency, workflow or security control changes in this checkpoint. Existing Extended hardening is preserved by the bounded diff. The source and destination application versions remain 0.3.165 and 0.3.154 respectively; dependency-compatible alignment remains pending. Parent npm and RustSec jobs passed in both exact-SHA CI runs linked in the candidate README.

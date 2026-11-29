@@ -454,3 +454,12 @@ Both exact parent [push CI](https://github.com/ginmp8/pandacode-extended/actions
 Frozen [fork main d88f561b1e5f](https://github.com/ginmp8/pandacode/commit/d88f561b1e5fa95e63ebedbad566973f80f7a3e7) declares application 0.3.165; [Extended parent 0cb1d99c749a](https://github.com/ginmp8/pandacode-extended/commit/0cb1d99c749a3fa0b7b54128ab7bf9b253c803ac) retains 0.3.154. Planned Extended distribution 0.12.0 remains DRAFT. Import `src-tauri/src/architect/profiles.rs` byte/mode-exact (destination blob matched the frozen upstream 0.3.164 snapshot). Guard all JSON extraction using CASE and JSON5 text validation; damaged binary snapshots no longer abort profile initialization. The upstream damaged-JSONB reopen regression test is retained. No Settings, dependencies, schema version or publishing changes. Expected inventory: 2,214 source paths, 2,081 exact, 107 divergent, 26 missing, 58 Extended-only.
 
 See [candidate details](0.12.0/README.md). Remaining: schema recovery/split, model audit, Connect rooms, Web/Tailscale, dependency-compatible application metadata reconciliation; investigate the recurring Colab deadline test without weakening its assertions.
+
+
+## 2026-11-28 — bot model-switch history index reconciliation
+
+Frozen [fork main d88f561b1e5f](https://github.com/ginmp8/pandacode/commit/d88f561b1e5fa95e63ebedbad566973f80f7a3e7) declares app 0.3.165; [Extended parent 4e23cd64c14c](https://github.com/ginmp8/pandacode-extended/commit/4e23cd64c14cff79228d5d4b5b3ed8ede8e1314f) declares 0.3.154. Planned Extended 0.12.0 remains DRAFT. The upstream bot failover history query and its query-plan regression are imported byte/mode-exact; the destination previously matched the pinned 0.3.154 source baseline. Extended bot upgrade and storage opening install the same partial index idempotently without changing schema version 38, preserving existing bot and remote-schedule controls. The additive index repair skips newer schemas, tolerates optional index failures without replacing existing objects, and propagates errors that roll back an outer transaction. Two additional Rust regressions cover reopen/repair, a conflicting object and newer-schema preservation.
+
+Expected inventory: 2,214 source paths, 2,082 exact, 106 divergent, 26 missing and 58 Extended-only. Other schema recovery/split, model audit, Connect rooms, Web/Tailscale and application-version alignment remain unresolved; no full parity or release approval claimed.
+
+See [candidate details](0.12.0/README.md).

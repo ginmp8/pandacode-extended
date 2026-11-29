@@ -183,6 +183,26 @@ const ADDED_COLUMNS: [(&str, &str); 7] = [
     ("show_plan", "INTEGER NOT NULL DEFAULT 0 CHECK(show_plan IN (0,1))"),
 ];
 
+/// The upstream partial model-switch index is additive. Existing Extended v38 databases
+/// need it without replaying the remote-schedule provenance migration.
+pub(crate) fn ensure_model_switch_index(db: &rusqlite::Connection) -> Result<()> {
+    let guard = crate::storage::RollbackGuard::new(db);
+    let result = (|| -> rusqlite::Result<()> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version <= crate::storage::SCHEMA_VERSION {
+            db.execute_batch("CREATE INDEX IF NOT EXISTS bot_activity_model_switch ON bot_activity(id DESC) WHERE kind='model-switch';")?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if guard.rolled_back() {
+            return Err(error.to_string());
+        }
+        eprintln!("Could not create optional bot model-switch index: {error}");
+    }
+    Ok(())
+}
+
 pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
     // Bot databases at schema 27 already exist in the wild. Keep these tables idempotent
     // here instead of bumping the app-wide schema version for this bot-only feature.
@@ -196,7 +216,7 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
         }
     }
     extended::upgrade(db)?;
-    Ok(())
+    ensure_model_switch_index(db)
 }
 
 const MAX_TEXT: usize = 16 * 1024;

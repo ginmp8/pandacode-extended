@@ -939,6 +939,7 @@ impl Store {
         recovery.execute_batch(TEAM_RECOVERY).map_err(|e| e.to_string())?;
         recovery.execute_batch(TEAM_STATUS_BACKFILL).map_err(|e| e.to_string())?;
         recovery.commit().map_err(|e| e.to_string())?;
+        crate::bots::ensure_model_switch_index(&db)?;
         let ranked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE sidebar_order IS NOT NULL)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
         if ranked { rank_published_drafts(&db)?; }
         let store = Self {
@@ -4279,6 +4280,43 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(newest, SCHEMA_VERSION, "bump SCHEMA_VERSION with every new migration step");
+    }
+
+    #[test]
+    fn model_switch_index_repairs_current_database_without_schema_bump() {
+        let directory = std::env::temp_dir().join(format!("pandacode-model-switch-index-{}", id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("model-switch.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.db.execute_batch("DROP INDEX bot_activity_model_switch;").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let index: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='bot_activity_model_switch')", [], |row| row.get(0)).unwrap();
+            assert!(index);
+            store.db.execute_batch("DROP INDEX bot_activity_model_switch; CREATE TABLE bot_activity_model_switch(id INTEGER);").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let table: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bot_activity_model_switch')", [], |row| row.get(0)).unwrap();
+            assert!(table, "optional index failure must not prevent opening or replace an existing table");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn model_switch_index_repair_does_not_modify_newer_schema() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.db.execute_batch("DROP INDEX bot_activity_model_switch;").unwrap();
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        crate::bots::ensure_model_switch_index(&store.db).unwrap();
+        let index: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='bot_activity_model_switch')", [], |row| row.get(0)).unwrap();
+        assert!(!index);
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION + 1);
     }
 
     #[test]

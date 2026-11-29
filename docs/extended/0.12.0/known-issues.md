@@ -570,3 +570,8 @@ The schedule runtime slice is imported; full schema recovery and native regressi
 Supplementary SQLite 3.46.1 checks passed four assertions: malformed JSONB validity, reproduction of the old query failure, exclusion by the new query, and valid/JSON5 selection ordering with malformed and missing entries excluded. This is not compiled Rust execution. Local Git DNS failed; Cargo and GH CLI unavailable. Exact parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46194369094) passed 11/11; [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46194374363) had 10 successes and one Linux Rust failure (Colab stalled error bodies, 4,028 passed, one failed, 107 ignored). The [parent Release build](https://github.com/ginmp8/pandacode-extended/actions/runs/46199187713) had successful preparation and six builds in progress at inspection; no publication claim. Candidate Rust/build, native Settings and CI are unverified. PR #119 remains open and draft. No full parity or release approval claimed.
 
 Remaining: schema recovery/split, model audit, Connect rooms, Web/Tailscale, dependency-compatible application metadata reconciliation; investigate the recurring Colab deadline test without weakening its assertions.
+
+
+## 2026-11-28 — bot model-switch history index reconciliation
+
+The model-switch partial index is reconciled; full storage recovery/schema reconciliation and model audit remain open. A missing or conflicting optional index leaves the query functional; compiled Rust verification remains pending. Other remaining gaps: Connect rooms, Web/Tailscale and application metadata alignment.

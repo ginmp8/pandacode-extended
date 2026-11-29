@@ -428,3 +428,8 @@ The upstream schedule controls and remote provenance semantics are retained; no 
 ## 2026-11-28 — damaged Architect profile snapshot recovery
 
 No Settings or admission-control behavior is changed by this source-exact profile recovery checkpoint. The existing library is not overwritten; native On/Off acceptance is not executed. See [candidate details](README.md).
+
+
+## 2026-11-28 — bot model-switch history index reconciliation
+
+The bot model-switch history optimization is inherited from the pinned source, not a new Extended control. Existing global bot pause, per-bot settings, channel access and authorization are unchanged. The schema-38 adaptation does not replay the remote-schedule provenance migration. Native On/Off acceptance was not executed.

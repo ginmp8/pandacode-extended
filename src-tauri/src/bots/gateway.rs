@@ -312,21 +312,26 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     let (bot, session_id, created, kind) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let bot = super::get(&store, &inbound.bot_id)?;
-        if inbound.channel_id == crate::superagent::CHANNEL {
+        let native_session = if inbound.channel_id == crate::superagent::CHANNEL {
             if !task_attachments_allowed(
                 &inbound.channel_id, inbound.image_ids.as_deref(), inbound.moodboard_ids.as_deref(),
             ) {
                 return Err("policy_unsupported: SuperAgent task cannot attach unscoped images or moodboards.".into());
             }
-            crate::superagent::guard_gateway_inbound(
+            Some(crate::superagent::guard_gateway_inbound(
                 &store, &bot.id, &inbound.thread, &inbound.sender_id, inbound.trusted,
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         if !inbound.trusted && !channels::is_approved(&store, &inbound.channel_id, &inbound.sender_id)? {
             return Err("This sender is not paired with the bot.".into());
         }
         let kind = channel_kind(&store, &inbound.channel_id);
-        let (session, created) = super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?;
+        let (session, created) = match native_session {
+            Some(session) => (session, false),
+            None => super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?,
+        };
         (bot, session, created, kind)
     };
     let waiting = pending().lock().map_err(|e| e.to_string())?.get(&session_id).is_some_and(|list| !list.is_empty());

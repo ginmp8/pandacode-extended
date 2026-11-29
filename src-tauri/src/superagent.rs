@@ -4593,18 +4593,18 @@ pub(crate) fn guard_cloud_attach(store: &Store, session_id: &str) -> Result<()> 
     Ok(())
 }
 
-/// Require a pre-existing, active native assignment before a message may enter
-/// the internal SuperAgent gateway channel. This check runs before the gateway
-/// creates a bot thread or parses commands, so an external sender or a stale
-/// callback cannot create an orphan conversation or trigger bot-wide commands.
-/// Normal paired channels remain on their existing authentication path.
+/// Resolve a pre-existing, active native assignment before a message may enter
+/// the internal SuperAgent gateway channel. Return the exact authorized
+/// session instead of letting generic bot routing resolve or create a second
+/// conversation after this check. Normal paired channels remain unchanged.
 pub(crate) fn guard_gateway_inbound(
     store: &Store, bot_id: &str, external_id: &str, sender_id: &str, trusted: bool,
-) -> Result<()> {
+) -> Result<String> {
     if !trusted || sender_id != "local-user" {
         return Err("policy_unsupported: internal SuperAgent delivery requires local authority.".into());
     }
-    let session_id: Option<String> = store.db.query_row(
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let session_id: Option<String> = tx.query_row(
         "SELECT thread.session_id
          FROM bot_threads thread
          JOIN sa_assignments assignment ON assignment.session_id=thread.session_id
@@ -4636,7 +4636,19 @@ pub(crate) fn guard_gateway_inbound(
     if read_only_policy(store, &session_id)?.is_none() {
         return Err("policy_unsupported: internal SuperAgent assignment has no native policy.".into());
     }
-    Ok(())
+    // Update activity for the exact session that passed native policy in
+    // this transaction. A competing writer invalidates the snapshot rather
+    // than causing the gateway to fall back to generic thread creation.
+    let touched = tx.execute(
+        "UPDATE bot_threads SET updated_at=?1
+         WHERE session_id=?2 AND bot_id=?3 AND channel_id=?4 AND external_id=?5",
+        params![storage::now(), &session_id, bot_id, CHANNEL, external_id],
+    ).map_err(|e| e.to_string())?;
+    if touched != 1 {
+        return Err("policy_unsupported: SuperAgent gateway thread changed.".into());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(session_id)
 }
 
 /// Called while the shared running-agent mutex and then the Store mutex
@@ -14427,6 +14439,47 @@ mod tests {
         assert_eq!(before, after, "rejected deliveries must not create bot conversations");
         stop(&store, &ticket.id).unwrap();
         assert!(guard_gateway_inbound(&store, "worker", &thread, "local-user", true).is_err());
+    }
+
+    #[test]
+    fn native_gateway_route_pins_the_authorized_session_after_thread_remap() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, started) = admit(
+            &mut store, &config.id, "Scoped route", "gateway-route-pin", false,
+        ).unwrap();
+        assert!(started);
+        let original = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let routed = guard_gateway_inbound(
+            &store, "worker", &ticket.id, "local-user", true,
+        ).unwrap();
+        assert_eq!(routed, original);
+
+        // Another connection can change the thread after ingress. Retain the
+        // admitted ID instead of resolving or creating a different session.
+        let replacement = store.create_session("project", "codex", "default", "ask").unwrap();
+        let other = rusqlite::Connection::open(&store.path).unwrap();
+        other.execute(
+            "UPDATE bot_threads SET session_id=?2 WHERE session_id=?1",
+            params![&original, &replacement.id],
+        ).unwrap();
+        assert_eq!(routed, original);
+        assert!(read_only_policy(&store, &routed).is_err());
+        assert!(guard_gateway_inbound(
+            &store, "worker", &ticket.id, "local-user", true,
+        ).is_err());
+        other.execute(
+            "DELETE FROM bot_threads WHERE session_id=?1", [&replacement.id],
+        ).unwrap();
+        assert!(guard_gateway_inbound(
+            &store, "worker", &ticket.id, "local-user", true,
+        ).is_err());
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM bot_threads WHERE channel_id=?1 AND external_id=?2",
+            params![CHANNEL, &ticket.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0, "Native ingress must never recreate a detached thread");
+        assert!(read_only_policy(&store, &replacement.id).unwrap().is_none());
     }
 
     #[test]

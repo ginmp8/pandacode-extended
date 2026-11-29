@@ -3721,6 +3721,16 @@ fn active_manual_conflict(
 fn manual_candidate_occupied(
     store: &Store, candidate_id: &str, team_project: &str, candidate_project: &str,
 ) -> Result<bool> {
+    manual_candidate_occupied_except(store, candidate_id, team_project, candidate_project, None)
+}
+
+/// Revalidate both lease roots while excluding only the exact already
+/// admitted session. Other native assignments must remain exclusive even
+/// when their project checkout changes after initial admission.
+fn manual_candidate_occupied_except(
+    store: &Store, candidate_id: &str, team_project: &str, candidate_project: &str,
+    excluded_session: Option<&str>,
+) -> Result<bool> {
     let team_path=checkout_path(store,team_project)?;
     let candidate_path=checkout_path(store,candidate_project)?;
     let exact:bool=store.db.query_row(
@@ -3728,7 +3738,7 @@ fn manual_candidate_occupied(
            SELECT 1 FROM sa_assignments a
            JOIN sa_tickets previous ON previous.id=a.ticket_id
            LEFT JOIN sessions active_session ON active_session.id=a.session_id
-           WHERE a.state='running'
+           WHERE a.state='running' AND (?4 IS NULL OR a.session_id<>?4)
              AND (a.bot_id=?1 OR previous.project_id IN (?2,?3)
                   OR active_session.project_id IN (?2,?3) OR active_session.id IS NULL
                    OR EXISTS(SELECT 1 FROM projects old_checkout,projects new_checkout
@@ -3736,7 +3746,7 @@ fn manual_candidate_occupied(
                                AND new_checkout.id IN (?2,?3)
                                AND old_checkout.path=new_checkout.path))
          )",
-        params![candidate_id,team_project,candidate_project], |row| row.get(0),
+        params![candidate_id,team_project,candidate_project,excluded_session], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if exact { return Ok(true); }
     // SQL equality cannot detect different stored paths for one real checkout.
@@ -3746,9 +3756,9 @@ fn manual_candidate_occupied(
          FROM sa_assignments a
          JOIN sa_tickets previous ON previous.id=a.ticket_id
          LEFT JOIN sessions active_session ON active_session.id=a.session_id
-         WHERE a.state='running'",
+         WHERE a.state='running' AND (?1 IS NULL OR a.session_id<>?1)",
     ).map_err(|e|e.to_string())?;
-    let active=statement.query_map([],|r|Ok((
+    let active=statement.query_map([excluded_session],|r|Ok((
         r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,
     ))).map_err(|e|e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
@@ -4502,6 +4512,11 @@ pub(crate) fn read_only_policy(
         {
             return Err("policy_unsupported: assigned bot is paused or moved outside its mandate.".into());
         }
+        if manual_candidate_occupied_except(
+            store, &scope.bot_id, &scope.project_id, &assigned_session.project_id, Some(session_id),
+        )? {
+            return Err("policy_unsupported: native SuperAgent checkout or bot lease is no longer exclusive.".into());
+        }
         return Ok(Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly));
     }
     // A settled or detached assignment still owns this provider session.
@@ -4728,6 +4743,9 @@ pub(crate) fn guard_run_admission(
     }
     if superagent_run {
         let session_path=checkout_path(store,&session.project_id)?;
+        let (_, task_project) = native_provider_scope(store, session_id)?
+            .ok_or("SuperAgent session has no durable lease identity.")?;
+        let task_path=checkout_path(store,&task_project)?;
         for other_id in running_sessions {
             if other_id == session_id { continue; }
             // A disappeared active session is not proof that a lease is free.
@@ -4735,9 +4753,10 @@ pub(crate) fn guard_run_admission(
             let other_bot_id = if let Some((assigned_bot, ticket_project)) =
                 native_provider_scope(store, other_id)?
             {
-                if checkout_paths_overlap(
-                    &checkout_path(store, &ticket_project)?, &session_path,
-                ) {
+                let other_task_path=checkout_path(store, &ticket_project)?;
+                if checkout_paths_overlap(&other_task_path, &session_path)
+                    || checkout_paths_overlap(&other_task_path, &task_path)
+                {
                     return Err("Project has another active agent; SuperAgent dispatch denied.".into());
                 }
                 Some(assigned_bot)
@@ -4746,7 +4765,8 @@ pub(crate) fn guard_run_admission(
             };
             if (session_bot_id.is_some() && session_bot_id == other_bot_id)
                 || other.project_id == session.project_id
-                || session_checkout_overlaps(store, &other, &session_path)? {
+                || session_checkout_overlaps(store, &other, &session_path)?
+                || session_checkout_overlaps(store, &other, &task_path)? {
                 return Err("Project has another active agent; SuperAgent dispatch denied.".into());
             }
         }
@@ -4897,10 +4917,19 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // A provider callback cannot authorize a changed runtime profile, even
     // when the original bot and native Ticket still exist.
     let session_profile_current = store.session(session_id).ok()
-        .and_then(|session| admitted_session_matches_profile(
-            store, &task_id, &bot_id,
-            if coordinator { "coordinator" } else { "worker" }, &session,
-        ).ok())
+        .and_then(|session| {
+            let profile_current = admitted_session_matches_profile(
+                store, &task_id, &bot_id,
+                if coordinator { "coordinator" } else { "worker" }, &session,
+            ).ok()?;
+            if !profile_current { return Some(false); }
+            // A competing native lease invalidates result attribution just
+            // as it invalidates a new provider admission. Recheck both roots
+            // inside this callback's settlement transaction.
+            manual_candidate_occupied_except(
+                store, &bot_id, &cfg.project_id, &session.project_id, Some(session_id),
+            ).ok().map(|occupied| !occupied)
+        })
         .unwrap_or(false);
     let authorized = execution_permitted(
         authorized && role_current && provenance_ok && within_budget && thread_current
@@ -20371,6 +20400,76 @@ mod tests {
     }
 
     #[test]
+    fn provider_authority_rechecks_overlapping_native_leases_after_checkout_drift() {
+        let mut store = fixture();
+        let root = std::env::temp_dir().join(format!("sa-live-lease-drift-{}", storage::id()));
+        let first_root = root.join("first");
+        let second_root = root.join("second");
+        let overlapping = first_root.join("nested");
+        std::fs::create_dir_all(&overlapping).unwrap();
+        std::fs::create_dir_all(&second_root).unwrap();
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [first_root.to_string_lossy().into_owned()]).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('second-project','Independent',?1)",
+            [second_root.to_string_lossy().into_owned()]).unwrap();
+        for (id, name) in [("second-router", "Second Router"), ("second-worker", "Second Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'second-project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let first_team = enabled(&store);
+        let second_team = create_configuration(&store, NewOrchestration {
+            name:"Independent Team".into(), coordinator_bot_id:"second-router".into(),
+            worker_bot_id:"second-worker".into(),
+        }).unwrap();
+        let second_team = change_enabled(&store, &second_team.id, second_team.policy_revision, true).unwrap();
+        let (first, first_started) = admit(&mut store, &first_team.id, "Inspect first checkout",
+            "lease-drift-first", false).unwrap();
+        let (second, second_started) = admit(&mut store, &second_team.id, "Inspect second checkout",
+            "lease-drift-second", false).unwrap();
+        assert!(first_started && second_started);
+        let first_session = assignment_session(&store, &first.id).unwrap().unwrap();
+        let second_session = assignment_session(&store, &second.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &first_session).unwrap().is_some());
+        assert!(read_only_policy(&store, &second_session).unwrap().is_some());
+        assert!(guard_run_admission(&store, &first_session, std::slice::from_ref(&second_session)).is_ok());
+
+        // A distinct writer can change the other project's checkout after
+        // both valid native reservations. The first Ticket's own immutable
+        // profile is unchanged, but its exclusive resource is no longer safe.
+        let other = open_headless_transition_store(&store.path).unwrap();
+        other.db.execute("UPDATE projects SET path=?1 WHERE id='second-project'",
+            [overlapping.to_string_lossy().into_owned()]).unwrap();
+        assert!(admitted_session_matches_profile(
+            &store, &first.id, "worker", "worker", &store.session(&first_session).unwrap(),
+        ).unwrap());
+        assert!(read_only_policy(&store, &first_session).is_err());
+        assert!(guard_run_admission(&store, &first_session, &[]).is_err());
+        assert!(read_only_policy(&store, &second_session).is_err());
+
+        // Neither an overlapping lease nor a provider success is sufficient
+        // evidence. Preserve the unrelated running reservation until its own
+        // callback or native recovery, without releasing it on this callback.
+        assert!(on_run_finished(&store, &first_session, true, "Untrusted overlapping result").unwrap());
+        let blocked = get_ticket(&store, &first.id).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert!(blocked.evidence.is_none());
+        assert!(accept(&store, &first.id, blocked.revision).is_err());
+        assert_eq!(get_ticket(&store, &second.id).unwrap().state, "running");
+        assert!(on_run_finished(&store, &second_session, true, "Untrusted changed checkout").unwrap());
+        assert_eq!(get_ticket(&store, &second.id).unwrap().state, "blocked");
+        assert!(get_ticket(&store, &second.id).unwrap().evidence.is_none());
+        other.db.execute("UPDATE projects SET path=?1 WHERE id='second-project'",
+            [second_root.to_string_lossy().into_owned()]).unwrap();
+        let ordinary = store.create_session("project", "codex", "default", "plan").unwrap();
+        assert!(read_only_policy(&store, &ordinary.id).unwrap().is_none());
+        assert!(guard_run_admission(&store, &ordinary.id, &[]).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn native_coordinator_lease_also_protects_its_own_distinct_workspace() {
         let mut store = fixture();
         store.db.execute(
@@ -20394,6 +20493,9 @@ mod tests {
         ).unwrap();
         let ordinary_worker = store.create_session("project", "codex", "default", "plan").unwrap();
         assert!(guard_run_admission(&store, &coordinator_session, &[]).is_ok());
+        assert!(guard_run_admission(&store, &coordinator_session,
+            std::slice::from_ref(&ordinary_worker.id)).is_err(),
+            "A running ordinary provider in the reserved Worker checkout must also block the Coordinator");
         // The ticket's worker checkout is reserved, but so is the actual
         // coordinator checkout. Normal direct sessions must not race either.
         assert!(guard_run_admission(&store, &ordinary_coordinator.id, &[]).is_err());

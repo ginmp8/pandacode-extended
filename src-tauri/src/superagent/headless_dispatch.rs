@@ -373,8 +373,30 @@ fn enqueue_in_transaction(
         return by_key(store,ticket_id,key)?
             .ok_or_else(||"Dispatch request was not persisted.".into());
     }
-    expire_pending(tx,maintenance_ticket,now)?;
-    retire_stale_pending(tx,maintenance_ticket,now)?;
+    // Global cleanup is opportunistic; a different Ticket's failed audit
+    // must not prevent a safe independent request when raw capacity remains.
+    // Roll back the entire cleanup before retrying only our own Ticket.
+    let maintenance_deferred = if let Some(scope) = maintenance_ticket {
+        expire_pending(tx,Some(scope),now)?;
+        retire_stale_pending(tx,Some(scope),now)?;
+        false
+    } else {
+        tx.execute_batch("SAVEPOINT sa_dispatch_global_maintenance")
+            .map_err(|e|e.to_string())?;
+        let maintenance = expire_pending(tx,None,now)
+            .and_then(|()| retire_stale_pending(tx,None,now));
+        if maintenance.is_err() {
+            tx.execute_batch("ROLLBACK TO sa_dispatch_global_maintenance; RELEASE sa_dispatch_global_maintenance")
+                .map_err(|e|e.to_string())?;
+            expire_pending(tx,Some(ticket_id),now)?;
+            retire_stale_pending(tx,Some(ticket_id),now)?;
+            true
+        } else {
+            tx.execute_batch("RELEASE sa_dispatch_global_maintenance")
+                .map_err(|e|e.to_string())?;
+            false
+        }
+    };
     let ticket = get_ticket(store, ticket_id)?;
     let kind = match ticket.state.as_str() {
         "blocked" => "retry",
@@ -430,6 +452,14 @@ fn enqueue_in_transaction(
     ).map_err(|e| e.to_string())?;
     if unsafe_state {
         return Err("Demand has an active reservation, archive or pending dispatch; inspect before requesting again.".into());
+    }
+    if maintenance_deferred {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'headless_dispatch_maintenance_deferred',
+             'Global dispatch maintenance failed; unresolved requests still count toward queue capacity',?2)",
+            params![ticket_id,now],
+        ).map_err(|e|e.to_string())?;
     }
     let id = storage::id();
     tx.execute(
@@ -876,6 +906,7 @@ mod stale_capacity_tests {
         let (stale, stale_rev) = stage("stale-demand");
         let (current, current_rev) = stage("current-demand");
         let (fresh, fresh_rev) = stage("fresh-demand");
+        let (cleanup, cleanup_rev) = stage("cleanup-demand");
         let old = enqueue(&store, &stale, stale_rev, "old").unwrap();
         let live = enqueue(&store, &current, current_rev, "live").unwrap();
         // Simulate a legacy writer leaving an obsolete intent behind.
@@ -893,12 +924,26 @@ mod stale_capacity_tests {
         assert!(enqueue(&store, &current, current_rev + 1, "live").is_err());
         // The stale request itself still requires its own durable rejection.
         assert!(enqueue(&store, &stale, stale_rev, "old").is_err());
-        assert!(enqueue(&store, &fresh, fresh_rev, "new").is_err());
+        // A new key cannot skip failed retirement on its own Ticket.
+        assert!(enqueue(&store, &stale, stale_rev + 1, "another").is_err());
+        assert!(by_key(&store, &stale, "another").unwrap().is_none());
+        let next = enqueue(&store, &fresh, fresh_rev, "new").unwrap();
+        assert_eq!(next.state, "pending");
         assert_eq!(by_key(&store, &stale, "old").unwrap().unwrap().state, "pending");
-        assert!(by_key(&store, &fresh, "new").unwrap().is_none());
+        assert_eq!(enqueue(&store, &fresh, fresh_rev, "new").unwrap().id, next.id);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_maintenance_deferred'",
+            [&fresh], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            [&stale], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
         store.db.execute_batch("DROP TRIGGER fail_stale_audit;").unwrap();
 
-        let next = enqueue(&store, &fresh, fresh_rev, "new").unwrap();
+        // Healthy maintenance still retires the stale intent on a fresh request.
+        enqueue(&store, &cleanup, cleanup_rev, "cleanup").unwrap();
+        cancel(&store, &cleanup, cleanup_rev, "cleanup").unwrap();
         let retired = by_key(&store, &stale, "old").unwrap().unwrap();
         assert_eq!(retired.id, old.id);
         assert_eq!(retired.state, "rejected");

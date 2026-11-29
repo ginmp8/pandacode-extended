@@ -946,18 +946,27 @@ async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project
 async fn remove_project(state: State<'_, AppState>, project_id: String) -> Result<()> {
     let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    for session_id in agents.keys() {
-        if store.session(session_id)?.project_id == project_id {
-            return Err("Stop this project's agents first.".into());
+    {
+        use rusqlite::OptionalExtension;
+        // Only each running task's project is needed, never its full row.
+        let mut project_of = store
+            .db
+            .prepare_cached("SELECT project_id FROM sessions WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for session_id in agents.keys() {
+            let owner: String = project_of
+                .query_row([session_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| String::from(storage::SESSION_NOT_FOUND))?;
+            if owner == project_id {
+                return Err("Stop this project's agents first.".into());
+            }
         }
-    }
-    let active_team:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id WHERE s.project_id=?1 AND json_extract(t.content,'$.status') IN ('running','waiting'))",[&project_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if active_team {
-        return Err("Stop this project's architect teams first.".into());
     }
     // Read before the project (and its threads) go, so their Colab runtime claims can be freed.
     let session_ids = project_session_ids(&store, &project_id)?;
-    let removed = store.remove_project(&project_id);
+    let removed = remove_project_with_team_check(&store, &project_id);
     drop(store);
     if removed.is_ok() {
         cloud::colab::activity::forget_sessions(&session_ids);
@@ -970,6 +979,80 @@ fn project_session_ids(store: &storage::Store, project_id: &str) -> Result<Vec<S
     let ids = stmt.query_map([project_id], |r| r.get(0)).map_err(|e| e.to_string())?;
     ids.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
 }
+
+pub(crate) fn remove_project_with_team_check(store: &Store, project_id: &str) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        // Check the saved snapshots before cascading deletion, even if tracker rows are missing.
+        let team_checks = "SELECT EXISTS(
+             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
+             WHERE s.project_id=?1
+               AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting')
+         ), EXISTS(
+             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
+             WHERE s.project_id=?1 AND NOT json_valid(t.content, 2)
+         )";
+        let (active_team, malformed_team): (bool, bool) = store.db
+            .prepare_cached(team_checks)
+            .and_then(|mut query| query.query_row([project_id], |row| Ok((row.get(0)?, row.get(1)?))))
+            .map_err(|error| error.to_string())?;
+        if active_team {
+            return Err("Stop this project's architect teams first.".into());
+        }
+        if malformed_team {
+            return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into());
+        }
+        store.remove_project(project_id)
+    })
+}
+
+#[cfg(test)]
+mod project_removal_tests {
+    use super::*;
+
+    #[test]
+    fn project_removal_guards_active_and_malformed_team_snapshots() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let save_snapshot = |content: &str| {
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                [session.id.as_str(), content],
+            ).unwrap();
+        };
+        for snapshot in [r#"{"status":"running"}"#, "{status:'waiting',}"] {
+            save_snapshot(snapshot);
+            assert_eq!(
+                remove_project_with_team_check(&store, &project.id),
+                Err("Stop this project's architect teams first.".into()),
+            );
+        }
+
+        let malformed = r#"{"status":"completed""#;
+        save_snapshot(malformed);
+        assert!(remove_project_with_team_check(&store, &project.id).unwrap_err().contains("malformed JSON"));
+        assert!(store.project(&project.id).is_ok());
+        assert!(store.session(&session.id).is_ok());
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(content, malformed);
+
+        save_snapshot(r#"{"status":"completed"}"#);
+        remove_project_with_team_check(&store, &project.id).unwrap();
+        assert!(store.project(&project.id).is_err());
+        assert!(store.session(&session.id).is_err());
+        assert!(!store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)",
+            [&session.id],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+}
+
 #[tauri::command]
 async fn relink_project(state: State<'_, AppState>, project_id: String, path: String) -> Result<Project> {
     let (project, worktrees) = {

@@ -456,3 +456,8 @@ Existing Extended controls and authentication are preserved; native On/Off valid
 ## 2026-11-29 — Model audit and transactional storage checkpoint
 
 Existing Extended controls and debug export validation are preserved. Native Settings On/Off acceptance is unverified. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+
+## 2026-11-29 — Debug export build repair and atomic project removal
+
+No Settings or permissions changed. Debug export retains the exact upstream path checks. Native On/Off acceptance remains pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

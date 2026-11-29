@@ -598,3 +598,8 @@ Storage/schema, model audit, Connect rooms and build identity remain open; see t
 ## 2026-11-29 — Model audit and transactional storage checkpoint
 
 Remaining storage split/tracker recovery, Connect rooms and build identity need reconciliation. The model audit and transactional queue/mirror checkpoint is implemented, but Rust/native validation is pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+
+## 2026-11-29 — Debug export build repair and atomic project removal
+
+The parent Rust build failed because of duplicate Tauri debug export commands. The exact-source deduplication and atomic project removal are incorporated; candidate Rust checks, tracker-dependent project-removal regressions, storage split, rooms and build identity remain pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

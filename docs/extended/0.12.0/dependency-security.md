@@ -520,3 +520,8 @@ No dependency or lockfile changes; exact parent npm and RustSec jobs passed. See
 ## 2026-11-29 — Model audit and transactional storage checkpoint
 
 No dependency or lockfile changes. Model identifiers follow the upstream export filter; native regression/security validation remains pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+
+## 2026-11-29 — Debug export build repair and atomic project removal
+
+No dependency or lockfile changes. Atomic project removal rejects malformed snapshots before cascade; supplemental SQLite checks do not establish native security acceptance. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

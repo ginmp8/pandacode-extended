@@ -320,10 +320,13 @@ fn link_thread(store: &Store, source_id: &str, ticket_id: &str, subject_key: &st
 {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     link_thread_in_tx(store, &tx, source_id, ticket_id, subject_key)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    list_thread_links(store, ticket_id)?.into_iter()
+    // Capture the receipt in the mutation transaction, before a peer can
+    // unlink or replace it. Failure to read it rolls back the audit too.
+    let link = list_thread_links(store, ticket_id)?.into_iter()
         .find(|link| link.source_id == source_id && link.subject_key == subject_key)
-        .ok_or_else(|| "Source thread link unavailable after update.".into())
+        .ok_or("Source thread link unavailable after update.")?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(link)
 }
 
 fn link_thread_in_tx(
@@ -637,10 +640,13 @@ fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
             params![ticket_id,format!("{issue_key} -> {pull_key} (operator asserted)"),at])
             .map_err(|e|e.to_string())?;
     }
-    tx.commit().map_err(|e|e.to_string())?;
-    list_thread_links(store,ticket_id)?.into_iter()
-        .find(|link|link.source_id==source_id && link.subject_key==pull_key)
-        .ok_or_else(||"Source PR link unavailable after association.".into())
+    // Capture the receipt in the mutation transaction, before a peer can
+    // unlink or replace it. Failure to read it rolls back the audit too.
+    let link = list_thread_links(store, ticket_id)?.into_iter()
+        .find(|link| link.source_id == source_id && link.subject_key == pull_key)
+        .ok_or("Source PR link unavailable after association.")?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(link)
 }
 
 /// Verify both GitHub objects belong to the immutable base repository.
@@ -8943,6 +8949,48 @@ mod tests {
         assert_eq!(source(&reopened,&src.id).unwrap().last_sequence,0);
     }
 
+
+    #[test]
+    fn missing_source_link_receipt_rolls_back_link_and_association_audits() {
+        let (store,path)=fixture();
+        insert_manual_ticket(&store,"one","orch");
+        let issue=create_source(&store,"orch","test/fixture","trusted-bot","issues.opened").unwrap();
+        let pull=create_source(&store,"orch","test/fixture","trusted-bot","pull_request.opened").unwrap();
+        // Inject a missing receipt before commit; the mutation and audit
+        // must roll back rather than report an error after committing.
+        store.db.execute_batch("CREATE TEMP TRIGGER lose_issue_receipt AFTER INSERT ON sa_audit
+            WHEN NEW.kind='source_thread_linked'
+            BEGIN DELETE FROM sa_source_thread_links WHERE ticket_id=NEW.ticket_id; END;").unwrap();
+        assert!(link_thread(&store,&issue.id,"one","issue:42").is_err());
+        assert!(list_thread_links(&store,"one").unwrap().is_empty());
+        let issue_audits: i64=store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id='one' AND kind='source_thread_linked'",
+            [],|row|row.get(0)).unwrap();
+        assert_eq!(issue_audits,0);
+        store.db.execute_batch("DROP TRIGGER lose_issue_receipt").unwrap();
+        let initial=link_thread(&store,&issue.id,"one","issue:42").unwrap();
+        store.db.execute_batch("CREATE TEMP TRIGGER lose_pull_receipt AFTER INSERT ON sa_audit
+            WHEN NEW.kind='source_issue_pull_associated'
+            BEGIN DELETE FROM sa_source_thread_links
+              WHERE ticket_id=NEW.ticket_id AND subject_key='pull:99'; END;").unwrap();
+        assert!(link_issue_to_pull(&store,&pull.id,"one","issue:42","pull:99").is_err());
+        assert_eq!(list_thread_links(&store,"one").unwrap().len(),1);
+        let pull_audits: i64=store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id='one' AND kind='source_issue_pull_associated'",
+            [],|row|row.get(0)).unwrap();
+        assert_eq!(pull_audits,0);
+        store.db.execute_batch("DROP TRIGGER lose_pull_receipt").unwrap();
+        let associated=link_issue_to_pull(&store,&pull.id,"one","issue:42","pull:99").unwrap();
+        assert_eq!(associated.subject_key,"pull:99");
+        assert_eq!(link_thread(&store,&issue.id,"one","issue:42").unwrap().created_at,initial.created_at);
+        drop(store);
+        let reopened=Store::open(&path).unwrap();
+        assert_eq!(list_thread_links(&reopened,"one").unwrap().len(),2);
+        assert_eq!(link_issue_to_pull(&reopened,&pull.id,"one","issue:42","pull:99").unwrap().created_at,
+            associated.created_at);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates",[],
+            |row|row.get::<_,i64>(0)).unwrap(),0);
+    }
 
     #[test]
     fn issue_pr_pair_requires_explicit_source_and_rolls_back_failed_audit() {

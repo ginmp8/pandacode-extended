@@ -889,3 +889,7 @@ New-SHA CI, native Web/Tailscale and release identity remain unchecked; the pare
 ## 2026-11-29 — Debug export build repair and atomic project removal
 
 Seven supplemental SQLite cases passed; Rust, full Node release tests, native Settings and candidate CI are unverified. Baseline and manifests remain 0.3.154. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Conversation and subagent storage modules
+
+Ten supplemental SQLite assertions passed; the original 23 message tests and one new upstream regression are included but not executed locally. No baseline or app version change. See the [pinned convergence ledger](../upstream/parity-contract.md).

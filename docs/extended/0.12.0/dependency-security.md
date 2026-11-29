@@ -525,3 +525,7 @@ No dependency or lockfile changes. Model identifiers follow the upstream export 
 ## 2026-11-29 — Debug export build repair and atomic project removal
 
 No dependency or lockfile changes. Atomic project removal rejects malformed snapshots before cascade; supplemental SQLite checks do not establish native security acceptance. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Conversation and subagent storage modules
+
+No dependency or lockfile changes; existing schema-38 migration and recovery paths remain intact. See the [pinned convergence ledger](../upstream/parity-contract.md).

@@ -163,6 +163,11 @@ pub struct Store {
     model_audit_usable: bool,
 }
 pub(crate) mod model_audit;
+mod messages;
+mod sql;
+mod subagents;
+#[cfg(test)]
+mod tests_messages;
 type Result<T> = std::result::Result<T, String>;
 
 // Transaction helpers from upstream storage/helpers.rs. Keep the Extended schema and
@@ -518,6 +523,7 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        db.set_prepared_statement_cache_capacity(256);
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1256,6 +1262,24 @@ impl Store {
         Ok(sessions)
     }
     /// `Ok` when the task has a row; the same error as `session` otherwise.
+    pub(super) fn session_columns<T>(
+        &self,
+        sql: &str,
+        sid: &str,
+        map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        self.db
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row([sid], map))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| String::from(SESSION_NOT_FOUND))
+    }
+
+    pub(super) fn session_provider(&self, sid: &str) -> Result<String> {
+        self.session_columns("SELECT provider FROM sessions WHERE id=?1", sid, |r| r.get(0))
+    }
+
     pub(crate) fn require_session(&self, sid: &str) -> Result<()> {
         let exists: bool = self
             .db
@@ -1271,132 +1295,14 @@ impl Store {
         Ok(session)
     }
 
-    /// Saved Connect viewer cursors: (host device, host task, journal epoch, newest seq seen).
-    pub fn remote_cursors(&self) -> Result<Vec<(String, String, String, u64)>> {
-        let mut statement = self.db.prepare("SELECT device,session,epoch,seq FROM remote_cursors").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as u64))).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
-    }
 
-    /// Replaces one host's saved cursors with `seqs` under `epoch`.
-    pub fn save_remote_cursors(&self, device: &str, epoch: &str, seqs: &[(String, u64)]) -> Result<()> {
-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        transaction.execute("DELETE FROM remote_cursors WHERE device=?1", [device]).map_err(|e| e.to_string())?;
-        let mut insert = transaction.prepare("INSERT INTO remote_cursors(device,session,epoch,seq) VALUES (?1,?2,?3,?4)").map_err(|e| e.to_string())?;
-        for (session, seq) in seqs {
-            insert.execute(params![device, session, epoch, i64::try_from(*seq).unwrap_or(i64::MAX)]).map_err(|e| e.to_string())?;
-        }
-        drop(insert);
-        transaction.commit().map_err(|e| e.to_string())
-    }
 
-    /// Prompts sent from PandaCode per hour and agent since `since_ms`, for the usage calendar.
-    pub fn prompt_activity(&self, since_ms: i64) -> Result<Vec<(i64, String, u64)>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT m.created_at/3600000,s.provider,COUNT(*) FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.role='user' AND m.created_at>=?1 GROUP BY 1,2 ORDER BY 1")
-            .map_err(|e| e.to_string())?;
-        let rows = statement
-            .query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
-    }
-    /// Tasks in a project whose title or conversation mentions `query`, newest first,
-    /// each with a short excerpt around the first match in its messages.
-    pub fn search_tasks(&self, project_id: &str, query: &str, limit: usize) -> Result<Vec<serde_json::Value>> {
-        let query = query.trim();
-        if query.is_empty() || query.chars().count() > 200 {
-            return Err("Search for 1 to 200 characters.".into());
-        }
-        let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        let mut statement = self.db.prepare(
-            "SELECT s.id,s.title,s.updated_at,
-               (SELECT m.content FROM messages m WHERE m.session_id=s.id AND m.role IN ('user','assistant') AND m.content LIKE ?2 ESCAPE '\\' ORDER BY m.id DESC LIMIT 1)
-             FROM sessions s
-             WHERE s.project_id=?1 AND s.draft=0 AND s.id NOT IN (SELECT session_id FROM architect_workers)
-               AND (s.title LIKE ?2 ESCAPE '\\' OR EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id AND m.role IN ('user','assistant') AND m.content LIKE ?2 ESCAPE '\\'))
-             ORDER BY s.updated_at DESC LIMIT ?3").map_err(|e| e.to_string())?;
-        let needle = query.to_lowercase();
-        let rows = statement.query_map(params![project_id, pattern, limit as i64], |r| {
-            let content: Option<String> = r.get(3)?;
-            let excerpt = content.map(|text| {
-                let lower = text.to_lowercase();
-                let at = lower.find(&needle).unwrap_or(0);
-                let start = text.char_indices().map(|(i, _)| i).take_while(|i| *i + 80 <= at).last().unwrap_or(0);
-                text[start..].chars().take(220).collect::<String>()
-            });
-            Ok(serde_json::json!({"taskId": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "updatedAt": r.get::<_, i64>(2)?, "excerpt": excerpt}))
-        }).map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
-    }
 
-    /// Records a usage limit hit by the task's run.
-    pub fn set_limited(&self, sid: &str, until: Option<i64>) -> Result<()> {
-        let until = until.filter(|at| *at > 0 && *at < 4_102_444_800_000);
-        self.db.execute("UPDATE sessions SET limited_at=?2,limited_until=?3 WHERE id=?1", params![sid, now(), until]).map_err(|e| e.to_string())?;
-        Ok(())
-    }
 
-    /// Turns automatic continuation at the reset on or off for a limited task.
-    pub fn set_resume_at_reset(&self, sid: &str, enabled: bool) -> Result<Session> {
-        let changed = self.db.execute("UPDATE sessions SET resume_at_reset=?2 WHERE id=?1 AND limited_at IS NOT NULL AND (?2=0 OR limited_until IS NOT NULL)", params![sid, enabled]).map_err(|e| e.to_string())?;
-        if changed == 0 && enabled {
-            return Err("This task has no usage limit with a known reset time.".into());
-        }
-        self.session(sid)
-    }
 
-    /// Clears a limit once it has been handled (resumed, archived or dismissed).
-    pub fn clear_limited(&self, sid: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET limited_at=NULL,limited_until=NULL,resume_at_reset=0 WHERE id=?1", [sid]).map_err(|e| e.to_string())?;
-        Ok(())
-    }
 
-    /// Tasks set to resume at reset whose limit has lifted (`pandacode serve` resumes them;
-    /// the desktop window schedules the same sends from the frontend).
-    pub fn due_limit_resumes(&self, now: i64) -> Result<Vec<String>> {
-        let mut statement = self
-            .db
-            .prepare(
-                "SELECT id FROM sessions WHERE resume_at_reset=1 AND limited_until IS NOT NULL AND limited_until<=?1 AND archived=0 AND draft=0 ORDER BY limited_until LIMIT 50",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = statement.query_map([now], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
-    }
 
-    /// The PandaCode task already continuing an agent conversation, if any.
-    pub fn imported_task(&self, provider: &str, resume_id: &str) -> Result<Option<String>> {
-        self.db
-            .query_row("SELECT id FROM sessions WHERE provider=?1 AND resume_id=?2 ORDER BY updated_at DESC LIMIT 1", params![provider, resume_id], |row| row.get(0))
-            .optional()
-            .map_err(|e| e.to_string())
-    }
 
-    /// Adds a conversation started outside PandaCode as a task that continues it:
-    /// its history keeps original times, and the agent resumes `resume_id` on the next prompt.
-    #[allow(clippy::too_many_arguments)]
-    pub fn import_task(&self, project_id: &str, provider: &str, model: &str, title: &str, resume_id: &str, reasoning_effort: Option<&str>, created_at: i64, entries: &[(&str, String, i64)]) -> Result<Session> {
-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let task = self.create_session(project_id, provider, model, DEFAULT_PERMISSION_MODE)?;
-        let title: String = title.chars().filter(|c| !c.is_control()).take(200).collect();
-        let title = if title.trim().is_empty() { "Imported conversation".to_owned() } else { title.trim().to_owned() };
-        let first = entries.first().map_or(created_at, |entry| entry.2).min(created_at.max(1));
-        let last = entries.last().map_or(created_at, |entry| entry.2).max(first);
-        self.db
-            .execute(
-                "UPDATE sessions SET resume_id=?2,title=?3,title_origin='manual',reasoning_effort=?4,task_stage='in_progress',created_at=?5,updated_at=?6 WHERE id=?1",
-                params![task.id, resume_id, title, reasoning_effort, first, last],
-            )
-            .map_err(|e| e.to_string())?;
-        for (role, content, at) in entries {
-            self.db
-                .execute("INSERT INTO messages(session_id,role,content,created_at) VALUES (?1,?2,?3,?4)", params![task.id, role, content, at])
-                .map_err(|e| e.to_string())?;
-        }
-        transaction.commit().map_err(|e| e.to_string())?;
-        self.session(&task.id)
-    }
 
     /// Hides a task opened from New task until its first prompt is saved.
     pub fn mark_draft(&self, sid: &str) -> Result<Session> {
@@ -1479,93 +1385,6 @@ impl Store {
         rank_published_drafts(&self.db)?;
         self.sessions()
     }
-    fn attach_links(&self, sessions: &mut [Session]) -> Result<()> {
-        if sessions.is_empty() {
-            return Ok(());
-        }
-        let mut stmt = self
-            .db
-            .prepare("SELECT session_id,kind,number,url,title,state,checked_at FROM task_links")
-            .map_err(|e| e.to_string())?;
-        let links = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    TaskLink {
-                        kind: r.get(1)?,
-                        number: r.get(2)?,
-                        url: r.get(3)?,
-                        title: r.get(4)?,
-                        state: r.get(5)?,
-                        checked_at: r.get(6)?,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for (session_id, link) in links {
-            if let Some(session) = sessions.iter_mut().find(|s| s.id == session_id) {
-                if link.kind == "pull" {
-                    session.pull_request = Some(link);
-                } else {
-                    session.issue = Some(link);
-                }
-            }
-        }
-        Ok(())
-    }
-    /// Replace the task's link of one kind; `None` removes it.
-    pub fn set_task_link(&self, sid: &str, kind: &str, link: Option<&TaskLink>) -> Result<Session> {
-        if !["issue", "pull"].contains(&kind) {
-            return Err("Unknown link kind.".into());
-        }
-        self.session(sid)?;
-        match link {
-            Some(link) => {
-                if link.number <= 0 || link.url.len() > 2048 || link.title.len() > 1024 || link.state.len() > 32 {
-                    return Err("Invalid GitHub link.".into());
-                }
-                self.db.execute("INSERT INTO task_links(session_id,kind,number,url,title,state,checked_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id,kind) DO UPDATE SET number=excluded.number,url=excluded.url,title=excluded.title,state=excluded.state,checked_at=excluded.checked_at",
-                    params![sid, kind, link.number, link.url, link.title, link.state, now()]).map_err(|e| e.to_string())?;
-            }
-            None => {
-                self.db
-                    .execute("DELETE FROM task_links WHERE session_id=?1 AND kind=?2", params![sid, kind])
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        self.session(sid)
-    }
-    /// Linked numbers for one project, so states can be refreshed in one batch.
-    pub fn project_links(&self, project_id: &str) -> Result<Vec<(String, TaskLink)>> {
-        let mut stmt = self.db.prepare("SELECT l.session_id,l.kind,l.number,l.url,l.title,l.state,l.checked_at FROM task_links l JOIN sessions s ON s.id=l.session_id WHERE s.project_id=?1 ORDER BY l.number").map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([project_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    TaskLink {
-                        kind: r.get(1)?,
-                        number: r.get(2)?,
-                        url: r.get(3)?,
-                        title: r.get(4)?,
-                        state: r.get(5)?,
-                        checked_at: r.get(6)?,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
-    }
-    /// Record refreshed states without touching which task owns which link.
-    pub fn update_link_states(&self, project_id: &str, states: &[(String, i64, String, String)]) -> Result<()> {
-        for (kind, number, state, title) in states {
-            self.db.execute("UPDATE task_links SET state=?3,title=CASE WHEN ?4='' THEN title ELSE ?4 END,checked_at=?5 WHERE kind=?1 AND number=?2 AND session_id IN (SELECT id FROM sessions WHERE project_id=?6)",
-                params![kind, number, state, title, now(), project_id]).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
     /// Give an unstarted task its own checkout, keeping the draft and settings.
     pub fn attach_worktree(&self, sid: &str, path: &Path, branch: &str) -> Result<Session> {
         let path = path
@@ -1580,10 +1399,6 @@ impl Store {
         }
         self.session(sid)
     }
-    /// How many messages the user has sent in a task, including the one being sent.
-    pub fn user_turns(&self, sid: &str) -> Result<i64> {
-        self.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='user'", [sid], |r| r.get(0)).map_err(|e| e.to_string())
-    }
     /// Whether a task can still be converted in place.
     pub fn worktree_attachable(&self, sid: &str) -> Result<bool> {
         let session = self.session(sid)?;
@@ -1593,47 +1408,8 @@ impl Store {
         let messages: i64 = self.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1", [sid], |r| r.get(0)).map_err(|e| e.to_string())?;
         Ok(messages == 0)
     }
-    pub fn record_goal(
-        &self,
-        sid: &str,
-        goal: Option<&crate::goal_state::GoalState>,
-    ) -> Result<()> {
-        let task = self.session(sid)?;
-        if goal.is_some_and(|g| {
-            !g.is_valid()
-                || task.provider != "codex"
-                || task.resume_id.as_deref() != Some(&g.thread_id)
-        }) {
-            return Err("Goal metadata does not belong to this Codex task.".into());
-        }
-        let data = goal
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        self.db
-            .execute(
-                "UPDATE sessions SET goal_state=?2 WHERE id=?1",
-                params![sid, data],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
 
-    /// A cloud run re-attached after a restart: running again, so a Stop saved before the
-    /// quit no longer counts.
-    pub fn reattach_turn(&self, sid: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET status='running',task_stage='in_progress',completed_at=NULL,stop_requested=0 WHERE id=?1", [sid]).map_err(|e| e.to_string())?;
-        Ok(())
-    }
 
-    pub fn begin_goal_operation(&self, sid: &str) -> Result<()> {
-        let task = self.session(sid)?;
-        if task.archived || task.task_stage == "completed" {
-            return Err("Reopen this task first.".into());
-        }
-        self.db.execute("UPDATE sessions SET status='running',task_stage='in_progress',completed_at=NULL,updated_at=?2,stop_requested=0 WHERE id=?1", params![sid,now()]).map_err(|e|e.to_string())?;
-        Ok(())
-    }
 
     pub fn create_session(
         &self,
@@ -1938,26 +1714,6 @@ impl Store {
         self.session(sid)
     }
 
-    pub fn record_context_usage(&self, sid: &str, usage: &ContextUsage) -> Result<()> {
-        if !usage.is_valid() {
-            return Err("Invalid context usage metadata.".into());
-        }
-        let changed = self
-            .db
-            .execute(
-                "UPDATE sessions SET context_used_tokens=?2,context_window=?3 WHERE id=?1",
-                params![
-                    sid,
-                    usage.used_tokens as i64,
-                    usage.context_window.map(|window| window as i64)
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("Conversation not found.".into());
-        }
-        Ok(())
-    }
     pub fn update(
         &self,
         sid: &str,
@@ -1996,529 +1752,25 @@ impl Store {
         }
         Ok(())
     }
-    /// Saves the user's Stop before the run is signalled (see `Store::open`). Only a
-    /// running local task takes it; the next turn start clears it.
-    pub fn request_stop(&self, sid: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET stop_requested=1 WHERE id=?1 AND status IN ('running','waiting') AND remote_device IS NULL", [sid]).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    pub fn status(&self, sid: &str, status: &str) -> Result<()> {
-        self.set_status_count(sid, status).map(|_| ()).map_err(|e| e.to_string())
-    }
-    /// [`Store::status`] through its cached statement; returns the rows updated.
-    pub(crate) fn set_status_count(&self, id: &str, status: &str) -> rusqlite::Result<usize> {
-        self.db
-            .prepare_cached("UPDATE sessions SET status=?2,updated_at=?3 WHERE id=?1")?
-            .execute(params![id, status, now()])
-    }
-    pub fn resume(&self, sid: &str, resume_id: &str) -> Result<()> {
-        self.db
-            .execute(
-                "UPDATE sessions SET resume_id=?2,goal_state=CASE WHEN resume_id=?2 THEN goal_state ELSE NULL END WHERE id=?1",
-                params![sid, resume_id],
-            )
-            .map_err(|e| e.to_string())?;
-        self.db
-            .execute(
-                "INSERT OR IGNORE INTO task_usage_links(session_id,harness_id,created_at) VALUES (?1,?2,?3)",
-                params![sid, resume_id, now()],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    /// Every harness session id the task has run under, including the current resume id.
-    pub fn usage_links(&self, sid: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT harness_id FROM task_usage_links WHERE session_id=?1 UNION SELECT resume_id FROM sessions WHERE id=?1 AND resume_id IS NOT NULL")
-            .map_err(|e| e.to_string())?;
-        let mut ids: Vec<String> = stmt
-            .query_map([sid], |row| row.get(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| e.to_string())?;
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
-    }
-    pub fn message(&self, sid: &str, role: &str, content: &str) -> Result<()> {
-        self.insert_message(sid, role, content).map(|_| ())
-    }
-    /// `message`, returning the new row's id (an error event carries it so the window can dismiss that row).
-    pub fn insert_message(&self, sid: &str, role: &str, content: &str) -> Result<i64> {
-        self.db
-            .execute(
-                "INSERT INTO messages(session_id,role,content,created_at) VALUES (?1,?2,?3,?4)",
-                params![sid, role, content, now()],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(self.db.last_insert_rowid())
-    }
-    /// Deletes only `role='error'` rows of `sid` whose id is listed; every other id is left alone.
-    /// Messages carry no derived state besides INSERT triggers, so a plain delete stays consistent.
-    /// A task that runs on another computer (`remote_device`) deletes nothing: its rows are copies
-    /// the mirror's backfill (`remote/mirror.rs` `oldest_copied`) could copy back, so the window
-    /// only hides them for the app session.
-    pub fn dismiss_error_messages(&self, sid: &str, ids: &[i64]) -> Result<usize> {
-        if ids.len() > MAX_DISMISS_ERROR_IDS {
-            return Err(format!("Dismiss at most {MAX_DISMISS_ERROR_IDS} errors at a time."));
-        }
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut deleted = 0;
-        {
-            let mut stmt = tx
-                .prepare("DELETE FROM messages WHERE session_id=?1 AND role='error' AND id=?2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NOT NULL)")
-                .map_err(|e| e.to_string())?;
-            for id in ids {
-                deleted += stmt.execute(params![sid, id]).map_err(|e| e.to_string())?;
-            }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
-    }
-    /// The newest `limit` tool records of the session whose saved JSON contains
-    /// `fragment` (see `tool_images::search_fragment`). Only a cheap prefilter: the
-    /// caller parses and matches the records after releasing the store lock.
-    /// Newest first, older than message `before` when given, so callers can page with the lock
-    /// released between batches. Returns (message id, content).
-    pub fn tool_records_containing(&self, sid: &str, fragment: &str, before: Option<i64>, limit: usize) -> Result<Vec<(i64, String)>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT id, content FROM messages WHERE session_id=?1 AND role='tool' AND instr(content,?2)>0 AND id<?3 ORDER BY id DESC LIMIT ?4",
-        ).map_err(|e| e.to_string())?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let before = before.unwrap_or(i64::MAX);
-        let rows = stmt
-            .query_map(params![sid, fragment, before, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
-    }
-    /// RETURNING ties the timer to this exact insert even with concurrent tasks.
-    pub fn start_turn_message(&self, sid: &str, content: &str) -> Result<i64> {
-        self.db
-            .query_row(
-                "INSERT INTO messages(session_id,role,content,created_at)
-            VALUES (?1,'user',?2,?3) RETURNING id",
-                params![sid, content, now()],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())
-    }
 
-    /// Claim execution and save its initiating message together. A failed insert
-    /// rolls the claim back; concurrent callers cannot enqueue a second run.
-    pub fn begin_task_turn(&self, sid: &str, content: &str) -> Result<i64> {
-        self.begin_task_turn_with_kind(sid, content, None)
-    }
 
-    pub fn begin_task_turn_with_kind(
-        &self,
-        sid: &str,
-        content: &str,
-        kind: Option<crate::architect::internal_turns::CoordinationKind>,
-    ) -> Result<i64> {
-        self.begin_task_turn_reporting(sid, content, kind, &[])
-    }
 
-    /// As `begin_task_turn_with_kind`, also marking the machine threads `reported` reports
-    /// in the same transaction, so a wake is never lost or repeated.
-    pub fn begin_task_turn_reporting(
-        &self,
-        sid: &str,
-        content: &str,
-        kind: Option<crate::architect::internal_turns::CoordinationKind>,
-        reported: &[String],
-    ) -> Result<i64> {
-        if content.trim().is_empty() || content.len() > crate::MESSAGE_LIMIT {
-            return Err("Write a message under 16 MiB first.".into());
-        }
-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let session = self.session(sid)?;
-        let title: String = if kind.is_none() && session.title == "New conversation"
-            && crate::session_titles::automatic(self, sid)? {
-            content
-                .lines()
-                .next()
-                .unwrap_or(content)
-                .chars()
-                .take(64)
-                .collect()
-        } else {
-            session.title
-        };
-        let claimed = self
-            .db
-            .execute(
-                "UPDATE sessions SET status='running',task_stage='in_progress',completed_at=NULL,
-                title=?2,updated_at=?3,restart_interrupted=0,stop_requested=0 WHERE id=?1 AND archived=0 AND task_stage<>'completed'
-                AND status NOT IN ('running','waiting')",
-                params![sid, title, now()],
-            )
-            .map_err(|e| e.to_string())?;
-        if claimed == 0 {
-            return Err("Restore or reopen the task and stop its agent before starting it.".into());
-        }
-        let message_id = if let Some(kind) = kind {
-            let saved = crate::architect::internal_turns::encode(kind, content)?;
-            self.db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'coordination',?2,?3) RETURNING id",params![sid,saved,now()],|row|row.get(0)).map_err(|e|e.to_string())?
-        } else {
-            self.start_turn_message(sid, content)?
-        };
-        for child in reported {
-            // A thread still running (its computer went offline) stays unreported: the wake told
-            // of it once (`reported_by`), and its end reports as usual.
-            self.db.execute("UPDATE machine_threads SET reported_by=?3,reported=NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status IN ('running','waiting')) WHERE session_id=?1 AND parent_session_id=?2", params![child, sid, message_id]).map_err(|e| e.to_string())?;
-        }
-        transaction.commit().map_err(|e| e.to_string())?;
-        Ok(message_id)
-    }
 
-    pub fn finish_task_turn(&self, sid: &str, successful: bool, stopped: bool) -> Result<()> {
-        self.finish_task_operation(sid, successful, stopped, None)
-    }
 
-    pub fn finish_task_operation(
-        &self,
-        sid: &str,
-        successful: bool,
-        stopped: bool,
-        restore_stage: Option<&str>,
-    ) -> Result<()> {
-        if restore_stage.is_some_and(|stage| !matches!(stage, "pending" | "in_progress" | "review"))
-        {
-            return Err("Invalid task stage for a context command.".into());
-        }
-        let status = if stopped {
-            "interrupted"
-        } else if successful {
-            "idle"
-        } else {
-            "error"
-        };
-        self.db
-            .execute(
-                "UPDATE sessions SET status=?2,restart_interrupted=0,
-               task_stage=CASE WHEN json_valid(goal_state) AND json_extract(goal_state,'$.status')<>'complete' THEN 'in_progress' ELSE COALESCE(?5, CASE WHEN ?3 THEN 'review' ELSE 'in_progress' END) END,
-               completed_at=NULL,updated_at=?4 WHERE id=?1",
-                params![sid, status, successful && !stopped, now(), restore_stage],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
 
-    pub fn finish_turn(&self, sid: &str, message_id: i64, duration_ms: i64) -> Result<()> {
-        if duration_ms < 0 {
-            return Err("Turn duration cannot be negative.".into());
-        }
-        let changed = self
-            .db
-            .execute(
-                "UPDATE messages SET turn_duration_ms=COALESCE(turn_duration_ms,?3)
-            WHERE session_id=?1 AND id=?2 AND role IN ('user','coordination')",
-                params![sid, message_id, duration_ms],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("The initiating turn message was not found.".into());
-        }
-        Ok(())
-    }
 
-    /// Keep tool start/progress/result snapshots in one ordered transcript row.
-    pub fn tool_message(&self, sid: &str, tool_id: &str, content: &str) -> Result<()> {
-        if tool_id.is_empty() || tool_id.len() > 512 || content.len() > 96 * 1024 {
-            return Err("Tool activity exceeded its storage limit.".into());
-        }
-        self.db
-            .execute(
-                "INSERT INTO messages(session_id,role,content,created_at,tool_id)
-          VALUES (?1,'tool',?2,?3,?4)
-          ON CONFLICT(session_id,tool_id) DO UPDATE SET content=excluded.content",
-                params![sid, content, now(), tool_id],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    pub fn finish_tools(&self, sid: &str) -> Result<()> {
-        settle_unfinished_tools(
-            &self.db,
-            Some(sid),
-            "\n\n[The turn ended before this tool reported a result.]",
-        )
-    }
 
-    /// Subagent history is independent of the bounded parent message window.
-    pub fn save_subagent(
-        &self,
-        sid: &str,
-        activity: &crate::providers::SubagentActivity,
-    ) -> Result<()> {
-        let content = serialize_subagent(activity)?;
-        self.save_subagent_rows(sid, &[(activity.id.as_str(), content.as_str(), activity.updated_at)])
-    }
 
-    /// Upserts `(id, content, updated_at)` subagent rows (content from `serialize_subagent`) in
-    /// one transaction, or the caller's.
-    pub(crate) fn save_subagent_rows(&self, sid: &str, rows: &[(&str, &str, i64)]) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        self.in_transaction(|| {
-            for (id, content, updated_at) in rows {
-                self.upsert_subagent_row(sid, id, content, *updated_at)?;
-            }
-            Ok(())
-        })
-    }
 
-    /// Upserts one subagent row with the cached statement, opening no transaction or savepoint:
-    /// the caller owns atomicity (`save_subagent_rows`, or `subagent_state::flush`'s transaction).
-    pub(crate) fn upsert_subagent_row(&self, sid: &str, id: &str, content: &str, updated_at: i64) -> Result<()> {
-        self.db
-            .prepare_cached("INSERT INTO subagents(session_id,id,content,updated_at) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(session_id,id) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at")
-            .and_then(|mut upsert| upsert.execute(params![sid, id, content, updated_at]))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
 
-    pub fn subagents(&self, sid: &str) -> Result<Vec<crate::providers::SubagentActivity>> {
-        self.session(sid)?;
-        let mut query = self
-            .db
-            .prepare(
-                "SELECT content FROM subagents WHERE session_id=?1
-            ORDER BY updated_at DESC,id DESC",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map([sid], |row| row.get::<_, String>(0))
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| {
-            let content = row.map_err(|error| error.to_string())?;
-            serde_json::from_str(&content).map_err(|error| error.to_string())
-        })
-        .collect()
-    }
 
-    /// The list of a task's children without their tools and with short previews. SQLite still
-    /// parses each snapshot, but only this much of it crosses into Rust and on to the webview.
-    // ponytail: the parse is linear in saved bytes; give `subagents` plain columns if a task's
-    // history ever makes opening its thread slow.
-    pub fn subagent_rows(&self, sid: &str) -> Result<Vec<crate::subagent_state::SubagentRow>> {
-        self.session(sid)?;
-        let mut query = self
-            .db
-            .prepare(
-                "SELECT id,json_extract(content,'$.parentId'),json_extract(content,'$.name'),
-                    substr(json_extract(content,'$.prompt'),1,?2),json_extract(content,'$.status'),
-                    substr(json_extract(content,'$.response'),1,?2),json_array_length(content,'$.tools'),
-                    json_extract(content,'$.startedAt'),json_extract(content,'$.updatedAt')
-                 FROM subagents WHERE session_id=?1 ORDER BY updated_at DESC,id DESC",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = query
-            .query_map(params![sid, crate::subagent_state::PREVIEW_CHARS], |row| {
-                Ok(crate::subagent_state::SubagentRow {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    name: row.get(2)?,
-                    prompt: row.get(3)?,
-                    status: row.get(4)?,
-                    response: row.get(5)?,
-                    tool_count: row.get(6)?,
-                    started_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| row.map_err(|error| error.to_string())).collect()
-    }
 
-    /// One saved child in full.
-    pub fn subagent(&self, sid: &str, id: &str) -> Result<Option<crate::providers::SubagentActivity>> {
-        let content: Option<String> = self
-            .db
-            .query_row("SELECT content FROM subagents WHERE session_id=?1 AND id=?2", [sid, id], |row| row.get(0))
-            .optional()
-            .map_err(|error| error.to_string())?;
-        content.map(|content| serde_json::from_str(&content).map_err(|error| error.to_string())).transpose()
-    }
 
-    pub fn finish_subagents(&self, sid: &str, status: &str) -> Result<()> {
-        settle_unfinished_subagents(&self.db, Some(sid), status)
-    }
 
-    /// Fetch one complete saved conversation message on demand. App-origin
-    /// coordination prompts stay private even if older versions stored them as user text.
-    pub fn message_content(&self, sid: &str, message_id: i64) -> Result<String> {
-        let selected: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT role,content FROM messages WHERE session_id=?1 AND id=?2",
-                params![sid, message_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let (role, content) =
-            selected.ok_or("This saved message does not belong to the selected task.")?;
-        if !matches!(role.as_str(), "user" | "assistant")
-            || (role == "user"
-                && crate::architect::internal_turns::legacy_kind(self, sid, message_id, &content)?
-                    .is_some())
-        {
-            return Err("Choose a saved user message or assistant response.".into());
-        }
-        Ok(content)
-    }
 
-    /// The next saved switch identifies the provider at this point, even when
-    /// that switch lies outside the requested page or fork boundary. The partial
-    /// index visits only handoffs and reads at most one small app-owned notice.
-    pub(crate) fn provider_at_message(&self, sid: &str, message_id: i64) -> Result<String> {
-        let current = self.session(sid)?.provider;
-        let next: Option<String> = self.db.query_row(
-            "SELECT substr(content,1,4096) FROM messages WHERE session_id=?1 AND role='handoff' AND id>?2 ORDER BY id LIMIT 1",
-            params![sid, message_id], |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        Ok(next.as_deref().and_then(handoff_from_provider).unwrap_or(current))
-    }
 
-    pub fn messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<Message>> {
-        self.session(sid)?;
-        // Read only the assistant preview before allocating the saved response.
-        // BLOB substr preserves embedded NUL; four extra bytes keep any partial
-        // UTF-8 code point beyond the existing byte-safe display truncation.
-        let mut stmt=self.db.prepare("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 100").map_err(|e|e.to_string())?;
-        let rows = stmt
-            .query_map(params![sid, before.unwrap_or(i64::MAX)], |r| {
-                let role: String = r.get(2)?;
-                let content = match r.get_ref(3)? {
-                    rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
-                        String::from_utf8_lossy(bytes).into_owned()
-                    }
-                    _ => r.get(3)?,
-                };
-                Ok(Message {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    role,
-                    content,
-                    created_at: r.get(4)?,
-                    turn_duration_ms: r.get(5)?,
-                    author_provider: None,
-                    coordination_kind: None,
-                    turn_changes: r
-                        .get::<_, Option<String>>(6)?
-                        .map(|s| {
-                            serde_json::from_str(&s).map_err(|e| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    6,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(e),
-                                )
-                            })
-                        })
-                        .transpose()?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        let mut page = Vec::new();
-        let mut bytes = 0;
-        for row in rows {
-            let mut message = row.map_err(|e| e.to_string())?;
-            crate::architect::internal_turns::project_message(self, &mut message)?;
-            const NOTICE:&str="\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
-            if message.content.len() > 128 * 1024 {
-                let mut end = 128 * 1024 - NOTICE.len();
-                while !message.content.is_char_boundary(end) {
-                    end -= 1;
-                }
-                message.content.truncate(end);
-                message.content.push_str(NOTICE);
-            }
-            let metadata_bytes = message
-                .turn_changes
-                .as_ref()
-                .map(|c| serde_json::to_vec(c).map_or(0, |s| s.len()))
-                .unwrap_or(0);
-            if bytes + message.content.len() + metadata_bytes > 2 * 1024 * 1024 {
-                break;
-            }
-            bytes += message.content.len() + metadata_bytes;
-            page.push(message);
-        }
-        if let Some(last) = page.first() {
-            let mut author = self.provider_at_message(sid, last.id)?;
-            // Rows are newest first. An in-page switch changes the author of
-            // the preceding responses without another database lookup.
-            for message in &mut page {
-                if message.role == "handoff" {
-                    if let Some(from) = handoff_from_provider(&message.content) { author = from; }
-                } else if message.role == "assistant" {
-                    message.author_provider = Some(author.clone());
-                }
-            }
-        }
-        page.reverse();
-        Ok(page)
-    }
-    pub fn message_page(&self, sid: &str, before: Option<i64>) -> Result<MessagePage> {
-        let messages = self.messages(sid, before)?;
-        // IDs are shared by every task, so the first ID alone cannot tell us
-        // whether this task has earlier history. The session/id index keeps
-        // this lookup bounded even when the returned page hit its byte limit.
-        let has_older = match messages.first() {
-            Some(first) => self
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id<?2)",
-                    params![sid, first.id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?,
-            None => false,
-        };
-        Ok(MessagePage {
-            messages,
-            has_older,
-        })
-    }
 }
 
-fn handoff_from_provider(content: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
-    let from = value.get("fromProvider")?.as_str()?;
-    let to = value.get("toProvider")?.as_str()?;
-    value.get("summary")?.as_str()?;
-    let known = |provider: &str| {
-        matches!(
-            provider,
-            "claude"
-                | "codex"
-                | "kimi"
-                | "opencode"
-                | "glm"
-                | "antigravity"
-                | "grok"
-                | "mimo" | "alibaba"
-                | "pi"
-                | "deepseek"
-                | "commandcode" | "cline" | "kilo"
-                | "omp"
-                | "github-copilot"
-                | "muse"
-                | "devin"
-                | "zcode"
-                | "hermes"
-                | "cursor"
-        )
-    };
-    (known(from) && known(to)).then(|| from.to_owned())
-}
 
 /// `missing_sessions` input limits (the `sessions_missing` IPC).
 pub const MAX_MISSING_IDS: usize = 2000;
@@ -2531,7 +1783,7 @@ mod sidebar_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn empty_session() -> (Store, Session) {
+    pub(super) fn empty_session() -> (Store, Session) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let session = store
@@ -2558,26 +1810,6 @@ mod tests {
         assert!(store.missing_sessions(&["a".repeat(MAX_MISSING_ID_CHARS + 1)]).is_err());
     }
 
-    #[test]
-    fn tool_records_containing_reads_only_this_sessions_tool_records() {
-        let (store, session) = empty_session();
-        let other = store.create_session(&session.project_id, "claude", "sonnet", "auto").unwrap();
-        for n in 0..5 {
-            store.message(&session.id, "tool", &format!(r#"{{"type":"tool_activity","input":"/tmp/shot{n}.png"}}"#)).unwrap();
-        }
-        store.message(&session.id, "user", "/tmp/shot9.png").unwrap();
-        store.message(&other.id, "tool", r#"{"type":"tool_activity","input":"/tmp/shot7.png"}"#).unwrap();
-        let rows = store.tool_records_containing(&session.id, "shot", None, 3).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert!(rows[0].1.contains("shot4.png"), "newest first: {rows:?}");
-        // The next page starts below the oldest id of the previous one.
-        let next = store.tool_records_containing(&session.id, "shot", Some(rows[2].0), 3).unwrap();
-        assert_eq!(next.len(), 2);
-        assert!(next[0].1.contains("shot1.png") && next[1].1.contains("shot0.png"), "{next:?}");
-        assert!(store.tool_records_containing(&session.id, "shot9", None, 10).unwrap().is_empty());
-        assert!(store.tool_records_containing(&session.id, "shot7", None, 10).unwrap().is_empty());
-        assert_eq!(store.tool_records_containing(&other.id, "shot7", None, 10).unwrap().len(), 1);
-    }
 
     /// Launch lookups consider only rows whose stored path could name the folder.
     #[test]
@@ -2862,16 +2094,6 @@ mod tests {
         assert!(store.session(&board_like.id).is_ok(), "empty non-draft tasks, such as board tasks, are kept");
     }
 
-    #[test]
-    fn prompt_activity_counts_user_prompts_per_hour_and_agent() {
-        let (store, task) = empty_session();
-        store.message(&task.id, "user", "first").unwrap();
-        store.message(&task.id, "assistant", "reply").unwrap();
-        store.message(&task.id, "user", "second").unwrap();
-        let activity = store.prompt_activity(0).unwrap();
-        assert_eq!(activity, vec![(now() / 3_600_000, "claude".to_string(), 2)]);
-        assert!(store.prompt_activity(now() + 3_600_000).unwrap().is_empty());
-    }
 
     #[test]
     fn sidebar_metadata_has_unpinned_unordered_defaults() {
@@ -2962,61 +2184,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dismiss_error_messages_deletes_only_this_sessions_error_rows() {
-        let (store, task) = empty_session();
-        let other = store
-            .create_session(&task.project_id, "claude", "sonnet", "auto")
-            .unwrap();
-        for (sid, role) in [(&task.id, "error"), (&task.id, "error"), (&task.id, "user"), (&task.id, "assistant"), (&task.id, "tool"), (&other.id, "error")] {
-            store.message(sid, role, "x").unwrap();
-        }
-        let rows = |sid: &str| store.messages(sid, None).unwrap();
-        let mine = rows(&task.id);
-        let id = |role: &str, n: usize| mine.iter().filter(|m| m.role == role).nth(n).unwrap().id;
-        let (e1, e2, user, assistant, tool) = (id("error", 0), id("error", 1), id("user", 0), id("assistant", 0), id("tool", 0));
-        let foreign = rows(&other.id)[0].id;
-        assert_eq!(store.dismiss_error_messages(&task.id, &[user, assistant, tool, foreign, 9_999]).unwrap(), 0);
-        assert_eq!(rows(&task.id).len(), 5);
-        assert_eq!(store.dismiss_error_messages(&task.id, &[e1]).unwrap(), 1);
-        assert_eq!(store.dismiss_error_messages(&task.id, &[e1, e2]).unwrap(), 1);
-        let left: Vec<_> = rows(&task.id).iter().map(|m| m.role.clone()).collect();
-        assert_eq!(left, ["user", "assistant", "tool"]);
-        assert_eq!(rows(&other.id).len(), 1);
-    }
 
-    #[test]
-    fn dismiss_error_insert_message_returns_the_row_id() {
-        let (store, task) = empty_session();
-        let first = store.insert_message(&task.id, "error", "boom").unwrap();
-        let second = store.insert_message(&task.id, "error", "boom").unwrap();
-        assert!(second > first);
-        let ids: Vec<i64> = store.messages(&task.id, None).unwrap().iter().map(|m| m.id).collect();
-        assert_eq!(ids, [first, second]);
-        assert_eq!(store.dismiss_error_messages(&task.id, &[first]).unwrap(), 1);
-        let left: Vec<i64> = store.messages(&task.id, None).unwrap().iter().map(|m| m.id).collect();
-        assert_eq!(left, [second]);
-    }
 
-    #[test]
-    fn dismiss_error_messages_handles_empty_and_oversized_lists() {
-        let (store, task) = empty_session();
-        store.message(&task.id, "error", "x").unwrap();
-        assert_eq!(store.dismiss_error_messages(&task.id, &[]).unwrap(), 0);
-        let too_many: Vec<i64> = (0..=MAX_DISMISS_ERROR_IDS as i64).collect();
-        assert!(store.dismiss_error_messages(&task.id, &too_many).is_err());
-        assert_eq!(store.messages(&task.id, None).unwrap().len(), 1);
-    }
 
-    #[test]
-    fn dismiss_error_messages_never_deletes_a_mirrored_copy() {
-        // A mirror's rows are copies of another computer's; the backfill could copy a deleted one back.
-        let (store, task) = empty_session();
-        let id = store.insert_message(&task.id, "error", "boom").unwrap();
-        store.db.execute("UPDATE sessions SET remote_device='dev',remote_session='host-task' WHERE id=?1", [&task.id]).unwrap();
-        assert_eq!(store.dismiss_error_messages(&task.id, &[id]).unwrap(), 0);
-        assert_eq!(store.messages(&task.id, None).unwrap().len(), 1);
-    }
 
     #[test]
     fn starting_a_task_claims_running_and_message_atomically() {
@@ -3415,55 +2585,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    fn context_usage_accepts_only_bounded_current_usage_metadata() {
-        use serde_json::json;
-        assert_eq!(
-            ContextUsage::from_value(&json!({"usedTokens": 64_000, "contextWindow": 200_000})),
-            Some(ContextUsage {
-                used_tokens: 64_000,
-                context_window: Some(200_000)
-            })
-        );
-        assert_eq!(
-            ContextUsage::from_value(&json!({"usedTokens": 0, "contextWindow": null})),
-            Some(ContextUsage {
-                used_tokens: 0,
-                context_window: None
-            })
-        );
-        assert!(ContextUsage::from_value(&json!({"usedTokens": 100})).is_some());
-        for invalid in [
-            json!({"totalTokens": 100}),
-            json!({"usedTokens": -1}),
-            json!({"usedTokens": 1.5}),
-            json!({"usedTokens": "100"}),
-            json!({"usedTokens": 1_000_000_001u64}),
-            json!({"usedTokens": 100, "contextWindow": 0}),
-            json!({"usedTokens": 100, "contextWindow": -1}),
-            json!({"usedTokens": 100, "contextWindow": 1_000_000_001u64}),
-            json!({"usedTokens": 100, "contextWindow": "200000"}),
-        ] {
-            assert!(ContextUsage::from_value(&invalid).is_none(), "{invalid}");
-        }
-        // Even externally corrupted signed values must never become enormous
-        // unsigned counts when a saved task is read.
-        let (store, session) = empty_session();
-        store
-            .db
-            .execute_batch("PRAGMA ignore_check_constraints=ON;")
-            .unwrap();
-        for (used, window) in [(-1, 200_000), (100, -1), (100, 0)] {
-            store
-                .db
-                .execute(
-                    "UPDATE sessions SET context_used_tokens=?2,context_window=?3 WHERE id=?1",
-                    params![session.id, used, window],
-                )
-                .unwrap();
-            assert!(store.session(&session.id).unwrap().context_usage.is_none());
-        }
-    }
 
     #[test]
     fn reasoning_and_context_migrate_from_v6_and_persist_without_activity_side_effects() {
@@ -3562,72 +2683,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    fn reasoning_and_context_reset_only_for_changed_model_or_provider() {
-        let (store, session) = empty_session();
-        let usage = ContextUsage {
-            used_tokens: 1234,
-            context_window: Some(200_000),
-        };
-        store
-            .set_reasoning_effort(&session.id, Some(" high "))
-            .unwrap();
-        store.record_context_usage(&session.id, &usage).unwrap();
-        let unchanged = store
-            .configure(&session.id, "claude", "sonnet", None)
-            .unwrap();
-        assert_eq!(unchanged.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(unchanged.context_usage.as_ref(), Some(&usage));
-        store
-            .update(
-                &session.id,
-                Some("Renamed".into()),
-                None,
-                Some("sonnet".into()),
-                Some("plan".into()),
-            )
-            .unwrap();
-        let renamed = store.session(&session.id).unwrap();
-        assert_eq!(renamed.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(renamed.context_usage.as_ref(), Some(&usage));
-        let different_model = store
-            .configure(&session.id, "claude", "opus", None)
-            .unwrap();
-        assert!(different_model.reasoning_effort.is_none());
-        assert!(different_model.context_usage.is_none());
-        store
-            .set_reasoning_effort(&session.id, Some("high"))
-            .unwrap();
-        store.record_context_usage(&session.id, &usage).unwrap();
-        store
-            .update(&session.id, None, None, Some("sonnet".into()), None)
-            .unwrap();
-        let updated_model = store.session(&session.id).unwrap();
-        assert!(updated_model.reasoning_effort.is_none());
-        assert!(updated_model.context_usage.is_none());
-        store
-            .set_reasoning_effort(&session.id, Some("high"))
-            .unwrap();
-        store.record_context_usage(&session.id, &usage).unwrap();
-        let different_provider = store
-            .configure(&session.id, "codex", "sonnet", None)
-            .unwrap();
-        assert!(different_provider.reasoning_effort.is_none());
-        assert!(different_provider.context_usage.is_none());
-        assert_eq!(different_provider.mode, "plan");
-        store
-            .set_reasoning_effort(&session.id, Some("high"))
-            .unwrap();
-        assert!(store
-            .set_reasoning_effort(&session.id, Some("  "))
-            .unwrap()
-            .reasoning_effort
-            .is_none());
-        assert!(store
-            .set_reasoning_effort(&session.id, Some("invalid effort"))
-            .is_err());
-        assert!(store.set_reasoning_effort("missing", None).is_err());
-    }
 
     #[test]
     fn reasoning_and_model_changes_are_blocked_while_active_but_context_can_update() {
@@ -3696,55 +2751,6 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn turn_duration_is_scoped_to_its_user_message_and_never_overwritten() {
-        let (store, task) = empty_session();
-        let other = store
-            .create_session(&task.project_id, "codex", "default", "ask")
-            .unwrap();
-        let first = store.start_turn_message(&task.id, "First turn").unwrap();
-        let unrelated = store.start_turn_message(&other.id, "Other task").unwrap();
-        store
-            .message(&task.id, "assistant", "First response")
-            .unwrap();
-        let second = store.start_turn_message(&task.id, "Second turn").unwrap();
-        // A provider error or cancellation can leave tool/error activity as the
-        // latest row. Completion must still update the captured initiating ID.
-        store.message(&task.id, "tool", "Tool activity").unwrap();
-        store
-            .message(&task.id, "error", "Provider stopped")
-            .unwrap();
-        let metadata = serde_json::to_value(store.session(&task.id).unwrap()).unwrap();
-        store.finish_turn(&task.id, first, 83_456).unwrap();
-        store.finish_turn(&task.id, first, 1).unwrap();
-        let messages = store.messages(&task.id, None).unwrap();
-        assert_eq!(messages.len(), 5);
-        assert_eq!(messages[0].id, first);
-        assert_eq!(messages[0].turn_duration_ms, Some(83_456));
-        assert!(messages[1..]
-            .iter()
-            .all(|message| message.turn_duration_ms.is_none()));
-        assert_eq!(
-            serde_json::to_value(&messages[0]).unwrap()["turnDurationMs"],
-            83_456
-        );
-        assert_eq!(
-            serde_json::to_value(store.session(&task.id).unwrap()).unwrap(),
-            metadata
-        );
-        assert!(store.finish_turn(&other.id, first, 10).is_err());
-        assert!(store.finish_turn(&task.id, unrelated, 10).is_err());
-        assert!(store.finish_turn(&task.id, messages[1].id, 10).is_err());
-        assert!(store.finish_turn(&task.id, second, -1).is_err());
-        assert!(store.messages(&other.id, None).unwrap()[0]
-            .turn_duration_ms
-            .is_none());
-        store.finish_turn(&task.id, second, 0).unwrap();
-        assert_eq!(
-            store.messages(&task.id, None).unwrap()[2].turn_duration_ms,
-            Some(0)
-        );
-    }
 
     #[test]
     fn duration_migration_and_restart_preserve_known_time_without_inventing_interrupted_time() {
@@ -3829,228 +2835,12 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    fn message_page_only_reports_earlier_history_in_its_own_task() {
-        let (store, other) = empty_session();
-        store
-            .message(&other.id, "user", "Unrelated history")
-            .unwrap();
-        let task = store
-            .create_session(&other.project_id, "claude", "sonnet", "ask")
-            .unwrap();
-        let empty = store.message_page(&task.id, None).unwrap();
-        assert!(empty.messages.is_empty());
-        assert!(!empty.has_older);
-        store.message(&task.id, "user", "A new task").unwrap();
-        store.message(&task.id, "assistant", "A response").unwrap();
-        let page = store.message_page(&task.id, None).unwrap();
-        assert_eq!(page.messages.len(), 2);
-        assert!(page.messages[0].id > 1);
-        assert!(!page.has_older);
-        let exhausted = store
-            .message_page(&task.id, Some(page.messages[0].id))
-            .unwrap();
-        assert!(exhausted.messages.is_empty());
-        assert!(!exhausted.has_older);
-        assert_eq!(serde_json::to_value(page).unwrap()["hasOlder"], false);
-        assert!(store.message_page("missing", None).is_err());
-    }
 
-    #[test]
-    fn message_page_distinguishes_full_and_incomplete_pages_with_interleaved_tasks() {
-        let (store, other) = empty_session();
-        let task = store
-            .create_session(&other.project_id, "claude", "sonnet", "ask")
-            .unwrap();
-        for i in 0..100 {
-            store.message(&other.id, "user", "Other task").unwrap();
-            store
-                .message(&task.id, "assistant", &format!("message {i}"))
-                .unwrap();
-        }
-        let complete = store.message_page(&task.id, None).unwrap();
-        assert_eq!(complete.messages.len(), 100);
-        assert_eq!(complete.messages[0].content, "message 0");
-        assert!(!complete.has_older);
 
-        store.message(&task.id, "assistant", "message 100").unwrap();
-        let recent = store.message_page(&task.id, None).unwrap();
-        assert_eq!(recent.messages.len(), 100);
-        assert_eq!(recent.messages[0].content, "message 1");
-        assert!(recent.has_older);
-        assert!(recent
-            .messages
-            .iter()
-            .all(|message| message.session_id == task.id));
-        let oldest = store
-            .message_page(&task.id, Some(recent.messages[0].id))
-            .unwrap();
-        assert_eq!(oldest.messages.len(), 1);
-        assert_eq!(oldest.messages[0].content, "message 0");
-        assert!(!oldest.has_older);
-    }
 
-    #[test]
-    fn message_pages_preserve_authors_across_off_page_handoffs_and_other_tasks() {
-        let (store, task) = empty_session();
-        store.message(&task.id, "assistant", "Claude response").unwrap();
-        let claude_id = store.db.last_insert_rowid();
-        let other = store.create_session(&task.project_id, "grok", "default", "ask").unwrap();
-        store.message(&other.id, "assistant", "Another task").unwrap();
-        store.configure(&other.id, "mimo", "default", None).unwrap();
-        // The next switch is farther away than any message page.
-        for _ in 0..110 { store.message(&task.id, "tool", "Completed").unwrap(); }
-        store.configure(&task.id, "codex", "default", None).unwrap();
-        store.message(&task.id, "assistant", "Codex response").unwrap();
-        let codex_id = store.db.last_insert_rowid();
-        store.configure(&task.id, "kimi", "default", None).unwrap();
-        store.message(&task.id, "assistant", "Kimi response").unwrap();
-        let recent = serde_json::to_value(store.message_page(&task.id, None).unwrap()).unwrap();
-        let recent = recent["messages"].as_array().unwrap();
-        assert_eq!(recent.iter().find(|m| m["id"] == codex_id).unwrap()["authorProvider"], "codex");
-        assert_eq!(recent.last().unwrap()["authorProvider"], "kimi");
-        let old = serde_json::to_value(store.message_page(&task.id, Some(claude_id + 1)).unwrap()).unwrap();
-        assert_eq!(old["messages"].as_array().unwrap().len(), 1);
-        assert_eq!(old["messages"][0]["authorProvider"], "claude");
-        let unrelated = serde_json::to_value(store.message_page(&other.id, None).unwrap()).unwrap();
-        assert_eq!(unrelated["messages"][0]["authorProvider"], "grok");
-    }
 
-    #[test]
-    fn failed_handoff_notice_rolls_back_context_and_provider_together() {
-        let (store, task) = empty_session();
-        let task = store.configure(&task.id, "codex", "default", None).unwrap();
-        store.message(&task.id, "user", "Keep this conversation").unwrap();
-        store.message(&task.id, "assistant", "Saved response").unwrap();
-        store.resume(&task.id, "original-native-session").unwrap();
-        store.record_goal(&task.id, Some(&crate::goal_state::GoalState {
-            thread_id: "original-native-session".into(), objective: "Finish the original work".into(),
-            status: "paused".into(), token_budget: Some(10_000), tokens_used: 500,
-            time_used_seconds: 20, created_at: 1, updated_at: 2,
-        })).unwrap();
-        store.db.execute("UPDATE sessions SET codex_settings=?2 WHERE id=?1", params![task.id, r#"{"personality":"friendly"}"#]).unwrap();
-        let before = serde_json::to_value(store.session(&task.id).unwrap()).unwrap();
-        let history = serde_json::to_value(store.messages(&task.id, None).unwrap()).unwrap();
-        store.db.execute_batch("CREATE TRIGGER reject_handoff BEFORE INSERT ON messages WHEN NEW.role='handoff' BEGIN SELECT RAISE(ABORT,'injected notice failure'); END;").unwrap();
-        assert!(store.configure(&task.id, "kimi", "default", None).unwrap_err().contains("injected notice failure"));
-        let restored = store.session(&task.id).unwrap();
-        assert_eq!(serde_json::to_value(&restored).unwrap(), before);
-        assert_eq!(serde_json::to_value(store.messages(&task.id, None).unwrap()).unwrap(), history);
-        assert!(!crate::context_recovery::pending(&store, &restored).unwrap());
-        store.db.execute_batch("DROP TRIGGER reject_handoff;").unwrap();
-        let switched = store.configure(&task.id, "kimi", "default", None).unwrap();
-        assert!(switched.resume_id.is_none());
-        assert!(switched.goal_state.is_none());
-        assert!(switched.codex_settings.is_none());
-        assert!(crate::context_recovery::pending(&store, &switched).unwrap());
-    }
 
-    #[test]
-    fn tool_updates_share_one_message_and_preserve_response_activity() {
-        let (store, session) = empty_session();
-        let started = r#"{"type":"tool_activity","version":1,"id":"call-1","name":"Bash","status":"running","input":"pwd","output":""}"#;
-        let completed = r#"{"type":"tool_activity","version":1,"id":"call-1","name":"Bash","status":"completed","input":"pwd","output":"/tmp/project"}"#;
-        store
-            .tool_message(&session.id, "turn-1:call-1", started)
-            .unwrap();
-        let first = store.messages(&session.id, None).unwrap().remove(0);
-        store
-            .tool_message(&session.id, "turn-1:call-1", completed)
-            .unwrap();
-        let messages = store.messages(&session.id, None).unwrap();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].id, first.id);
-        assert_eq!(messages[0].created_at, first.created_at);
-        assert_eq!(messages[0].content, completed);
-        assert_eq!(messages[0].role, "tool");
-        assert_eq!(store.session(&session.id).unwrap().last_response_at, None);
-        // Some providers reuse call IDs in later turns; the native run prefix isolates them.
-        store
-            .tool_message(&session.id, "turn-2:call-1", started)
-            .unwrap();
-        assert_eq!(store.messages(&session.id, None).unwrap().len(), 2);
-        assert!(store.tool_message(&session.id, "", completed).is_err());
-        assert!(store
-            .tool_message(&session.id, "turn-1:huge", &"x".repeat(96 * 1024 + 1))
-            .is_err());
-    }
 
-    #[test]
-    fn tool_details_survive_restart_without_changing_legacy_rows() {
-        let dir = std::env::temp_dir().join(format!("pandacode-tools-{}", id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("store.db");
-        let sid;
-        {
-            let store = Store::open(&path).unwrap();
-            let project = store.add_project(&dir).unwrap();
-            sid = store
-                .create_session(&project.id, "claude", "sonnet", "ask")
-                .unwrap()
-                .id;
-            store.message(&sid, "tool", "Read").unwrap();
-            store
-                .tool_message(&sid, "run:read", "Read\n/tmp/README.md")
-                .unwrap();
-        }
-        {
-            let store = Store::open(&path).unwrap();
-            store
-                .tool_message(&sid, "run:read", "Read\n/tmp/README.md\nFile contents")
-                .unwrap();
-            let messages = store.messages(&sid, None).unwrap();
-            assert_eq!(messages.len(), 2);
-            assert_eq!(messages[0].content, "Read");
-            assert_eq!(messages[1].content, "Read\n/tmp/README.md\nFile contents");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn unfinished_tools_settle_on_turn_end_and_restart() {
-        let dir = std::env::temp_dir().join(format!("pandacode-interrupted-tools-{}", id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("store.db");
-        let sid;
-        let running = r#"{"type":"tool_activity","version":1,"id":"run:read","name":"Read","status":"running","input":"README.md","output":"partial output"}"#;
-        let completed = r#"{"type":"tool_activity","version":1,"id":"run:done","name":"Bash","status":"completed","input":"pwd","output":"/tmp"}"#;
-        {
-            let store = Store::open(&path).unwrap();
-            let project = store.add_project(&dir).unwrap();
-            sid = store
-                .create_session(&project.id, "claude", "sonnet", "ask")
-                .unwrap()
-                .id;
-            store.status(&sid, "running").unwrap();
-            store.tool_message(&sid, "run:read", running).unwrap();
-            store.tool_message(&sid, "run:done", completed).unwrap();
-            store.message(&sid, "tool", "Read").unwrap();
-        }
-        {
-            let store = Store::open(&path).unwrap();
-            assert_eq!(store.session(&sid).unwrap().status, "interrupted");
-            let messages = store.messages(&sid, None).unwrap();
-            let tool: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-            assert_eq!(tool["status"], "failed");
-            assert_eq!(tool["input"], "README.md");
-            assert!(tool["output"].as_str().unwrap().contains("partial output"));
-            assert!(tool["output"].as_str().unwrap().contains("interrupted"));
-            assert_eq!(messages[1].content, completed);
-            assert_eq!(messages[2].content, "Read");
-            store.tool_message(&sid, "run:read", running).unwrap();
-            store
-                .tool_message(&sid, "run:malformed", "{bad json")
-                .unwrap();
-            store.finish_tools(&sid).unwrap();
-            let messages = store.messages(&sid, None).unwrap();
-            let tool: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-            assert_eq!(tool["status"], "failed");
-            assert!(tool["output"].as_str().unwrap().contains("turn ended"));
-            assert_eq!(messages[3].content, "{bad json");
-            assert_eq!(store.session(&sid).unwrap().last_response_at, None);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[test]
     fn prompt_activity_backfills_version_18_and_survives_reopen() {
@@ -4082,88 +2872,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn user_prompt_activity_is_saved_before_any_agent_response() {
-        let (store, session) = empty_session();
-        let before = now();
-        store.begin_task_turn(&session.id, "Start immediately").unwrap();
-        let saved = serde_json::to_value(store.session(&session.id).unwrap()).unwrap();
-        assert!(saved["lastPromptAt"].as_i64().is_some_and(|time| time >= before));
-        assert!(saved["lastResponseAt"].is_null());
-        let prompt_at = saved["lastPromptAt"].clone();
-        store.finish_task_turn(&session.id, true, false).unwrap();
-        store.begin_task_turn_with_kind(&session.id, "Internal worker check", Some(crate::architect::internal_turns::CoordinationKind::WorkerUpdate)).unwrap();
-        store.message(&session.id, "tool", "Tool output").unwrap();
-        store.update(&session.id, Some("Renamed".into()), None, None, None).unwrap();
-        let saved = serde_json::to_value(store.sessions().unwrap().remove(0)).unwrap();
-        assert_eq!(saved["lastPromptAt"], prompt_at);
-    }
 
-    #[test]
-    fn last_response_only_tracks_nonempty_assistant_messages() {
-        let (store, session) = empty_session();
-        assert_eq!(session.last_response_at, None);
-        for role in ["user", "tool", "status", "error"] {
-            store.message(&session.id, role, "Activity").unwrap();
-        }
-        store.message(&session.id, "assistant", "").unwrap();
-        assert_eq!(store.session(&session.id).unwrap().last_response_at, None);
-        store
-            .message(&session.id, "assistant", "A response")
-            .unwrap();
-        let sent = store
-            .messages(&session.id, None)
-            .unwrap()
-            .last()
-            .unwrap()
-            .created_at;
-        assert_eq!(
-            store.session(&session.id).unwrap().last_response_at,
-            Some(sent)
-        );
-        for role in ["user", "tool", "status", "error"] {
-            store.message(&session.id, role, "Later activity").unwrap();
-        }
-        store.message(&session.id, "assistant", "").unwrap();
-        assert_eq!(store.sessions().unwrap()[0].last_response_at, Some(sent));
-        assert_eq!(
-            serde_json::to_value(store.session(&session.id).unwrap()).unwrap()["lastResponseAt"],
-            sent
-        );
-    }
 
-    #[test]
-    fn last_response_does_not_move_on_metadata_edits() {
-        let (store, session) = empty_session();
-        store
-            .message(&session.id, "assistant", "A response")
-            .unwrap();
-        let response = store.session(&session.id).unwrap().last_response_at;
-        store
-            .db
-            .execute(
-                "UPDATE sessions SET updated_at=0 WHERE id=?1",
-                [&session.id],
-            )
-            .unwrap();
-        store
-            .update(
-                &session.id,
-                Some("Renamed".into()),
-                Some(true),
-                Some("opus".into()),
-                Some("ask".into()),
-            )
-            .unwrap();
-        store
-            .configure(&session.id, "claude", "haiku", None)
-            .unwrap();
-        store.resume(&session.id, "remote-session").unwrap();
-        store.status(&session.id, "idle").unwrap();
-        let updated = store.session(&session.id).unwrap();
-        assert!(updated.updated_at > 0);
-        assert_eq!(updated.last_response_at, response);
-    }
 
     /// The regression behind "no such column: worktree_branch": a database already at
     /// version 17 must still receive the branch migration, with its threads intact.
@@ -4687,158 +3397,8 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
-    fn assistant_preview_limits_preserve_exact_fit_and_embedded_nul() {
-        let (store, task) = empty_session();
-        let exact = [
-            "a".repeat(128 * 1024),
-            "🌿".repeat(32 * 1024),
-            "Before\0after".into(),
-            String::new(),
-        ];
-        for content in &exact {
-            store.message(&task.id, "assistant", content).unwrap();
-        }
-        let page = store.message_page(&task.id, None).unwrap();
-        assert!(!page.has_older);
-        for (message, original) in page.messages.iter().zip(&exact) {
-            assert_eq!(&message.content, original);
-        }
-        store
-            .message(&task.id, "assistant", &"a".repeat(128 * 1024 + 1))
-            .unwrap();
-        let page = store.message_page(&task.id, None).unwrap();
-        assert_eq!(page.messages.last().unwrap().content.len(), 128 * 1024);
-        assert!(page
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .contains("Message preview truncated"));
-    }
 
-    #[test]
-    fn assistant_previews_bound_allocation_without_mutating_history() {
-        let (store, task) = empty_session();
-        for index in 0..101 {
-            store
-                .message(&task.id, "assistant", &format!("Earlier {index}"))
-                .unwrap();
-        }
-        let originals = [
-            "a".repeat(8 * 1024 * 1024),
-            format!("🌿\0b{}", "🌿".repeat(2 * 1024 * 1024)),
-        ];
-        for content in &originals {
-            store.message(&task.id, "assistant", content).unwrap();
-        }
-        let kind = crate::architect::internal_turns::CoordinationKind::WorkerReview;
-        let coordination =
-            crate::architect::internal_turns::encode(kind, &"\0".repeat(48 * 1024)).unwrap();
-        assert!(coordination.len() > 128 * 1024);
-        store
-            .message(&task.id, "coordination", &coordination)
-            .unwrap();
-        let page = store.message_page(&task.id, None).unwrap();
-        assert!(page.has_older);
-        assert_eq!(page.messages.len(), 100);
-        let marker = "\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
-        for (message, original) in page
-            .messages
-            .iter()
-            .rev()
-            .skip(1)
-            .take(2)
-            .zip(originals.iter().rev())
-        {
-            assert_eq!(message.role, "assistant");
-            assert!(message.content.len() <= 128 * 1024);
-            assert!(message.content.ends_with(marker));
-            assert!(original.starts_with(message.content.strip_suffix(marker).unwrap()));
-            // The preview must not retain the full saved response allocation,
-            // even with Unicode or embedded NUL in the stored reply.
-            assert!(
-                message.content.capacity() <= 2 * (128 * 1024 + 4),
-                "retained {} bytes",
-                message.content.capacity()
-            );
-            let saved: String = store
-                .db
-                .query_row(
-                    "SELECT content FROM messages WHERE id=?1",
-                    [message.id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(&saved, original);
-        }
-        let internal = page.messages.last().unwrap();
-        assert_eq!(internal.coordination_kind, Some(kind));
-        assert_eq!(internal.content, "Reviewing worker results");
-        let oldest = page.messages.first().unwrap().id;
-        let earlier = store.message_page(&task.id, Some(oldest)).unwrap();
-        assert!(!earlier.has_older);
-        assert_eq!(earlier.messages.len(), 4);
-        assert_eq!(earlier.messages.last().unwrap().id + 1, oldest);
-    }
 
-    #[test]
-    fn transcript_pages_have_a_byte_budget_and_do_not_skip_history() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        let p = store.add_project(&std::env::temp_dir()).unwrap();
-        let s = store
-            .create_session(&p.id, "claude", "default", "ask")
-            .unwrap();
-        for _ in 0..30 {
-            store
-                .message(&s.id, "assistant", &"é".repeat(100_000))
-                .unwrap();
-        }
-        let page = store.message_page(&s.id, None).unwrap();
-        assert!(page.has_older);
-        let recent = page.messages;
-        assert!(recent.iter().map(|m| m.content.len()).sum::<usize>() <= 2 * 1024 * 1024);
-        assert!(recent.iter().all(|m| m.content.len() <= 128 * 1024));
-        assert!(recent.len() < 30);
-        let older = store.message_page(&s.id, Some(recent[0].id)).unwrap();
-        assert_eq!(older.messages.last().unwrap().id + 1, recent[0].id);
-        assert_eq!(older.messages.len() + recent.len(), 30);
-        assert!(!older.has_older);
-    }
-    #[test]
-    fn persists_resume_and_pages_messages_across_restart() {
-        let dir = std::env::temp_dir().join(format!("pandacode-db-{}", id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.db");
-        let sid;
-        {
-            let store = Store::open(&path).unwrap();
-            let p = store.add_project(&dir).unwrap();
-            assert_eq!(store.add_project(&dir).unwrap().id, p.id);
-            let s = store.create_session(&p.id, "codex", "", "ask").unwrap();
-            sid = s.id;
-            store.resume(&sid, "provider-session-1").unwrap();
-            store.status(&sid, "running").unwrap();
-            for i in 0..125 {
-                store
-                    .message(&sid, "assistant", &format!("message {i}"))
-                    .unwrap();
-            }
-        }
-        {
-            let store = Store::open(&path).unwrap();
-            let s = store.session(&sid).unwrap();
-            assert_eq!(s.status, "interrupted");
-            assert_eq!(s.resume_id.as_deref(), Some("provider-session-1"));
-            let page = store.messages(&sid, None).unwrap();
-            assert_eq!(page.len(), 100);
-            assert_eq!(page[0].content, "message 25");
-            let older = store.messages(&sid, Some(page[0].id)).unwrap();
-            assert_eq!(older.len(), 25);
-            assert_eq!(older[24].content, "message 24");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
     #[test]
     fn rejects_unknown_providers_and_permission_modes() {
         let store = Store::open(Path::new(":memory:")).unwrap();

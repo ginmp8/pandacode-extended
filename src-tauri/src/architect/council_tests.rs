@@ -10216,25 +10216,29 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     assert_eq!(council_requests::active_native_task_for_checks(&store, &sid).unwrap(), Some(request.clone()));
     // Both checkouts have identical contents. Evidence from the other one
     // must not be accepted merely because its manifest and source hashes match.
+    let binding = council_requests::prepare_native_host_check(&store, &request).unwrap();
     let foreign_root = foreign.canonicalize().unwrap();
-    let foreign_report = crate::checks::turn_report_for_native_task(&foreign_root, &request.request_id);
+    let foreign_report = crate::checks::turn_report_for_native_task(&foreign_root, binding.clone());
     assert_eq!(foreign_report.as_json()["checked"], true);
     assert_eq!(foreign_report.as_json()["ok"], true);
     assert!(foreign_report.as_json().get("hostObservation").is_some());
     assert!(council_requests::record_native_host_check(&store, &request, &foreign_report)
         .unwrap_err().contains("workspace changed"));
 
-    let passed = crate::checks::turn_report_for_native_task(&root, &request.request_id);
+    let passed = crate::checks::turn_report_for_native_task(&root, binding.clone());
     assert_eq!(passed.as_json()["checked"], true);
     assert_eq!(passed.as_json()["ok"], true);
     let receipt = council_requests::record_native_host_check(&store, &request, &passed).unwrap();
     assert!(receipt.check_passed);
     assert_eq!(receipt.check_name, "cargo check");
+    assert_eq!(receipt.schema_version, 3);
+    assert_eq!(receipt.review_team_revision, Some(binding.team_revision));
+    assert_eq!(receipt.review_round, Some(binding.review_round));
     assert_eq!(council_requests::record_native_host_check(&store, &request, &passed).unwrap(), receipt);
 
     // A real compilation error is an observed failure, never a passed check.
     std::fs::write(root.join("src/lib.rs"), "pub fn checked() -> u32 { \"wrong type\" }\n").unwrap();
-    let failed = crate::checks::turn_report_for_native_task(&root, &request.request_id);
+    let failed = crate::checks::turn_report_for_native_task(&root, binding.clone());
     assert_eq!(failed.as_json()["checked"], true);
     assert_eq!(failed.as_json()["ok"], false);
     let failure = council_requests::record_native_host_check(&store, &request, &failed).unwrap();
@@ -10246,6 +10250,25 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     ).unwrap();
     assert_eq!(view.host_checks, vec![receipt, failure]);
     assert!(!view.native.verified_pass);
+
+    // A completed process must not be attached to a newer team checkpoint,
+    // even if the cycle, policy, task digest and checkout remain identical.
+    let in_flight = crate::checks::turn_report_for_native_task(&root, binding);
+    let mut advanced = load(&store, &sid).unwrap().unwrap();
+    save(&store, &mut advanced).unwrap();
+    assert!(council_requests::record_native_host_check(&store, &request, &in_flight)
+        .unwrap_err().contains("review state changed"));
+    let unchanged = council_requests::inspect_native_task(
+        &store, &sid, &project, "real-host-check-task", &artifact, &request.request_id,
+    ).unwrap();
+    assert_eq!(unchanged.host_checks, view.host_checks);
+    let fresh_binding = council_requests::prepare_native_host_check(&store, &request).unwrap();
+    let fresh = crate::checks::turn_report_for_native_task(&root, fresh_binding.clone());
+    let fresh_receipt = council_requests::record_native_host_check(&store, &request, &fresh).unwrap();
+    assert_eq!(fresh_receipt.review_team_revision, Some(fresh_binding.team_revision));
+    assert_eq!(fresh_receipt.review_round, Some(fresh_binding.review_round));
+    assert!(!fresh_receipt.check_passed);
+    assert_ne!(fresh_receipt.review_team_revision, view.host_checks[0].review_team_revision);
     assert!(council_requests::record_native_terminal(
         &store, &sid, &project, "real-host-check-task", &artifact, &request.request_id,
     ).is_err());

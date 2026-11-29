@@ -441,6 +441,11 @@ pub struct NativeTaskHostCheckReceipt {
     /// sides of execution. Not a verified full-tree or approved artifact SHA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot_sha256: Option<String>,
+    /// Native review state captured before the host process started (v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_team_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_round: Option<usize>,
     pub observed_at: i64,
     pub check_passed: bool,
     pub output_truncated: bool,
@@ -774,7 +779,7 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
     let mut inspected = inspect_native_task(
         store, session_id, project_id, assignment_key, artifact_sha256, request_id,
     )?;
-    let current = if inspected.host_checks.iter().any(|receipt| receipt.schema_version == 2) {
+    let current = if inspected.host_checks.iter().any(|receipt| matches!(receipt.schema_version, 2 | 3)) {
         let workspace = store.workspace_root(project_id, Some(session_id))?;
         let authorized = native_task_candidate(
             store, session_id, project_id, assignment_key, artifact_sha256, request_id.to_owned(),
@@ -823,7 +828,12 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
 fn native_host_check_is_current(
     receipt: &NativeTaskHostCheckReceipt, request: &NativeTaskCouncilRequest,
 ) -> bool {
-    matches!(receipt.schema_version, 1 | 2)
+    matches!(receipt.schema_version, 1..=3)
+        && (if receipt.schema_version == 3 {
+            receipt.review_team_revision.is_some() && receipt.review_round.is_some()
+        } else {
+            receipt.review_team_revision.is_none() && receipt.review_round.is_none()
+        })
         && !receipt.observation_id.trim().is_empty()
         && receipt.request_id == request.request_id
         && receipt.session_id == request.session_id
@@ -916,6 +926,37 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
         .ok_or("council_task_stale: native root team disappeared.".into())
 }
 
+/// Capture the exact persisted native review state before executing the host
+/// process. The raw snapshot stays in-process and is never returned to clients.
+#[derive(Clone)]
+pub(crate) struct NativeHostCheckBinding {
+    pub(crate) request_id: String,
+    pub(crate) team_revision: u64,
+    pub(crate) review_round: usize,
+    team_snapshot: String,
+}
+
+pub(crate) fn prepare_native_host_check(
+    store: &Store, request: &NativeTaskCouncilRequest,
+) -> Result<NativeHostCheckBinding> {
+    let team_snapshot = native_receipt_team_snapshot(store, &request.session_id)?;
+    let current = inspect_native_task(
+        store, &request.session_id, &request.project_id, &request.assignment_key,
+        &request.artifact_sha256, &request.request_id,
+    )?;
+    if current.request != *request
+        || native_receipt_team_snapshot(store, &request.session_id)? != team_snapshot
+    {
+        return Err("council_task_stale: native review state changed before host check.".into());
+    }
+    Ok(NativeHostCheckBinding {
+        request_id: request.request_id.clone(),
+        team_revision: current.native.team_revision,
+        review_round: current.native.status.round,
+        team_snapshot,
+    })
+}
+
 /// Persist one *observed* host check using the pre-execution task binding.
 /// Only run_turn_checks invokes this after a real process completes. Native
 /// CAS and live request revalidation prevent post-run policy/cycle drift,
@@ -926,7 +967,7 @@ pub(crate) fn record_native_host_check(
     crate::checks::validate_native_check_workspace(
         store, &request.session_id, &request.project_id, report.workspace(),
     )?;
-    record_native_host_check_report(store, request, report.as_json())
+    record_native_host_check_report(store, request, report.as_json(), Some(report.binding()))
 }
 
 /// Deliberately separate fixture-only entry point for adversarial ledger tests.
@@ -935,23 +976,34 @@ pub(crate) fn record_native_host_check(
 pub(crate) fn record_native_host_check_fixture(
     store: &Store, request: &NativeTaskCouncilRequest, report: &serde_json::Value,
 ) -> Result<NativeTaskHostCheckReceipt> {
-    record_native_host_check_report(store, request, report)
+    record_native_host_check_report(store, request, report, None)
 }
 
 fn record_native_host_check_report(
     store: &Store, request: &NativeTaskCouncilRequest, report: &serde_json::Value,
+    binding: Option<&NativeHostCheckBinding>,
 ) -> Result<NativeTaskHostCheckReceipt> {
     let project = crate::checks::eligible_turn_check_project(store, &request.session_id)?;
     if project != request.project_id {
         return Err("council_task_stale: check owner changed projects.".into());
     }
     let team_before = native_receipt_team_snapshot(store, &request.session_id)?;
+    if binding.is_some_and(|pin|
+        pin.request_id != request.request_id || pin.team_snapshot != team_before)
+    {
+        return Err("council_task_stale: native review state changed during host check.".into());
+    }
     let current = inspect_native_task(
         store, &request.session_id, &request.project_id, &request.assignment_key,
         &request.artifact_sha256, &request.request_id,
     )?;
     if current.request != *request {
         return Err("council_task_stale: the check was not run for this frozen Council task.".into());
+    }
+    if binding.is_some_and(|pin|
+        pin.team_revision != current.native.team_revision || pin.review_round != current.native.status.round)
+    {
+        return Err("council_task_stale: native review state changed during host check.".into());
     }
     let observed = report.get("hostObservation")
         .ok_or("council_task_denied: no completed native check observation.")?;
@@ -985,7 +1037,7 @@ fn record_native_host_check_report(
         return Err("council_task_denied: native check provenance is inconsistent.".into());
     }
     let receipt = NativeTaskHostCheckReceipt {
-        schema_version: 2, observation_id: observation_id.to_owned(),
+        schema_version: if binding.is_some() { 3 } else { 2 }, observation_id: observation_id.to_owned(),
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
         cycle_id: request.cycle_id.clone(),
@@ -994,6 +1046,8 @@ fn record_native_host_check_report(
         artifact_correlation_sha256: request.artifact_sha256.clone(),
         check_name: check_name.to_owned(),
         manifest_sha256: manifest_sha256.to_owned(), source_snapshot_sha256,
+        review_team_revision: binding.map(|pin| pin.team_revision),
+        review_round: binding.map(|pin| pin.review_round),
         observed_at, check_passed, output_truncated,
     };
     if !native_host_check_is_current(&receipt, request) {

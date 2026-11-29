@@ -274,6 +274,7 @@ pub(crate) fn turn_report(root: &Path) -> Value {
 pub(crate) struct NativeTaskCheckReport {
     workspace: PathBuf,
     report: Value,
+    binding: crate::architect::council_requests::NativeHostCheckBinding,
 }
 
 impl NativeTaskCheckReport {
@@ -284,19 +285,25 @@ impl NativeTaskCheckReport {
     pub(crate) fn as_json(&self) -> &Value {
         &self.report
     }
+
+    pub(crate) fn binding(&self) -> &crate::architect::council_requests::NativeHostCheckBinding {
+        &self.binding
+    }
 }
 
 /// Only admitted native Council tasks pay for a bounded source snapshot.
 /// Ordinary turn checks retain their existing manifest-only behavior.
-pub(crate) fn turn_report_for_native_task(root: &Path, request_id: &str) -> NativeTaskCheckReport {
+pub(crate) fn turn_report_for_native_task(
+    root: &Path, binding: crate::architect::council_requests::NativeHostCheckBinding,
+) -> NativeTaskCheckReport {
     let mut report = match plan(root) {
         Some(plan) => report_for_plan_inner(root, &plan, true),
         None => json!({"checked": false, "reason": NO_PLAN}),
     };
     if let Some(observation) = report.get_mut("hostObservation") {
-        observation["nativeRequestId"] = json!(request_id);
+        observation["nativeRequestId"] = json!(binding.request_id);
     }
-    NativeTaskCheckReport { workspace: root.to_path_buf(), report }
+    NativeTaskCheckReport { workspace: root.to_path_buf(), report, binding }
 }
 
 /// Only the existing, explicitly enabled host path invokes this runner.

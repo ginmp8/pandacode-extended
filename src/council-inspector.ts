@@ -76,12 +76,22 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // Child reservations are current-cycle projections, never cross-task history.
   // A self-consistent child receipt cannot establish that it belongs to this root.
   const childInputs = Array.isArray(inspection.reservedChildren) ? inspection.reservedChildren : [];
-  const childReservations = childInputs.filter(child => child != null && sessionId !== null
+  const scopedChildren = childInputs.filter(child => child != null && sessionId !== null
     && child.rootCycleId === `${sessionId}:${inspection.cycleStartedAt}`
     && typeof child.childSessionId === 'string' && child.childSessionId.trim().length > 0
+    && child.childSessionId !== sessionId
     && typeof child.botId === 'string' && child.botId.trim().length > 0
     && typeof child.status === 'string' && Number.isSafeInteger(child.requiredLeafReviewers)
     && child.requiredLeafReviewers >= 2 && child.requiredLeafReviewers <= 8);
+  const botCounts = new Map<string, number>();
+  const sessionCounts = new Map<string, number>();
+  for (const child of scopedChildren) {
+    botCounts.set(child.botId, (botCounts.get(child.botId) ?? 0) + 1);
+    sessionCounts.set(child.childSessionId, (sessionCounts.get(child.childSessionId) ?? 0) + 1);
+  }
+  // Omit every conflicting reservation, not an arbitrarily chosen winner.
+  const childReservations = scopedChildren.filter(child =>
+    botCounts.get(child.botId) === 1 && sessionCounts.get(child.childSessionId) === 1);
   const omittedChildren = childInputs.length - childReservations.length;
   // Correlate displayed receipts once, before showing any root verdict.
   // This is display consistency only; it never grants native approval.

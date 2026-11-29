@@ -552,6 +552,58 @@ test(`Council inspector rejects cross-task and malformed finding claims without 
 });
 }
 
+
+test('Council inspector rejects ambiguous child identities and self-referencing root reservations', async ({ page }) => {
+  const child = (botId: string, childSessionId: string, leafPrefix: string) => ({
+    botId, childSessionId, rootCycleId: 'session-1:1000',
+    requiredLeafReviewers: 2, status: 'child_evidence_ready_root_pending',
+    verifiedChildReceipt: {
+      botId, childSessionId, rootCycleId: 'session-1:1000',
+      objectiveSha256: 'frozen-objective', policySha256: 'frozen-policy',
+      childConfigSha256: 'frozen-child', lowestScore: 9.6,
+      leafWorkerIds: [leafPrefix + '-one', leafPrefix + '-two'],
+    },
+  });
+  const a = child('security-child', 'child-a', 'security-leaf');
+  const b = child('quality-child', 'child-b', 'quality-leaf');
+  const snapshot = {
+    sessionId: 'session-1', mode: 'm4', strategy: 'parallel',
+    cycleStartedAt: 1000, teamRevision: 22,
+    status: { state: 'passed', round: 1, lowest: 9.6, target: 9, stale: false },
+    verifiedPass: true, verifiedCompletion: { sessionId: 'session-1',
+      cycleId: 'session-1:1000', teamRevision: 22, round: 1, lowest: 9.6 },
+    criteria: [], attempts: [], reservedChildren: [a, b],
+  };
+  await open(page, '/?council', {}, 0, '', {}, undefined, snapshot);
+  await button(page).click();
+  const view = panel(page).locator('.council-inspection');
+  await view.getByText('Review evidence and usage').click();
+  await expect(view).toContainText('Verified native pass');
+  const cases = [
+    { children: [a, a, b], omitted: 2 },
+    { children: [a, child(a.botId, 'other-child', 'other-leaf'), b], omitted: 2 },
+    { children: [a, child('other-bot', a.childSessionId, 'other-leaf'), b], omitted: 2 },
+    { children: [b, child('root-as-child', 'session-1', 'root-leaf')], omitted: 1 },
+  ];
+  for (const { children, omitted } of cases) {
+    await page.evaluate(next => { (window as any).__councilInspectorOverride = next; },
+      { ...snapshot, reservedChildren: children });
+    await view.getByRole('button', { name: 'Refresh native evidence' }).click();
+    await expect(view.getByRole('alert')).toContainText(omitted + ' foreign-cycle or malformed child Council reservation(s) omitted');
+    await expect(view).toContainText('Native pass not verified');
+    await expect(view).not.toContainText('Verified native pass');
+    await expect(view.locator('.council-verified-completion')).toHaveCount(0);
+    await expect(view).toContainText('Task-owned child Council reservations: 1');
+    await expect(view).toContainText('quality-child');
+    await expect(view).not.toContainText('security-child');
+    await expect(view).not.toContainText('root-as-child');
+  }
+  await page.evaluate(next => { (window as any).__councilInspectorOverride = next; }, snapshot);
+  await view.getByRole('button', { name: 'Refresh native evidence' }).click();
+  await expect(view).toContainText('Verified native pass');
+  await expect(view.getByRole('alert')).toHaveCount(0);
+});
+
 test('Council inspector preserves expanded child drill-down only for the same native task on refresh', async ({ page }) => {
   const inspection = {
     sessionId: 'session-1', mode: 'm4', cycleStartedAt: 1000, teamRevision: 7,

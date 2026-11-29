@@ -133,11 +133,16 @@ pub(crate) fn set_channel_history_override(
         .ok_or_else(|| "This channel is no longer available.".into())
 }
 
-/// Only bot-owned conversations are included; regular tasks linked to bots are unaffected.
+/// Only ordinary bot-owned conversations are included; native task-owned
+/// sessions cannot inherit ambient memories or reset their provider history.
+/// Durable assignment ownership also excludes remapped/settled task threads.
 pub(crate) fn enabled_for_session(store: &Store, session_id: &str) -> Result<bool> {
     let value: Option<i64> = store.db.query_row(
-        "SELECT p.fresh_each_message FROM bot_threads t JOIN extended_bot_context p ON p.bot_id=t.bot_id WHERE t.session_id=?1",
-        [session_id], |row| row.get(0),
+        "SELECT p.fresh_each_message FROM bot_threads t
+         JOIN extended_bot_context p ON p.bot_id=t.bot_id
+         WHERE t.session_id=?1 AND t.channel_id<>?2
+           AND NOT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.session_id=t.session_id)",
+        rusqlite::params![session_id, crate::superagent::CHANNEL], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
     Ok(value.unwrap_or(0) == 1)
 }
@@ -255,6 +260,53 @@ mod tests {
         set(&f.store, &scout.id, false).unwrap();
         assert!(!enabled(&f.store, &scout.id).unwrap());
     }
+    #[test]
+    fn superagent_sessions_never_inherit_ordinary_fresh_context() {
+        let f = fixture();
+        let worker = bot(&f, "Worker");
+        let (ordinary, _) = super::super::thread_session(
+            &f.store, &worker, DESKTOP, DESKTOP, "Ordinary chat",
+        ).unwrap();
+        let (native, _) = super::super::thread_session(
+            &f.store, &worker, crate::superagent::CHANNEL, "native-ticket", "Native task",
+        ).unwrap();
+        super::super::remember(&f.store, &worker.id, "Private ordinary bot memory", "user").unwrap();
+        f.store.resume(&native, "native-task-history").unwrap();
+        set(&f.store, &worker.id, true).unwrap();
+        assert!(enabled_for_session(&f.store, &ordinary).unwrap());
+        assert!(prepare_turn(&f.store, &ordinary, "Ordinary request").unwrap().unwrap()
+            .contains("Private ordinary bot memory"));
+        assert!(!enabled_for_session(&f.store, &native).unwrap());
+        assert!(prepare_turn(&f.store, &native, "Scoped task objective").unwrap().is_none());
+        assert_eq!(f.store.session(&native).unwrap().resume_id.as_deref(), Some("native-task-history"));
+
+        // Durable assignment ownership must survive a remapped bot thread.
+        // Seed a settled native record to isolate this boundary from provider admission.
+        f.store.db.execute(
+            "INSERT INTO sa_orchestrations(id,name,coordinator_bot_id,worker_bot_id,project_id,created_at,updated_at)
+             VALUES('native-team','Native team','coordinator',?1,?2,1,1)",
+            rusqlite::params![&worker.id, &worker.project_id],
+        ).unwrap();
+        f.store.db.execute(
+            "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,worker_bot_id,policy_revision,state,created_at,updated_at)
+             VALUES('native-ticket','native-team','native-request','Scoped task','local-user','manual',?1,?2,1,'stopped',1,1)",
+            rusqlite::params![&worker.project_id, &worker.id],
+        ).unwrap();
+        f.store.db.execute(
+            "INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+             VALUES('native-assignment','native-ticket',?1,?2,'stopped',1,1,1)",
+            rusqlite::params![&worker.id, &native],
+        ).unwrap();
+        f.store.db.execute(
+            "UPDATE bot_threads SET channel_id='schedule' WHERE session_id=?1", [&native],
+        ).unwrap();
+        assert!(!enabled_for_session(&f.store, &native).unwrap());
+        assert!(prepare_turn(&f.store, &native, "Scoped task objective").unwrap().is_none());
+        assert_eq!(f.store.session(&native).unwrap().resume_id.as_deref(), Some("native-task-history"));
+        assert!(enabled_for_session(&f.store, &ordinary).unwrap());
+        assert!(enabled(&f.store, &worker.id).unwrap());
+    }
+
     #[test]
     fn fresh_turn_preserves_history_active_status_queue_memories_and_schedule() {
         let f = fixture();

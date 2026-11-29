@@ -1112,7 +1112,7 @@ impl Store {
     /// Older team releases stored scheduler prompts as user rows. Reuse their exact
     /// provenance check once during migration, rather than reading transcripts on every list.
     fn record_legacy_prompt_cutoff(db: &Connection) -> Result<()> {
-        db.execute_batch("UPDATE architect_teams SET content=json_set(content,'$.legacyPromptThroughId',COALESCE((SELECT MAX(id) FROM messages WHERE session_id=architect_teams.session_id),0)) WHERE json_valid(content) AND COALESCE(CASE WHEN json_valid(content) THEN json_type(content,'$.legacyPromptThroughId') END,'null')='null';").map_err(|e|e.to_string())?;
+        db.execute_batch("UPDATE architect_teams SET content=json_set(content,'$.legacyPromptThroughId',COALESCE((SELECT MAX(id) FROM messages WHERE session_id=architect_teams.session_id),0)) WHERE CASE WHEN json_valid(content,2) THEN COALESCE(json_type(content,'$.legacyPromptThroughId'),'null') END='null';").map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1528,6 +1528,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_prompt_cutoff_preserves_json5_and_existing_watermarks() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY, content TEXT);
+            CREATE TABLE messages(id INTEGER, session_id TEXT);
+            INSERT INTO architect_teams VALUES('json5','{status:''running'',workers:[]}'),
+                ('existing','{status:''idle'',legacyPromptThroughId:4}'),
+                ('invalid','{broken'),('empty','{}'),('null','{legacyPromptThroughId:null}');
+            INSERT INTO messages VALUES(12,'json5'),(13,'existing'),(14,'null');").unwrap();
+        Store::record_legacy_prompt_cutoff(&db).unwrap();
+        let cutoff = |sid: &str| -> i64 {
+            db.query_row("SELECT json_extract(content,'$.legacyPromptThroughId') FROM architect_teams WHERE session_id=?1", [sid], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(cutoff("json5"), 12);
+        assert_eq!(cutoff("existing"), 4);
+        assert_eq!(cutoff("empty"), 0);
+        assert_eq!(cutoff("null"), 14);
+        let invalid: String = db.query_row("SELECT content FROM architect_teams WHERE session_id='invalid'", [], |row| row.get(0)).unwrap();
+        assert_eq!(invalid, "{broken");
+        db.execute("INSERT INTO messages VALUES(99,'json5')", []).unwrap();
+        Store::record_legacy_prompt_cutoff(&db).unwrap();
+        assert_eq!(cutoff("json5"), 12);
+    }
+
+    #[test]
     fn a_corrupt_team_row_never_stops_the_store_opening() {
         let directory = std::env::temp_dir().join(format!("pandacode-corrupt-team-{}", id()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -1542,8 +1566,8 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         let broken: String = db.query_row("SELECT content FROM architect_teams WHERE session_id='not-json'", [], |row| row.get(0)).unwrap();
         assert_eq!(broken, "{broken");
-        let worker: String = db.query_row("SELECT json_extract(content,'$.workers[0].status') FROM architect_teams WHERE session_id='bad-worker'", [], |row| row.get(0)).unwrap();
-        assert_eq!(worker, "stopped");
+        let workers: (String, String) = db.query_row("SELECT json_extract(content,'$.workers[0]'), json_extract(content,'$.workers[1].status') FROM architect_teams WHERE session_id='bad-worker'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((workers.0.as_str(), workers.1.as_str()), ("x", "stopped"));
         let entries: Vec<(String, Option<String>)> = db.prepare("SELECT session_id,status FROM architect_team_status WHERE session_id IN ('not-json','bad-worker') ORDER BY session_id").unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(|row| row.unwrap()).collect();
         assert_eq!(entries, [("bad-worker".into(), Some("interrupted".into())), ("not-json".into(), None)]);

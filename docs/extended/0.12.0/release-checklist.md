@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-11-29 — Recovery regression and read-only price refresh
+
+Candidate Rust, release scripts and Prices workflow runtime have not been executed locally. No installer identity change; 0.3.154 remains the registered baseline. Full tracker/schema repair and native tests remain open. See [parity contract](../upstream/parity-contract.md).
+
 ## 2026-11-29 — Migration pragma guard and bot build repair
 
 Frozen target `d88f561b1e5fa95e63ebedbad566973f80f7a3e7` (app 0.3.165); newer fork HEAD `db1d542ce799f1608b9affe9999b7b3ae5c59a9c` (app 0.3.165, 131-path delta) remains queued. Parent `5dd22641c00366b02c668f2f7150e25bb38f62fa` retains the registered 0.3.154 baseline and app manifests. Both parent CI runs [push 46240911195](https://github.com/ginmp8/pandacode-extended/actions/runs/46240911195) and [PR 46240917277](https://github.com/ginmp8/pandacode-extended/actions/runs/46240917277) failed seven of eleven jobs; Linux logs identify E0425 (missing `with_migration_pragmas`) and E0596 (mutable `busy_handler` receiver with the retained dependency). This candidate imports the upstream migration pragma guard and two original regression tests into the existing storage module, restores the steady cache and TEMP sidebar ranking trigger, and makes the bot fixture mutable. No schema, provenance migration, Settings, dependency, manifest, workflow or publication change. SQLite 3.46.1 supplementary success/rollback scenarios passed 2/2; Rust and release suite not executed locally (Cargo unavailable, Git DNS failure). Candidate CI must verify compilation and runtime; this is not full parity. Attachments tests match the source except the required mutable connection; the schedule suite contains all 474 source lines in order after the Extended schema test name adaptation, with additional Extended provenance and rollback coverage. These two paths are justified adaptations, not open gaps.

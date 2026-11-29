@@ -1365,6 +1365,7 @@ pub(super) fn root_artifact_revision_key(root: &TeamSnapshot) -> String {
 /// work even when there is no direct or automatic reviewer in the root team.
 pub(super) fn require_unstarted_child_review(store: &Store, root: &TeamSnapshot) -> Result<()> {
     let Some(config) = root.config.council.as_ref() else { return Ok(()) };
+    require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;
     for choice in &config.nested_bot_reviewers {
         let record = read(store, root, choice)?
             .ok_or("council_task_denied: expected native child reservation is missing.")?;

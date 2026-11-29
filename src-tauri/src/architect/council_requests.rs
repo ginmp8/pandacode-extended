@@ -596,8 +596,9 @@ pub(super) fn resolve_native_admission_collision(
 // Prospective admission is a compare-and-insert against the exact persisted
 // team observed before preflight. A different SQLite connection can advance
 // the cycle, dispatch root reviewers, settle the session or change its owner.
-// Keep the existing child pin and assignment uniqueness checks in the same
-// statement so stale preflight cannot mint new native task authority.
+// Keep the child pin, current reservation roster and assignment uniqueness
+// checks in the same statement so stale preflight cannot mint new native
+// task authority. Historical reservations do not count as current seats.
 pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
          SELECT ?1,?2,'council_native_task',?3,?1
          WHERE NOT EXISTS (
@@ -613,6 +614,23 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
              SELECT 1 FROM architect_requests WHERE parent_session_id=?1 AND key=?5
          )
          AND EXISTS (SELECT 1 FROM architect_teams WHERE session_id=?1 AND content=?6)
+         AND (
+             SELECT COUNT(*) FROM architect_requests AS child
+             WHERE child.parent_session_id=?1
+               AND substr(child.key,1,length('native-council-child:' || json_extract(?6,'$.councilSince') || ':'))
+                   = 'native-council-child:' || json_extract(?6,'$.councilSince') || ':'
+         ) = COALESCE(json_array_length(?6,'$.config.council.nestedBotReviewers'),0)
+         AND NOT EXISTS (
+             SELECT 1 FROM json_each(?6,'$.config.council.nestedBotReviewers') AS selected
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM architect_requests AS child
+                 WHERE child.parent_session_id=?1 AND child.kind='council_child'
+                   AND child.key='native-council-child:' || json_extract(?6,'$.councilSince') || ':' || json_extract(selected.value,'$.botId')
+                   AND (SELECT COUNT(*) FROM architect_requests AS claim
+                        WHERE claim.parent_session_id=?1 AND claim.kind='council_child'
+                          AND claim.worker_id=child.worker_id)=1
+             )
+         )
          AND EXISTS (
              SELECT 1 FROM sessions WHERE id=?1 AND project_id=?7
                AND remote_device IS NULL AND archived=0 AND task_stage<>'completed'

@@ -10685,6 +10685,27 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
         ).unwrap();
         assert_eq!(insert(), 0, "isolated Channel ownership revokes the stale preflight");
         store.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&sid]).unwrap();
+        // Flat modes have no child seats. A conflicting reservation that
+        // arrives after preflight cannot silently expand the native roster.
+        let unexpected_key = format!("native-council-child:{}:unexpected", accepted.council_since);
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,?2,'council_child','{}',?3)",
+            rusqlite::params![sid, unexpected_key, parent.id],
+        ).unwrap();
+        assert_eq!(insert(), 0, "flat Council cannot acquire an unexpected child seat");
+        assert!(council_requests::admit_native_task(
+            &store, &sid, &project, "racing-task", &"a".repeat(64),
+        ).is_err());
+        store.db.execute("DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, unexpected_key]).unwrap();
+        // A reservation from a previous cycle is history, not a new seat.
+        let historical_key = format!("native-council-child:{}:historical", accepted.council_since - 1);
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,?2,'council_child','{}',?3)",
+            rusqlite::params![sid, historical_key, parent.id],
+        ).unwrap();
         // Positive control: the same immutable candidate and unchanged root
         // still admit exactly once through the production SQL.
         assert_eq!(insert(), 1);
@@ -10732,6 +10753,83 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
     assert_eq!(count, 0);
 }
 
+
+#[test]
+fn native_task_admission_insert_rejects_changed_child_roster() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        for id in ["admission-child-a", "admission-child-b"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                rusqlite::params![id, project, storage::now()],
+            ).unwrap();
+        }
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        let mut config = on(9.0, 3, 0);
+        config.nested_bot_reviewers = ["admission-child-a", "admission-child-b"]
+            .into_iter().map(|id| council::CouncilNestedReviewer {
+                escalation_policy: Default::default(),
+                bot_id: id.into(), child_reviewers: 2, child_target: 9.0,
+                child_max_rounds: 2,
+            }).collect();
+        team.config.council = Some(config);
+        team.status = "ready".into();
+        team.round = 0;
+        save(&store, &mut team).unwrap();
+    }
+    start_state(&state, &sid, "Review before child roster changes", None, None).unwrap();
+    let store = state.store.lock().unwrap();
+    let project = store.session(&sid).unwrap().project_id;
+    let team = load(&store, &sid).unwrap().unwrap();
+    let artifact = "a".repeat(64);
+    let request = council_requests::admit_native_task(
+        &store, &sid, &project, "child-roster-task", &artifact,
+    ).unwrap();
+    let key = "native-council-task:child-roster-task";
+    let body: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, key], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(store.db.execute(
+        "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, key],
+    ).unwrap(), 1);
+    let snapshot: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&sid], |row| row.get(0),
+    ).unwrap();
+    let scope = council_requests::native_task_scope_snapshot(&store, &sid).unwrap();
+    let artifact_key = child_council::root_artifact_revision_key(&team);
+    let first = format!("native-council-child:{}:admission-child-a", team.council_since);
+    let second = format!("native-council-child:{}:admission-child-b", team.council_since);
+    let insert = || store.db.execute(
+        council_requests::NATIVE_TASK_ADMISSION_SQL,
+        rusqlite::params![sid, key, body, request.cycle_id, artifact_key, snapshot, project, scope],
+    ).unwrap();
+    // Replay the exact persistence boundary with a stale, previously valid
+    // candidate. Each mutation changes only the reservation rows, not the
+    // root snapshot or the native child artifact pin.
+    for sql in [
+        "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND key<>?3",
+        "UPDATE architect_requests SET key=key || '-replacement' WHERE parent_session_id=?1 AND key=?2 AND key<>?3",
+        "UPDATE architect_requests SET kind='foreign' WHERE parent_session_id=?1 AND key=?2 AND key<>?3",
+        "UPDATE architect_requests SET worker_id=(SELECT worker_id FROM architect_requests WHERE parent_session_id=?1 AND key=?3) WHERE parent_session_id=?1 AND key=?2",
+        "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id) SELECT parent_session_id,key || '-extra',kind,content,worker_id FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND key<>?3",
+    ] {
+        store.db.execute_batch("SAVEPOINT child_roster_change").unwrap();
+        assert_eq!(store.db.execute(sql, rusqlite::params![sid, first, second]).unwrap(), 1);
+        assert_eq!(insert(), 0, "changed child roster must deny admission: {sql}");
+        assert!(council_requests::admit_native_task(
+            &store, &sid, &project, "child-roster-task", &artifact,
+        ).is_err(), "fresh admission must also reject: {sql}");
+        store.db.execute_batch("ROLLBACK TO child_roster_change; RELEASE child_roster_change").unwrap();
+    }
+    assert_eq!(insert(), 1, "the original valid roster still admits the task");
+    assert_eq!(insert(), 0, "the same request cannot be persisted twice");
+}
 
 #[test]
 fn native_task_receipt_update_rejects_revoked_preflight() {

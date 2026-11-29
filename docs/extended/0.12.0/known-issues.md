@@ -594,3 +594,7 @@ Local SQLite 3.46.1 differential validation passed all 156 ordered ID combinatio
 ## 2026-11-29 — Web access reconciliation
 
 Storage/schema, model audit, Connect rooms and build identity remain open; see the parity contract. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Model audit and transactional storage checkpoint
+
+Remaining storage split/tracker recovery, Connect rooms and build identity need reconciliation. The model audit and transactional queue/mirror checkpoint is implemented, but Rust/native validation is pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

@@ -880,3 +880,7 @@ Local SQLite 3.46.1 differential validation passed all 156 ordered ID combinatio
 ## 2026-11-29 — Web access reconciliation
 
 New-SHA CI, native Web/Tailscale and release identity remain unchecked; the parent build produced only 0.3.154 artifacts. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Model audit and transactional storage checkpoint
+
+15 supplemental SQLite assertions passed; Rust, full Node release tests, native Settings and new-SHA CI remain unverified. Application and complete-source baseline remain 0.3.154. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

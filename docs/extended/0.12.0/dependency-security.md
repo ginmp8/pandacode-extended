@@ -516,3 +516,7 @@ Local SQLite 3.46.1 differential validation passed all 156 ordered ID combinatio
 ## 2026-11-29 — Web access reconciliation
 
 No dependency or lockfile changes; exact parent npm and RustSec jobs passed. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Model audit and transactional storage checkpoint
+
+No dependency or lockfile changes. Model identifiers follow the upstream export filter; native regression/security validation remains pending. See the [pinned convergence ledger](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

@@ -160,7 +160,9 @@ pub struct Store {
     /// Tasks this open marked `restart_interrupted` (running or waiting when the previous
     /// process ended, and not stopped by the user). The crash notice reads it.
     pub restart_interrupted: usize,
+    model_audit_usable: bool,
 }
+pub(crate) mod model_audit;
 type Result<T> = std::result::Result<T, String>;
 
 // Transaction helpers from upstream storage/helpers.rs. Keep the Extended schema and
@@ -237,6 +239,14 @@ impl Store {
     /// the outer transaction (unless SQLite itself rolled that whole transaction back).
     pub(crate) fn in_transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         self.run_in_transaction(rusqlite::TransactionBehavior::Deferred, work)
+    }
+
+    /// `in_transaction`, but a standalone transaction takes the write lock up front (`BEGIN
+    /// IMMEDIATE`). Use it when `work` reads before it writes: under WAL a deferred transaction
+    /// that read a snapshot and then tries to write after another connection committed fails at
+    /// once with `SQLITE_BUSY_SNAPSHOT`, without waiting for the busy timeout.
+    pub(crate) fn in_transaction_immediate<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.run_in_transaction(rusqlite::TransactionBehavior::Immediate, work)
     }
 
     /// Runs an immediate transaction, but when starting a standalone transaction fails with
@@ -403,13 +413,14 @@ impl Store {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        if version != SCHEMA_VERSION {
-            return Err(format!("Database schema {version} differs from expected {SCHEMA_VERSION}; open PandaCode to migrate it."));
+        if version < SCHEMA_VERSION {
+            return Err(format!("Database schema {version} is older than {SCHEMA_VERSION}; open PandaCode to migrate it."));
         }
         Ok(Self {
             db,
             path: path.into(),
             restart_interrupted: 0,
+            model_audit_usable: false,
         })
     }
 
@@ -883,6 +894,29 @@ impl Store {
         }
         Self::prepare_team_status(&mut db)?;
         let recovery = db.transaction().map_err(|e| e.to_string())?;
+        let recovery_version: i64 = recovery
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        // Additive source objects: do not replay the Extended provenance migration or
+        // change user_version. A newer schema is not ours to repair.
+        let model_audit_usable = if recovery_version <= SCHEMA_VERSION {
+            let index = run_savepoint(&recovery, "mirror_cut_index", || {
+                recovery.execute_batch("CREATE INDEX IF NOT EXISTS messages_remote_cut ON messages(session_id,id) WHERE remote_cut IS NOT NULL;")
+            }, std::convert::identity);
+            if let Err(error) = index {
+                if recovery.is_autocommit() {
+                    return Err(error.to_string());
+                }
+                eprintln!("PandaCode: could not repair the optional remote message index: {error}");
+            }
+            let usable = model_audit::initialize(&recovery);
+            if recovery.is_autocommit() {
+                return Err("Model audit initialization rolled back database recovery.".into());
+            }
+            usable
+        } else {
+            false
+        };
         // Existing Extended v38 databases predate the upstream schedule creator index.
         // Install the additive index without replaying provenance migrations or changing user_version.
         recovery.execute_batch("CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;").map_err(|e| e.to_string())?;
@@ -946,6 +980,7 @@ impl Store {
             db,
             path: path.to_path_buf(),
             restart_interrupted: usize::try_from(restart_interrupted).unwrap_or(0),
+            model_audit_usable,
         };
         crate::architect::profiles::initialize(&store)?;
         store.settle_archived()?;
@@ -1968,13 +2003,13 @@ impl Store {
         Ok(())
     }
     pub fn status(&self, sid: &str, status: &str) -> Result<()> {
+        self.set_status_count(sid, status).map(|_| ()).map_err(|e| e.to_string())
+    }
+    /// [`Store::status`] through its cached statement; returns the rows updated.
+    pub(crate) fn set_status_count(&self, id: &str, status: &str) -> rusqlite::Result<usize> {
         self.db
-            .execute(
-                "UPDATE sessions SET status=?2,updated_at=?3 WHERE id=?1",
-                params![sid, status, now()],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .prepare_cached("UPDATE sessions SET status=?2,updated_at=?3 WHERE id=?1")?
+            .execute(params![id, status, now()])
     }
     pub fn resume(&self, sid: &str, resume_id: &str) -> Result<()> {
         self.db

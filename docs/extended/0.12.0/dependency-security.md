@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-11-29 — Colab deadline fixture reconciliation
+
+The upstream test-only delta at `b83127129b9bd1da7380d6694352c45b0fbbf285` changes no dependency or security policy. The retained X25519 remediation remains unchanged; RustSec and npm audits passed on parent `c5660bf4a1ef2f1405a980163431053ac8ec732c`. Candidate audit is pending.
+
 ## 2026-11-29 — RustSec X25519 dependency remediation
 
 Exact parent `92a3c6fda00a25b683904235868375806f30bb2a` [RustSec job](https://github.com/ginmp8/pandacode-extended/actions/runs/46286459767/job/141420094905) reports RUSTSEC-2026-0620 in curve25519-dalek 4.1.3. The [advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620) limits the arithmetic flaw to AVX-512 Edwards/Ristretto operations and explicitly excludes X25519 x-only multiplication; this is a dependency finding, not proven exploitation of PandaConnect. Upgrade x25519-dalek 2.0.1 to 3.0.0, resolving curve25519-dalek to 5.1.0 and fiat-crypto to 0.3.0 using their registry metadata/checksums. The new getrandom feature provides OS randomness via StaticSecret::random(), avoiding incompatible rand_core versions while retaining default zeroization, static key serialization, contributory checking and the v1 HKDF transcript. An RFC 7748 key/derived-key regression is included; its expected values were independently computed with Python cryptography. Static lock reference validation passed; Cargo resolution, locked Rust compilation, native pairing and the regression itself have not run locally. Keep the audit gate unchanged and verify candidate CI before approval. No Settings, upstream baseline or app-version change; no distribution publication.

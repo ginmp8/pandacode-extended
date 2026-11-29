@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-11-29 — Colab deadline fixture reconciliation
+
+The upstream Colab fixture-only delta at `b83127129b9bd1da7380d6694352c45b0fbbf285` does not change feature-control admission, runtime deadlines, or default Settings. Native On/Off acceptance remains pending.
+
 ## 2026-11-29 — Upstream 0.3.165 source integration checkpoint
 
 Application identity and registered upstream baseline are now 0.3.165, pinned to fork main `ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`. The earlier 0.3.154 checkpoints below are historical. The Extended distribution remains 0.12.0 DRAFT; this is a source integration checkpoint, not release approval. Mobile Council and Connect room behavior are integrated with Extended access checks. Native on/off, grant, and regression acceptance remain pending.

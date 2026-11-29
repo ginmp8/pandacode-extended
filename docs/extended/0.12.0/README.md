@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-11-29 — Colab deadline fixture reconciliation
+
+Source fork main `b83127129b9bd1da7380d6694352c45b0fbbf285` (application 0.3.165) advances the registered source from `d7e3782fc9bd797afe66ee436036035f400a4903`. The single changed upstream path is `src-tauri/src/cloud/colab/tests.rs`, imported byte/mode-exact. The fixture now allows two seconds (previously 250 ms) for token GET setup before the minimum POST budget check; HTTP 412/500 error and exactly-one-POST assertions are unchanged. Production deadlines, feature controls, security dependencies and release history are unchanged. Extended 0.12.0 remains DRAFT. See [parity contract](../upstream/parity-contract.md) for exact parent CI and installer evidence.
+
 ## 2026-11-29 — Upstream 0.3.165 source integration checkpoint
 
 Application identity and registered upstream baseline are now 0.3.165, pinned to fork main `ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`. The earlier 0.3.154 checkpoints below are historical. The Extended distribution remains 0.12.0 DRAFT; this is a source integration checkpoint, not release approval. See [parity contract](../upstream/parity-contract.md) for the source inventory and validation limits.

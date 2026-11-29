@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-11-29 — Colab deadline fixture reconciliation
+
+The upstream fixture increases token setup allowance without removing HTTP status or request-count assertions. This addresses the suspected test setup starvation, not proof that the intermittent failure is eliminated. Candidate repetition and native functional acceptance remain unverified. Exact parent `c5660bf4a1ef2f1405a980163431053ac8ec732c`: [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46298372472) had 10 successful jobs and one running; [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46298382529) had eight successful jobs and three running at inspection. RustSec and Linux Rust tests passed on that parent. [Release build 46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311) succeeded for `a2d1b0a08c56565aad3643457b12708d8ea92fee` with six 0.3.165 platform artifacts and a 0.3.165 SBOM; publish was skipped. This is not the new candidate's build. Local Git DNS failed and Cargo/GH CLI are unavailable; candidate Rust, release and native tests are not executed locally.
+
 ## 2026-11-29 — Pending cryptographic dependency verification
 
 The candidate addresses [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) via the compatible X25519 3 API and curve25519-dalek 5.1.0. Locked Rust build, audit, and native pairing verification are pending; see [dependency security](dependency-security.md). No audit exception or release approval.

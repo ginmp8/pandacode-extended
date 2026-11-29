@@ -222,6 +222,36 @@ export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot
 }
 
 
+/** Retain a live Reassign menu when only the independent Stop action changes. */
+export function replaceSharedChannelActions(composerArea: HTMLElement, composer: HTMLFormElement, previousMarkup: string, nextMarkup: string): void {
+  const live = composerArea.querySelector<HTMLElement>(':scope > .bc-channel-actions');
+  const parse = (markup: string): HTMLElement | null => {
+    const template = document.createElement('template');
+    template.innerHTML = markup;
+    return template.content.querySelector<HTMLElement>('.bc-channel-actions');
+  };
+  const previous = parse(previousMarkup);
+  const next = parse(nextMarkup);
+  if (live && previous?.querySelector('.bc-reassign-menu') && next?.querySelector('.bc-reassign-menu')) {
+    const stopSelector = ':scope > [data-shared-action="stop"]';
+    previous.querySelector(stopSelector)?.remove();
+    const nextStop = next.querySelector<HTMLElement>(stopSelector);
+    nextStop?.remove();
+    // Compare the generated stopped-message identity, status and entire roster,
+    // not the live menu's transient expanded/focused state.
+    if (previous.outerHTML === next.outerHTML) {
+      const currentStop = live.querySelector<HTMLElement>(stopSelector);
+      if (currentStop && nextStop) {
+        if (currentStop.outerHTML !== nextStop.outerHTML) currentStop.replaceWith(nextStop);
+      } else if (currentStop) currentStop.remove();
+      else if (nextStop) live.prepend(nextStop);
+      return;
+    }
+  }
+  live?.remove();
+  composer.insertAdjacentHTML('beforebegin', nextMarkup);
+}
+
 /** Keep the manual criterion draft separate from an explicitly selected native check. */
 function syncSharedChannelFileCheckFields(row: HTMLElement, inactive: boolean): void {
   const kind = row.querySelector<HTMLSelectElement>('[data-file-check-kind]')!;

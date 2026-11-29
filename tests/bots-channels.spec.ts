@@ -137,6 +137,69 @@ test.describe('shared bot channels', () => {
     expect(result).toEqual({ revision: true, removed: true, switched: true, ambiguous: true });
   });
 
+  test('preserves the live Reassign target across independent Stop changes, but not changed message or roster', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.goto('/?bots=sample');
+    const result = await page.evaluate(async () => {
+      const modulePath = '/src/bot-shared-channels.ts';
+      const { replaceSharedChannelActions, sharedChannelActionsHtml } = await import(modulePath);
+      const wrapper = document.createElement('div');
+      const form = document.createElement('form');
+      wrapper.append(form);
+      document.body.append(wrapper);
+      const bots = [
+        { id: 'scout', name: 'Scout', avatar: 'S' },
+        { id: 'writer', name: 'Writer', avatar: 'W' },
+      ];
+      const detail = {
+        id: 'channel-one', name: 'launch', memberIds: ['scout', 'writer'],
+        leadBotId: 'scout', archived: false, updatedAt: 1, activeBotIds: ['scout'],
+        messages: [{ id: 'message-one', kind: 'user', status: 'Stopped', authorBotId: null, text: '', createdAt: 1 }],
+      };
+      const render = (channel: typeof detail) => sharedChannelActionsHtml(channel, bots);
+      const run = (next: typeof detail, prior = detail) => {
+        wrapper.querySelector('.bc-channel-actions')?.remove();
+        const previousMarkup = render(prior);
+        form.insertAdjacentHTML('beforebegin', previousMarkup);
+        const menu = wrapper.querySelector<HTMLElement>('.bc-reassign-menu')!;
+        menu.hidden = false;
+        menu.previousElementSibling!.setAttribute('aria-expanded', 'true');
+        const target = menu.querySelector<HTMLButtonElement>('[data-bot="scout"]')!;
+        target.focus();
+        replaceSharedChannelActions(wrapper, form, previousMarkup, render(next));
+        const liveMenu = wrapper.querySelector<HTMLElement>('.bc-reassign-menu');
+        return {
+          retained: menu.isConnected && target.isConnected && document.activeElement === target,
+          open: liveMenu ? !liveMenu.hidden : false,
+          stop: wrapper.querySelector('[data-shared-action="stop"]')?.textContent ?? null,
+          recipients: [...wrapper.querySelectorAll<HTMLElement>('[data-shared-action="reassign"]')].map(button => button.dataset.bot),
+          message: wrapper.querySelector<HTMLElement>('[data-shared-action="reassign"]')?.dataset.message ?? null,
+        };
+      };
+      try {
+        return {
+          changedStop: run({ ...detail, activeBotIds: ['writer'] }),
+          removedStop: run({ ...detail, activeBotIds: [] }),
+          addedStop: run({ ...detail, activeBotIds: ['writer'] }, { ...detail, activeBotIds: [] }),
+          changedRoster: run({ ...detail, memberIds: ['writer'], leadBotId: 'writer' }),
+          changedMessage: run({ ...detail, messages: [{ ...detail.messages[0], id: 'message-two' }] }),
+          removedActivity: run({ ...detail, activeBotIds: [], messages: [] }),
+        };
+      } finally {
+        wrapper.remove();
+      }
+    });
+    const unchanged = { retained: true, open: true, recipients: ['scout', 'writer'], message: 'message-one' };
+    expect(result).toEqual({
+      changedStop: { ...unchanged, stop: 'Stop Writer' },
+      removedStop: { ...unchanged, stop: null },
+      addedStop: { ...unchanged, stop: 'Stop Writer' },
+      changedRoster: { retained: false, open: false, stop: 'Stop Scout', recipients: ['writer'], message: 'message-one' },
+      changedMessage: { retained: false, open: false, stop: 'Stop Scout', recipients: ['scout', 'writer'], message: 'message-two' },
+      removedActivity: { retained: false, open: false, stop: null, recipients: [], message: null },
+    });
+  });
+
   test('bot collaboration: Council opens from the channel footer, keeps settings in the form and closes with Escape', async ({ page }) => {
     // The full preview initializes channel state before exercising the Council controls.
     test.setTimeout(60_000);

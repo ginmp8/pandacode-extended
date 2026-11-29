@@ -65,6 +65,19 @@ pub(super) fn page_for_demand(
     store: &Store, orchestration_id: &str, bot_id: &str,
     before: Option<MemberActivityCursor>, limit: i64, demand_id: Option<&str>,
 ) -> Result<MemberActivityPage> {
+    // Detached headless transitions use a different SQLite connection.
+    // Pin ownership, totals, keyset rows and chat-link checks to one
+    // read-only snapshot; the next request still sees newly committed state.
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let result = page_in_snapshot(store, orchestration_id, bot_id, before, limit, demand_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+fn page_in_snapshot(
+    store: &Store, orchestration_id: &str, bot_id: &str,
+    before: Option<MemberActivityCursor>, limit: i64, demand_id: Option<&str>,
+) -> Result<MemberActivityPage> {
     if !(1..=100).contains(&limit) {
         return Err("Team member activity page size must be between 1 and 100.".into());
     }
@@ -698,6 +711,38 @@ mod tests {
         assert_eq!(updated.demand_count, 1);
         assert_eq!(updated.attention_demand_count, 1,
             "Attention reflects native Ticket state, not presence of a provider result");
+        // A detached process may change the Ticket while the desktop or
+        // headless inspector is reading it. The page must not combine a
+        // previous attention total with a newly settled row or chat link.
+        let reader = Store::open_read_only(&store.path).unwrap();
+        let snapshot = reader.db.unchecked_transaction().unwrap();
+        let prior_state: String = snapshot.query_row(
+            "SELECT state FROM sa_tickets WHERE id=?1", [&ticket.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(prior_state, "blocked");
+        store.db.execute(
+            "UPDATE sa_tickets SET state='queued' WHERE id=?1", [&ticket.id],
+        ).unwrap();
+        let pinned = page_in_snapshot(
+            &reader, &team.id, "worker", None, 25, Some(&ticket.id),
+        ).unwrap();
+        assert_eq!(pinned.attention_demand_count, 1);
+        assert_eq!(pinned.items[0].ticket_state, "blocked");
+        snapshot.commit().unwrap();
+        let fresh = page_for_demand(
+            &reader, &team.id, "worker", None, 25, Some(&ticket.id),
+        ).unwrap();
+        assert_eq!(fresh.attention_demand_count, 0);
+        assert_eq!(fresh.items[0].ticket_state, "queued");
+        assert!(reader.db.is_autocommit(), "Activity inspection must release its read snapshot");
+        assert!(page_for_demand(
+            &reader, &other.id, "other-worker", None, 25, Some(&ticket.id),
+        ).is_err());
+        assert!(reader.db.is_autocommit(), "Rejected reads must release their snapshot");
+        drop(reader);
+        store.db.execute(
+            "UPDATE sa_tickets SET state='blocked' WHERE id=?1", [&ticket.id],
+        ).unwrap();
         let stored_path = store.path.clone();
         drop(store);
         let reopened = Store::open(&stored_path).unwrap();

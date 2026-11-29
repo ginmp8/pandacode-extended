@@ -801,6 +801,42 @@ pub(crate) fn active_native_task_for_checks(
     Ok(Some(request))
 }
 
+// Receipt persistence must retain the same root authority that was observed
+// before native verification. The record CAS alone cannot detect another
+// connection changing the root team, ownership or assignment uniqueness.
+pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET content=?1 WHERE parent_session_id=?2
+         AND key=?3 AND kind='council_native_task' AND worker_id=?2 AND content=?4
+         AND EXISTS (SELECT 1 FROM architect_teams WHERE session_id=?2 AND content=?5)
+         AND (SELECT COUNT(*) FROM architect_requests
+              WHERE parent_session_id=?2 AND kind='council_native_task'
+                AND CASE WHEN json_valid(content) THEN (
+                    json_type(content,'$.request.cycleId') IS NOT 'text'
+                    OR json_extract(content,'$.request.cycleId')=''
+                    OR json_extract(content,'$.request.cycleId')=?6
+                ) ELSE 1 END) = 1
+         AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND project_id=?7 AND remote_device IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?2)
+         AND NOT EXISTS (SELECT 1 FROM architect_requests WHERE kind='council_child' AND worker_id=?2)
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_requests
+             WHERE parent_session_id=?2 AND key='native-council-revoked-leaf'
+               AND kind='council_revoked_leaf' AND worker_id=?2
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_teams AS team,
+                  json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
+             WHERE json_extract(worker.value, '$.sessionId')=?2
+         )
+         AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?2)";
+
+fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<String> {
+    store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [session_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?
+        .ok_or("council_task_stale: native root team disappeared.".into())
+}
+
 /// Persist one *observed* host check using the pre-execution task binding.
 /// Only run_turn_checks invokes this after a real process completes. Native
 /// CAS and live request revalidation prevent post-run policy/cycle drift,
@@ -830,6 +866,7 @@ fn record_native_host_check_report(
     if project != request.project_id {
         return Err("council_task_stale: check owner changed projects.".into());
     }
+    let team_before = native_receipt_team_snapshot(store, &request.session_id)?;
     let current = inspect_native_task(
         store, &request.session_id, &request.project_id, &request.assignment_key,
         &request.artifact_sha256, &request.request_id,
@@ -910,10 +947,9 @@ fn record_native_host_check_report(
     record.host_checks.push(receipt.clone());
     let updated = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     let changed = store.db.execute(
-        "UPDATE architect_requests SET content=?1
-         WHERE parent_session_id=?2 AND worker_id=?2
-           AND key=?3 AND kind='council_native_task' AND content=?4",
-        params![updated, &request.session_id, native_task_key(&request.assignment_key)?, old],
+        NATIVE_TASK_RECEIPT_SQL,
+        params![updated, &request.session_id, native_task_key(&request.assignment_key)?, old,
+            team_before, &request.cycle_id, &request.project_id],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         // An identical retry may have won on another SQLite connection.
@@ -988,10 +1024,19 @@ pub(crate) fn record_native_terminal(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilReceipt> {
+    let team_before = native_receipt_team_snapshot(store, session_id)?;
     let expected = native_terminal_expected(
         store, session_id, project_id, assignment_key, artifact_sha256, request_id,
     )?;
     let (raw, mut record) = native_task_record(store, session_id, assignment_key)?;
+    if record.request.request_id != expected.request_id
+        || record.request.cycle_id != expected.cycle_id
+        || record.request.policy_sha256 != expected.policy_sha256
+        || record.request.task_scope_sha256 != expected.task_scope_sha256
+        || record.request.artifact_sha256 != expected.artifact_sha256
+    {
+        return Err("council_task_stale: task binding changed before terminal persistence.".into());
+    }
     if let Some(stored) = record.receipt {
         return if native_receipt_matches(&stored, &expected) { Ok(stored) } else {
             Err("council_task_stale: previous terminal receipt differs from current native proof.".into())
@@ -1000,9 +1045,9 @@ pub(crate) fn record_native_terminal(
     record.receipt = Some(expected.clone());
     let updated = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     let changed = store.db.execute(
-        "UPDATE architect_requests SET content=?1 WHERE parent_session_id=?2
-         AND key=?3 AND kind='council_native_task' AND worker_id=?2 AND content=?4",
-        params![updated, session_id, native_task_key(assignment_key)?, raw],
+        NATIVE_TASK_RECEIPT_SQL,
+        params![updated, session_id, native_task_key(assignment_key)?, raw,
+            team_before, &expected.cycle_id, project_id],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return resolve_native_terminal_collision(

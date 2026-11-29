@@ -10395,6 +10395,76 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
     assert_eq!(count, 0);
 }
 
+
+#[test]
+fn native_task_receipt_update_rejects_revoked_preflight() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.status = "ready".into();
+        team.round = 0;
+        save(&store, &mut team).unwrap();
+    }
+    council::set(&state, &sid, Some(on(9.0, 3, 2))).unwrap();
+    start_state(&state, &sid, "Review before concurrent receipt persistence", None, None).unwrap();
+    let store = state.store.lock().unwrap();
+    let project = store.session(&sid).unwrap().project_id;
+    let request = council_requests::admit_native_task(
+        &store, &sid, &project, "racing-receipt", &"a".repeat(64),
+    ).unwrap();
+    let key = "native-council-task:racing-receipt";
+    let snapshot: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&sid], |row| row.get(0),
+    ).unwrap();
+    let raw: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, key], |row| row.get(0),
+    ).unwrap();
+    // A harmless serialized ledger change exercises the exact shared write
+    // predicate without manufacturing a terminal verdict or host observation.
+    let mut record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    record["hostChecks"] = json!([]);
+    let updated = serde_json::to_string(&record).unwrap();
+    assert_ne!(raw, updated);
+    let persist = || store.db.execute(
+        council_requests::NATIVE_TASK_RECEIPT_SQL,
+        rusqlite::params![updated, sid, key, raw, snapshot, request.cycle_id, project],
+    ).unwrap();
+    let mut team = load(&store, &sid).unwrap().unwrap();
+    team.objective.push_str(" revised");
+    save(&store, &mut team).unwrap();
+    assert_eq!(persist(), 0, "changed native team invalidates stale receipt preflight");
+    store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        rusqlite::params![sid, snapshot]).unwrap();
+    let parent = store.create_session(&project, "codex", "default", "plan").unwrap();
+    for (owner, conflict_key, kind, content) in [
+        (sid.as_str(), "duplicate-task", "council_native_task", raw.as_str()),
+        (sid.as_str(), "invalid-task", "council_native_task", "invalid JSON"),
+        (parent.id.as_str(), "native-council-child:123:bot", "council_child", "{}"),
+        (sid.as_str(), "native-council-revoked-leaf", "council_revoked_leaf", "{}"),
+    ] {
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![owner, conflict_key, kind, content, sid],
+        ).unwrap();
+        assert_eq!(persist(), 0, "concurrent conflicting authority must prevent receipt persistence");
+        store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![owner, conflict_key],
+        ).unwrap();
+    }
+    assert_eq!(persist(), 1, "unchanged native authority still allows one write");
+    assert_eq!(persist(), 0, "a second writer cannot overwrite the first");
+    let stored: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, key], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(stored, updated);
+}
+
 #[test]
 fn native_task_terminal_requires_real_completed_reviewer_callbacks() {
     // Exercise the existing worker admission, read-only execution and score

@@ -10440,7 +10440,7 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
     }
     council::set(&state, &sid, Some(on(9.0, 3, 2))).unwrap();
     start_state(&state, &sid, "Review before concurrent admission", None, None).unwrap();
-    let (project, snapshot, request, body, artifact_key) = {
+    let (project, snapshot, request, body, artifact_key, scope) = {
         let store = state.store.lock().unwrap();
         let session = store.session(&sid).unwrap();
         let project = session.project_id;
@@ -10463,11 +10463,28 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
         ).unwrap(), 1);
         let team = load(&store, &sid).unwrap().unwrap();
         let artifact_key = child_council::root_artifact_revision_key(&team);
+        let scope = council_requests::native_task_scope_snapshot(&store, &sid).unwrap();
         let insert = || store.db.execute(
             council_requests::NATIVE_TASK_ADMISSION_SQL,
             rusqlite::params![sid, "native-council-task:racing-task", body,
-                request.cycle_id, artifact_key, snapshot, project],
+                request.cycle_id, artifact_key, snapshot, project, scope],
         ).unwrap();
+        // Each preflight input can change independently of the native team or
+        // task record. SAVEPOINT makes each case exercise the same baseline.
+        for (sql, owner) in [
+            ("UPDATE sessions SET mode=mode || '-changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE sessions SET provider=provider || '-changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE sessions SET model=model || '-changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE sessions SET reasoning_effort=coalesce(reasoning_effort,'') || '-changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE sessions SET worktree_path=coalesce(worktree_path,'') || '/changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE sessions SET worktree_branch=coalesce(worktree_branch,'') || '-changed' WHERE id=?1", sid.as_str()),
+            ("UPDATE projects SET path=path || '/changed' WHERE id=?1", project.as_str()),
+        ] {
+            store.db.execute_batch("SAVEPOINT council_scope_change").unwrap();
+            assert_eq!(store.db.execute(sql, [owner]).unwrap(), 1);
+            assert_eq!(insert(), 0, "stale scope must deny admission: {sql}");
+            store.db.execute_batch("ROLLBACK TO council_scope_change; RELEASE council_scope_change").unwrap();
+        }
         store.db.execute("UPDATE sessions SET status='paused' WHERE id=?1", [&sid]).unwrap();
         assert_eq!(insert(), 0, "a paused admission window cannot mint authority");
         store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
@@ -10527,7 +10544,7 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
             "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
             rusqlite::params![sid, "native-council-task:racing-task"],
         ).unwrap(), 1);
-        (project, snapshot, request, body, artifact_key)
+        (project, snapshot, request, body, artifact_key, scope)
     };
     // Exercise real native dispatch rather than fabricating a reviewer score.
     call(&state, &sid, "pandacode_dispatch_workers", json!({
@@ -10538,7 +10555,7 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
     let inserted = store.db.execute(
         council_requests::NATIVE_TASK_ADMISSION_SQL,
         rusqlite::params![sid, "native-council-task:racing-task", body,
-            request.cycle_id, artifact_key, snapshot, project],
+            request.cycle_id, artifact_key, snapshot, project, scope],
     ).unwrap();
     assert_eq!(inserted, 0, "a newly dispatched native reviewer invalidates preflight");
     let count: i64 = store.db.query_row(
@@ -10581,10 +10598,29 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
     record["hostChecks"] = json!([]);
     let updated = serde_json::to_string(&record).unwrap();
     assert_ne!(raw, updated);
+    let scope = council_requests::native_task_scope_snapshot(&store, &sid).unwrap();
     let persist = || store.db.execute(
         council_requests::NATIVE_TASK_RECEIPT_SQL,
-        rusqlite::params![updated, sid, key, raw, snapshot, request.cycle_id, project],
+        rusqlite::params![updated, sid, key, raw, snapshot, request.cycle_id, project, scope],
     ).unwrap();
+    // Each preflight input can change independently of the native team or
+    // task record. SAVEPOINT makes each case exercise the same baseline.
+    for (sql, owner) in [
+        ("UPDATE sessions SET mode=mode || '-changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE sessions SET provider=provider || '-changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE sessions SET model=model || '-changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE sessions SET reasoning_effort=coalesce(reasoning_effort,'') || '-changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE sessions SET worktree_path=coalesce(worktree_path,'') || '/changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE sessions SET worktree_branch=coalesce(worktree_branch,'') || '-changed' WHERE id=?1", sid.as_str()),
+        ("UPDATE projects SET path=path || '/changed' WHERE id=?1", project.as_str()),
+    ] {
+        store.db.execute_batch("SAVEPOINT council_scope_change").unwrap();
+        assert_eq!(store.db.execute(sql, [owner]).unwrap(), 1);
+        assert_eq!(persist(), 0, "stale scope must deny receipt write: {sql}");
+        store.db.execute_batch("ROLLBACK TO council_scope_change; RELEASE council_scope_change").unwrap();
+    }
+    // A display title is not part of the frozen task authority.
+    store.db.execute("UPDATE sessions SET title=title || '-renamed' WHERE id=?1", [&sid]).unwrap();
     let mut team = load(&store, &sid).unwrap().unwrap();
     team.objective.push_str(" revised");
     save(&store, &mut team).unwrap();

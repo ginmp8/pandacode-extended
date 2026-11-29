@@ -630,7 +630,9 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
                   json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
              WHERE json_extract(worker.value, '$.sessionId')=?1
          )
-         AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)";
+         AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)
+         AND EXISTS (SELECT 1 FROM sessions AS s JOIN projects AS p ON p.id=s.project_id
+                     WHERE s.id=?1 AND json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)=?8)";
 
 /// Existing architect_requests provides task-scoped, cascade-deleted storage.
 /// This is a native-only operation; it does not launch or grant reviewers.
@@ -639,6 +641,7 @@ pub(crate) fn admit_native_task(
     assignment_key: &str, artifact_sha256: &str,
 ) -> Result<NativeTaskCouncilRequest> {
     let key = native_task_key(assignment_key)?;
+    let scope_before = native_task_scope_snapshot(store, session_id)?;
     let team_before: String = store.db.query_row(
         "SELECT content FROM architect_teams WHERE session_id=?1",
         [session_id], |row| row.get(0),
@@ -714,7 +717,7 @@ pub(crate) fn admit_native_task(
     let inserted = store.db.execute(
         NATIVE_TASK_ADMISSION_SQL,
         params![session_id, key, body, &candidate.cycle_id, &child_artifact_key,
-            &team_before, project_id],
+            &team_before, project_id, scope_before],
     ).map_err(|e| format!("council_task_conflict: {e}"))?;
     if inserted != 1 {
         // SELECT and INSERT are not one transaction across independently
@@ -916,7 +919,22 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
                   json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
              WHERE json_extract(worker.value, '$.sessionId')=?2
          )
-         AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?2)";
+         AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?2)
+         AND EXISTS (SELECT 1 FROM sessions AS s JOIN projects AS p ON p.id=s.project_id
+                     WHERE s.id=?2 AND json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)=?8)";
+
+/// Pin the persisted fields used by native_task_candidate to resolve its
+/// local workspace and effective session policy. The write predicate compares
+/// the same projection atomically, including NULL worktree/effort fields.
+/// This does not attest filesystem bytes or prevent an ABA filesystem change.
+pub(super) fn native_task_scope_snapshot(store: &Store, session_id: &str) -> Result<String> {
+    store.db.query_row(
+        "SELECT json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)
+         FROM sessions AS s JOIN projects AS p ON p.id=s.project_id WHERE s.id=?1",
+        [session_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?
+        .ok_or("council_task_stale: native task scope disappeared.".into())
+}
 
 fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<String> {
     store.db.query_row(
@@ -987,6 +1005,7 @@ fn record_native_host_check_report(
     if project != request.project_id {
         return Err("council_task_stale: check owner changed projects.".into());
     }
+    let scope_before = native_task_scope_snapshot(store, &request.session_id)?;
     let team_before = native_receipt_team_snapshot(store, &request.session_id)?;
     if binding.is_some_and(|pin|
         pin.request_id != request.request_id || pin.team_snapshot != team_before)
@@ -1082,7 +1101,7 @@ fn record_native_host_check_report(
     let changed = store.db.execute(
         NATIVE_TASK_RECEIPT_SQL,
         params![updated, &request.session_id, native_task_key(&request.assignment_key)?, old,
-            team_before, &request.cycle_id, &request.project_id],
+            team_before, &request.cycle_id, &request.project_id, scope_before],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         // An identical retry may have won on another SQLite connection.
@@ -1157,6 +1176,7 @@ pub(crate) fn record_native_terminal(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilReceipt> {
+    let scope_before = native_task_scope_snapshot(store, session_id)?;
     let team_before = native_receipt_team_snapshot(store, session_id)?;
     let expected = native_terminal_expected(
         store, session_id, project_id, assignment_key, artifact_sha256, request_id,
@@ -1180,7 +1200,7 @@ pub(crate) fn record_native_terminal(
     let changed = store.db.execute(
         NATIVE_TASK_RECEIPT_SQL,
         params![updated, session_id, native_task_key(assignment_key)?, raw,
-            team_before, &expected.cycle_id, project_id],
+            team_before, &expected.cycle_id, project_id, scope_before],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return resolve_native_terminal_collision(

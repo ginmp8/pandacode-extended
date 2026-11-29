@@ -645,3 +645,7 @@ The candidate integrates the frozen upstream hot-query index definitions and lau
 ## 2026-11-29 — Recovery helper and benchmark assets
 
 Tracker installation, native recovery tests and benchmark harness execution remain unresolved. Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Upstream recovery edge-case follow-up
+
+The 0.12.0 candidate incorporates fork commit `d7e3782fc9bd797afe66ee436036035f400a4903` (application 0.3.165): preserve overflowing JSON5 numbers, isolate unreadable scheduler rows, correct watchdog fallback and dialog sizing. Extended schema 38 and dependency hardening remain unchanged. Affected damaged-JSONB rollback requires a known-good backup; stock schema-37 rollback is not promised for Extended. Candidate native and CI acceptance remain pending. See the upstream parity contract for source and validation details.

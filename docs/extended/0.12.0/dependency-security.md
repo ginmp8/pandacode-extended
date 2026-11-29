@@ -563,3 +563,7 @@ No dependency or lockfile change in this checkpoint; no new dependency remediati
 ## 2026-11-29 — Hot-query index recovery
 
 The candidate integrates the frozen upstream hot-query index definitions and launch-query helpers while retaining Extended schema 38 and schedule provenance. Tracker repair and historical upgrade acceptance remain open; app identity remains 0.3.154. See the [parity contract](../upstream/parity-contract.md) for pinned evidence. Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Dependency preservation in recovery follow-up
+
+Fork `d7e3782fc9bd797afe66ee436036035f400a4903` introduces no manifest or lockfile changes. Extended retains its existing X25519 remediation and dependency audit gates. Parent CI completed successfully; the new candidate still needs exact-SHA checks.

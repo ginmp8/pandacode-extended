@@ -494,3 +494,7 @@ No control or permission change. Existing task modes, cloud and remote-mirror be
 ## 2026-11-29 — Hot-query index recovery
 
 The candidate integrates the frozen upstream hot-query index definitions and launch-query helpers while retaining Extended schema 38 and schedule provenance. Tracker repair and historical upgrade acceptance remain open; app identity remains 0.3.154. See the [parity contract](../upstream/parity-contract.md) for pinned evidence. Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Recovery compatibility follow-up
+
+Fork `d7e3782fc9bd797afe66ee436036035f400a4903` changes recovery and scheduler behavior, not feature-control policy. Existing On/Off settings and their admission paths remain unchanged in this delta; native acceptance remains pending.

@@ -796,6 +796,63 @@ fn effective_team(
     })
 }
 
+// Compare the exact ordered Worker input set rather than only the union
+// of assigned package IDs. A bot edit does not necessarily bump Team policy.
+type WorkerReferenceInput = (String, String, Vec<String>);
+
+fn worker_reference_inputs(view: &EffectiveTeam) -> Vec<WorkerReferenceInput> {
+    view.members.iter()
+        .filter(|member| member.present && member.role == "worker" && !member.skills.is_empty())
+        .map(|member| (
+            member.bot_id.clone(), member.provider.clone(),
+            member.skills.iter().map(|skill| skill.id.clone()).collect(),
+        ))
+        .collect()
+}
+
+/// Resolve the whole assigned bundle using the admission path. A package can
+/// be installed and trusted yet fail the bounded text/dependency budget.
+/// This is read-only readiness of reference delivery, not a native Skill
+/// invocation, a live provider capability verdict or execution authority.
+fn inspect_worker_reference_readiness(
+    library: &crate::skills::Library, inputs: &[WorkerReferenceInput],
+) -> HashMap<String, &'static str> {
+    inputs.iter().map(|(bot_id, provider, skills)| {
+        let status = if !crate::skills::reviewer::supports_worker_prompt(provider) {
+            "unsupported"
+        } else if crate::skills::reviewer::worker_prompt(
+            library, skills, provider, &Default::default(),
+        ).is_ok() {
+            "bounded_reference_ready"
+        } else {
+            "bounded_reference_unavailable"
+        };
+        (bot_id.clone(), status)
+    }).collect()
+}
+
+fn apply_worker_reference_readiness(
+    view: &mut EffectiveTeam, readiness: &HashMap<String, &'static str>,
+) {
+    for member in &mut view.members {
+        if member.role != "worker" { continue; }
+        if let Some(status) = readiness.get(&member.bot_id) {
+            for skill in &mut member.skills {
+                skill.harness_eligibility = (*status).into();
+            }
+            match *status {
+                "unsupported" => member.configuration_issues.push(
+                    "Bounded Worker Skill reference delivery is unsupported by this harness.".into(),
+                ),
+                "bounded_reference_unavailable" => member.configuration_issues.push(
+                    "The assigned Worker Skill bundle cannot be resolved under the bounded reference policy; review package availability, dependencies and prompt limits.".into(),
+                ),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Installed, assigned, harness-eligible and evidence-verified are separate
 /// concepts. The native library scan can verify package presence and safety
 /// findings; no tool is run and no Skill is installed/activated here.
@@ -816,13 +873,17 @@ pub async fn superagent_effective_team(
     let library=crate::skills::library(&app)?;
     let statuses=crate::skills::reviewer::inspect_team_skills(&library,&assigned)?;
     let statuses=statuses.into_iter().map(|(id,safety)|(id,LibraryStatus{safety})).collect();
+    let reference_inputs=worker_reference_inputs(&initial);
+    let reference_readiness=inspect_worker_reference_readiness(&library,&reference_inputs);
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    let current=effective_team(&store,&orchestration_id,&statuses)?;
+    let mut current=effective_team(&store,&orchestration_id,&statuses)?;
     let current_assigned:HashSet<String>=current.members.iter()
         .flat_map(|member|member.skills.iter().map(|skill|skill.id.clone())).collect();
-    if current.policy_revision!=initial.policy_revision || current_assigned!=assigned {
+    if current.policy_revision!=initial.policy_revision || current_assigned!=assigned
+        || worker_reference_inputs(&current)!=reference_inputs {
         return Err("Team configuration changed during Skills inspection; refresh the Team.".into());
     }
+    apply_worker_reference_readiness(&mut current,&reference_readiness);
     Ok(current)
 }
 
@@ -1511,6 +1572,31 @@ mod tests {
         let team=super::super::create_configuration(&store,NewOrchestration {
             name:"Prompt fixture".into(),coordinator_bot_id:"lead".into(),worker_bot_id:"worker".into(),
         }).unwrap();
+        // Native Team inspection must use the same bounded package resolver
+        // as admission. A missing dependency/assignment is not ready, and
+        // reference eligibility is never evidence of invocation or a grant.
+        let mut view=effective_team(&store,&team.id,&HashMap::new()).unwrap();
+        let inputs=worker_reference_inputs(&view);
+        let readiness=inspect_worker_reference_readiness(&library,&inputs);
+        apply_worker_reference_readiness(&mut view,&readiness);
+        assert_eq!(view.members[1].skills[0].harness_eligibility,"bounded_reference_ready");
+        assert_eq!(view.members[1].skills[0].invocation_evidence,"not_verified");
+        assert!(!view.grants_issued);
+        store.db.execute("UPDATE bots SET skills='[\"sa-prompt-root\",\"missing-package\"]' WHERE id='worker'",[]).unwrap();
+        let mut changed=effective_team(&store,&team.id,&HashMap::new()).unwrap();
+        let changed_inputs=worker_reference_inputs(&changed);
+        assert_ne!(changed_inputs,inputs);
+        let unavailable=inspect_worker_reference_readiness(&library,&changed_inputs);
+        apply_worker_reference_readiness(&mut changed,&unavailable);
+        assert!(changed.members[1].skills.iter().all(|skill|
+            skill.harness_eligibility=="bounded_reference_unavailable"
+            && skill.invocation_evidence=="not_verified"));
+        assert!(!changed.grants_issued);
+        assert!(changed.members[1].configuration_issues.iter().any(|issue|
+            issue.contains("cannot be resolved under the bounded reference policy")));
+        store.db.execute("UPDATE bots SET skills='[\"sa-prompt-root\"]' WHERE id='worker'",[]).unwrap();
+        assert!(!root.join("skills/.council-reviewer-snapshots").exists());
+
         super::super::change_enabled(&store,&team.id,team.policy_revision,true).unwrap();
         let (ticket,started)=super::super::admit(
             &mut store,&team.id,"Inspect the fixture","worker-prompt",false,
@@ -1716,6 +1802,23 @@ mod tests {
         assert_eq!(view.members[1].skills[0].invocation_evidence,"not_verified");
         assert_eq!(view.members[1].skills[1].library_status,"missing");
         assert_eq!(view.members[1].configuration_issues.len(),2);
+
+        // Ordinary bot edits need not revise the Team. Moving one package
+        // between Workers leaves the union of IDs unchanged but invalidates
+        // any per-Worker reference readiness scanned for the earlier roster.
+        let prior_inputs=worker_reference_inputs(&view);
+        store.db.execute("UPDATE bots SET skills='[\"known\"]' WHERE id='worker'",[]).unwrap();
+        store.db.execute("UPDATE bots SET skills='[\"missing\"]' WHERE id='another-worker'",[]).unwrap();
+        let reassigned=effective_team(&store,&cfg.id,&library).unwrap();
+        let assigned_ids=|team:&EffectiveTeam| -> HashSet<String> {
+            team.members.iter().flat_map(|member|member.skills.iter().map(|skill|skill.id.clone())).collect()
+        };
+        assert_eq!(reassigned.policy_revision,view.policy_revision);
+        assert_eq!(assigned_ids(&reassigned),assigned_ids(&view));
+        assert_ne!(worker_reference_inputs(&reassigned),prior_inputs);
+        store.db.execute("UPDATE bots SET skills='[\"known\",\"missing\"]' WHERE id='worker'",[]).unwrap();
+        store.db.execute("UPDATE bots SET skills='[]' WHERE id='another-worker'",[]).unwrap();
+
         assert!(view.members[1].configuration_issues.iter().any(|issue|
             issue.contains("missing") && issue.contains("Skills Manager")));
         assert!(view.members[1].configuration_issues.iter().any(|issue|

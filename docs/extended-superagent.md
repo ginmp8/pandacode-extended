@@ -215,3 +215,18 @@ by this Worker reference path. Council reviewer file staging is unchanged.
 The reference prompt is not an invocation or executed-check receipt and does
 not confer a tool grant. Native file-based Skill invocation and its isolated
 lifecycle remain unimplemented. Ordinary bot Skill activation is unchanged.
+
+### Worker Skill reference readiness before admission
+
+The native Team inspector resolves each Worker's complete assigned Skill bundle
+using the same bounded reference-text resolver as admission. It reports
+`bounded_reference_ready`, `bounded_reference_unavailable`, or `unsupported`
+separately from package installation, safety findings, and invocation evidence.
+The entire bundle must resolve; an individual installed package does not prove
+that its dependencies or the combined prompt fit. The scan neither installs nor
+activates Skills. The inspector rejects a result if the ordered Worker/provider/
+assignment inputs changed during the scan, including edits to ordinary bot
+profiles that leave the Team revision unchanged. This is diagnostic readiness,
+not a live provider capability, permission grant or proof of execution; admission
+and launch still re-resolve and verify their own pinned inputs. Reviewer and
+Coordinator eligibility and actual invocation remain unverified by this view.

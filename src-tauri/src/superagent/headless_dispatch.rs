@@ -328,6 +328,10 @@ fn enqueue_mode(
     }
     let now=storage::now();
     let existed=by_key(store,ticket_id,key)?.is_some();
+    // A replay returns the original receipt, not fresh execution authority.
+    if !existed && crate::feature_controls::get().bots_paused {
+        return Err("Bots are globally paused; new SuperAgent dispatch denied.".into());
+    }
     let request=enqueue_in_transaction(store,&tx,ticket_id,revision,key,now,None)?;
     if existed {
         if binding(&tx,&request.id)?.is_some()!=plan || desktop_authorized(&tx,&request.id)?!=desktop {

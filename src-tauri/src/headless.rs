@@ -213,10 +213,31 @@ pub fn handle() -> bool {
     }
 }
 
+/// Detached operator commands exit before setup_common. Load the same persisted
+/// controls without opening the live database or starting the runtime.
+fn detached_superagent_controls_required(command: &Command) -> bool {
+    matches!(command,
+        Command::InspectOrchestrations | Command::InspectTeamReadiness { .. }
+        | Command::PreflightDemand { .. } | Command::PreflightWorkerDemand { .. }
+        | Command::QueueDemand { .. } | Command::QueueSelectedWorkerDemand { .. }
+        | Command::QueueObservedIssue { .. } | Command::DispatchTicket { .. }
+        | Command::DispatchPlan { .. } | Command::AcceptTicket { .. }
+        | Command::EnableOrchestration { .. })
+}
+
+fn initialize_detached_superagent_controls(dir: &std::path::Path) {
+    crate::secret_store::setup(dir);
+    crate::feature_controls::setup();
+}
+
 /// Builds the app with no window and runs it until an explicit exit. Never returns.
 fn serve(command: Command, import: Option<PathBuf>) -> ! {
     let app = tauri::Builder::default()
         .setup(move |app| {
+            if detached_superagent_controls_required(&command) {
+                let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                initialize_detached_superagent_controls(&dir);
+            }
             // Portable manifest operations are also detached administrative
             // commands. Store::open inside setup_common would revoke healthy
             // serve-owned Tickets and quarantine pending effects on startup.
@@ -3141,6 +3162,46 @@ mod tests {
     /// The command half of a parse, for tests that don't care about the import path.
     fn parsed(flags: &str) -> Result<Command, String> {
         parse(&argv(flags)).map(|(command, _)| command)
+    }
+
+    #[test]
+    fn detached_superagent_pause_reaches_native_boundaries() {
+        // Feature controls and the test secret store are process-wide. Isolate
+        // this fixture from other native tests; do not change their pause state.
+        const CHILD: &str = "PANDACODE_TEST_SA_DETACHED_PAUSE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "headless::tests::detached_superagent_pause_reaches_native_boundaries", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("sa-detached-pause-{}", crate::storage::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("kingcode.sqlite3");
+        let store = crate::storage::Store::open(&database).unwrap();
+        drop(store);
+        crate::secret_store::set("app.pandacode.feature-controls", "settings", r#"{"botsPaused":true}"#).unwrap();
+        let command = Command::AcceptTicket { ticket_id: "missing-ticket".into(), expected_revision: 1 };
+        assert!(detached_superagent_controls_required(&command));
+        assert!(detached_superagent_controls_required(&Command::DispatchTicket {
+            ticket_id: "missing-ticket".into(), expected_revision: 1, request_key: "new".into(),
+        }));
+        assert!(!detached_superagent_controls_required(&Command::Serve));
+        initialize_detached_superagent_controls(&dir);
+        assert!(crate::feature_controls::get().bots_paused);
+        // Check the actual native boundaries, not just argument parsing.
+        // Even a missing Ticket must not get past the global pause fence.
+        let error = crate::superagent::headless_accept_ticket(&database, "missing-ticket", 1).unwrap_err();
+        assert!(error.to_string().contains("globally paused"));
+        let error = crate::superagent::headless_dispatch::headless_enqueue(&database, "missing-ticket", 1, "new").unwrap_err();
+        assert!(error.to_string().contains("globally paused"));
+        let error = crate::superagent::headless_dispatch::headless_enqueue_plan(&database, "missing-ticket", 1, "new-plan").unwrap_err();
+        assert!(error.to_string().contains("globally paused"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

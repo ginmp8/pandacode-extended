@@ -1008,6 +1008,19 @@ pub struct SourceIntegrity {
 }
 
 fn inspect_source_integrity(store: &Store, source_id: &str) -> Result<SourceIntegrity> {
+    // Other processes can commit receipts, identity pins and policy changes
+    // despite the local Store mutex. Read all health fields in one snapshot.
+    // Preflight may already be inside a transaction; never nest or commit it.
+    if !store.db.is_autocommit() {
+        return inspect_source_integrity_in_snapshot(store, source_id);
+    }
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let integrity = inspect_source_integrity_in_snapshot(store, source_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(integrity)
+}
+
+fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Result<SourceIntegrity> {
     let selected = source(store, source_id)?;
     let team_enabled: i64 = store.db.query_row(
         "SELECT enabled FROM sa_orchestrations WHERE id=?1",
@@ -2464,18 +2477,9 @@ where
             // earlier source in the batch is being fetched. Refresh its cursor
             // and activation timestamp together, but never acquire a newer
             // policy revision than the explicitly selected Team batch.
-            let (selected, since) = {
-                let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-                let current = observe_poll_snapshot(
-                    store, &selected.id, Some(selected.policy_revision),
-                )?;
-                let since: i64 = tx.query_row(
-                    "SELECT updated_at FROM sa_event_sources WHERE id=?1",
-                    [&current.id], |row| row.get(0),
-                ).map_err(|e| e.to_string())?;
-                tx.commit().map_err(|e| e.to_string())?;
-                (current, since)
-            };
+            let (selected, since, _) = observe_request_snapshot(
+                store, &selected.id, Some(selected.policy_revision), false,
+            )?;
             // Do not hold a SQLite transaction across network IO.
             // Native receipt admission rechecks policy and cursor continuity.
             let fetched = fetch(&selected, since);
@@ -2534,18 +2538,7 @@ pub(crate) fn headless_observe_source(
     database_path: &std::path::Path, source_id: &str,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
-    let snapshot = source(&store, source_id)?;
-    if snapshot.mode != "observe" {
-        return Err("Source is Off; authenticated polling is not permitted.".into());
-    }
-    if snapshot.event_kind == "check_run.completed" {
-        return Err("GitHub Events cannot verify Check Runs; use the authenticated Checks adapter.".into());
-    }
-    require_observe_preflight(&store, &snapshot)?;
-    let since: i64 = store.db.query_row(
-        "SELECT updated_at FROM sa_event_sources WHERE id=?1",
-        [source_id], |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
+    let (snapshot, since, _) = observe_request_snapshot(&store, source_id, None, false)?;
     let fetched = fetch_authenticated_github_window(
         &snapshot.repository, since, snapshot.last_sequence,
     );
@@ -2590,10 +2583,32 @@ fn observe_poll_snapshot(
         return Err("Source is Off; authenticated polling is not permitted.".into());
     }
     if selected.event_kind == "check_run.completed" {
-        return Err("GitHub Events polling cannot attest check-run completion; use an authenticated Checks API adapter.".into());
+        return Err("GitHub Events cannot verify Check Runs; use the authenticated Checks adapter.".into());
     }
     require_observe_preflight(store, &selected)?;
     Ok(selected)
+}
+
+/// Capture the source cursor, activation timestamp, health and optional Team
+/// revision from one SQLite snapshot shared by every Events polling entrypoint.
+/// Release the transaction before calling GitHub; settlement rechecks authority.
+fn observe_request_snapshot(
+    store: &Store, source_id: &str, expected_revision: Option<i64>, background: bool,
+) -> Result<(EventSource, i64, Option<i64>)> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let selected = observe_poll_snapshot(store, source_id, expected_revision)?;
+    let team_revision = if background {
+        require_background_observe_preflight(store, &selected)?;
+        Some(require_background_team_revision(store, &selected.orchestration_id, None)?)
+    } else {
+        None
+    };
+    let since: i64 = tx.query_row(
+        "SELECT updated_at FROM sa_event_sources WHERE id=?1",
+        [&selected.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((selected, since, team_revision))
 }
 
 async fn poll_source_authenticated(
@@ -2603,22 +2618,10 @@ async fn poll_source_authenticated(
     // making the bounded read-only GitHub request.
     let (snapshot, since, team_revision) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let selected = observe_poll_snapshot(&store, source_id, expected_revision)?;
         if background {
             require_observe_host_running(&state.shutdown)?;
-            require_background_observe_preflight(&store, &selected)?;
         }
-        let team_revision = if background {
-            Some(require_background_team_revision(
-                &store, &selected.orchestration_id, None,
-            )?)
-        } else {
-            None
-        };
-        let since: i64 = store.db.query_row(
-            "SELECT updated_at FROM sa_event_sources WHERE id=?1", [source_id], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-        (selected, since, team_revision)
+        observe_request_snapshot(&store, source_id, expected_revision, background)?
     };
     let repo = snapshot.repository.clone();
     let prior_cursor = snapshot.last_sequence;
@@ -8397,6 +8400,57 @@ mod tests {
             event_kind:"issues.opened".into(),subject_key:"issue:42".into(),
             sequence:seq,
         }
+    }
+
+    #[test]
+    fn observe_integrity_and_request_snapshot_follow_durable_peer_commits() {
+        let (store, path) = fixture();
+        let off = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        let active = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id='orch'",
+            [],
+        ).unwrap();
+        observe(&store, &event("snapshot-first", &active, 1)).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        let tx = reader.db.unchecked_transaction().unwrap();
+        assert_eq!(source(&reader, &active.id).unwrap().last_sequence, 1);
+
+        // Commit a second receipt and cursor on the other WAL connection.
+        observe(&store, &event("snapshot-second", &active, 2)).unwrap();
+        let old = inspect_source_integrity(&reader, &active.id).unwrap();
+        assert_eq!((old.last_sequence, old.max_receipt_sequence, old.receipt_count), (1, 1, 1));
+        assert!(old.cursor_consistent);
+        tx.commit().unwrap();
+
+        let fresh = inspect_source_integrity(&reader, &active.id).unwrap();
+        assert_eq!((fresh.last_sequence, fresh.max_receipt_sequence, fresh.receipt_count), (2, 2, 2));
+        assert!(fresh.cursor_consistent);
+        let (snapshot, since, team_revision) = observe_request_snapshot(
+            &reader, &active.id, Some(active.policy_revision), true,
+        ).unwrap();
+        assert_eq!(snapshot.last_sequence, 2);
+        assert_eq!(snapshot.policy_revision, active.policy_revision);
+        let expected_since: i64 = store.db.query_row(
+            "SELECT updated_at FROM sa_event_sources WHERE id=?1",
+            [&active.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(since, expected_since);
+        assert!(team_revision.is_some());
+        assert!(reader.db.is_autocommit(), "network IO must not retain the read transaction");
+
+        let revoked = set_mode(&store, &active.id, active.policy_revision, "off").unwrap();
+        assert!(observe_request_snapshot(&reader, &active.id, None, false).is_err());
+        let reactivated = set_mode(&store, &revoked.id, revoked.policy_revision, "observe").unwrap();
+        assert!(observe_request_snapshot(&reader, &active.id, Some(active.policy_revision), true).is_err());
+        let (current, _, _) = observe_request_snapshot(
+            &reader, &active.id, Some(reactivated.policy_revision), false,
+        ).unwrap();
+        assert_eq!(current.last_sequence, 2);
+        assert_eq!(current.policy_revision, reactivated.policy_revision);
+        assert!(reader.db.is_autocommit());
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_tickets", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

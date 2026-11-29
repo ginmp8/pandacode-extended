@@ -11,6 +11,7 @@ creates the window from `tauri.conf.json`, but `serve` closes it during setup (w
 Nothing changes for the desktop app. `pandacode` with no arguments is the ordinary GUI;
 `pandacode serve …` is the host. A host can serve Connect clients (when signed in), a local
 web UI in any browser (`--port`, see [Local web UI](#local-web-ui---port)), or both.
+
 When signed in, an explicit `serve` invocation enables Connect and hosting even if the
 saved desktop Connect switch was off. Web-only serving without a Connect sign-in remains
 available.
@@ -75,8 +76,8 @@ which is how you ask a server over SSH what it is running.
 pandacode serve --port 8787        # or -p 8787; 0 picks a free port
 ```
 
-serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` and prints
-its address to stdout:
+serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` by default
+and prints its address to stdout:
 
 ```text
 http://127.0.0.1:8787/#token=<token>
@@ -101,10 +102,38 @@ signed in, Connect hosting runs alongside it.
   On a private network such as Tailscale or WireGuard you can instead bind the machine's
   address on that interface (`--host 100.x.y.z`): WireGuard encrypts the traffic, and
   nothing is exposed as plain HTTP on your LAN. Avoid `--host 0.0.0.0` on untrusted
-  networks: pages, API calls and the token all travel as **unencrypted HTTP**. A generic
-  TLS reverse proxy in front of a `127.0.0.1` bind does not work: the `Host` and `Origin`
-  checks below refuse requests addressed to another host name, by design.
-  `--host` without `--port` is refused, by `serve` and by the desktop app alike.
+  networks: pages, API calls and the token all travel as **unencrypted HTTP**.
+  `--host` (and `--allowed-host`) without `--port` is refused, by `serve` and the desktop
+  app alike.
+- **The bind address persists.** **Settings → Connections → Remote access → Web access**
+  saves the chosen address next to the port in `web-server.json` (as `host`; absent means
+  `127.0.0.1`). A saved server therefore restarts on the same address, and turning Web
+  access off and on again keeps it instead of falling back to loopback. A command-line
+  `--host` or `PANDACODE_WEB_HOST` applies to that run only; the command line itself never
+  saves it, and Settings only writes an address it actually saves.
+- **Trusted host names (`--allowed-host`).** A listener normally only answers a `Host` that
+  is the bound address (or loopback); a DNS name is refused with `403`. Add the names it
+  should accept with the repeatable `--allowed-host <NAME>` flag, or the comma-separated
+  `PANDACODE_WEB_ALLOWED_HOSTS` environment variable (trimmed; empty entries ignored).
+  `--allowed-host` needs `--port`, and the environment list pairs only with
+  `PANDACODE_WEB_PORT`, exactly like `PANDACODE_WEB_HOST`. Names are bare DNS names or IP
+  literals: no scheme, port, path or wildcard, stored lowercased, at most 32. The same list
+  can be set in Settings, where it applies immediately without restarting the listener or
+  rotating the token. A trusted name never weakens anything else: it is only an *additional*
+  `Host`, the bearer token is still required on every API and WebSocket call, and a present
+  `Origin` must still match `Host` exactly.
+- **MagicDNS and Tailscale Serve.** Keep the loopback bind and put a TLS terminator in front
+  of it, then trust the name it forwards:
+
+  ```sh
+  tailscale serve --bg 8787   # HTTPS for this machine's MagicDNS name -> 127.0.0.1:8787
+  pandacode serve --port 8787 --allowed-host my-mac.tailXXXX.ts.net
+  ```
+
+  The printed link then starts with `https://my-mac.tailXXXX.ts.net:<port>`. Tailscale
+  Serve's own HTTPS endpoint is usually port 443, so open the `https://` name and drop the
+  port when Serve maps it to a different one. The same works for any reverse proxy that
+  terminates TLS and forwards to the loopback bind: add the public name as a trusted host.
 - **The URL is a credential.** Holding the token gives full control of this PandaCode
   session as the host user — starting coding agents, running terminal commands, and
   reading or editing workspace files. `serve --port` prints the full `#token=` URL to
@@ -126,11 +155,11 @@ signed in, Connect hosting runs alongside it.
   (or moves it to the new port), and its desktop window shows the outcome: a notification
   with **Copy link** and **Open** on success, or an error toast if the port could not be
   used. It also updates **Settings → Connections → Remote access → Web access**.
-  `PANDACODE_WEB_PORT` and `PANDACODE_WEB_HOST` only apply when they launch a new
-  instance. `PANDACODE_WEB_HOST` applies only together with `PANDACODE_WEB_PORT`: a
-  `--port` passed on the command line binds loopback unless `--host` is given too. The
-  browser and the
-  desktop window then show the same live session.
+  `PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS` only apply
+  when they launch a new instance. `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS`
+  apply only together with `PANDACODE_WEB_PORT`: a `--port` passed on the command line
+  binds loopback and trusts nothing unless `--host` / `--allowed-host` are given too. The
+  browser and the desktop window then show the same live session.
 
 Security:
 
@@ -150,13 +179,15 @@ Security:
 - On loopback the `Host` header must name the loopback address, which blocks DNS
   rebinding. A non-loopback bind also restricts `Host` to the bound address (on `0.0.0.0`
   or `::`, to IP literals and `localhost`), so a public domain rebound to the machine is
-  refused too. When an API or WebSocket request carries an `Origin` header, it must name
-  exactly the same host and port as `Host`. Requests without one, such as non-browser
-  clients, still need the bearer token.
+  refused too. A configured trusted name is accepted in addition, on either kind of bind,
+  but only that exact name and never without the token. When an API or WebSocket request
+  carries an `Origin` header, it must name exactly the same host and port as `Host`.
+  Requests without one, such as non-browser clients, still need the bearer token.
 - No CORS wildcard, and pages are served with a strict Content Security Policy.
 - Browser tabs can change the port, stop the server or rotate the token, but cannot change
-  its listen address (`host`) through the API. That block is defense in depth, not a
-  privilege boundary: anyone holding the token already has full control of the session,
+  its listen address (`host`) or its trusted host names through the API. Those are the
+  same class of exposure change and stay desktop-only. That block is defense in depth, not
+  a privilege boundary: anyone holding the token already has full control of the session,
   terminals and coding agents included (see above). Commands that only make sense on the host
   machine (voice input from its microphone, the embedded browser, the native clipboard,
   revealing or opening files, tray window controls) are refused over the web API.
@@ -212,7 +243,16 @@ WantedBy=multi-user.target
   Log in each CLI/provider once; a keyring's old values are not migrated.
 - **NTP required.** Connect refuses requests whose timestamp is more than a minute off.
 - One instance per data dir. Don't run serve and the desktop app on the same data dir:
-  serve skips the single-instance guard.
+  serve skips the single-instance guard. This matters most across **versions**: a newer
+  build repairs the shared database on open, and doing that underneath a running older
+  build can leave it unable to write or even to read its teams. A build that knows the new
+  schema heals such a process (it drops the dangling triggers and falls back to the
+  snapshots), but a build from before it does not: it cannot recreate what the newer build
+  removed, so restarting it may fail instead of help. Upgrading therefore means stopping and
+  restarting every instance, `serve` included, not just the desktop, so no two versions ever
+  share the folder. A sequential rollback of a single instance is safe: the older build
+  recreates what it needs on open, and `user_version` stays 37, so both schemas' objects
+  survive.
 - Status lines go to stdout (journald): signed-in account, hosting, relay connection,
   online devices — printed only when they change.
 
@@ -317,7 +357,7 @@ their machines through server restarts.
 
 Unless systemd runs it as a service, `serve` starts the crash guard (once the app is built,
 before its run loop): after a crash it restarts `serve` with the serving modifiers from the
-original launch — `--port`/`-p`, `--host` and `--device-name` keep their
+original launch — `--port`/`-p`, `--host`, `--device-name` and `--allowed-host` keep their
 values and order, so a host started with `--port 8787` comes back with its web UI. One-shot
 flags are dropped instead: `--sign-in`, `--sign-out`, `--full-access`, `--no-full-access`,
 `--export-bots`, and `--import-bots <file>` (the file was applied at the original start; a

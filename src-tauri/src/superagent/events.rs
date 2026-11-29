@@ -1122,10 +1122,30 @@ fn require_source_cursor_integrity(
 /// transient network faults or arbitrary provider text. Do not use an
 /// unverified feed response to advance the source's actual event watermark.
 /// A stale or disabled source must not acquire a new incident after revocation.
+#[cfg(test)]
 fn record_observe_fetch_failure(
     store: &Store, expected: &EventSource, failure: &str,
 ) -> Result<()> {
-    record_observe_fetch_failure_scoped(store, expected, failure, None)
+    let verification = history_gap_verification(store, &expected.id)?;
+    record_observe_fetch_failure_scoped(store, expected, failure, None, verification.as_ref())
+}
+
+/// Identify the exact verified incident visible before network I/O. Include
+/// the incident fields, not just its timestamp, so same-millisecond
+/// reconciliation of a subsequent occurrence cannot resurrect stale errors.
+type HistoryGapVerification = (i64, i64, String, i64, i64, i64, i64, Option<i64>);
+
+fn history_gap_verification(store: &Store, source_id: &str)
+    -> Result<Option<HistoryGapVerification>>
+{
+    store.db.query_row(
+        "SELECT cursor_sequence,policy_revision,reason,first_detected_at,
+                last_detected_at,occurrences,verified_at,verified_sequence
+         FROM sa_source_history_gaps WHERE source_id=?1 AND verified_at IS NOT NULL",
+        [source_id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,
+                r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
+    ).optional().map_err(|e| e.to_string())
 }
 
 // A background failure can quarantine a source just like a successful poll
@@ -1134,6 +1154,7 @@ fn record_observe_fetch_failure(
 fn record_observe_fetch_failure_scoped(
     store: &Store, expected: &EventSource, failure: &str,
     background_team_revision: Option<i64>,
+    expected_verification: Option<&HistoryGapVerification>,
 ) -> Result<()> {
     let reason = if failure.starts_with(
         "GitHub Events passed the durable source cursor without its exact identity;"
@@ -1150,6 +1171,14 @@ fn record_observe_fetch_failure_scoped(
         return Ok(());
     }
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    // A peer may verify the same durable cursor without advancing it while
+    // this request is in flight. Preserve that newer verification. Read the
+    // fence and write the diagnostic in one SQLite transaction.
+    let current_verification = history_gap_verification(store, &expected.id)?;
+    if current_verification.is_some() && current_verification.as_ref() != expected_verification {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let at = storage::now();
     tx.execute(
         "INSERT INTO sa_source_history_gaps
@@ -2477,14 +2506,16 @@ where
             // earlier source in the batch is being fetched. Refresh its cursor
             // and activation timestamp together, but never acquire a newer
             // policy revision than the explicitly selected Team batch.
-            let (selected, since, _) = observe_request_snapshot(
+            let (selected, since, _, verification) = observe_request_snapshot(
                 store, &selected.id, Some(selected.policy_revision), false,
             )?;
             // Do not hold a SQLite transaction across network IO.
             // Native receipt admission rechecks policy and cursor continuity.
             let fetched = fetch(&selected, since);
             if let Err(failure) = &fetched {
-                record_observe_fetch_failure(store, &selected, failure)?;
+                record_observe_fetch_failure_scoped(
+                    store, &selected, failure, None, verification.as_ref(),
+                )?;
             }
             let (signed_in, response, pages, repository_id, operator_id) = fetched?;
             poll_authenticated_events_with_repository_id_scoped(
@@ -2538,12 +2569,15 @@ pub(crate) fn headless_observe_source(
     database_path: &std::path::Path, source_id: &str,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
-    let (snapshot, since, _) = observe_request_snapshot(&store, source_id, None, false)?;
+    let (snapshot, since, _, verification) =
+        observe_request_snapshot(&store, source_id, None, false)?;
     let fetched = fetch_authenticated_github_window(
         &snapshot.repository, since, snapshot.last_sequence,
     );
     if let Err(failure) = &fetched {
-        record_observe_fetch_failure(&store, &snapshot, failure)?;
+        record_observe_fetch_failure_scoped(
+            &store, &snapshot, failure, None, verification.as_ref(),
+        )?;
     }
     let (signed_in, response, pages_fetched, repository_id, operator_id) = fetched?;
     let receipt = poll_authenticated_events_with_repository_id_scoped(
@@ -2592,9 +2626,11 @@ fn observe_poll_snapshot(
 /// Capture the source cursor, activation timestamp, health and optional Team
 /// revision from one SQLite snapshot shared by every Events polling entrypoint.
 /// Release the transaction before calling GitHub; settlement rechecks authority.
+type ObserveRequestSnapshot = (EventSource, i64, Option<i64>, Option<HistoryGapVerification>);
+
 fn observe_request_snapshot(
     store: &Store, source_id: &str, expected_revision: Option<i64>, background: bool,
-) -> Result<(EventSource, i64, Option<i64>)> {
+) -> Result<ObserveRequestSnapshot> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let selected = observe_poll_snapshot(store, source_id, expected_revision)?;
     let team_revision = if background {
@@ -2607,8 +2643,9 @@ fn observe_request_snapshot(
         "SELECT updated_at FROM sa_event_sources WHERE id=?1",
         [&selected.id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
+    let verification = history_gap_verification(store, source_id)?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok((selected, since, team_revision))
+    Ok((selected, since, team_revision, verification))
 }
 
 async fn poll_source_authenticated(
@@ -2616,7 +2653,7 @@ async fn poll_source_authenticated(
 ) -> Result<AuthenticatedPoll> {
     // Off: no request, no inferred work. Snapshot all policy authority BEFORE
     // making the bounded read-only GitHub request.
-    let (snapshot, since, team_revision) = {
+    let (snapshot, since, team_revision, verification) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         if background {
             require_observe_host_running(&state.shutdown)?;
@@ -2634,7 +2671,7 @@ async fn poll_source_authenticated(
     let store = state.store.lock().map_err(|e| e.to_string())?;
     settle_authenticated_events_fetch(
         &store, &snapshot, since, fetched,
-        team_revision.map(|revision| (&state.shutdown, revision)),
+        team_revision.map(|revision| (&state.shutdown, revision)), verification.as_ref(),
     )
 }
 
@@ -2652,6 +2689,7 @@ fn settle_authenticated_events_fetch(
     store: &Store, snapshot: &EventSource, since: i64,
     fetched: Result<AuthenticatedGithubWindow>,
     background: Option<(&std::sync::atomic::AtomicU8, i64)>,
+    expected_verification: Option<&HistoryGapVerification>,
 ) -> Result<AuthenticatedPoll> {
     let team_revision = if let Some((shutdown, expected_revision)) = background {
         require_observe_host_running(shutdown)?;
@@ -2664,7 +2702,9 @@ fn settle_authenticated_events_fetch(
         None
     };
     if let Err(failure) = &fetched {
-        record_observe_fetch_failure_scoped(store, snapshot, failure, team_revision)?;
+        record_observe_fetch_failure_scoped(
+            store, snapshot, failure, team_revision, expected_verification,
+        )?;
     }
     let (signed_in, response, pages_fetched, repository_id, operator_id) = fetched?;
     poll_authenticated_events_with_repository_id_scoped(
@@ -4356,7 +4396,7 @@ mod tests {
         // The provider response arrives after the host starts shutting down.
         shutdown.store(1, Ordering::SeqCst);
         let denied = settle_authenticated_events_fetch(
-            &store, &active, 0, fetched(), Some((&shutdown, revision)),
+            &store, &active, 0, fetched(), Some((&shutdown, revision)), None,
         ).unwrap_err();
         assert!(denied.contains("shutting down"), "{denied}");
         let untouched = inspect_source_integrity(&store, &active.id).unwrap();
@@ -4368,7 +4408,7 @@ mod tests {
         // An active host still admits the same authenticated observation.
         let running = AtomicU8::new(0);
         let accepted = settle_authenticated_events_fetch(
-            &store, &active, 0, fetched(), Some((&running, revision)),
+            &store, &active, 0, fetched(), Some((&running, revision)), None,
         ).unwrap();
         assert_eq!(accepted.recorded, 1);
         let pinned = source(&store, &active.id).unwrap();
@@ -4378,13 +4418,13 @@ mod tests {
         assert!(failure.contains("durable source cursor"));
         // A late error must not quarantine the cursor during shutdown either.
         let denied = settle_authenticated_events_fetch(
-            &store, &pinned, 0, Err(failure.clone()), Some((&shutdown, revision)),
+            &store, &pinned, 0, Err(failure.clone()), Some((&shutdown, revision)), None,
         ).unwrap_err();
         assert!(denied.contains("shutting down"), "{denied}");
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_cursor, None);
         // Explicit observation retains its normal failure accounting.
         assert_eq!(settle_authenticated_events_fetch(
-            &store, &pinned, 0, Err(failure.clone()), None,
+            &store, &pinned, 0, Err(failure.clone()), None, None,
         ).unwrap_err(), failure);
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_cursor,
             Some(pinned.last_sequence));
@@ -6066,24 +6106,24 @@ mod tests {
             "UPDATE sa_orchestrations SET enabled=0,policy_revision=policy_revision+1
              WHERE id='orch'", [],
         ).unwrap();
-        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(revision)).unwrap();
+        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(revision), None).unwrap();
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_cursor, None);
 
         peer.execute(
             "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1
              WHERE id='orch'", [],
         ).unwrap();
-        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(revision)).unwrap();
+        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(revision), None).unwrap();
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_cursor, None);
         let fresh = require_background_team_revision(&store, "orch", None).unwrap();
-        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(fresh)).unwrap();
+        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(fresh), None).unwrap();
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_occurrences, 1);
 
         peer.execute(
             "UPDATE sa_orchestrations SET enabled=0,policy_revision=policy_revision+1
              WHERE id='orch'", [],
         ).unwrap();
-        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(fresh)).unwrap();
+        record_observe_fetch_failure_scoped(&store, &pinned, &failure, Some(fresh), None).unwrap();
         assert_eq!(inspect_source_integrity(&store, &pinned.id).unwrap().history_gap_occurrences, 1);
         // An explicitly requested local observation remains independent of
         // Team activation, with no grant, provider dispatch or new receipt.
@@ -6206,6 +6246,69 @@ mod tests {
         assert_eq!(fresh.next_action, "investigate_unverified_github_history");
         assert_eq!(reopened.db.query_row(
             "SELECT COUNT(*) FROM sa_tickets", [], |r| r.get::<_,i64>(0),
+        ).unwrap(), 0);
+    }
+
+    #[test]
+    fn late_observe_failure_cannot_reopen_a_peer_verified_same_cursor_gap() {
+        let (store, path) = fixture();
+        let off = create_source(
+            &store, "orch", "owner/repo", "trusted-bot", "issues.opened",
+        ).unwrap();
+        let active = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let initial = serde_json::json!([{
+            "id":"5000000600", "created_at":"2026-11-12T08:59:00Z",
+            "type":"IssuesEvent", "repo":{"name":"owner/repo"},
+            "actor":{"login":"trusted-bot"},
+            "payload":{"action":"opened","issue":{"number":42}}
+        }]);
+        poll_authenticated_events(&store, &active, 0, &initial).unwrap();
+        let pinned = source(&store, &active.id).unwrap();
+        let failure = combine_github_pages(
+            &[github_page(5_000_000_602, 2)], 0, pinned.last_sequence,
+        ).unwrap_err();
+        record_observe_fetch_failure(&store, &pinned, &failure).unwrap();
+
+        // A detached operator starts a bounded fetch while the gap is open.
+        let reader = Store::open_read_only(&path).unwrap();
+        let (snapshot, since, _, gap_verification) =
+            observe_request_snapshot(&reader, &active.id, None, false).unwrap();
+        assert!(gap_verification.is_none());
+        assert!(reader.db.is_autocommit());
+
+        // A second connection verifies precisely the old anchor, without
+        // advancing the cursor. The stale failed response must not erase it.
+        let recovered = poll_authenticated_events(&store, &pinned, 0, &initial).unwrap();
+        assert_eq!(recovered.last_sequence, pinned.last_sequence);
+        let verified = inspect_source_integrity(&store, &active.id).unwrap();
+        assert!(verified.history_gap_verified_at.is_some());
+        assert_eq!(verified.history_gap_verified_sequence, Some(pinned.last_sequence));
+        assert_eq!(settle_authenticated_events_fetch(
+            &store, &snapshot, since, Err(failure.clone()), None, gap_verification.as_ref(),
+        ).unwrap_err(), failure);
+        let preserved = inspect_source_integrity(&store, &active.id).unwrap();
+        assert_eq!(preserved.history_gap_verified_at, verified.history_gap_verified_at);
+        assert_eq!(preserved.history_gap_verified_sequence, verified.history_gap_verified_sequence);
+        assert_eq!(preserved.history_gap_occurrences, 1);
+
+        // The fence is not a permanent suppression: a new request that
+        // observes the verified incident can report a genuinely new failure.
+        let (fresh, since, _, gap_verification) =
+            observe_request_snapshot(&reader, &active.id, None, false).unwrap();
+        assert!(gap_verification.is_some());
+        assert_eq!(settle_authenticated_events_fetch(
+            &store, &fresh, since, Err(failure.clone()), None, gap_verification.as_ref(),
+        ).unwrap_err(), failure);
+        drop(reader);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        let health = inspect_source_integrity(&reopened, &active.id).unwrap();
+        assert_eq!(health.history_gap_verified_at, None);
+        assert_eq!(health.history_gap_occurrences, 2);
+        assert_eq!(health.last_sequence, pinned.last_sequence);
+        assert_eq!(health.receipt_count, 1);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets", [], |row| row.get::<_, i64>(0),
         ).unwrap(), 0);
     }
 
@@ -8427,7 +8530,7 @@ mod tests {
         let fresh = inspect_source_integrity(&reader, &active.id).unwrap();
         assert_eq!((fresh.last_sequence, fresh.max_receipt_sequence, fresh.receipt_count), (2, 2, 2));
         assert!(fresh.cursor_consistent);
-        let (snapshot, since, team_revision) = observe_request_snapshot(
+        let (snapshot, since, team_revision, _) = observe_request_snapshot(
             &reader, &active.id, Some(active.policy_revision), true,
         ).unwrap();
         assert_eq!(snapshot.last_sequence, 2);
@@ -8444,7 +8547,7 @@ mod tests {
         assert!(observe_request_snapshot(&reader, &active.id, None, false).is_err());
         let reactivated = set_mode(&store, &revoked.id, revoked.policy_revision, "observe").unwrap();
         assert!(observe_request_snapshot(&reader, &active.id, Some(active.policy_revision), true).is_err());
-        let (current, _, _) = observe_request_snapshot(
+        let (current, _, _, _) = observe_request_snapshot(
             &reader, &active.id, Some(reactivated.policy_revision), false,
         ).unwrap();
         assert_eq!(current.last_sequence, 2);

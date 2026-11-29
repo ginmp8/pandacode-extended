@@ -144,6 +144,11 @@ retries the remote operation, acknowledges success, or changes task completion.
 The provider outcome remains unknown until separately verified and reconciled.
 A concurrent provider call may still be in flight; quarantining the receipt
 does not stop that provider.
+Detached Stop and quarantine retain a durable live-host verification warning
+while their affected receipts are unresolved, even if the Assignment is no
+longer running. Verify the owning process before remote reconciliation;
+clearing a database pointer does not establish that a provider has stopped.
+Receipt inspection is read-only and never clears this warning or replays work.
 
 ### Quarantine a running Ticket's detached native session
 

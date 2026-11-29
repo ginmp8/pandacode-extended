@@ -1576,6 +1576,10 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
     } else {
         false
     };
+    // Detached operator quarantine revokes durable authority, but cannot
+    // confirm that a provider in another process has actually stopped.
+    let unverified_effect_host = pending + uncertain > 0
+        && potentially_live_unresolved_tickets(store, Some(&ticket.id), None)? > 0;
     let terminal = matches!(ticket.state.as_str(),
         "completed" | "failed" | "stopped" | "interrupted" | "inconclusive");
     let next_action = if ticket.state == "running" && !mandate_present {
@@ -1600,7 +1604,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         // Contain that native execution before acting on uncertain remote
         // effects; reconciliation cannot race an unrevoked provider.
         "investigate_native_assignment_state"
-    } else if running > 0 || pending > 0 {
+    } else if running > 0 || pending > 0 || unverified_effect_host {
         // A pending receipt is not evidence that its provider has stopped,
         // even when no native Assignment remains running.
         // A still-running provider may be executing the reserved effect.
@@ -1641,7 +1645,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         // provider has stopped. Detached headless inspection must ask the
         // operator to verify the live host before uncertain-effect action.
         "requiresLiveHostVerification": ticket.state == "running" || running > 0
-            || ticket.active_assignment_id.is_some() || pending > 0,
+            || ticket.active_assignment_id.is_some() || pending > 0 || unverified_effect_host,
         "mandateMissing": !mandate_present,
         "mandateCorrupt": mandate_corrupt,
         "mandateRevoked": mandate.as_ref().map(|m| m.revoked),
@@ -1801,7 +1805,17 @@ fn potentially_live_unresolved_tickets(
            AND (?2 IS NULL OR t.orchestration_id=?2)
            AND (t.state='running' OR t.active_assignment_id IS NOT NULL OR EXISTS(
              SELECT 1 FROM sa_assignments a
-             WHERE a.ticket_id=t.id AND a.state='running'))",
+             WHERE a.ticket_id=t.id AND a.state='running')
+             OR EXISTS(SELECT 1 FROM sa_audit q WHERE q.ticket_id=t.id AND (
+               q.kind IN ('headless_stop_provider_unverified',
+                          'headless_orphan_running_quarantined',
+                          'headless_detached_quarantined',
+                          'headless_expired_quarantined',
+                          'headless_orphan_quarantined',
+                          'headless_inactive_orphan_quarantined')
+               OR (q.kind='headless_effect_quarantined'
+                   AND q.detail='Receipt ' || e.effect_key ||
+                     ' quarantined; independently verify provider outcome before retry'))))",
         params![ticket_id, orchestration_id], |row| row.get(0),
     ).map_err(|e| e.to_string())
 }
@@ -2377,6 +2391,7 @@ fn headless_stopped_ticket_status(store: &Store, ticket: &Ticket) -> Result<Stri
         "providerStoppedByCommand": false,
         "liveProviderState": "unknown",
         "unresolvedExternalEffects": unresolved,
+        "requiresLiveHostVerification": unresolved > 0,
         "requiresIndependentRemoteReconciliation": unresolved > 0,
         "externalEffectReplayAllowed": false,
     })).map_err(|e| e.to_string())
@@ -2691,7 +2706,7 @@ pub(crate) fn headless_disable_orchestration(
 /// callback is denied by the existing state/mandate checks in on_run_finished.
 pub(crate) fn headless_stop_ticket(database_path: &std::path::Path, ticket_id: &str) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
-    let (ticket, _session) = stop(&store, ticket_id)?;
+    let (ticket, _session) = stop_with_origin(&store, ticket_id, None, true)?;
     headless_stopped_ticket_status(&store, &ticket)
 }
 
@@ -2702,7 +2717,7 @@ pub(crate) fn headless_stop_ticket_at_revision(
 ) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
     let (ticket, _session) =
-        stop_with_expected_revision(&store, ticket_id, Some(expected_revision))?;
+        stop_with_origin(&store, ticket_id, Some(expected_revision), true)?;
     headless_stopped_ticket_status(&store, &ticket)
 }
 
@@ -5157,12 +5172,19 @@ fn reject(store: &Store, ticket_id: &str, expected_revision: i64, reason: &str) 
     get_ticket(store,ticket_id)
 }
 
+#[cfg(test)]
 fn stop(store: &Store, ticket_id: &str) -> Result<(Ticket,Option<String>)> {
     stop_with_expected_revision(store, ticket_id, None)
 }
 
 fn stop_with_expected_revision(
     store: &Store, ticket_id: &str, expected_revision: Option<i64>,
+) -> Result<(Ticket,Option<String>)> {
+    stop_with_origin(store, ticket_id, expected_revision, false)
+}
+
+fn stop_with_origin(
+    store: &Store, ticket_id: &str, expected_revision: Option<i64>, detached: bool,
 ) -> Result<(Ticket,Option<String>)> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let ticket = get_ticket(store,ticket_id)?;
@@ -5206,6 +5228,17 @@ fn stop_with_expected_revision(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    // Persist the detached Stop provenance in the same transaction as
+    // revocation and receipt quarantine. A later read-only inspector must
+    // not infer live-provider termination from cleared Assignment pointers.
+    if detached && effects::unresolved_count(store, ticket_id)? > 0 {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'headless_stop_provider_unverified',
+               'Detached Stop revoked authority; verify live provider before reconciling external effects',?2)",
+            params![ticket_id,now],
+        ).map_err(|e| e.to_string())?;
+    }
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'stopped',?2,?3)",
@@ -9576,15 +9609,15 @@ mod tests {
         ).unwrap();
         assert_eq!(quarantine["providerStoppedByCommand"], false);
         assert_eq!(quarantine["externalEffectReplayAllowed"], false);
-        // After native quarantine, the uncertain receipt remains unresolved;
-        // it does not independently attest a live provider.
+        // Detached quarantine does not attest that the live provider has
+        // stopped; preserve the warning alongside the unresolved receipt.
         let stopped: serde_json::Value = serde_json::from_str(
             &inspect_headless_status(&path, Some(&ticket.id)).unwrap(),
         ).unwrap();
-        assert_eq!(stopped["recovery"]["requiresLiveHostVerification"], false);
+        assert_eq!(stopped["recovery"]["requiresLiveHostVerification"], true);
         assert_eq!(stopped["recovery"]["requiresIndependentRemoteReconciliation"], true);
         assert_eq!(stopped["recovery"]["nextOperatorAction"],
-            "reconcile_authoritative_remote_effects");
+            "verify_live_serve_provider_before_intervention");
         assert_eq!(stopped["recovery"]["automaticReplayAllowed"], false);
     }
 
@@ -10420,8 +10453,9 @@ mod tests {
             ).unwrap();
             assert_eq!(after["items"][0]["recovery"]["activeNativeAssignments"], 0);
             assert_eq!(after["items"][0]["recovery"]["uncertainExternalEffects"], 1);
+            assert_eq!(after["items"][0]["recovery"]["requiresLiveHostVerification"], true);
             assert_eq!(after["items"][0]["recovery"]["nextOperatorAction"],
-                "reconcile_authoritative_remote_effects");
+                "verify_live_serve_provider_before_intervention");
             assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "completed");
             drop(store);
             let reopened = Store::open_read_only(&path).unwrap();
@@ -10482,8 +10516,9 @@ mod tests {
         let after: serde_json::Value = serde_json::from_str(
             &list_headless_recovery_inbox(&path).unwrap(),
         ).unwrap();
+        assert_eq!(after["items"][0]["recovery"]["requiresLiveHostVerification"], true);
         assert_eq!(after["items"][0]["recovery"]["nextOperatorAction"],
-            "reconcile_authoritative_remote_effects");
+            "verify_live_serve_provider_before_intervention");
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "completed");
     }
 
@@ -10541,8 +10576,8 @@ mod tests {
         assert_eq!(outcome["externalEffectReplayAllowed"], false);
         for output in inspect() {
             let view: serde_json::Value = serde_json::from_str(&output).unwrap();
-            assert_eq!(view["potentiallyLiveUnresolvedTickets"], 0);
-            assert_eq!(view["requiresLiveHostVerification"], false);
+            assert_eq!(view["potentiallyLiveUnresolvedTickets"], 1);
+            assert_eq!(view["requiresLiveHostVerification"], true);
             assert_eq!(view["requiresIndependentRemoteReconciliation"], true);
         }
         assert_eq!(effects::receipt_history(&store, &ticket.id, 5).unwrap()[0].state,
@@ -11209,6 +11244,77 @@ mod tests {
         assert_eq!(final_status["unresolvedExternalEffects"], 0);
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running",
             "Detached observation cannot trigger startup recovery");
+    }
+
+    #[test]
+    fn detached_stop_preserves_unverified_provider_warning_and_rolls_back_on_audit_failure() {
+        for revision_bound in [false, true] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            let (ticket, launched) = admit(
+                &mut store, &team.id, "Private remote operation",
+                "detached-stop-effect-warning", false,
+            ).unwrap();
+            assert!(launched);
+            let path = store.path.clone();
+            let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+            let now = storage::now();
+            store.db.execute(
+                "INSERT INTO sa_effect_receipts
+                 (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                 VALUES(?1,'remote-effect',?2,'pending',?3,?3)",
+                params![&ticket.id, "a".repeat(64), now],
+            ).unwrap();
+            let detached_stop = || if revision_bound {
+                headless_stop_ticket_at_revision(&path, &ticket.id, revision)
+            } else {
+                headless_stop_ticket(&path, &ticket.id)
+            };
+            store.db.execute_batch(
+                "CREATE TRIGGER reject_detached_stop_audit BEFORE INSERT ON sa_audit
+                 WHEN NEW.kind='headless_stop_provider_unverified'
+                 BEGIN SELECT RAISE(ABORT,'injected audit failure'); END;",
+            ).unwrap();
+            assert!(detached_stop().is_err());
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+            assert!(!mandate(&store, &ticket.id).unwrap().revoked);
+            assert_eq!(effects::receipt_history(&store, &ticket.id, 1).unwrap()[0].state,
+                "pending");
+            store.db.execute_batch("DROP TRIGGER reject_detached_stop_audit").unwrap();
+
+            let stopped: serde_json::Value = serde_json::from_str(
+                &detached_stop().unwrap(),
+            ).unwrap();
+            assert_eq!(stopped["providerStoppedByCommand"], false);
+            assert_eq!(stopped["requiresLiveHostVerification"], true);
+            assert_eq!(stopped["externalEffectReplayAllowed"], false);
+            assert!(detached_stop().is_err());
+            assert!(mandate(&store, &ticket.id).unwrap().revoked);
+            drop(store);
+            let status: serde_json::Value = serde_json::from_str(
+                &inspect_headless_status(&path, Some(&ticket.id)).unwrap(),
+            ).unwrap();
+            assert_eq!(status["recovery"]["activeNativeAssignments"], 0);
+            assert_eq!(status["recovery"]["uncertainExternalEffects"], 1);
+            assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
+            assert_eq!(status["recovery"]["nextOperatorAction"],
+                "verify_live_serve_provider_before_intervention");
+            for output in [
+                inspect_headless_effect_receipts(&path, &ticket.id).unwrap(),
+                list_headless_unresolved_effects(&path, None, None, None).unwrap(),
+                list_headless_team_unresolved_effects(&path, &team.id, None, None, None).unwrap(),
+            ] {
+                let view: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(view["potentiallyLiveUnresolvedTickets"], 1);
+                assert_eq!(view["requiresLiveHostVerification"], true);
+                assert_eq!(view["requiresIndependentRemoteReconciliation"], true);
+            }
+            let reopened = Store::open_read_only(&path).unwrap();
+            assert_eq!(history(&reopened, &ticket.id, 30).unwrap().iter()
+                .filter(|a| a.kind == "headless_stop_provider_unverified").count(), 1);
+            assert_eq!(effects::receipt_history(&reopened, &ticket.id, 1).unwrap()[0].state,
+                "uncertain");
+        }
     }
 
     #[test]

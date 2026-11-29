@@ -4603,13 +4603,24 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let server = WebServer::new(dir);
         let other: IpAddr = "::1".parse().unwrap();
-        let first = server.start(fake.clone(), other, 0, false).await.unwrap();
-        assert_eq!(lock(&server.state).host, other);
-        let error = server.start(fake.clone(), LOCAL, first.port, true).await.unwrap_err();
-        assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
-        assert!(!server.status().running);
-        assert_eq!(lock(&server.state).host, DEFAULT_HOST);
-        assert_eq!(server.configure_ip(None).unwrap(), DEFAULT_HOST);
+        // An IPv6 ephemeral port is not reserved on IPv4. A concurrent test can
+        // legitimately own the IPv4 port before this same-port switch. Check the
+        // reset on that failure too, then try a fresh fixture; the persistence
+        // failure must still be exercised within the bounded attempts.
+        for _ in 0..16 {
+            let first = server.start(fake.clone(), other, 0, false).await.unwrap();
+            assert_eq!(lock(&server.state).host, other);
+            let error = server.start(fake.clone(), LOCAL, first.port, true).await.unwrap_err();
+            assert!(!server.status().running);
+            assert_eq!(lock(&server.state).host, DEFAULT_HOST);
+            assert_eq!(server.configure_ip(None).unwrap(), DEFAULT_HOST);
+            if error == format!("Port {} is already in use. The previous listener was stopped.", first.port) {
+                continue;
+            }
+            assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
+            return;
+        }
+        panic!("Could not exercise the settings-save failure: all 16 IPv4 ports were busy");
     }
 
     #[test]

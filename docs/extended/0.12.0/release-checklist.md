@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-11-29 — Same-port Web listener regression fixture
+
+Parent `ef6f55e16a213ed85c65b72680f5d817d70b45db`: push CI 10/11, PR CI 11/11. Linux Rust fixture correction requires new-SHA validation; neither the independent socket experiment nor the successful older 0.3.165 build proves candidate acceptance. Version and source baseline unchanged. See [parity contract](../upstream/parity-contract.md).
+
 ## 2026-11-29 — Colab deadline fixture reconciliation
 
 Source fork main `b83127129b9bd1da7380d6694352c45b0fbbf285` (application 0.3.165) advances the registered source from `d7e3782fc9bd797afe66ee436036035f400a4903`. The single changed upstream path is `src-tauri/src/cloud/colab/tests.rs`, imported byte/mode-exact. The fixture now allows two seconds (previously 250 ms) for token GET setup before the minimum POST budget check; HTTP 412/500 error and exactly-one-POST assertions are unchanged. Production deadlines, feature controls, security dependencies and release history are unchanged.

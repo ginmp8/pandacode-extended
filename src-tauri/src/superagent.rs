@@ -1578,7 +1578,12 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
     };
     let terminal = matches!(ticket.state.as_str(),
         "completed" | "failed" | "stopped" | "interrupted" | "inconclusive");
-    let next_action = if ticket.state == "running" && !consistent {
+    let next_action = if ticket.state == "running" && !mandate_present {
+        // Missing authority takes precedence over expiry: expiry quarantine
+        // requires a Mandate row, while orphan quarantine explicitly handles
+        // its absence. Neither proves that a detached provider has stopped.
+        "quarantine_missing_native_mandate"
+    } else if ticket.state == "running" && !consistent {
         "investigate_native_assignment_state"
     } else if ticket.state == "running" && expired_running > 0 {
         "investigate_expired_native_assignment_before_retry"
@@ -1586,10 +1591,6 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         // Invalid persisted grant JSON cannot be interpreted as a valid
         // permission, and must not hide the Ticket from recovery inspection.
         "investigate_invalid_native_mandate_before_retry"
-    } else if ticket.state == "running" && mandate.is_none() {
-        // The operator can quarantine the orphaned authority, but must not
-        // infer that a detached serve host has stopped the live provider.
-        "quarantine_missing_native_mandate"
     } else if ticket.state == "running" && !active_read_only_authorized {
         // Contain the live provider before reconciling an uncertain effect;
         // neither action may imply that the remote operation succeeded.
@@ -1608,14 +1609,18 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         "verify_live_serve_provider_before_intervention"
     } else if pending + uncertain > 0 {
         "reconcile_authoritative_remote_effects"
-    } else if ticket.state == "waiting_review" {
-        "await_fresh_task_bound_native_council"
-    } else if ticket.state == "waiting_approval" {
-        "decide_with_current_ticket_revision"
     } else if mandate_corrupt {
         "investigate_invalid_native_mandate_before_retry"
     } else if mandate.is_none() {
         "investigate_missing_native_mandate"
+    } else if !terminal && mandate.as_ref().is_some_and(|m| m.revoked || m.expires_at <= now) {
+        // A current Ticket revision alone cannot authorize a decision or
+        // retry once its admitted Mandate is no longer usable.
+        "investigate_revoked_or_expired_native_mandate"
+    } else if ticket.state == "waiting_review" {
+        "await_fresh_task_bound_native_council"
+    } else if ticket.state == "waiting_approval" {
+        "decide_with_current_ticket_revision"
     } else if terminal {
         "do_not_replay_terminal_ticket"
     } else {
@@ -9784,6 +9789,13 @@ mod tests {
         store.db.execute("DELETE FROM sa_mandates WHERE ticket_id=?1",
             [&ticket.id]).unwrap();
         let now = storage::now();
+        // Two simultaneous faults: the expiry-specific command requires a
+        // Mandate row, so direct the operator to orphan recovery instead.
+        store.db.execute(
+            "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+            params![&ticket.id, now - MAX_ASSIGNMENT_RUN_MS - 1],
+        ).unwrap();
+        assert!(headless_quarantine_expired_ticket(&path, &ticket.id, revision).is_err());
         store.db.execute(
             "INSERT INTO sa_effect_receipts
              (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
@@ -9872,6 +9884,52 @@ mod tests {
         assert_eq!(assignments(&reopened, &ticket.id, 10).unwrap()[0].state,
             "interrupted");
         assert_eq!(effects::unresolved_count(&reopened, &ticket.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn headless_recovery_does_not_recommend_approval_with_unusable_mandate() {
+        for (fault, mutation, expected) in [
+            ("missing", "DELETE FROM sa_mandates WHERE ticket_id=?1",
+             "investigate_missing_native_mandate"),
+            ("corrupt", "UPDATE sa_mandates SET allowed_tools='{}' WHERE ticket_id=?1",
+             "investigate_invalid_native_mandate_before_retry"),
+            ("revoked", "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",
+             "investigate_revoked_or_expired_native_mandate"),
+            ("expired", "UPDATE sa_mandates SET expires_at=1 WHERE ticket_id=?1",
+             "investigate_revoked_or_expired_native_mandate"),
+        ] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit(&mut store, &cfg.id,
+                "Inspect recovery approval", "recovery-approval-mandate", false).unwrap();
+            assert!(started);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Worker evidence").unwrap());
+            let waiting = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(waiting.state, "waiting_approval");
+            let initial: serde_json::Value = serde_json::from_str(
+                &inspect_headless_status(&store.path, Some(&ticket.id)).unwrap(),
+            ).unwrap();
+            assert_eq!(initial["recovery"]["nextOperatorAction"],
+                "decide_with_current_ticket_revision");
+            store.db.execute(mutation, [&ticket.id]).unwrap();
+            let audit_before = history(&store, &ticket.id, 100).unwrap().len();
+            let status: serde_json::Value = serde_json::from_str(
+                &inspect_headless_status(&store.path, Some(&ticket.id)).unwrap(),
+            ).unwrap();
+            let inbox: serde_json::Value = serde_json::from_str(
+                &list_headless_recovery_inbox(&store.path).unwrap(),
+            ).unwrap();
+            let row = inbox["items"].as_array().unwrap().iter()
+                .find(|entry| entry["ticketId"] == ticket.id).unwrap();
+            assert_eq!(status["recovery"]["nextOperatorAction"], expected, "{fault}");
+            assert_eq!(row["recovery"]["nextOperatorAction"], expected, "{fault}");
+            assert_eq!(status["recovery"]["automaticReplayAllowed"], false);
+            assert!(accept(&store, &ticket.id, waiting.revision).is_err(), "{fault}");
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+            assert_eq!(history(&store, &ticket.id, 100).unwrap().len(), audit_before);
+        }
     }
 
     #[test]

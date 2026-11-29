@@ -832,8 +832,13 @@ as an atomic audit or as authorization to act.
 The command deliberately does **not** run startup recovery, inspect a live
 provider handle, resend/acknowledge a remote write, resume an assignment,
 issue grants, invoke Council or change Ticket state. An expired assignment is
-reported for investigation, not silently terminated by an inspector. A native
-operator must separately verify the current revision, server state and remote
+reported for investigation, not silently terminated by an inspector. A running
+Ticket missing its Mandate requires orphan quarantine even when its Assignment
+has expired, because expiry quarantine requires that Mandate. A missing,
+malformed, revoked or expired Mandate also takes precedence over ordinary
+approval/review or admission guidance when no live execution or unresolved
+effect needs containment first. A native operator must separately verify the
+current revision, server state and remote
 effect receipt before any authorized action. Sensitive objectives, results,
 credentials, effect keys and private audit details are not returned.
 

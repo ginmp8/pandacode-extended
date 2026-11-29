@@ -9732,6 +9732,42 @@ fn native_task_admission_denies_channel_sessions_without_council_opt_in() {
         [&sid], |row| row.get(0),
     ).unwrap();
     assert_eq!(records, 0, "a rejected Channel task cannot mint native task authority");
+    // Recovery may leave the isolated thread after its delivery row is removed.
+    // The thread alone must still deny non-Channel admission.
+    store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE session_id=?1", [&sid]).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+         VALUES('channel-review-owner','direct','channel-council:channel-native-delivery',?1,?2)",
+        rusqlite::params![sid, now],
+    ).unwrap();
+    let artifact = "a".repeat(64);
+    let denied = council_requests::admit_native_task(
+        &store, &sid, &project, "channel-assignment", &artifact,
+    ).unwrap_err();
+    assert!(denied.contains("Channel reviews require channel-scoped admission"), "{denied}");
+    let records: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='council_native_task'",
+        [&sid], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(records, 0);
+
+    // Ordinary bot threads are still eligible. If Channel ownership appears
+    // after admission, even an identical replay or inspection must fail closed.
+    store.db.execute("UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1", [&sid]).unwrap();
+    let request = council_requests::admit_native_task(
+        &store, &sid, &project, "channel-assignment", &artifact,
+    ).unwrap();
+    store.db.execute("UPDATE bot_threads SET external_id='channel-council:channel-native-delivery' WHERE session_id=?1", [&sid]).unwrap();
+    assert!(council_requests::admit_native_task(
+        &store, &sid, &project, "channel-assignment", &artifact,
+    ).unwrap_err().contains("Channel reviews require channel-scoped admission"));
+    assert!(council_requests::inspect_native_task(
+        &store, &sid, &project, "channel-assignment", &artifact, &request.request_id,
+    ).unwrap_err().contains("Channel reviews require channel-scoped admission"));
+    store.db.execute("UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1", [&sid]).unwrap();
+    assert!(council_requests::inspect_native_task(
+        &store, &sid, &project, "channel-assignment", &artifact, &request.request_id,
+    ).is_ok());
 }
 
 #[test]
@@ -10518,6 +10554,19 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
                 rusqlite::params![owner, key],
             ).unwrap();
         }
+        // An isolated Channel thread can appear after preflight without a delivery.
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('native-channel-fence','Channel fence',?1,'codex','default','plan',1,1)",
+            [&project],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+             VALUES('native-channel-fence','direct','channel-council:orphaned',?1,1)",
+            [&sid],
+        ).unwrap();
+        assert_eq!(insert(), 0, "isolated Channel ownership revokes the stale preflight");
+        store.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&sid]).unwrap();
         // Positive control: the same immutable candidate and unchanged root
         // still admit exactly once through the production SQL.
         assert_eq!(insert(), 1);
@@ -10645,6 +10694,19 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
             rusqlite::params![owner, conflict_key],
         ).unwrap();
     }
+    // An isolated Channel thread can appear after preflight without a delivery.
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('native-channel-fence','Channel fence',?1,'codex','default','plan',1,1)",
+        [&project],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+         VALUES('native-channel-fence','direct','channel-council:orphaned',?1,1)",
+        [&sid],
+    ).unwrap();
+    assert_eq!(persist(), 0, "isolated Channel ownership revokes the stale preflight");
+    store.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&sid]).unwrap();
     assert_eq!(persist(), 1, "unchanged native authority still allows one write");
     assert_eq!(persist(), 0, "a second writer cannot overwrite the first");
     let stored: String = store.db.query_row(

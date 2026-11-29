@@ -497,11 +497,14 @@ fn native_task_candidate(
         .map_err(|_| "council_task_denied: task-owned or retired reviewers cannot admit native root tasks.")?;
     // Any Channel-owned task has a different per-message authority boundary,
     // even when the original channel delivery did not opt into Council.
-    let channel_count: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE session_id=?1",
+    // An isolated Channel thread also retains its authority boundary when
+    // recovery removes the delivery row. It must never become a native root.
+    let channel_bound: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)
+         OR EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%')",
         [session_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    if channel_count != 0 {
+    if channel_bound {
         return Err("council_task_denied: Channel reviews require channel-scoped admission.".into());
     }
     let config = team.config.council
@@ -631,6 +634,7 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
              WHERE json_extract(worker.value, '$.sessionId')=?1
          )
          AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%')
          AND EXISTS (SELECT 1 FROM sessions AS s JOIN projects AS p ON p.id=s.project_id
                      WHERE s.id=?1 AND json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)=?8)";
 
@@ -920,6 +924,7 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
              WHERE json_extract(worker.value, '$.sessionId')=?2
          )
          AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?2)
+         AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=?2 AND external_id LIKE 'channel-council:%')
          AND EXISTS (SELECT 1 FROM sessions AS s JOIN projects AS p ON p.id=s.project_id
                      WHERE s.id=?2 AND json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)=?8)";
 

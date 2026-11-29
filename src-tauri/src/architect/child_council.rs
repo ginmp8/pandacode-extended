@@ -2754,6 +2754,16 @@ pub(super) fn admit_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool> {
     let Some(config) = root.config.council.as_ref() else { return Ok(false) };
     if config.nested_bot_reviewers.is_empty() { return Ok(false) }
     config.require_supported_nested_escalation()?;
+    // User acceptance ends reviewer authority for this cycle, even if a
+    // previously issued child stop could not be persisted.
+    let persisted = super::load(store, &root.session_id)?
+        .ok_or("child_council_stale: root task no longer exists.")?;
+    if root.council_accepted == Some(root.council_since)
+        || (persisted.council_since == root.council_since
+            && persisted.council_accepted == Some(root.council_since))
+    {
+        return Err("child_council_revoked: user accepted the root Council.".into());
+    }
     if root.council_since <= 0 || root.objective.trim().is_empty()
         || !super::active(&root.status)
         || root.workers.iter().any(|w| !w.read_only && super::unsettled(&w.status))
@@ -3066,6 +3076,9 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
     if !super::active(&root.status) {
         return Err("child_council_revoked: root task is no longer active.".into());
     }
+    if root.council_accepted == Some(root.council_since) {
+        return Err("child_council_revoked: user accepted the root Council.".into());
+    }
     require_live_root_session(store, &root_sid)?;
     let config = root.config.council.as_ref().ok_or("Council is off.")?;
     // Membership and delivery authority can change after a leaf was admitted.
@@ -3125,6 +3138,11 @@ pub(super) fn next_leaf_launch(
         || persisted.config.council.as_ref() != root.config.council.as_ref()
     {
         return Err("child_council_stale: root snapshot changed before child launch.".into());
+    }
+    // Never consume queued leaves or mint a triggered S2 wave after the
+    // user accepted this immutable root cycle.
+    if persisted.council_accepted == Some(persisted.council_since) {
+        return Ok(None);
     }
     // A fully authenticated first wave may require a fresh on-demand child
     // review. Only the native scheduler can issue the second wave.

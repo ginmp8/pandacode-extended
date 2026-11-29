@@ -9430,6 +9430,74 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
 }
 
 #[test]
+fn user_accepted_root_revokes_native_child_admission_launch_and_callback() {
+    for strategy in [
+        council::CouncilExecutionStrategy::Parallel,
+        council::CouncilExecutionStrategy::Escalated,
+        council::CouncilExecutionStrategy::TwoPhase,
+    ] {
+        let (state, sid) = state_fixture();
+        {
+            let store = state.store.lock().unwrap();
+            let project = store.session(&sid).unwrap().project_id;
+            for bot in ["accepted-security-child", "accepted-architecture-child"] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                    rusqlite::params![bot, project, storage::now()],
+                ).unwrap();
+            }
+            let mut root = load(&store, &sid).unwrap().unwrap();
+            let mut config = on(9.0, 3, 0);
+            config.strategy = strategy;
+            config.nested_bot_reviewers = ["accepted-security-child", "accepted-architecture-child"]
+                .into_iter().map(|bot| council::CouncilNestedReviewer {
+                    escalation_policy: Default::default(),
+                    bot_id: bot.into(), child_reviewers: 2,
+                    child_target: 9.0, child_max_rounds: 2,
+                }).collect();
+            root.config.council = Some(config);
+            root.status = "ready".into();
+            root.round = 0;
+            save(&store, &mut root).unwrap();
+        }
+        let (started, _) = start_state(&state, &sid, "Review task evidence", None, None).unwrap();
+        dispatch_state(
+            &state, &sid, started.generation, "pandacode_finish_team",
+            json!({"summary":"Begin independent nested reviews."}),
+            &std::sync::atomic::AtomicBool::new(false),
+        ).unwrap();
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        let launch = child_council::next_leaf_launch(&store, &Default::default(), &root)
+            .unwrap().unwrap();
+        child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+        let before = serde_json::to_value(
+            load(&store, &launch.admission.parent).unwrap().unwrap(),
+        ).unwrap();
+        // Model durable human acceptance surviving a failed child stop write.
+        // The original native leaf grant and queued sibling still exist.
+        let mut accepted = root.clone();
+        accepted.council_accepted = Some(accepted.council_since);
+        save(&store, &mut accepted).unwrap();
+        assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+            .unwrap_err().contains("child_council_revoked"));
+        assert!(child_council::next_leaf_launch(&store, &Default::default(), &accepted)
+            .unwrap().is_none());
+        assert!(child_council::next_leaf_launch(&store, &Default::default(), &root).is_err());
+        for snapshot in [&accepted, &root] {
+            assert!(child_council::admit_leaves(&store, snapshot)
+                .unwrap_err().contains("child_council_revoked"));
+        }
+        assert_eq!(serde_json::to_value(
+            load(&store, &launch.admission.parent).unwrap().unwrap(),
+        ).unwrap(), before, "accepted root cannot change an admitted child");
+        assert_eq!(council::status(&accepted).unwrap().state, "accepted",
+            "human acceptance must remain distinct from a native pass");
+    }
+}
+
+#[test]
 fn settled_or_archived_root_revokes_native_child_launch_and_callback_after_admission() {
     let (state, sid) = state_fixture();
     {

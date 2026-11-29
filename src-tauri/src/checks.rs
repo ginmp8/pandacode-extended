@@ -224,6 +224,25 @@ fn manifest_sha256(root: &Path, plan: &Plan) -> Option<String> {
         .ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)))
 }
 
+/// Read-only identity of the currently declared native check and bounded source.
+/// This observes bytes without running a command or establishing artifact approval.
+pub(crate) struct NativeCheckIdentity {
+    pub name: String,
+    pub manifest_sha256: String,
+    pub source_snapshot_sha256: String,
+}
+
+pub(crate) fn current_native_check_identity(root: &Path) -> Option<NativeCheckIdentity> {
+    let source_snapshot_sha256 = source_snapshot_sha256(root)?;
+    let declared = plan(root)?;
+    let manifest_sha256 = manifest_sha256(root, &declared)?;
+    Some(NativeCheckIdentity {
+        name: declared.name,
+        manifest_sha256,
+        source_snapshot_sha256,
+    })
+}
+
 /// Recheck the observed bounded checkout immediately before admitting a new
 /// native task receipt. The execution report and its persistence are separate
 /// operations; neither a prior passing process nor a new observation ID can

@@ -396,6 +396,27 @@ pub struct NativeTaskCouncilInspection {
     pub native: council::CouncilInspection,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_checks: Vec<NativeTaskHostCheckReceipt>,
+    /// Explicit inspection only: historical observations compared with one
+    /// current bounded source sample. This does not grant criterion approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_check_matches: Vec<NativeTaskHostCheckMatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTaskHostCheckMatchState {
+    LegacyManifestOnly,
+    CurrentSnapshotUnavailable,
+    DeclaringCheckChanged,
+    SourceSnapshotChanged,
+    MatchesCurrentBoundedSnapshot,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTaskHostCheckMatch {
+    pub observation_id: String,
+    pub state: NativeTaskHostCheckMatchState,
 }
 
 /// A native host's completed manifest-declared check, correlated to an
@@ -737,7 +758,65 @@ pub(crate) fn inspect_native_task(
             return Err("council_task_stale: stored native host check has invalid or replayed provenance.".into());
         }
     }
-    Ok(NativeTaskCouncilInspection { request: current, native, host_checks: record.host_checks })
+    Ok(NativeTaskCouncilInspection {
+        request: current, native, host_checks: record.host_checks, host_check_matches: Vec::new(),
+    })
+}
+
+/// Explicit consumer inspection can distinguish durable historical execution
+/// from a check whose declaring manifest and bounded source still match.
+/// The ordinary admission, replay and terminal paths do not repeat this scan.
+/// No command, reviewer authorization, score or verdict is created here.
+pub(crate) fn inspect_native_task_with_current_host_checks(
+    store: &Store, session_id: &str, project_id: &str,
+    assignment_key: &str, artifact_sha256: &str, request_id: &str,
+) -> Result<NativeTaskCouncilInspection> {
+    let mut inspected = inspect_native_task(
+        store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+    )?;
+    let current = if inspected.host_checks.iter().any(|receipt| receipt.schema_version == 2) {
+        let workspace = store.workspace_root(project_id, Some(session_id))?;
+        let authorized = native_task_candidate(
+            store, session_id, project_id, assignment_key, artifact_sha256, request_id.to_owned(),
+        )?;
+        if authorized != inspected.request {
+            return Err("council_task_stale: native task changed before host evidence inspection.".into());
+        }
+        crate::checks::validate_native_check_workspace(store, session_id, project_id, &workspace)?;
+        let identity = crate::checks::current_native_check_identity(&workspace);
+        crate::checks::validate_native_check_workspace(store, session_id, project_id, &workspace)?;
+        let after = inspect_native_task(
+            store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+        )?;
+        if after.request != inspected.request
+            || after.host_checks != inspected.host_checks
+            || after.native.team_revision != inspected.native.team_revision
+        {
+            return Err("council_task_stale: native task changed during host evidence inspection.".into());
+        }
+        inspected = after;
+        identity
+    } else {
+        None
+    };
+    inspected.host_check_matches = inspected.host_checks.iter().map(|receipt| {
+        use NativeTaskHostCheckMatchState as MatchState;
+        let state = if receipt.schema_version == 1 {
+            MatchState::LegacyManifestOnly
+        } else if let Some(identity) = current.as_ref() {
+            if receipt.check_name != identity.name || receipt.manifest_sha256 != identity.manifest_sha256 {
+                MatchState::DeclaringCheckChanged
+            } else if receipt.source_snapshot_sha256.as_deref() != Some(identity.source_snapshot_sha256.as_str()) {
+                MatchState::SourceSnapshotChanged
+            } else {
+                MatchState::MatchesCurrentBoundedSnapshot
+            }
+        } else {
+            MatchState::CurrentSnapshotUnavailable
+        };
+        NativeTaskHostCheckMatch { observation_id: receipt.observation_id.clone(), state }
+    }).collect();
+    Ok(inspected)
 }
 
 

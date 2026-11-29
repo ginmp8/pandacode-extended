@@ -9904,6 +9904,15 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
         &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
     ).unwrap();
     assert_eq!(inspected.host_checks, vec![receipt.clone()]);
+    let inspect_current = || council_requests::inspect_native_task_with_current_host_checks(
+        &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
+    ).unwrap();
+    use council_requests::NativeTaskHostCheckMatchState as MatchState;
+    let current = inspect_current();
+    assert_eq!(current.host_check_matches.len(), 1);
+    assert_eq!(current.host_check_matches[0].observation_id, receipt.observation_id);
+    assert_eq!(current.host_check_matches[0].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert!(!current.native.verified_pass, "matching source bytes cannot approve the Council");
     assert!(!inspected.native.verified_pass, "a passing command cannot approve the Council");
     assert!(council_requests::record_native_terminal(
         &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
@@ -9937,6 +9946,7 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
     // A process completed against the old bytes, but publication is delayed.
     // A new observation identity must not make that stale snapshot current.
     std::fs::write(checkout.join("proof.txt"), "changed bytes").unwrap();
+    assert_eq!(inspect_current().host_check_matches[0].state, MatchState::SourceSnapshotChanged);
     assert!(council_requests::record_native_host_check_fixture(&store, &request, &bounded)
         .unwrap_err().contains("host check source or manifest changed"));
     assert_eq!(council_requests::inspect_native_task(
@@ -9956,6 +9966,18 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
     ).unwrap();
     assert_eq!(saved.host_checks.len(), 2);
     assert_eq!(saved.host_checks[1], bounded_receipt);
+    let current = inspect_current();
+    assert_eq!(current.host_check_matches[0].state, MatchState::SourceSnapshotChanged);
+    assert_eq!(current.host_check_matches[1].observation_id, bounded_receipt.observation_id);
+    assert_eq!(current.host_check_matches[1].state, MatchState::MatchesCurrentBoundedSnapshot);
+    std::fs::write(checkout.join("Cargo.toml"), format!("{manifest}\n# changed manifest\n")).unwrap();
+    assert!(inspect_current().host_check_matches.iter().all(|entry|
+        entry.state == MatchState::DeclaringCheckChanged));
+    std::fs::remove_file(checkout.join("Cargo.toml")).unwrap();
+    assert!(inspect_current().host_check_matches.iter().all(|entry|
+        entry.state == MatchState::CurrentSnapshotUnavailable));
+    std::fs::write(checkout.join("Cargo.toml"), manifest).unwrap();
+    assert_eq!(inspect_current().host_check_matches[1].state, MatchState::MatchesCurrentBoundedSnapshot);
     let mut missing_hash = bounded.clone();
     missing_hash["hostObservation"].as_object_mut().unwrap().remove("sourceSnapshotSha256");
     assert!(council_requests::record_native_host_check_fixture(&store, &request, &missing_hash).is_err());
@@ -10036,6 +10058,7 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
     ).unwrap();
     assert_eq!(old_view.host_checks[0].schema_version, 1);
     assert!(old_view.host_checks[0].source_snapshot_sha256.is_none());
+    assert_eq!(inspect_current().host_check_matches[0].state, MatchState::LegacyManifestOnly);
     assert!(!old_view.native.verified_pass);
     persist(&original);
 
@@ -10070,6 +10093,19 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
         &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
     ).unwrap().host_checks, vec![receipt, bounded_receipt],
         "restoring the exact native check history must restore read-only inspection");
+    // A failed command may match the exact current bounded snapshot, but
+    // matching bytes do not change its failed result or create approval.
+    let mut failed = bounded.clone();
+    failed["ok"] = json!(false);
+    failed["hostObservation"]["passed"] = json!(false);
+    failed["hostObservation"]["observationId"] = json!(storage::id());
+    let failed_receipt = council_requests::record_native_host_check_fixture(&store, &request, &failed).unwrap();
+    let current = inspect_current();
+    assert_eq!(current.host_check_matches[2].observation_id, failed_receipt.observation_id);
+    assert_eq!(current.host_check_matches[2].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert!(!current.host_checks[2].check_passed);
+    assert!(!current.native.verified_pass);
+    persist(&original);
 
     // Relinking after a host observation cannot append its evidence
     // to a task now pointing at another checkout under the same project ID.

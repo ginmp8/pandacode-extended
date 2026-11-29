@@ -1603,7 +1603,7 @@ pub async fn architect_council_native_task(
             )?,
         ).map_err(|e| e.to_string()),
         "inspect" if !req_id.is_empty() => serde_json::to_value(
-            council_requests::inspect_native_task(
+            council_requests::inspect_native_task_with_current_host_checks(
                 &store, &session_id, &project_id, &assignment_key, &artifact_sha256, req_id,
             )?,
         ).map_err(|e| e.to_string()),

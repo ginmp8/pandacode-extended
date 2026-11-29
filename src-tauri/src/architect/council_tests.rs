@@ -4750,6 +4750,29 @@ fn resumed_selected_seat_fails_closed_if_bot_was_paused_or_removed() {
         .unwrap_err().contains("removed"));
 }
 
+// A durable delivery without an isolated Council thread or opt-in is still
+// an explicit executor identity. Exercise the shared native boundary without
+// creating an unrelated Council request or broadening Channel authorization.
+fn attach_executor_delivery_without_council(store: &Store, sid: &str, bot_id: &str) {
+    let now = storage::now();
+    store.db.execute(
+        "INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+         VALUES('executor-only-channel','Executor only',?1,?1)", [now],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('executor-only-message','executor-only-channel','user','Execute','in_progress',?1)",
+        [now],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries
+         (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+         VALUES('executor-only-delivery','executor-only-channel','executor-only-message',
+                ?1,?2,'queued',0,?3,?3)",
+        params![bot_id, sid, now],
+    ).unwrap();
+}
+
 #[test]
 fn selected_reviewer_cannot_be_either_current_root_executor() {
     let (store, mut team) = fixture();
@@ -4806,6 +4829,21 @@ fn selected_reviewer_cannot_be_either_current_root_executor() {
     assert!(bot_reviewers::validate_frozen_seat(&store, &binding, false).is_ok());
     assert_eq!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
         .unwrap().unwrap().id, "task-owner");
+
+    // A delivery may still exist when an ordinary thread/task association
+    // does not. A frozen or fresh selected seat cannot review its executor.
+    attach_executor_delivery_without_council(&store, &team.session_id, "task-owner");
+    assert!(bot_reviewers::require_independent_reviewer(&store, &team.session_id, "task-owner")
+        .unwrap_err().contains("own task"));
+    assert!(bot_reviewers::require_independent_reviewer(&store, &team.session_id, "independent").is_ok());
+    assert!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+        .unwrap_err().contains("own task"));
+    assert!(bot_reviewers::seat_bot_inner(&store, &team, 3, None, false)
+        .unwrap_err().contains("own task"));
+    assert!(bot_reviewers::validate_frozen_seat(&store, &binding, false)
+        .unwrap_err().contains("own task"));
+    store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+    assert!(bot_reviewers::validate_frozen_seat(&store, &binding, false).is_ok());
 }
 
 #[test]
@@ -6128,6 +6166,18 @@ fn native_child_coordinator_cannot_be_a_current_root_executor() {
     let denied = child_council::inspect(&store, &started).unwrap_err();
     assert!(denied.contains("task executor cannot coordinate its own child Council"), "{denied}");
     store.db.execute("UPDATE bot_threads SET bot_id='root-owner' WHERE session_id=?1", [&sid]).unwrap();
+    let restored = child_council::inspect(&store, &started).unwrap();
+    assert_eq!(children.iter().map(|child| &child.child_session_id).collect::<Vec<_>>(),
+        restored.iter().map(|child| &child.child_session_id).collect::<Vec<_>>());
+
+    // The durable delivery itself, not Council opt-in or a thread marker,
+    // identifies an executor. Existing child authority must be revoked.
+    attach_executor_delivery_without_council(&store, &sid, "child-security");
+    let denied = child_council::inspect(&store, &started).unwrap_err();
+    assert!(denied.contains("task executor cannot coordinate its own child Council"), "{denied}");
+    let denied = child_council::reserve(&store, &started).unwrap_err();
+    assert!(denied.contains("task executor cannot coordinate its own child Council"), "{denied}");
+    store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
     let restored = child_council::inspect(&store, &started).unwrap();
     assert_eq!(children.iter().map(|child| &child.child_session_id).collect::<Vec<_>>(),
         restored.iter().map(|child| &child.child_session_id).collect::<Vec<_>>());

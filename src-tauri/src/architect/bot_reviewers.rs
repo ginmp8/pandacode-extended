@@ -6,11 +6,14 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Only a direct bot conversation or explicitly assigned bot task establishes
-/// executor identity. Sharing a project does not identify an executing bot.
-fn executors(store: &Store, session_id: &str) -> Result<HashSet<String>> {
+/// A direct bot conversation, assigned task or durable Channel delivery
+/// establishes executor identity. Sharing a project alone does not.
+/// A delivery remains an executor binding even without a thread or Council opt-in.
+pub(super) fn executors(store: &Store, session_id: &str) -> Result<HashSet<String>> {
     let mut stmt = store.db.prepare(
-        "SELECT bot_id FROM bot_threads WHERE session_id=?1 UNION SELECT bot_id FROM bot_tasks WHERE session_id=?1",
+        "SELECT bot_id FROM bot_threads WHERE session_id=?1
+         UNION SELECT bot_id FROM bot_tasks WHERE session_id=?1
+         UNION SELECT bot_id FROM bot_shared_channel_deliveries WHERE session_id=?1",
     ).map_err(|e| e.to_string())?;
     let ids = stmt.query_map([session_id], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;

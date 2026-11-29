@@ -102,12 +102,9 @@ fn child_config(root: &CouncilConfig, child: &CouncilNestedReviewer) -> Result<T
 // Check every explicit owner, not an arbitrary first result of a UNION.
 // Project membership alone does not identify the executor.
 fn require_independent_coordinator(store: &Store, root_id: &str, bot_id: &str) -> Result<()> {
-    let is_executor: bool = store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND bot_id=?2
-                       UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1 AND bot_id=?2)",
-        params![root_id, bot_id], |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
-    if is_executor {
+    // The same native executor identity boundary applies to direct and
+    // nested reviewer sources, including a delivery without its thread.
+    if super::bot_reviewers::executors(store, root_id)?.contains(bot_id) {
         return Err("reviewer_unavailable: the task executor cannot coordinate its own child Council.".into());
     }
     Ok(())

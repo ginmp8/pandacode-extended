@@ -428,7 +428,7 @@ pub(super) fn require_observed_issue_replay(
     selection: Option<&ObservedIssueSelection>,
 ) -> Result<()> {
     let existing: Option<String> = tx.query_row(
-        "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='source_issue_admitted'
+        "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind IN ('source_issue_admitted','source_pull_admitted')
          ORDER BY id LIMIT 1", [ticket_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
     if existing != selection.map(ObservedIssueSelection::audit_detail) {
@@ -452,10 +452,14 @@ pub(super) fn validate_observed_issue(
     let src = source(store, &selection.source_id)?;
     if src.orchestration_id != team.id || src.mode != "observe"
         || src.policy_revision != selection.source_revision
-        || !matches!(src.event_kind.as_str(), "issues.opened" | "issues.reopened")
     {
-        return Err("Issue source is not the selected Team's current Observe policy.".into());
+        return Err("Source is not the selected Team's current Observe policy.".into());
     }
+    let subject_prefix = match src.event_kind.as_str() {
+        "issues.opened" | "issues.reopened" => "issue:",
+        "pull_request.opened" | "pull_request.reopened" => "pull:",
+        _ => return Err("Only issue or PR opened/reopened receipts support explicit Demand staging.".into()),
+    };
     // A damaged receipt watermark cannot authorize a new Demand. Replay
     // of an already admitted request remains read-only via its original key.
     require_source_cursor_integrity(tx, &src)?;
@@ -479,18 +483,18 @@ pub(super) fn validate_observed_issue(
                 &src.repository,&src.actor_filter,&src.event_kind],
         |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional().map_err(|e| e.to_string())?
-        .ok_or("No currently attested permitted issue receipt matches this selection.")?;
-    if repository_id <= 0 || !subject_key.starts_with("issue:") || !valid_thread_key(&subject_key) {
-        return Err("Observed receipt does not identify an exact GitHub issue.".into());
+        .ok_or("No currently attested permitted lifecycle receipt matches this selection.")?;
+    if repository_id <= 0 || !subject_key.starts_with(subject_prefix) || !valid_thread_key(&subject_key) {
+        return Err("Observed receipt does not identify the exact GitHub thread type.".into());
     }
     let identity = format!("{repository_id} / {subject_key}");
     let previously_admitted: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_audit a JOIN sa_tickets t ON t.id=a.ticket_id
-         WHERE t.orchestration_id=?1 AND a.kind='source_issue_subject' AND a.detail=?2)",
+         WHERE t.orchestration_id=?1 AND a.kind IN ('source_issue_subject','source_pull_subject') AND a.detail=?2)",
         params![&team.id,&identity], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if previously_admitted {
-        return Err("This observed issue already has an admitted Demand in this Team.".into());
+        return Err("This observed thread already has an admitted Demand in this Team.".into());
     }
     Ok(ObservedIssue { subject_key, identity })
 }
@@ -500,9 +504,16 @@ pub(super) fn bind_observed_issue(
     selection: &ObservedIssueSelection, issue: &ObservedIssue,
 ) -> Result<()> {
     link_thread_in_tx(store, tx, &selection.source_id, ticket_id, &issue.subject_key)?;
+    // Keep existing issue audit names for historical compatibility. PR
+    // admissions carry their own typed provenance and share the replay gate.
+    let (admitted_kind, subject_kind) = if issue.subject_key.starts_with("pull:") {
+        ("source_pull_admitted", "source_pull_subject")
+    } else {
+        ("source_issue_admitted", "source_issue_subject")
+    };
     for (kind, detail) in [
-        ("source_issue_admitted", selection.audit_detail()),
-        ("source_issue_subject", issue.identity.clone()),
+        (admitted_kind, selection.audit_detail()),
+        (subject_kind, issue.identity.clone()),
     ] {
         tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,?2,?3,?4)",
@@ -4199,6 +4210,122 @@ mod tests {
         assert_eq!(list_thread_links(&reopened, reopened_id).unwrap()[0].subject_key, "issue:43");
         assert_eq!(super::super::get_ticket(&reopened,id).unwrap().objective,
             "Inspect local checkout");
+    }
+
+    #[test]
+    fn explicit_observed_pull_staging_preserves_typed_receipts_and_thread_identity() {
+        let (mut store, path) = fixture();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('pull-project','Disposable','/tmp/sa-observed-pull')",
+            [],
+        ).unwrap();
+        for (id,name) in [("pull-router","Router"),("pull-worker","Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'pull-project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let team = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Observed PR Team".into(), coordinator_bot_id:"pull-router".into(),
+            worker_bot_id:"pull-worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&team.id],
+        ).unwrap();
+        let count = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
+            |row| row.get::<_,i64>(0)).unwrap();
+        let mut original_ticket = String::new();
+        let mut original_selection = None;
+        for (index, action) in ["opened", "reopened", "labeled"].into_iter().enumerate() {
+            let kind = format!("pull_request.{action}");
+            let off = create_source(&store, &team.id, "owner/repo", "trusted-bot", &kind).unwrap();
+            let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+            let sequence = 5_000_099_200_i64 + 2 * index as i64;
+            let number = if action == "reopened" { 72 } else { 71 };
+            let feed = serde_json::json!([
+                {"id":(sequence+1).to_string(),"type":"PullRequestEvent","created_at":"2026-11-12T09:02:00Z",
+                 "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+                 "payload":{"action":action,"pull_request":{"number":number,"body":"Untrusted PR text"}}},
+                {"id":sequence.to_string(),"type":"PullRequestEvent","created_at":"2026-11-12T09:01:00Z",
+                 "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+                 "payload":{"action":action,"pull_request":{"number":71}}}
+            ]);
+            let before = count(&store);
+            let observed = poll_authenticated_events_with_repository_id_scoped(
+                &store, &on, 0, &feed, "operator", 1,
+                ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None },
+            ).unwrap();
+            assert_eq!(observed.recorded, 2);
+            assert_eq!(count(&store), before, "Observe never admits a Demand");
+            let selection = ObservedIssueSelection {
+                source_id:on.id.clone(), delivery_id:(sequence+1).to_string(),
+                source_revision:on.policy_revision, team_revision:team.policy_revision+1,
+            };
+            if action == "labeled" {
+                assert!(super::super::stage_observed_issue(
+                    &mut store,&team.id,"pull-worker","Inspect checkout","triage",&selection,false,
+                ).is_err());
+                assert_eq!(count(&store), before);
+                continue;
+            }
+            let stale = ObservedIssueSelection { source_revision:off.policy_revision, ..selection.clone() };
+            assert!(super::super::stage_observed_issue(
+                &mut store,&team.id,"pull-worker","Inspect checkout","stale",&stale,false,
+            ).is_err());
+            if action == "reopened" {
+                let duplicate = ObservedIssueSelection { delivery_id:sequence.to_string(), ..selection.clone() };
+                assert!(super::super::stage_observed_issue(
+                    &mut store,&team.id,"pull-worker","Inspect checkout","duplicate",&duplicate,false,
+                ).is_err());
+            }
+            store.db.execute("UPDATE sa_event_decisions SET subject_key='issue:71' WHERE source_id=?1 AND delivery_id=?2",
+                params![&on.id,&selection.delivery_id]).unwrap();
+            assert!(super::super::stage_observed_issue(
+                &mut store,&team.id,"pull-worker","Inspect checkout","wrong-type",&selection,false,
+            ).is_err());
+            let expected = format!("pull:{number}");
+            store.db.execute("UPDATE sa_event_decisions SET subject_key=?3 WHERE source_id=?1 AND delivery_id=?2",
+                params![&on.id,&selection.delivery_id,&expected]).unwrap();
+            assert_eq!(count(&store), before);
+            let ticket = super::super::stage_observed_issue(
+                &mut store,&team.id,"pull-worker","Inspect checkout",action,&selection,action=="reopened",
+            ).unwrap();
+            assert_eq!(ticket.state,"blocked");
+            assert_eq!(ticket.objective,"Inspect checkout");
+            assert_eq!(list_thread_links(&store,&ticket.id).unwrap()[0].subject_key,expected);
+            assert_eq!(count(&store), before+1);
+            let replay = super::super::headless_queue_observed_issue(
+                &path,&team.id,"pull-worker","Inspect checkout",action,&selection,action=="reopened",
+            ).unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&replay).unwrap();
+            assert_eq!(receipt["ticketId"],ticket.id);
+            assert_eq!(receipt["providerDispatchedByCommand"],false);
+            assert_eq!(receipt["allowedSideEffects"],false);
+            assert!(super::super::headless_queue_observed_issue(
+                &path,&team.id,"pull-worker","Inspect checkout","another-key",&selection,false,
+            ).is_err());
+            if action == "opened" {
+                unlink_thread(&store,&on.id,&ticket.id,&expected).unwrap();
+                set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
+                original_ticket = ticket.id;
+                original_selection = Some(selection);
+            }
+        }
+        let original = original_selection.unwrap();
+        drop(store);
+        let replay = super::super::headless_queue_observed_issue(
+            &path,&team.id,"pull-worker","Inspect checkout","opened",&original,false,
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&replay).unwrap();
+        assert_eq!(receipt["ticketId"],original_ticket);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(count(&reopened),2);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments",[],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_effect_receipts",[],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]

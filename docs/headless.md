@@ -1272,24 +1272,24 @@ The same ready-plan fence applies to new headless dispatch intents and native
 Desktop/headless admission; a replay of an existing intent is inspection only.
 No headless provider launch or automatic scheduling is implied.
 
-### Explicit staging from a GitHub Observe issue receipt
+### Explicit staging from a GitHub Observe issue or PR receipt
 
-After inspecting the Team policy revision and a source's permitted, attested `issues.opened` or `issues.reopened` decision, a local operator may explicitly stage a Demand:
+After inspecting the Team policy revision and a source's permitted, attested `issues.opened`, `issues.reopened`, `pull_request.opened` or `pull_request.reopened` decision, a local operator may explicitly stage a Demand. The existing command name is retained for compatibility; the exact receipt determines its thread type:
 
 ```sh
 pandacode serve --queue-observed-issue TEAM WORKER SOURCE SOURCE_REVISION DELIVERY_ID TEAM_REVISION REQUEST_KEY objective.txt
 ```
 
-The objective is the operator's bounded UTF-8 file, not GitHub issue text. The source must currently be in Observe and both revisions must match. The native transaction creates a blocked manual Ticket, its read-only Mandate, exact issue link and immutable receipt provenance together. A repeated key with identical inputs returns the existing Ticket; different selections or repeated admission of the same attested issue in the same Team are rejected even after unlinking. Observe polling itself never stages work. This command does not grant tools, start a provider, approve a Council review or enable Auto. Native explicit dispatch must still revalidate authority. Historical name-only receipts are not eligible; no remote repository write is performed.
+The objective is the operator's bounded UTF-8 file, not GitHub issue or PR text. The source must currently be in Observe and both revisions must match. The native transaction creates a blocked manual Ticket, its read-only Mandate, exact typed issue or PR link and immutable receipt provenance together. A repeated key with identical inputs returns the existing Ticket; different selections or repeated admission of the same attested thread in the same Team are rejected even after unlinking. Observe polling itself never stages work. This command does not grant tools, start a provider, approve a Council review or enable Auto. Native explicit dispatch must still revalidate authority. Historical name-only receipts are not eligible; no remote repository write is performed.
 
 
-To stage the same attested issue with Coordinator-first planning, explicitly choose the Coordinator-first initial role in the Desktop Sources form, or use the equivalent CLI command below. Staging does not start a provider. Desktop Retry at the exact Ticket revision admits the original Coordinator through the same native read-only reservation as serve; an existing live CLI dispatch request must be cancelled or consumed first. Worker execution still requires review of the Coordinator plan. The cross-Team Demand retry confirmation reads the initial role from the native Ticket snapshot and rechecks that role, archive state and exact revision at confirmation; this projection does not grant execution.
+To stage the same attested thread with Coordinator-first planning, explicitly choose the Coordinator-first initial role in the Desktop Sources form, or use the equivalent CLI command below. Staging does not start a provider. Desktop Retry at the exact Ticket revision admits the original Coordinator through the same native read-only reservation as serve; an existing live CLI dispatch request must be cancelled or consumed first. Worker execution still requires review of the Coordinator plan. The cross-Team Demand retry confirmation reads the initial role from the native Ticket snapshot and rechecks that role, archive state and exact revision at confirmation; this projection does not grant execution.
 
 ```sh
 pandacode serve --queue-coordinated-observed-issue TEAM WORKER SOURCE SOURCE_REVISION DELIVERY_ID TEAM_REVISION REQUEST_KEY objective.txt
 ```
 
-This uses the same receipt, source/Team revision and issue-identity checks. The resulting manual Demand has `initialRole: "coordinator"`. A live serve host must consume a separate explicit `--dispatch-ticket` intent before any Coordinator session exists; Worker admission and plan dispatch cannot bypass this initial step. Replaying the request key cannot switch the initial role, and the same attested issue cannot create another Demand by switching modes. Native Coordinator planning remains read-only, and any Worker plan still requires explicit review. Revoking the source prevents fresh source-linked staging; previously staged manual Demands have their own local-user Mandate and must be stopped or revoked independently. Observe alone never launches or stages work. This is **not** GitHub Auto and does not authorize external effects.
+This uses the same receipt, source/Team revision and typed thread-identity checks. The resulting manual Demand has `initialRole: "coordinator"`. A live serve host must consume a separate explicit `--dispatch-ticket` intent before any Coordinator session exists; Worker admission and plan dispatch cannot bypass this initial step. Replaying the request key cannot switch the initial role, and the same attested thread cannot create another Demand by switching modes. Native Coordinator planning remains read-only, and any Worker plan still requires explicit review. Revoking the source prevents fresh source-linked staging; previously staged manual Demands have their own local-user Mandate and must be stopped or revoked independently. Observe alone never launches or stages work. This is **not** GitHub Auto and does not authorize external effects.
 
 ### Explicit live headless Worker dispatch (schema v57)
 

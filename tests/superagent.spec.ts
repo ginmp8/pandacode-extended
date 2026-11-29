@@ -1078,7 +1078,7 @@ test('SuperAgent examples only fill names and leave all authorization disabled',
 
 
 
-for (const eventKind of ['issues.opened', 'issues.reopened'] as const) {
+for (const eventKind of ['issues.opened', 'issues.reopened', 'pull_request.opened', 'pull_request.reopened'] as const) {
 test(`explicit ${eventKind} staging confirms exact native source and Worker without launching`, async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
@@ -1089,6 +1089,7 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
     const requests: unknown[] = [];
     const tickets: unknown[] = [];
     let gapVerified = false;
+    const prefix = eventKind.startsWith('pull_request.') ? 'pull' : 'issue';
     const team = {id:'team',name:'Issue Team',coordinatorBotId:'router',workerBotId:'worker',
       enabled:true,policyRevision:3,workerCount:1,reviewerCount:0};
     const source = {id:'source',orchestrationId:'team',repository:'owner/repo',
@@ -1116,14 +1117,16 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
         return {scanned:1,recorded:0,duplicates:1,selfIgnored:0,pagesFetched:1} as never;
       }
       if(command==='superagent_source_decisions') return [
-        {sourceId:'source',deliveryId:'5',eventKind,subjectKey:'issue:42',
+        {sourceId:'source',deliveryId:'5',eventKind,subjectKey:prefix+':42',
           decision:'observed_permitted',sequence:5,policyRevision:2,at:1794444000000},
-        {sourceId:'source',deliveryId:'4',eventKind,subjectKey:'issue:43',
+        {sourceId:'source',deliveryId:'4',eventKind,subjectKey:prefix+':43',
           decision:'observed_permitted',sequence:4,policyRevision:1,at:1794444000000},
-        {sourceId:'source',deliveryId:'3',eventKind,subjectKey:'issue:44',
+        {sourceId:'source',deliveryId:'3',eventKind,subjectKey:prefix+':44',
           decision:'observed_denied',sequence:3,policyRevision:2,at:1794444000000},
         {sourceId:'source',deliveryId:'2',eventKind:eventKind==='issues.opened'?'issues.reopened':'issues.opened',
-          subjectKey:'issue:45',decision:'observed_permitted',sequence:2,policyRevision:2,at:1794444000000},
+          subjectKey:prefix+':45',decision:'observed_permitted',sequence:2,policyRevision:2,at:1794444000000},
+        {sourceId:'source',deliveryId:'1',eventKind,subjectKey:(prefix==='issue'?'pull':'issue')+':46',
+          decision:'observed_permitted',sequence:1,policyRevision:2,at:1794444000000},
       ] as never;
       if(command==='superagent_ticket' && args?.ticketId==='native-issue-demand') return tickets[0] as never;
       if(command==='superagent_stage_observed_issue') {
@@ -1141,11 +1144,15 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   await host.getByRole('button',{name:'Sources',exact:true}).click();
   await host.getByRole('button',{name:'Load sources'}).click();
   await host.getByRole('button',{name:'View decisions'}).click();
-  const issues=host.getByRole('combobox',{name:'Observed issue'});
+  const pull = eventKind.startsWith('pull_request.');
+  const label = pull ? 'pull request' : 'issue';
+  const titleLabel = pull ? 'Pull request' : 'Issue';
+  const coordinated = eventKind.endsWith('.reopened');
+  const issues=host.getByRole('combobox',{name:'Observed '+label});
   await expect(issues.locator('option')).toHaveCount(2);
   await host.getByRole('button',{name:'Inspect source health'}).click();
-  await expect(host.getByRole('region',{name:'Source integrity'})).toContainText('New issue Demand staging is blocked');
-  await expect(host.getByRole('button',{name:'Review issue Demand'})).toHaveCount(0);
+  await expect(host.getByRole('region',{name:'Source integrity'})).toContainText('New '+label+' Demand staging is blocked');
+  await expect(host.getByRole('button',{name:'Review '+label+' Demand'})).toHaveCount(0);
   await expect(host).not.toHaveAttribute('data-requests',/./);
   await host.getByRole('button',{name:'Poll authenticated GitHub'}).click();
   await expect(host.getByText('Authenticated bounded poll:',{exact:false})).toBeVisible();
@@ -1154,17 +1161,17 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   await expect(host.getByRole('region',{name:'Source integrity'})).toContainText('was verified by a later bounded feed');
   await expect(issues.locator('option')).toHaveCount(2);
   await issues.selectOption('5');
-  await host.getByRole('combobox',{name:'Issue Worker'}).selectOption('worker');
-  await host.getByRole('combobox',{name:'Initial role'}).selectOption(eventKind==='issues.reopened'?'coordinator':'worker');
-  await host.getByRole('textbox',{name:'Issue Demand objective'}).fill('Inspect issue');
-  await host.getByRole('button',{name:'Review issue Demand'}).click();
-  await expect(host.getByText('Stage owner/repo issue:42',{exact:false})).toBeVisible();
+  await host.getByRole('combobox',{name:titleLabel+' Worker'}).selectOption('worker');
+  await host.getByRole('combobox',{name:'Initial role'}).selectOption(coordinated?'coordinator':'worker');
+  await host.getByRole('textbox',{name:titleLabel+' Demand objective'}).fill('Inspect issue');
+  await host.getByRole('button',{name:'Review '+label+' Demand'}).click();
+  await expect(host.getByText('Stage owner/repo '+(pull?'pull':'issue')+':42',{exact:false})).toBeVisible();
   await expect(host).not.toHaveAttribute('data-requests',/./);
   await host.getByRole('button',{name:'Confirm',exact:true}).click();
-  await expect(host.getByText('Native issue Demand native-issue-demand recorded',{exact:false})).toBeVisible();
+  await expect(host.getByText('Native '+label+' Demand native-issue-demand recorded',{exact:false})).toBeVisible();
   const requests=JSON.parse((await host.getAttribute('data-requests'))!);
   expect(requests).toEqual([{orchestrationId:'team',workerBotId:'worker',objective:'Inspect issue',
-    coordinated:eventKind==='issues.reopened',
+    coordinated,
     sourceId:'source',deliveryId:'5',sourceRevision:2,teamRevision:3,requestKey:expect.any(String)}]);
 });
 }

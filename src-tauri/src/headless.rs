@@ -936,7 +936,7 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 match result {
                     Ok(status) => { println!("{status}"); std::process::exit(0) }
                     Err(error) => {
-                        eprintln!("SuperAgent observed issue staging failed: {error}");
+                        eprintln!("SuperAgent observed thread staging failed: {error}");
                         std::process::exit(1)
                     }
                 }
@@ -3031,7 +3031,7 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --queue-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
   --queue-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
                          Explicitly stage a read-only Demand from an attested Observe
-                         issue-opened receipt and a local objective. No automatic launch.
+                         issue/PR opened or reopened receipt and a local objective. No automatic launch.
   --queue-demand <team-id> <request-key> <objective-file>
                          Persist a blocked, read-only manual Ticket from a local UTF-8 file
                          (max 16 KiB). Does not grant tools or dispatch a provider.

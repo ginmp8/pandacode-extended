@@ -428,8 +428,9 @@ let demandArchived = false;
         ' · Head ' + safe(entry.checkHeadSha.slice(0, 12)) +
         ' · Completed ' + safe(activityTime(entry.checkCompletedAt))
       : ' · Check outcome unavailable (legacy receipt)';
-  const isIssueIntakeKind = (kind: string): boolean =>
-    kind === 'issues.opened' || kind === 'issues.reopened';
+  const isDemandIntakeKind = (kind: string): boolean =>
+    kind === 'issues.opened' || kind === 'issues.reopened' ||
+    kind === 'pull_request.opened' || kind === 'pull_request.reopened';
   // A receipt is context, never a grant. The native transaction must recheck
   // the selected Team, source policy, attested identities and request key.
   function observedIssueIntake() {
@@ -437,7 +438,7 @@ let demandArchived = false;
     const source = sources.find(item => item.id === decisionSourceId);
     if (!team?.enabled || team.reviewerCount !== 0 ||
         !source || source.orchestrationId !== team.id ||
-        source.mode !== 'observe' || !isIssueIntakeKind(source.eventKind)) return null;
+        source.mode !== 'observe' || !isDemandIntakeKind(source.eventKind)) return null;
     // A known native quarantine must not offer a new staging action. The
     // admission transaction still rechecks fresh state even without this view.
     if (sourceIntegrity?.sourceId === source.id &&
@@ -449,11 +450,15 @@ let demandArchived = false;
       roleRoster.policyRevision === team.policyRevision &&
       roleRoster.reviewerBotIds.length === 0 ? roleRoster.workerBotIds : [];
     const eligibleWorkers = workers.filter(id => bots.some(bot => bot.id === id && !bot.paused));
+    const pull = source.eventKind.startsWith('pull_request.');
+    const typedThread = pull ? /^pull:[1-9][0-9]{0,11}$/ : /^issue:[1-9][0-9]{0,11}$/;
+    const subjectLabel = pull ? 'pull request' : 'issue';
+    const titleLabel = pull ? 'Pull request' : 'Issue';
     const receipts = decisions.filter(d => d.sourceId === source.id &&
       d.eventKind === source.eventKind && d.decision === 'observed_permitted' &&
-      d.policyRevision === source.policyRevision && /^issue:[1-9][0-9]*$/.test(d.subjectKey));
+      d.policyRevision === source.policyRevision && typedThread.test(d.subjectKey));
     return eligibleWorkers.length && receipts.length
-      ? {team, source, workers:eligibleWorkers, receipts} : null;
+      ? {team, source, workers:eligibleWorkers, receipts, subjectLabel, titleLabel} : null;
   }
 
   let pendingObservedIssue: {identity:string; key:string} | null = null;
@@ -972,18 +977,18 @@ let demandArchived = false;
       '">Inspect source health</button></li>').join('');
     const issueIntake = observedIssueIntake();
     const issueIntakeForm = issueIntake
-      ? '<form data-sa-form="observed-issue-demand"><h5>Stage an observed issue as a manual Demand</h5>' +
+      ? '<form data-sa-form="observed-issue-demand"><h5>Stage an observed ' + issueIntake.subjectLabel + ' as a manual Demand</h5>' +
         '<p>Explicit read-only staging only. No provider starts; native retry is required later.</p>' +
-        '<label>Observed issue<select name="deliveryId" required><option value="">Select a recorded issue</option>' +
+        '<label>Observed ' + issueIntake.subjectLabel + '<select name="deliveryId" required><option value="">Select a recorded ' + issueIntake.subjectLabel + '</option>' +
         issueIntake.receipts.map(d => '<option value="' + safe(d.deliveryId) + '">' +
           safe(d.subjectKey) + ' · ' + safe(d.deliveryId) + '</option>').join('') + '</select></label>' +
-        '<label>Issue Worker<select name="workerBotId" required><option value="">Select a Worker</option>' +
+        '<label>' + issueIntake.titleLabel + ' Worker<select name="workerBotId" required><option value="">Select a Worker</option>' +
         issueIntake.workers.map(id => '<option value="' + safe(id) + '">' +
           safe(botName(id)) + '</option>').join('') + '</select></label>' +
         '<label>Initial role<select name="initialRole"><option value="worker">Worker directly</option>' +
         '<option value="coordinator">Coordinator first (review plan before Worker)</option></select></label>' +
-        '<label>Issue Demand objective<textarea name="objective" rows="3" maxlength="16000" required></textarea></label>' +
-        '<button type="submit">Review issue Demand</button></form>' : '';
+        '<label>' + issueIntake.titleLabel + ' Demand objective<textarea name="objective" rows="3" maxlength="16000" required></textarea></label>' +
+        '<button type="submit">Review ' + issueIntake.subjectLabel + ' Demand</button></form>' : '';
     const sourcePanel = '<section class="sa-event-sources" aria-label="GitHub event sources">' +
       '<h4>GitHub event sources</h4><p>Off/Observe only. Authenticated GitHub Events polling is bounded; Checks API requires an explicit Check Run ID or an explicitly linked PR and a unique matching PR head. Neither is a gap-free subscription or an authorization to launch tasks or external writes.</p>' +
       (!sourcesLoaded ? '<button type="button" data-sa-load-sources>Load sources</button>'
@@ -1050,7 +1055,9 @@ let demandArchived = false;
                   safe(sourceIntegrity.historyGapReason === 'cursor_missing'
                     ? 'stored cursor absent from bounded feed' : 'bounded feed exhausted') +
                   '). Observed ' + safe(sourceIntegrity.historyGapOccurrences ?? 1) +
-                  ' time(s). Operator reconciliation required; no lost events have been inferred or replayed. New issue Demand staging is blocked until the exact cursor is verified.</p>')
+                  ' time(s). Operator reconciliation required; no lost events have been inferred or replayed. New ' +
+                  (sources.find(src => src.id === sourceIntegrity?.sourceId)?.eventKind.startsWith('pull_request.') ? 'pull request' : 'issue') +
+                  ' Demand staging is blocked until the exact cursor is verified.</p>')
               : '') +
             '<p>Observation only. No GitHub subscription completeness, worker admission, Council pass, or Auto authorization is implied.</p>' +
             '</section>' : '') +
@@ -3382,7 +3389,7 @@ let demandArchived = false;
         decisionSourceId = id; decisions = loaded;
         const team = current();
         if (team && (team.workerCount ?? 0) > 1 && team.reviewerCount === 0 &&
-            sources.some(src => src.id === id && src.mode === 'observe' && isIssueIntakeKind(src.eventKind))) {
+            sources.some(src => src.id === id && src.mode === 'observe' && isDemandIntakeKind(src.eventKind))) {
           roleRoster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
           workerOrder = [...roleRoster.workerBotIds];
           reviewerDraft = [...roleRoster.reviewerBotIds];
@@ -3969,7 +3976,7 @@ let demandArchived = false;
       const receipt = intake?.receipts.find(d => d.deliveryId === deliveryId);
       if (!['worker','coordinator'].includes(initialRole) || !intake || !receipt || !intake.workers.includes(workerBotId) || !objective ||
           new TextEncoder().encode(objective).length > 16 * 1024 || objective.includes('\0')) {
-        error = 'Select a current permitted issue and configured Worker, and provide a bounded objective.';
+        error = 'Select a current permitted issue or pull request and configured Worker, and provide a bounded objective.';
         render(); return;
       }
       const input = {
@@ -3992,8 +3999,9 @@ let demandArchived = false;
         if (!fresh || fresh.team.id !== input.orchestrationId ||
             fresh.team.policyRevision !== input.teamRevision || fresh.source.id !== input.sourceId ||
             fresh.source.policyRevision !== input.sourceRevision || !fresh.workers.includes(workerBotId) ||
-            !fresh.receipts.some(d => d.deliveryId === deliveryId)) {
-          throw new Error('Observed issue selection changed. Review the current source again.');
+            !fresh.receipts.some(d => d.deliveryId === deliveryId && d.subjectKey === receipt.subjectKey &&
+              d.eventKind === receipt.eventKind)) {
+          throw new Error('Observed thread selection changed. Review the current source again.');
         }
         const saved = await call<Ticket>('superagent_stage_observed_issue',{
           input:{...input,requestKey:request.key},
@@ -4001,7 +4009,7 @@ let demandArchived = false;
         if (!saved || typeof saved.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(saved.id) ||
             saved.orchestrationId !== input.orchestrationId || saved.objective !== objective ||
             !Number.isSafeInteger(saved.revision) || saved.revision < 0) {
-          throw new Error('Native issue Demand acknowledgement is inconsistent. Inspect before retrying.');
+          throw new Error('Native '+intake.subjectLabel+' Demand acknowledgement is inconsistent. Inspect before retrying.');
         }
         // Independently re-read the exact Ticket, including an older idempotent
         // replay outside the latest list page. Preserve the request key on failure.
@@ -4009,11 +4017,11 @@ let demandArchived = false;
         if (!verified || verified.id !== saved.id || verified.orchestrationId !== input.orchestrationId ||
             verified.objective !== objective || !Number.isSafeInteger(verified.revision) ||
             verified.revision < saved.revision) {
-          throw new Error('Issue Demand may already exist; refresh native history before retrying.');
+          throw new Error(intake.titleLabel+' Demand may already exist; refresh native history before retrying.');
         }
         await reload();
         pendingObservedIssue = null;
-        feedback = 'Native issue Demand ' + verified.id + ' recorded (' + verified.state +
+        feedback = 'Native ' + intake.subjectLabel + ' Demand ' + verified.id + ' recorded (' + verified.state +
           '). No provider or external effect was started by staging.';
       });
       return;

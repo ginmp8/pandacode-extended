@@ -543,7 +543,25 @@ pub(super) fn ticket_worker_attempt_limit(store:&Store,ticket_id:&str)->Result<i
     .ok_or_else(||"Missing or invalid task-effective worker-attempt budget.".into())
 }
 
+// A Store mutex only serializes callers in one process. Detached headless
+// operators may commit a new Team policy between two SQLite SELECTs.
+// Reuse a caller-owned transaction (including admission/write transactions)
+// rather than opening a nested transaction or releasing their authority.
+fn with_roster_snapshot<T>(store:&Store,read:impl FnOnce()->Result<T>)->Result<T> {
+    if !store.db.is_autocommit() {
+        return read();
+    }
+    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let result=read()?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+
 pub(crate) fn read(store:&Store,id:&str)->Result<TeamRoster> {
+    with_roster_snapshot(store,||read_in_snapshot(store,id))
+}
+
+fn read_in_snapshot(store:&Store,id:&str)->Result<TeamRoster> {
     let config=configuration(store,id)?;
     let mut workers=vec![config.worker_bot_id.clone()];
     let mut reviewers=Vec::new();
@@ -646,6 +664,12 @@ pub struct EffectiveTeam {
 /// Library presence or an accepted package finding cannot prove a harness will
 /// actually invoke a Skill. No admission/permission is inferred by this view.
 fn effective_team(
+    store:&Store,id:&str,library:&HashMap<String,LibraryStatus>,
+)->Result<EffectiveTeam> {
+    with_roster_snapshot(store,||effective_team_in_snapshot(store,id,library))
+}
+
+fn effective_team_in_snapshot(
     store:&Store,id:&str,library:&HashMap<String,LibraryStatus>,
 )->Result<EffectiveTeam> {
     let config=configuration(store,id)?;
@@ -1197,6 +1221,65 @@ pub async fn superagent_roster_update(window:tauri::WebviewWindow,state:State<'_
 mod tests {
     use super::*;
     use crate::storage;
+
+    #[test]
+    fn team_roster_and_effective_profiles_share_a_snapshot_across_detached_edits() {
+        let path=std::env::temp_dir().join(format!("sa-roster-snapshot-{}.sqlite3",storage::id()));
+        let writer=Store::open(&path).unwrap();
+        writer.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('p','Team','/tmp/sa-roster-snapshot')",[],
+        ).unwrap();
+        for id in ["lead","worker","additional","replacement"] {
+            writer.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'p','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg=create_with_roster(&writer,NewOrchestration {
+            name:"Snapshot Team".into(),coordinator_bot_id:"lead".into(),
+            worker_bot_id:"worker".into(),
+        },RosterInput {
+            worker_bot_ids:vec!["worker".into(),"additional".into()],
+            reviewer_bot_ids:vec![],
+        }).unwrap();
+        let reader=Store::open_read_only(&path).unwrap();
+        with_roster_snapshot(&reader,|| {
+            assert!(!reader.db.is_autocommit());
+            let before=configuration(&reader,&cfg.id)?;
+            let changed=set(&writer,&cfg.id,before.policy_revision,&RosterInput {
+                worker_bot_ids:vec!["worker".into(),"replacement".into()],
+                reviewer_bot_ids:vec![],
+            })?;
+            assert_eq!(changed.policy_revision,before.policy_revision+1);
+            // Reuse the pinned snapshot for nested readers even after an
+            // independent connection has committed the newer Team policy.
+            let roster=read(&reader,&cfg.id)?;
+            assert_eq!(roster.policy_revision,before.policy_revision);
+            assert_eq!(roster.worker_bot_ids,vec!["worker","additional"]);
+            let effective=effective_team(&reader,&cfg.id,&HashMap::new())?;
+            assert_eq!(effective.policy_revision,before.policy_revision);
+            assert!(effective.members.iter().any(|member|member.bot_id=="additional"));
+            assert!(!effective.members.iter().any(|member|member.bot_id=="replacement"));
+            assert!(!effective.grants_issued);
+            assert!(!reader.db.is_autocommit());
+            Ok(())
+        }).unwrap();
+        assert!(reader.db.is_autocommit());
+        let fresh=read(&reader,&cfg.id).unwrap();
+        assert_eq!(fresh.policy_revision,cfg.policy_revision+1);
+        assert_eq!(fresh.worker_bot_ids,vec!["worker","replacement"]);
+        let effective=effective_team(&reader,&cfg.id,&HashMap::new()).unwrap();
+        assert_eq!(effective.policy_revision,fresh.policy_revision);
+        assert!(effective.members.iter().any(|member|member.bot_id=="replacement"));
+        assert!(!effective.members.iter().any(|member|member.bot_id=="additional"));
+        assert!(reader.db.is_autocommit());
+        assert!(read(&reader,"missing-team").is_err());
+        assert!(reader.db.is_autocommit(),"Failed read must release its snapshot");
+        assert_eq!(writer.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets",[],|row|row.get::<_,i64>(0),
+        ).unwrap(),0);
+    }
 
     #[test]
     fn duplicate_member_identity_and_malformed_persisted_position_fail_closed_after_restart() {

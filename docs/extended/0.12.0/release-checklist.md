@@ -906,3 +906,7 @@ Static room group review completed; Rust, release and native checks not run loca
 ## 2026-11-29 — Project and session storage reconciliation
 
 Five supplementary SQLite assertions passed; the four new upstream regression tests and complete Rust, release and native suites are unexecuted locally. No version or baseline advance. CI of the candidate remains pending inspection.
+
+## 2026-11-29 — Recovery and batched active-team listing
+
+Partial code checkpoint, no release approval or version bump. Rust, release and native suites are not executed locally; candidate CI must be checked by exact SHA. Frozen source `d88f561b1e5fa95e63ebedbad566973f80f7a3e7`; parent `479ab50cea5a2900db0957ebe4324ee63504a419`. Application baseline 0.3.154; Extended 0.12.0 remains DRAFT.

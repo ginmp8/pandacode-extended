@@ -319,7 +319,7 @@ pub const SCHEMA_VERSION: i64 = 38;
 pub(crate) const SESSION_NOT_FOUND: &str = "Conversation not found.";
 /// A team snapshot's `status` parsed from its row, NULL for a corrupt snapshot.
 macro_rules! team_status_sql {
-    () => { "CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END" };
+    () => { "CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END" };
 }
 /// Each team's `status` beside its snapshot (megabytes for a large team), so a listing reads it
 /// without parsing JSON and a save makes SQLite parse nothing either: `save_team` writes it from
@@ -344,13 +344,28 @@ const TEAM_STATUS_TRIGGERS: [&str; 3] = ["architect_team_status_insert", "archit
 /// Parses only the snapshots without an entry: none on a typical launch, the few teams the
 /// restart just interrupted, or every team the first time (or after the triggers went missing).
 pub(crate) const TEAM_STATUS_BACKFILL: &str = concat!("INSERT INTO architect_team_status(session_id,status) SELECT session_id,", team_status_sql!(),
-    " FROM architect_teams t WHERE NOT EXISTS(SELECT 1 FROM architect_team_status s WHERE s.session_id=t.session_id)");
+    " FROM architect_teams t WHERE NOT EXISTS(SELECT 1 FROM architect_team_status s WHERE s.session_id=t.session_id AND s.status IS NOT NULL) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status");
 /// Interrupts the teams a quit left running or waiting. The side table picks them (entries are
 /// complete once `TEAM_STATUS_BACKFILL` has run in the same transaction), and the parsed status
 /// confirms each, so the rows changed are exactly those the snapshots alone would select.
-const TEAM_RECOVERY: &str = concat!("UPDATE architect_teams SET content=json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1,
-    '$.workers',json((SELECT json_group_array(json(CASE WHEN json_extract(value,'$.status') IN ('running','waiting') THEN json_set(value,'$.status','stopped') ELSE value END)) FROM json_each(content,'$.workers') WHERE type='object')))
-    WHERE session_id IN (SELECT session_id FROM architect_team_status WHERE status IN ('running','waiting')) AND ", team_status_sql!(), " IN ('running','waiting')");
+macro_rules! interrupt_team_set {
+    () => {
+        "json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1"
+    };
+}
+macro_rules! interrupt_teams {
+    ($candidates:literal) => {
+        // Pull unchanged elements as JSON so their types and number tokens survive recovery.
+        concat!("UPDATE architect_teams SET content=CASE WHEN json_type(content,'$.workers')='array' THEN ",
+            interrupt_team_set!(),
+            ",'$.workers',json((SELECT json_group_array(CASE
+                 WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','stopped'))
+                 ELSE json(content -> fullkey) END) FROM json_each(content,'$.workers')))) ELSE ",
+            interrupt_team_set!(),
+            ") END WHERE ", $candidates, "CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")
+    };
+}
+const TEAM_RECOVERY: &str = interrupt_teams!("session_id IN (SELECT session_id FROM architect_team_status WHERE status IN ('running','waiting')) AND ");
 const TEAM_STATUS_SAVED: &str = "SELECT status FROM architect_team_status WHERE session_id=?1";
 const TEAM_STATUS_BY_ROW: &str = concat!("SELECT ", team_status_sql!(), " FROM architect_teams WHERE session_id=?1");
 const TEAM_SAVE: &str = "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content";
@@ -459,14 +474,22 @@ fn settle_unfinished_tools(db: &Connection, sid: Option<&str>, notice: &str) -> 
     Ok(())
 }
 
+macro_rules! settle_subagent_set {
+    () => {
+        // json_each.value coerces scalar numbers into SQLite integers or floats.
+        // Fetch unchanged elements as JSON to keep wide integers and precise decimals.
+        "UPDATE subagents SET content=CASE WHEN json_type(content,'$.tools')='array' THEN json_set(content,'$.status',?2,'$.updatedAt',?3,
+        '$.tools',json((SELECT json_group_array(CASE
+            WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','failed'))
+            ELSE json(content -> fullkey) END) FROM json_each(content,'$.tools'))))
+        ELSE json_set(content,'$.status',?2,'$.updatedAt',?3) END,updated_at=?3 WHERE "
+    };
+}
 fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, status: &str) -> Result<()> {
-    db.execute("UPDATE subagents SET content=json_set(content,'$.status',?2,'$.updatedAt',?3,
-        '$.tools',json((SELECT json_group_array(json(CASE
-            WHEN json_extract(value,'$.status') IN ('running','waiting') THEN json_set(value,'$.status','failed')
-            ELSE value END)) FROM json_each(content,'$.tools')))),updated_at=?3
-        WHERE (?1 IS NULL OR session_id=?1)
-        AND json_extract(content,'$.status') IN ('running','waiting')",
-        params![sid,status,now()]).map_err(|error| error.to_string())?;
+    const SQL: &str = concat!(settle_subagent_set!(), "(?1 IS NULL OR session_id=?1) AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting')");
+    db.prepare_cached(SQL)
+        .and_then(|mut statement| statement.execute(params![sid, status, now()]))
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -529,8 +552,8 @@ impl Store {
     pub(crate) fn team_status(&self, sid: &str) -> Option<String> {
         let text = |value: rusqlite::types::ValueRef<'_>| value.as_str().ok().map(str::to_owned);
         let saved = self.db.prepare_cached(TEAM_STATUS_SAVED)
-            .and_then(|mut query| query.query_row([sid], |row| row.get_ref(0).map(text)).optional());
-        if let Ok(Some(status)) = saved {
+            .and_then(|mut query| query.query_row([sid], |row| row.get_ref(0).map(|value| (matches!(value, rusqlite::types::ValueRef::Null), text(value)))).optional());
+        if let Ok(Some((false, status))) = saved {
             return status;
         }
         let parsed = self.db.prepare_cached(TEAM_STATUS_BY_ROW)
@@ -1393,6 +1416,48 @@ mod tests {
         assert_eq!(store.team_status("t").as_deref(), Some("interrupted"));
         drop(store);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn recovery_preserves_json_types_and_number_tokens() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY,content TEXT);
+            CREATE TABLE architect_team_status(session_id TEXT PRIMARY KEY,status);
+            CREATE TABLE subagents(session_id TEXT,id TEXT,content TEXT,updated_at INTEGER);").unwrap();
+        let values = r#"[true,false,null,"text",9223372036854775808123,0.123456789012345678901,{"status":"running","n":9223372036854775808123},{"status":"done"}]"#;
+        for tail in [Some(values), Some("null"), Some(r#"{"x":1}"#), Some(r#""text""#), Some("123"), None] {
+            for status in ["running", "waiting", "done"] {
+                db.execute_batch("DELETE FROM architect_teams; DELETE FROM architect_team_status; DELETE FROM subagents;").unwrap();
+                let make = |key: &str| {
+                    let suffix = tail.map_or_else(String::new, |v| format!(",{key}:{v}"));
+                    format!("{{status:'{status}'{suffix}}}")
+                };
+                let team = make("workers");
+                let subagent = make("tools");
+                db.execute("INSERT INTO architect_teams VALUES('t',?1)", [&team]).unwrap();
+                db.execute_batch(TEAM_STATUS_BACKFILL).unwrap();
+                db.execute_batch(TEAM_RECOVERY).unwrap();
+                db.execute("INSERT INTO subagents VALUES('t','a',?1,0)", [&subagent]).unwrap();
+                settle_unfinished_subagents(&db, None, "stopped").unwrap();
+                for (table, key, original, settled) in [
+                    ("architect_teams", "workers", &team, "stopped"),
+                    ("subagents", "tools", &subagent, "failed"),
+                ] {
+                    let current: String = db.query_row(&format!("SELECT content FROM {table}"), [], |row| row.get(0)).unwrap();
+                    if status == "done" {
+                        assert_eq!(&current, original);
+                        continue;
+                    }
+                    let actual: Option<String> = db.query_row("SELECT ?1 -> ?2", params![current, format!("$.{key}")], |row| row.get(0)).unwrap();
+                    let expected = tail.map(|v| if v == values { v.replace(r#""status":"running""#, &format!(r#""status":"{settled}""#)) } else { v.to_owned() });
+                    assert_eq!(actual, expected, "{table} {status}");
+                }
+            }
+        }
+        db.execute("INSERT INTO subagents VALUES('t','bad','not json',0)", []).unwrap();
+        settle_unfinished_subagents(&db, None, "stopped").unwrap();
+        let bad: String = db.query_row("SELECT content FROM subagents WHERE id='bad'", [], |row| row.get(0)).unwrap();
+        assert_eq!(bad, "not json");
     }
 
     #[test]

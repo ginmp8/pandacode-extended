@@ -620,3 +620,7 @@ Storage/schema_v38 tracker repair and session split, build/identity reconciliati
 ## 2026-11-29 — Project and session storage reconciliation
 
 Remaining: 37 changed-source review candidates (20 storage, 10 build, 7 other), 59 unchanged-source differences awaiting classification and a separate 131-path newer source delta. Native tracker recovery and schema compatibility remain pending; Colab test failure is not established as fixed.
+
+## 2026-11-29 — Recovery and batched active-team listing
+
+Remaining: complete schema/tracker repair, historical migration and rollback fixtures, other upstream deltas and build identity. The old cache is retained until the full migration is reconciled. Native validation is not yet established. Frozen source `d88f561b1e5fa95e63ebedbad566973f80f7a3e7`; parent `479ab50cea5a2900db0957ebe4324ee63504a419`. Application baseline 0.3.154; Extended 0.12.0 remains DRAFT.

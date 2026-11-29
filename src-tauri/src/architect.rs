@@ -556,6 +556,24 @@ pub(crate) fn leads_team(store: &Store, sid: &str) -> Result<bool> {
 pub(crate) fn is_active(store: &Store, sid: &str) -> bool {
     store.team_status(sid).is_some_and(|status| matches!(status.as_str(), "running" | "waiting"))
 }
+/// The working team leads for one listing. Keep the existing status side table
+/// authoritative when populated; raw snapshot writes invalidate its entries.
+pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections::HashSet<String>> {
+    const SNAPSHOTS: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting')";
+    const CACHED: &str = "SELECT session_id FROM architect_team_status WHERE status IN ('running','waiting')
+        UNION ALL SELECT session_id FROM architect_teams t
+        WHERE NOT EXISTS(SELECT 1 FROM architect_team_status s WHERE s.session_id=t.session_id AND s.status IS NOT NULL)
+        AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting')";
+    let read = |sql: &str| -> Result<std::collections::HashSet<String>> {
+        let mut query = store.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+    };
+    match read(CACHED) {
+        Err(error) if error.contains("no such table: architect_team_status") => read(SNAPSHOTS),
+        other => other,
+    }
+}
 /// The reset of the lead's usage limit, while it is still ahead.
 fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
     let until = store.db.query_row("SELECT limited_until FROM sessions WHERE id=?1", [sid], |r| r.get::<_, Option<i64>>(0)).optional().map_err(|e| e.to_string())?;

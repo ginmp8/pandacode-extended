@@ -478,3 +478,7 @@ Room listing and posting retain the existing Connect admission and bot history/f
 ## 2026-11-29 — Project and session storage reconciliation
 
 No Settings or permission-mode changes. Project/worktree ownership and remote-device rejection remain in the source path; native acceptance is pending.
+
+## 2026-11-29 — Recovery and batched active-team listing
+
+No control or permission change. Existing task modes, cloud and remote-mirror behavior are retained in the listing code. Native On/Off acceptance remains pending. Frozen source `d88f561b1e5fa95e63ebedbad566973f80f7a3e7`; parent `479ab50cea5a2900db0957ebe4324ee63504a419`. Application baseline 0.3.154; Extended 0.12.0 remains DRAFT.

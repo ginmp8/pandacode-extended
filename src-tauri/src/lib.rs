@@ -384,11 +384,36 @@ mod concurrent_task_tests;
 fn reconcile_inactive_task(
     store: &Store,
     agents: &HashMap<String, RunningAgent>,
+    task: Session,
+) -> Session {
+    reconcile_inactive_task_with_active(store, agents, None, task)
+}
+
+/// `tasks` as a listing shows them: every working team is read once
+/// (`architect::active_team_session_ids`) instead of once per task; if that read fails, each task
+/// falls back to its own lookup.
+pub(crate) fn reconcile_listed(store: &Store, agents: &HashMap<String, RunningAgent>, tasks: Vec<Session>) -> Vec<Session> {
+    let active_teams = architect::active_team_session_ids(store).ok();
+    tasks
+        .into_iter()
+        .map(|task| reconcile_inactive_task_with_active(store, agents, active_teams.as_ref(), task))
+        .collect()
+}
+
+/// `reconcile_inactive_task` with the working teams already known (`None` reads this task's).
+fn reconcile_inactive_task_with_active(
+    store: &Store,
+    agents: &HashMap<String, RunningAgent>,
+    active_teams: Option<&HashSet<String>>,
     mut task: Session,
 ) -> Session {
+    let team_active = match active_teams {
+        Some(leads) => leads.contains(&task.id),
+        None => architect::is_active(store, &task.id),
+    };
     // Team coordination continues while the architect process is between review rounds.
     // The raw row remains idle for internal admission; the UI sees logical activity.
-    if architect::is_active(store, &task.id) {
+    if team_active {
         if !agents.contains_key(&task.id) {
             task.status = "waiting".into();
         }
@@ -514,6 +539,27 @@ mod task_agent_tests {
         assert_eq!(listed(r#"{"status":"waiting"}"#), "waiting");
         assert_eq!(listed(r#"{"status":"paused"}"#), "idle");
         assert_eq!(listed("not json"), "idle");
+    }
+
+    #[test]
+    fn a_listing_reads_every_working_team_once_with_the_same_answer_as_each_task() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let contents = [Some(r#"{"status":"running"}"#), Some(r#"{status:'waiting'}"#), Some(r#"{"status":"paused"}"#), Some("not json"), None];
+        let tasks = contents.map(|content| {
+            let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+            if let Some(content) = content {
+                store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", rusqlite::params![task.id, content]).unwrap();
+            }
+            task.id
+        });
+        let leads = architect::active_team_session_ids(&store).unwrap();
+        assert_eq!(leads, tasks[..2].iter().cloned().collect::<HashSet<_>>());
+        for id in &tasks {
+            let one = reconcile_inactive_task(&store, &HashMap::new(), store.session(id).unwrap());
+            let batched = reconcile_inactive_task_with_active(&store, &HashMap::new(), Some(&leads), store.session(id).unwrap());
+            assert_eq!((one.status, one.task_stage), (batched.status, batched.task_stage));
+        }
     }
 
     #[test]
@@ -1096,11 +1142,7 @@ async fn sessions_missing(state: State<'_, AppState>, ids: Vec<String>) -> Resul
 pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
     let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    Ok(store
-        .sessions()?
-        .into_iter()
-        .map(|task| reconcile_inactive_task(&store, &agents, task))
-        .collect())
+    Ok(reconcile_listed(&store, &agents, store.sessions()?))
 }
 #[tauri::command]
 async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool) -> Result<Session> {

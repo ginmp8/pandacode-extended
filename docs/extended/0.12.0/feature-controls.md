@@ -474,3 +474,7 @@ No Settings or permission changes; existing settlement retained until tracker co
 ## 2026-11-29 — Bot recovery and Connect rooms
 
 Room listing and posting retain the existing Connect admission and bot history/fresh-context policies in source; the existing Full-mode and team gates apply before fan-out. Native On/Off tests are pending.
+
+## 2026-11-29 — Project and session storage reconciliation
+
+No Settings or permission-mode changes. Project/worktree ownership and remote-device rejection remain in the source path; native acceptance is pending.

@@ -616,3 +616,7 @@ Remaining: tracker repair and schema/session split, rooms, version/build identit
 ## 2026-11-29 — Bot recovery and Connect rooms
 
 Storage/schema_v38 tracker repair and session split, build/identity reconciliation and the newer source HEAD delta remain pending. Room native acceptance is not established.
+
+## 2026-11-29 — Project and session storage reconciliation
+
+Remaining: 37 changed-source review candidates (20 storage, 10 build, 7 other), 59 unchanged-source differences awaiting classification and a separate 131-path newer source delta. Native tracker recovery and schema compatibility remain pending; Colab test failure is not established as fixed.

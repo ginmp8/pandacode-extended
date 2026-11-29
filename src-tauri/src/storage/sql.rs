@@ -18,3 +18,29 @@ pub(super) const SEARCH_TASKS_SQL: &str = "SELECT id,title,updated_at,excerpt FR
 pub(super) const USER_TURNS_SQL: &str = "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role IN ('user','assistant') AND role='user'";
 
 pub(super) const DUE_LIMIT_RESUMES_SQL: &str = "SELECT id FROM sessions WHERE resume_at_reset=1 AND limited_until IS NOT NULL AND limited_until<=?1 AND archived=0 AND draft=0 ORDER BY limited_until LIMIT 50";
+
+/// A macro so the order can be spliced into `concat!` constants (see `SESSIONS_SQL`).
+macro_rules! sidebar_order {
+    () => {
+        "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id"
+    };
+}
+pub(super) const SIDEBAR_ORDER: &str = sidebar_order!();
+/// The sidebar listing: card previews only, built once at compile time so `sessions` can use
+/// the prepared statement cache.
+pub(super) const SESSIONS_SQL: &str = concat!(
+    "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,substr(task_description,1,512),completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY ",
+    sidebar_order!(),
+    " LIMIT 500"
+);
+/// The whole order `reorder_sessions` rewrites, with each row's current rank.
+pub(super) const REORDER_SQL: &str = concat!(
+    "SELECT id,pinned,sidebar_order FROM sessions WHERE draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY ",
+    sidebar_order!()
+);
+
+pub(super) const DISCARD_EMPTY_DRAFTS_SQL: &str = "DELETE FROM sessions WHERE draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)";
+
+pub(super) const SETTLE_ARCHIVED_SQL: &str = "UPDATE sessions SET archived=0,task_stage='completed',completed_at=COALESCE(completed_at,updated_at) WHERE archived=1";
+
+pub(super) const SESSION_SQL: &str = "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1";

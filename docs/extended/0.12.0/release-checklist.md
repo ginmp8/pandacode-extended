@@ -902,3 +902,7 @@ Ten supplemental SQLite assertions passed; the original 23 message tests and one
 ## 2026-11-29 — Bot recovery and Connect rooms
 
 Static room group review completed; Rust, release and native checks not run locally. Exact parent CI: push 11/11 success; PR 10/11 successful with one job in progress. Baseline/app version remains 0.3.154.
+
+## 2026-11-29 — Project and session storage reconciliation
+
+Five supplementary SQLite assertions passed; the four new upstream regression tests and complete Rust, release and native suites are unexecuted locally. No version or baseline advance. CI of the candidate remains pending inspection.

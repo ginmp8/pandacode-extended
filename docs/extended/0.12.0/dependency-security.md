@@ -538,3 +538,7 @@ No dependency or lockfile changes; existing schema-38 migration and recovery pat
 ## 2026-11-29 — Bot recovery and Connect rooms
 
 No dependency changes. The existing remote Full switch gate is applied to every room recipient, preserving the authorization boundary already used for direct bot messages. Regression tests are included, not locally executed.
+
+## 2026-11-29 — Project and session storage reconciliation
+
+No dependency, manifest or lockfile changes. Parent npm/RustSec audit jobs succeeded; candidate audits are not yet observed.

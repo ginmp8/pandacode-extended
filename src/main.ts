@@ -25,6 +25,7 @@ import './usage-limit.css';
 import './document-viewer.css';
 import './tool-trace.css';
 import './tool-cards.css';
+import './tool-images.css';
 import './trace-motion.css';
 import './action-dock.css';
 import './inset-shell.css';
@@ -118,7 +119,9 @@ import { acceptsCouncilSnapshot, councilNotice } from './council';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
 import { attachmentChips, parseAttachments } from './message-attachments';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
-import { isMac, isWindows, shortcut } from './platform';
+import { isMac, shortcut } from './platform';
+import { isNetworkPath, MAX_RETRIES, NETWORK_PATH_ERROR, retryLater, toolImageCache, type ToolImageLoader } from './tool-images';
+import { attachToolImages, REVEAL_LABEL } from './tool-image-viewer';
 import { createGoalBanner, showGoalDialog, showCommandCenter, type GoalState, type GoalAction, type CommandPanel } from './command-center';
 import { LEAD_RETRY, teamActive, teamHeldUntil, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamConfig, type WorkerProfile } from './architect-types';
 import type { ArchitectView } from './architect';
@@ -877,6 +880,16 @@ const disposeMessageActions = bindMessageActions($('#transcript'), {
 });
 installPointerDrag();
 const transcriptScroller = $('#transcript');
+// Images agents viewed (tool rows, cards, the live header) all come from `tool_image`: only paths the thread's tool
+// records name, absolute (/tmp screenshots included) or relative to the task's checkout. Network paths never load.
+// Rows and cards ask for a downscaled copy (`maxEdge`); only the viewer asks for the whole image.
+const toolImageLoader: ToolImageLoader = (sessionId, path, maxEdge) => isNetworkPath(path)
+  ? Promise.reject(new Error(NETWORK_PATH_ERROR))
+  : call<string>('tool_image', maxEdge ? { sessionId, path, maxEdge } : { sessionId, path });
+// Thumbnails load once near the viewport, whichever render inserted them, with the thread that rendered them (a
+// held transcript keeps showing the previous thread's rows after a switch); a click opens the viewer and never
+// toggles the row around it.
+attachToolImages(transcriptScroller, () => state.sessionId ?? '', toolImageLoader);
 transcriptScroller.tabIndex = 0;
 /* Following the latest output is an intent, not a measurement. Growing content and a resizing
  * composer never clear it: only the reader scrolling up or opening a fold does, and reaching
@@ -2154,8 +2167,11 @@ function savedTurnActivity(key: string, label: string, activity: Message[], thre
   return activityHtml(key, foldedLabelHtml(tools as ToolActivity[]), savedActivityHtml(activity, true, thread), { steps: true, title: label });
 }
 function foldedLabelHtml(tools: ToolActivity[]): string {
-  const [sentence, failures] = summarizeTools(tools).split(' · ');
-  return `<span class="trace-summary-text">${escape(sentence)}${failures ? `<span class="tool-group-status has-failure"> · ${escape(failures)}</span>` : ''}</span>${toolStackHtml(tools)}`;
+  // Tallies after the sentence (`2 running`, `1 failed`, `1 blocked`, `1 interrupted`): only failures read as a failure.
+  const [sentence, ...tallies] = summarizeTools(tools).split(' · ');
+  const status = tallies.map(tally => `<span class="tool-group-status${/\bfailed$/.test(tally) ? ' has-failure' : /\b(blocked|denied|interrupted)$/.test(tally) ? ' is-blocked' : /\brunning$/.test(tally) ? ' is-running' : ''}"><span class="tool-group-sep"> · </span>${escape(tally)}</span>`).join('');
+  // The sentence ellipsizes; the tallies after it never shrink, so a narrow header still says what failed.
+  return `<span class="trace-summary-text"><span class="trace-summary-sentence">${escape(sentence)}</span>${status}</span>${toolStackHtml(tools)}`;
 }
 function savedToolKey(message: Message): string {
   const tool = decodeToolActivity(message.content);
@@ -2703,13 +2719,25 @@ function stepImage(tool: ToolActivity): string {
   const match = /"(?:file_path|path|image_path)"\s*:\s*"([^"]+\.(?:png|jpe?g|gif|webp))"/i.exec(tool.input) ?? /^\s*(\S+\.(?:png|jpe?g|gif|webp))\s*$/i.exec(tool.input);
   return match?.[1] ?? '';
 }
-const stepImages = new Map<string, Promise<string | null>>();
-function loadStepImage(label: HTMLElement): void {
-  const image = label.querySelector<HTMLImageElement>('img[data-thumb]'), sessionId = state.sessionId;
-  if (!image) return;
-  const path = image.dataset.thumb!, key = sessionId + '\0' + path;
-  if (!stepImages.has(key)) stepImages.set(key, call<string>('workspace_image', { sessionId, path }).then(url => url.startsWith('data:image/') ? url : null, () => null));
-  void stepImages.get(key)!.then(url => { if (url && image.isConnected) { image.src = url; image.hidden = false; } });
+const stepImageForced = new Map<string, number>();
+const STEP_IMAGE_FORCED_LIMIT = 64;
+function forceStepImage(sessionId: string, path: string): boolean {
+  const key = sessionId + '\0' + path, tries = stepImageForced.get(key) ?? 0;
+  if (tries >= MAX_RETRIES) return false;
+  stepImageForced.delete(key);
+  stepImageForced.set(key, tries + 1);
+  while (stepImageForced.size > STEP_IMAGE_FORCED_LIMIT) stepImageForced.delete(stepImageForced.keys().next().value!);
+  return true;
+}
+function loadStepImage(label: HTMLElement, retry = true, sessionId = state.sessionId): void {
+  const image = label.querySelector<HTMLImageElement>('img[data-thumb]');
+  if (!image || !sessionId) return;
+  const path = image.dataset.thumb!;
+  void toolImageCache(toolImageLoader).get(sessionId, path, { retry: retry && forceStepImage(sessionId, path) }).then(url => {
+    if (!image.isConnected) return;
+    if (url) { image.src = url; image.hidden = false; return; }
+    retryLater(image, () => loadStepImage(label, false, sessionId));
+  });
 }
 function workingLabel(current: Stream): string {
   let label = current.inputs.size ? 'Waiting for your answer' : current.approvals.size ? 'Waiting for approval' : current.status;
@@ -5773,7 +5801,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
   await showChoices(anchor, { title: 'Project actions', point, actions: true, width: 280, items: [
     { id: 'new', label: 'New task', icon: 'plus' },
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
-    { id: 'reveal', label: isMac ? 'Reveal in Finder' : isWindows ? 'Show in Explorer' : 'Open folder', icon: 'folder', separator: true },
+    { id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true },
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     closeChoiceMenu();

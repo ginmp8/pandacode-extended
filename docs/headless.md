@@ -1276,9 +1276,11 @@ rather than shell arguments. Commands apply the same native Ticket revision
 compare-and-swap, idempotency, ancestry, archive and unresolved-effect guards
 as Desktop. Replay with the same request key is read-only; a different payload
 or cancellation key is denied. Cancel active children before a parent.
-The returned JSON includes native Ticket revision and WorkItem identity,
-but never implies execution, authorization, a Council verdict or a remote
-effect. The administrative database connection does not run startup recovery
+The returned JSON includes native Ticket revision and WorkItem identity from the
+same transaction, including on idempotent replay. A concurrent later mutation
+cannot advance that receipt's revision; inspect the current Ticket again if a
+subsequent CAS fails. The receipt never implies execution, authorization, a
+Council verdict or a remote effect. The administrative database connection does not run startup recovery
 against a concurrently running PandaCode host.
 
 With schema v56, Desktop manual dispatch/retry binds exactly one dependency-ready

@@ -280,13 +280,23 @@ pub(super) fn plan(
     store:&Store,ticket_id:&str,expected_revision:i64,request_key:&str,
     summary:&str,parent_id:Option<&str>,
 )->Result<WorkItem> {
+    Ok(plan_with_revision(store,ticket_id,expected_revision,request_key,summary,parent_id)?.0)
+}
+
+/// Capture the operator receipt and its observed Ticket revision in the
+/// same transaction; a detached writer must not acknowledge a later mutation.
+fn plan_with_revision(
+    store:&Store,ticket_id:&str,expected_revision:i64,request_key:&str,
+    summary:&str,parent_id:Option<&str>,
+)->Result<(WorkItem,i64)> {
     let tx = rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e|e.to_string())?;
     let item = plan_in_transaction(store, &tx, ticket_id, expected_revision,
         request_key, summary, PlanMetadata { parent_id, route: None })?;
+    let revision = super::get_ticket(store,ticket_id)?.revision;
     tx.commit().map_err(|e|e.to_string())?;
-    Ok(item)
+    Ok((item,revision))
 }
 
 struct PlanMetadata<'a> {
@@ -556,6 +566,13 @@ pub(super) fn plan_batch(
     store: &Store, ticket_id: &str, expected_revision: i64,
     inputs: &[PlannedWorkItemInput],
 ) -> Result<Vec<WorkItem>> {
+    Ok(plan_batch_with_revision(store,ticket_id,expected_revision,inputs)?.0)
+}
+
+fn plan_batch_with_revision(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+    inputs: &[PlannedWorkItemInput],
+) -> Result<(Vec<WorkItem>,i64)> {
     if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0 {
         return Err("A WorkItem plan must contain 1 to 16 items and a valid revision.".into());
     }
@@ -599,8 +616,9 @@ pub(super) fn plan_batch(
         keys.insert(input.request_key.clone(), item.id.clone());
         items.push(item);
     }
+    let receipt_revision = super::get_ticket(store,ticket_id)?.revision;
     tx.commit().map_err(|e|e.to_string())?;
-    Ok(items)
+    Ok((items,receipt_revision))
 }
 
 pub(crate) fn headless_plan_batch(
@@ -608,10 +626,9 @@ pub(crate) fn headless_plan_batch(
     inputs: &[PlannedWorkItemInput],
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
-    let items = plan_batch(&store, ticket_id, expected_revision, inputs)?;
-    let ticket = super::get_ticket(&store, ticket_id)?;
+    let (items,revision) = plan_batch_with_revision(&store, ticket_id, expected_revision, inputs)?;
     serde_json::to_string_pretty(&serde_json::json!({
-        "ticketId": ticket_id, "revision": ticket.revision,
+        "ticketId": ticket_id, "revision": revision,
         "items": items.iter().map(|item| serde_json::json!({
             "workItemId": item.id, "requestKey": item.request_key,
             "parentId": item.parent_id, "state": item.state,
@@ -628,6 +645,12 @@ pub(crate) fn headless_plan_batch(
 pub(super) fn cancel(
     store:&Store,ticket_id:&str,expected_revision:i64,item_id:&str,request_key:&str,
 )->Result<WorkItem> {
+    Ok(cancel_with_revision(store,ticket_id,expected_revision,item_id,request_key)?.0)
+}
+
+fn cancel_with_revision(
+    store:&Store,ticket_id:&str,expected_revision:i64,item_id:&str,request_key:&str,
+)->Result<(WorkItem,i64)> {
     if expected_revision<0 || item_id.is_empty() || item_id.len()>128
         || !item_id.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'))
         || request_key.is_empty() || request_key.len()>128
@@ -653,7 +676,11 @@ pub(super) fn cancel(
     ).optional().map_err(|e|e.to_string())?;
     let (item,prior_key)=previous.ok_or("WorkItem does not belong to this Demand.")?;
     if item.state=="cancelled" {
-        if prior_key.as_deref()==Some(request_key) {return Ok(item);}
+        if prior_key.as_deref()==Some(request_key) {
+            let revision=super::get_ticket(store,ticket_id)?.revision;
+            tx.commit().map_err(|e|e.to_string())?;
+            return Ok((item,revision));
+        }
         return Err("WorkItem was already cancelled by another operator request.".into());
     }
     if item.state != "planned" || item.assignment_id.is_some() {
@@ -698,8 +725,9 @@ pub(super) fn cancel(
             format!("Operator cancelled planned WorkItem {item_id}; no provider dispatched"),
             now],
     ).map_err(|e|e.to_string())?;
+    let revision=super::get_ticket(store,ticket_id)?.revision;
     tx.commit().map_err(|e|e.to_string())?;
-    Ok(WorkItem{state:"cancelled".into(),cancelled_at:Some(now),..item})
+    Ok((WorkItem{state:"cancelled".into(),cancelled_at:Some(now),..item},revision))
 }
 
 
@@ -763,11 +791,10 @@ pub(crate) fn headless_plan(
     request_key:&str, summary:&str, parent_id:Option<&str>,
 )->Result<String> {
     let store=super::open_headless_transition_store(database_path)?;
-    let item=plan(&store,ticket_id,expected_revision,request_key,summary,parent_id)?;
-    let ticket=super::get_ticket(&store,ticket_id)?;
+    let (item,revision)=plan_with_revision(&store,ticket_id,expected_revision,request_key,summary,parent_id)?;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId":item.ticket_id,"workItemId":item.id,"state":item.state,
-        "parentId":item.parent_id,"revision":ticket.revision,
+        "parentId":item.parent_id,"revision":revision,
         "providerDispatched":false,"grantIssued":false,"externalEffectReplayed":false,
     })).map_err(|e|e.to_string())
 }
@@ -779,11 +806,10 @@ pub(crate) fn headless_cancel(
     item_id:&str, request_key:&str,
 )->Result<String> {
     let store=super::open_headless_transition_store(database_path)?;
-    let item=cancel(&store,ticket_id,expected_revision,item_id,request_key)?;
-    let ticket=super::get_ticket(&store,ticket_id)?;
+    let (item,revision)=cancel_with_revision(&store,ticket_id,expected_revision,item_id,request_key)?;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId":item.ticket_id,"workItemId":item.id,"state":item.state,
-        "revision":ticket.revision,
+        "revision":revision,
         "providerDispatched":false,"grantIssued":false,"externalEffectReplayed":false,
     })).map_err(|e|e.to_string())
 }
@@ -866,6 +892,91 @@ mod headless_tests {
         let plans=list(&reopened,&ticket.id,100).unwrap().0;
         assert_eq!(plans.len(),2);
         assert!(plans.iter().all(|item|item.state=="cancelled"));
+    }
+
+
+    #[test]
+    fn work_item_mutation_receipts_preserve_the_revision_observed_in_the_transaction() {
+        let path = std::env::temp_dir().join(format!(
+            "pandacode-work-item-revision-receipt-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/work-item-revision-receipt')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name:"Revision receipts".into(), coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store,&config.id,"Plan without dispatch","revision-receipt",false,false,true,
+        ).unwrap();
+        assert!(!launched);
+        let (root, root_revision) = plan_with_revision(
+            &store,&ticket.id,ticket.revision,"root","Prepare change",None,
+        ).unwrap();
+        assert_eq!(root_revision,ticket.revision+1);
+        // A separate detached operator commits another mutation before the
+        // first caller would have performed its old post-commit revision read.
+        let child:serde_json::Value = serde_json::from_str(&headless_plan(
+            &path,&ticket.id,root_revision,"child","Verify change",Some(&root.id),
+        ).unwrap()).unwrap();
+        let child_revision = child["revision"].as_i64().unwrap();
+        let child_id = child["workItemId"].as_str().unwrap();
+        assert_eq!(child_revision,root_revision+1);
+        assert!(cancel(&store,&ticket.id,root_revision,child_id,"stale-child").is_err());
+
+        let (cancelled, cancel_revision) = cancel_with_revision(
+            &store,&ticket.id,child_revision,child_id,"cancel-child",
+        ).unwrap();
+        assert_eq!(cancelled.state,"cancelled");
+        assert_eq!(cancel_revision,child_revision+1);
+        let root_cancel:serde_json::Value = serde_json::from_str(&headless_cancel(
+            &path,&ticket.id,cancel_revision,&root.id,"cancel-root",
+        ).unwrap()).unwrap();
+        let current = root_cancel["revision"].as_i64().unwrap();
+        assert_eq!(current,cancel_revision+1);
+        assert!(plan(&store,&ticket.id,cancel_revision,"stale-plan","Stale plan",None).is_err());
+
+        let inputs = decode_plan(r#"[{"requestKey":"new-root","summary":"New plan"},{"requestKey":"new-child","summary":"Check plan","parentRequestKey":"new-root"}]"#).unwrap();
+        let (batch,batch_revision) = plan_batch_with_revision(
+            &store,&ticket.id,current,&inputs,
+        ).unwrap();
+        assert_eq!(batch_revision,current+2);
+        let last:serde_json::Value = serde_json::from_str(&headless_cancel(
+            &path,&ticket.id,batch_revision,&batch[1].id,"cancel-new-child",
+        ).unwrap()).unwrap();
+        let latest = last["revision"].as_i64().unwrap();
+        assert_eq!(latest,batch_revision+1);
+        assert!(cancel(&store,&ticket.id,batch_revision,&batch[0].id,"stale-root").is_err());
+
+        // A replay still returns the currently observed revision with the
+        // original receipt, but creates no WorkItem, attempt or new revision.
+        let (replayed,replay_revision) = plan_batch_with_revision(
+            &store,&ticket.id,current,&inputs,
+        ).unwrap();
+        assert_eq!(replayed[0].id,batch[0].id);
+        assert_eq!(replayed[1].state,"cancelled");
+        assert_eq!(replay_revision,latest);
+        let (cancel_replay,cancel_replay_revision) = cancel_with_revision(
+            &store,&ticket.id,child_revision,child_id,"cancel-child",
+        ).unwrap();
+        assert_eq!(cancel_replay.id,cancelled.id);
+        assert_eq!(cancel_replay_revision,latest);
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().revision,latest);
+        assert!(superagent::assignments(&store,&ticket.id,100).unwrap().is_empty());
+        assert!(!superagent::mandate(&store,&ticket.id).unwrap().allowed_side_effects);
     }
 
     #[test]

@@ -6310,12 +6310,11 @@ fn retry_blocked(
 }
 
 /// Resolve the exact accepted parent attempt, not the Ticket's latest
-/// evidence (which can belong to a sibling or a later retry). Only a bounded
-/// excerpt of explicitly accepted same-Demand evidence enters a child prompt.
-fn accepted_work_item_dependency(
+/// evidence (which can belong to a sibling or a later retry).
+fn accepted_work_item_evidence(
     store: &Store, ticket_id: &str, item_id: &str,
-) -> Result<serde_json::Value> {
-    let accepted: Option<(String, i64, String)> = store.db.query_row(
+) -> Result<Option<(String, i64, String)>> {
+    store.db.query_row(
         "SELECT a.id,v.accepted_revision,a.result
          FROM sa_work_item_acceptances v
          JOIN sa_work_items w ON w.id=v.item_id
@@ -6325,9 +6324,17 @@ fn accepted_work_item_dependency(
          WHERE w.id=?1 AND w.ticket_id=?2 AND a.state='finished'
            AND length(trim(a.result))>0",
         params![item_id,ticket_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional().map_err(|e| e.to_string())?;
-    let (assignment_id, accepted_revision, evidence) = accepted
-        .ok_or("Parent WorkItem has no correlated accepted native evidence.")?;
+    ).optional().map_err(|e| e.to_string())
+}
+
+/// Only a bounded excerpt of explicitly accepted same-Demand evidence enters
+/// a child prompt. Selection and context construction share the same predicate.
+fn accepted_work_item_dependency(
+    store: &Store, ticket_id: &str, item_id: &str,
+) -> Result<serde_json::Value> {
+    let (assignment_id, accepted_revision, evidence) =
+        accepted_work_item_evidence(store, ticket_id, item_id)?
+            .ok_or("Parent WorkItem has no correlated accepted native evidence.")?;
     let preview = evidence.chars().take(2048).collect::<String>();
     Ok(serde_json::json!({
         "workItemId": item_id,
@@ -6371,11 +6378,24 @@ fn next_work_item_with_preference(
         }
         return Ok(None);
     }
-    let ready = |item: &&work_items::WorkItem| item.parent_id.as_ref().is_none_or(|parent_id|
-        items.iter().any(|parent| &parent.id == parent_id && parent.state == "accepted"));
-    let selected = planned.iter().copied().filter(ready)
+    // An acceptance receipt without its correlated native evidence cannot
+    // authorize a child. Do not let that child monopolize the ready frontier
+    // while an independent item is still safe. Propagate database errors;
+    // only an actually absent/non-finished parent result excludes the child.
+    let mut ready = Vec::new();
+    for item in planned {
+        if let Some(parent_id) = item.parent_id.as_ref() {
+            if !items.iter().any(|parent| &parent.id == parent_id && parent.state == "accepted")
+                || accepted_work_item_evidence(store, ticket_id, parent_id)?.is_none()
+            {
+                continue;
+            }
+        }
+        ready.push(item);
+    }
+    let selected = ready.iter().copied()
         .find(|item| item.assignment_id.is_none() == prefer_new)
-        .or_else(|| planned.iter().copied().find(ready))
+        .or_else(|| ready.first().copied())
         .ok_or("No WorkItem is dependency-ready; accept its parent or resolve the plan.")?;
     Ok(Some(selected.clone()))
 }
@@ -17298,13 +17318,18 @@ mod tests {
         assert_eq!(stopped["providerStoppedByCommand"], false);
         assert_eq!(stopped["liveProviderState"], "unknown");
         assert_eq!(stopped["unresolvedExternalEffects"], 1);
+        assert_eq!(stopped["requiresLiveHostVerification"], true);
         assert_eq!(stopped["requiresIndependentRemoteReconciliation"], true);
         assert_eq!(stopped["externalEffectReplayAllowed"], false);
         assert_eq!(assignments(&store, &ticket.id, 5).unwrap()[0].state, "stopped");
         assert_eq!(effects::receipt_history(&store, &ticket.id, 1).unwrap()[0].state, "uncertain");
-        assert_eq!(history(&store, &ticket.id, 50).unwrap().len(), before + 1);
-        assert!(history(&store, &ticket.id, 50).unwrap().iter()
-            .any(|entry| entry.kind == "stopped" && entry.detail.contains("missing Mandate")));
+        assert_eq!(history(&store, &ticket.id, 50).unwrap().len(), before + 2);
+        let events = history(&store, &ticket.id, 50).unwrap();
+        assert_eq!(events.iter().filter(|entry|
+            entry.kind == "stopped" && entry.detail.contains("missing Mandate")).count(), 1);
+        assert_eq!(events.iter().filter(|entry|
+            entry.kind == "headless_stop_provider_unverified"
+                && entry.detail.contains("verify live provider")).count(), 1);
         assert!(headless_stop_ticket_at_revision(&path, &ticket.id, revision).is_err());
         assert!(!on_run_finished(&store, &session, true, "late untrusted success").unwrap());
         assert!(read_only_policy(&store, &session).is_err());
@@ -17313,7 +17338,10 @@ mod tests {
         let reopened = Store::open_read_only(&path).unwrap();
         assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().state, "stopped");
         assert_eq!(effects::receipt_history(&reopened, &ticket.id, 1).unwrap()[0].state, "uncertain");
-        assert_eq!(history(&reopened, &ticket.id, 50).unwrap().len(), before + 1);
+        let persisted = history(&reopened, &ticket.id, 50).unwrap();
+        assert_eq!(persisted.len(), before + 2);
+        assert_eq!(persisted.iter().filter(|entry|
+            entry.kind == "headless_stop_provider_unverified").count(), 1);
     }
 
     #[test]
@@ -18811,6 +18839,99 @@ mod tests {
             assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 5 } else { 4 });
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
+    }
+
+    #[test]
+    fn missing_accepted_parent_evidence_does_not_starve_independent_reviewed_work() {
+        let mut store = fixture();
+        let initial = enabled(&store);
+        let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+        let configured = roster::set_worker_attempt_limit(
+            &store, &disabled.id, disabled.policy_revision, 4,
+        ).unwrap();
+        let team = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('peer','Peer Worker','project','codex','default','plan',?1,?1)",
+            [storage::now()],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+             VALUES(?1,'worker',1,'peer')", [&team.id],
+        ).unwrap();
+        let (ticket, launched) = admit_role_with_staging_member(
+            &mut store, &team.id, "Inspect dependent and independent components",
+            "missing-parent-evidence-frontier", false,
+            ManualAdmissionOptions { coordinate: false, headless_staging: true,
+                selected_worker_id: Some("worker") },
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let plan = work_items::decode_plan(
+            r#"[{"requestKey":"root","summary":"Inspect root","workerBotId":"worker","routingReason":"Root specialist"},{"requestKey":"child","summary":"Inspect child","parentRequestKey":"root","workerBotId":"worker","routingReason":"Dependent specialist"}]"#,
+        ).unwrap();
+        let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+        let (root, child) = (&items[0], &items[1]);
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let (_, _, worker, _) = retry_blocked_at_revision(
+            &mut store, id, revision, false,
+        ).unwrap();
+        assert_eq!(worker, "worker");
+        let root_session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &root_session, true, "Accepted root evidence").unwrap());
+        let waiting = get_ticket(&store, id).unwrap();
+        let blocked = accept(&store, id, waiting.revision).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert_eq!(next_work_item(&store, id).unwrap().unwrap().id, child.id);
+        // Simulate degraded persisted provider evidence, not a new permission or
+        // an alternate parent receipt. The historical human acceptance remains.
+        assert_eq!(store.db.execute(
+            "UPDATE sa_assignments SET result='' WHERE session_id=?1", [&root_session],
+        ).unwrap(), 1);
+        assert!(accepted_work_item_dependency(&store, id, &root.id).is_err());
+        assert!(next_work_item(&store, id).is_err());
+        assert!(retry_blocked_at_revision(&mut store, id, blocked.revision, false).is_err());
+        assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+        assert_eq!(get_ticket(&store, id).unwrap().revision, blocked.revision);
+
+        let independent_plan = work_items::decode_plan(
+            r#"[{"requestKey":"independent","summary":"Inspect independent component","workerBotId":"peer","routingReason":"Independent specialist"}]"#,
+        ).unwrap();
+        let independent = work_items::plan_batch(
+            &store, id, blocked.revision, &independent_plan,
+        ).unwrap().remove(0);
+        for prefer_new in [false, true] {
+            assert_eq!(next_work_item_with_preference(&store, id, prefer_new)
+                .unwrap().unwrap().id, independent.id);
+        }
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let request = headless_dispatch::enqueue_plan(
+            &store, id, revision, "independent-reviewed-dispatch",
+        ).unwrap();
+        let (_, _, worker, packet) = retry_blocked_with_request(
+            &mut store, id, revision, false, Some(&request),
+        ).unwrap();
+        assert_eq!(worker, "peer");
+        assert!(packet.contains(independent.id.as_str()));
+        assert!(!packet.contains(child.id.as_str()));
+        assert!(!packet.contains("Accepted root evidence"));
+        let session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &session).unwrap().is_some());
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+        let waiting = get_ticket(&store, id).unwrap();
+        let blocked = accept(&store, id, waiting.revision).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+        assert!(next_work_item(&store, id).is_err());
+        assert_eq!(assignments(&store, id, 10).unwrap().len(), 2);
+        // Only restoring the original correlated evidence in this disposable
+        // fixture makes the dependent item eligible again.
+        store.db.execute(
+            "UPDATE sa_assignments SET result='Accepted root evidence' WHERE session_id=?1",
+            [&root_session],
+        ).unwrap();
+        assert_eq!(next_work_item(&store, id).unwrap().unwrap().id, child.id);
     }
 
     #[test]

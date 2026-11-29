@@ -718,14 +718,13 @@ mod tests {
         let (state, project_id) = crate::concurrent_task_tests::test_state();
         {
             let store = state.store.lock().unwrap();
+            assert!(store.team_meta_usable());
             let task = store.create_session(&project_id, "codex", "default", "ask").unwrap();
             store.db.execute(
                 "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
                 [task.id.as_str(), snapshot],
             ).unwrap();
-            // The current Extended schema uses the legacy status cache; simulate a missing row.
-            store.db.execute("INSERT OR REPLACE INTO architect_team_status(session_id,status) VALUES(?1,'running')", [&task.id]).unwrap();
-            assert_eq!(store.db.execute("DELETE FROM architect_team_status WHERE session_id=?1", [&task.id]).unwrap(), 1);
+            assert_eq!(store.db.execute("DELETE FROM architect_team_meta", []).unwrap(), 1);
         }
         assert_eq!(reserve_install(&state).err().as_deref(), Some(expected));
     }
@@ -770,8 +769,7 @@ mod tests {
                     rusqlite::params![snapshot, task.id],
                 ).unwrap();
             };
-            let reopened_version: i64 = state.store.lock().unwrap().db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-            assert_eq!(reopened_version, version);
+            assert_eq!(state.store.lock().unwrap().team_meta_usable(), version == SCHEMA_VERSION);
             for snapshot in ["{not valid", "{"] {
                 set_snapshot(snapshot);
                 assert_eq!(

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-11-29 — Upstream 0.3.165 source integration checkpoint
+
+Application identity and registered upstream baseline are now 0.3.165, pinned to fork main `ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`. The earlier 0.3.154 checkpoints below are historical. The Extended distribution remains 0.12.0 DRAFT; this is a source integration checkpoint, not release approval. The storage and identity source integration gaps are addressed. Native migration/recovery and CI remain unverified; the prior Colab stalled-error-body failure has not been demonstrated fixed. Stock schema-37 read-only rollback is not an Extended compatibility guarantee.
+
 ## 2026-11-29 — Recovery regression and read-only price refresh
 
 Parent Linux Rust CI failed the old mixed-worker assertion and the Colab stalled-error-body test. The first is reconciled to the exact upstream behavior with an additional regression; candidate Rust CI is pending. No Colab timing assertion was weakened. Tracker/migration repair is open. See [parity contract](../upstream/parity-contract.md).

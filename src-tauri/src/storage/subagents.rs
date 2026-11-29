@@ -1,6 +1,6 @@
 //! Subagent snapshots, run state transitions and remote cursors.
 
-use super::settle_unfinished_subagents;
+use super::schema_v38::settle_unfinished_subagents;
 use super::sql::DUE_LIMIT_RESUMES_SQL;
 use super::{now, serialize_subagent, Result, Session, Store};
 use rusqlite::{params, OptionalExtension};
@@ -318,6 +318,6 @@ impl Store {
     }
 
     pub fn finish_subagents(&self, sid: &str, status: &str) -> Result<()> {
-        settle_unfinished_subagents(&self.db, Some(sid), status)
+        settle_unfinished_subagents(&self.db, Some(sid), status, self.trackers_usable)
     }
 }

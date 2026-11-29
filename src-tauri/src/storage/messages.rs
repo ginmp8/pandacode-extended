@@ -1,6 +1,6 @@
 //! Conversation rows, tool snapshots, search and usage.
 
-use super::settle_unfinished_tools;
+use super::schema_v38::settle_unfinished_tools;
 use super::sql::{IMPORTED_TASK_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL, SEARCH_TASKS_SQL, USER_TURNS_SQL};
 use super::{now, ContextUsage, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
 use rusqlite::{params, OptionalExtension};
@@ -356,6 +356,7 @@ impl Store {
             &self.db,
             Some(sid),
             "\n\n[The turn ended before this tool reported a result.]",
+            self.trackers_usable,
         )
     }
 

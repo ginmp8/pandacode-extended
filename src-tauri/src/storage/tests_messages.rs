@@ -1,6 +1,6 @@
 //! Store tests for messages: tool rows, pages and previews, handoffs, durations, responses,
 //! error dismissal, context usage and nested transactions.
-use super::tests::empty_session;
+use super::tests_sessions::empty_session;
 use super::*;
 
 #[test]

@@ -3,7 +3,12 @@
 use rusqlite::Connection;
 use std::{io::Write, path::PathBuf};
 
+use super::schema_v38::{settle_unfinished_subagents, settle_unfinished_tools};
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
+use super::sql::{
+    COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
+    RESET_REMOTE_STARTS_SQL,
+};
 use super::{Result, Store, SCHEMA_VERSION};
 
 /// The ordinary page cache (8 MiB), restored after migration and repair.
@@ -96,45 +101,42 @@ pub(super) fn tracked_recovery<T>(
     }
 }
 
-/// Recover within one writer lock. Retain the Extended v38 provenance and status cache.
+/// Settles the running state that the previous process left behind. The writer lock
+/// makes the version check and the recovery use the same schema.
 pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, bool)> {
     let recovery = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let version: i64 = recovery.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
-    let current = version <= SCHEMA_VERSION;
-    let model_audit_usable = if current {
-        Store::prepare_team_status(&recovery)?;
-        super::repair_hot_query_indexes(&recovery, version)?;
-        let usable = super::model_audit::initialize(&recovery);
-        if recovery.is_autocommit() {
-            return Err("Model audit initialization rolled back database recovery.".into());
-        }
-        recovery.execute_batch("CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;").map_err(|e| e.to_string())?;
-        usable
-    } else {
-        false
-    };
+    let trackers_usable = version <= SCHEMA_VERSION;
+    let model_audit_usable = trackers_usable && super::model_audit::initialize(&recovery);
+    if recovery.is_autocommit() {
+        return Err("Model audit initialization rolled back database recovery.".into());
+    }
     let tracked = |step: &str, run: &dyn Fn(&Connection) -> Result<()>| tracked_recovery(&recovery, version, step, run);
-    tracked("legacy prompt cutoff", &Store::record_legacy_prompt_cutoff)?;
-    tracked("unfinished tools", &|db| super::settle_unfinished_tools(db, None, "\n\n[PandaCode was interrupted before this tool reported a result.]"))?;
-    tracked("unfinished subagents", &|db| super::settle_unfinished_subagents(db, None, "stopped"))?;
+    tracked("legacy prompt cutoff", &|db| Store::record_legacy_prompt_cutoff(db, trackers_usable))?;
+    tracked("unfinished tools", &|db| {
+        settle_unfinished_tools(db, None, "\n\n[PandaCode was interrupted before this tool reported a result.]", trackers_usable)
+    })?;
+    tracked("unfinished subagents", &|db| settle_unfinished_subagents(db, None, "stopped", trackers_usable))?;
     let restart_interrupted = tracked_recovery(&recovery, version, "interrupted tasks", |db| {
-        let count: i64 = db.query_row("SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        db.execute("UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))", []).map_err(|e| e.to_string())?;
+        let count: i64 = db.query_row(COUNT_RESTART_INTERRUPTED_SQL, [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        // The restart interrupted these tasks unless the user had requested Stop.
+        // A machine thread keeps its host's status so its parent still waits for it.
+        db.execute(
+            "UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
+            [],
+        ).map_err(|e| e.to_string())?;
         Ok(usize::try_from(count).unwrap_or(0))
     })?.unwrap_or(0);
-    tracked_recovery(&recovery, version, "remote starts", |db| db.execute("UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads)", []).map_err(|e| e.to_string()))?;
-    tracked_recovery(&recovery, version, "active goals", |db| db.execute("UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused') WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'", []).map_err(|e| e.to_string()))?;
+    // An unresolved remote start becomes a draft again. Machine threads retain their
+    // starts so the viewer can query the host by request ID.
+    tracked_recovery(&recovery, version, "remote starts", |db| db.execute(RESET_REMOTE_STARTS_SQL, []).map_err(|e| e.to_string()))?;
+    tracked_recovery(&recovery, version, "active goals", |db| db.execute(PAUSE_GOALS_SQL, []).map_err(|e| e.to_string()))?;
     tracked("interrupted teams", &|db| {
-        if current {
-            db.execute_batch(super::TEAM_STATUS_BACKFILL).map_err(|e| e.to_string())?;
-            db.execute_batch(super::TEAM_RECOVERY).map_err(|e| e.to_string())?;
-            db.execute_batch(super::TEAM_STATUS_BACKFILL).map_err(|e| e.to_string())
-        } else {
-            db.execute_batch(super::TEAM_RECOVERY_FALLBACK).map_err(|e| e.to_string())
-        }
+        let sql = if trackers_usable { INTERRUPT_TEAMS_SQL } else { INTERRUPT_TEAMS_FALLBACK_SQL };
+        db.execute_batch(sql).map_err(|e| e.to_string())
     })?;
     tracked("sidebar ranking", &|db| {
-        if current || has_sidebar_ranking_columns(db)? {
+        if trackers_usable || has_sidebar_ranking_columns(db)? {
             let ranked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE sidebar_order IS NOT NULL)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
             if ranked { rank_published_drafts(db)?; }
         }

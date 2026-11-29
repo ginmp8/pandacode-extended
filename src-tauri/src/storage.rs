@@ -502,7 +502,36 @@ pub(crate) fn serialize_subagent(activity: &crate::providers::SubagentActivity) 
 }
 
 /// Stored paths canonicalized per launch lookup at most (`launch_project_at`).
+/// Restore additive upstream query indexes without changing the Extended schema version.
+/// A blocked optional index must not prevent the remaining indexes from being restored.
+fn repair_hot_query_indexes(db: &Connection, version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        return Ok(());
+    }
+    let guard = RollbackGuard::new(db);
+    for statement in sql::HOT_QUERY_INDEXES.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(error) = run_savepoint(db, "hot_query_index", || db.execute_batch(statement), std::convert::identity) {
+            if guard.rolled_back() {
+                return Err(error.to_string());
+            }
+            eprintln!("PandaCode: could not repair an optional query index: {error}");
+        }
+    }
+    Ok(())
+}
+
 const LAUNCH_CANDIDATES: usize = 64;
+
+/// Whether `column` holds the launch folder (?1, ?2) or a path ending in one of its names (?3..?6).
+fn launch_path_match(column: &str) -> String {
+    format!("({column} IN (?1,?2) OR substr({column},-length(?3))=?3 OR substr({column},-length(?4))=?4 OR substr({column},-length(?5))=?5 OR substr({column},-length(?6))=?6)")
+}
+
+/// `launch_project_at`'s task-worktree candidates: walks only the `sessions_worktree` partial
+/// index (tasks with a worktree), never every task.
+fn launch_worktrees_sql() -> String {
+    format!("SELECT DISTINCT p.id,p.path,s.worktree_path FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.worktree_path IS NOT NULL AND {} ORDER BY s.worktree_path IN (?1,?2) DESC,p.id LIMIT {LAUNCH_CANDIDATES}", launch_path_match("s.worktree_path"))
+}
 
 /// `[as given, resolved, then each one's last component after a / and after a \]`: a stored
 /// path that names this folder another way (`..`, a trailing `.`) still ends in one of those.
@@ -530,6 +559,8 @@ impl Store {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;")
             .map_err(|e| e.to_string())?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -602,11 +633,9 @@ impl Store {
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
         let wanted = canonical(cwd);
         let [exact, resolved, a, b, c, d] = launch_path_patterns(cwd, &wanted);
-        let matches = |column: &str| {
-            format!("({column} IN (?1,?2) OR substr({column},-length(?3))=?3 OR substr({column},-length(?4))=?4 OR substr({column},-length(?5))=?5 OR substr({column},-length(?6))=?6)")
-        };
+        let matches = launch_path_match;
         let params = rusqlite::params![exact, resolved, a, b, c, d];
-        let mut stmt = self.db.prepare(&format!("SELECT DISTINCT p.id,p.path,s.worktree_path FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.worktree_path IS NOT NULL AND {} ORDER BY s.worktree_path IN (?1,?2) DESC,p.id LIMIT {LAUNCH_CANDIDATES}", matches("s.worktree_path"))).map_err(|e| e.to_string())?;
+        let mut stmt = self.db.prepare(&launch_worktrees_sql()).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params, |r| {
                 Ok((
@@ -1023,15 +1052,7 @@ impl Store {
         // Additive source objects: do not replay the Extended provenance migration or
         // change user_version. A newer schema is not ours to repair.
         let model_audit_usable = if recovery_version <= SCHEMA_VERSION {
-            let index = run_savepoint(&recovery, "mirror_cut_index", || {
-                recovery.execute_batch("CREATE INDEX IF NOT EXISTS messages_remote_cut ON messages(session_id,id) WHERE remote_cut IS NOT NULL;")
-            }, std::convert::identity);
-            if let Err(error) = index {
-                if recovery.is_autocommit() {
-                    return Err(error.to_string());
-                }
-                eprintln!("PandaCode: could not repair the optional remote message index: {error}");
-            }
+            repair_hot_query_indexes(&recovery, recovery_version)?;
             let usable = model_audit::initialize(&recovery);
             if recovery.is_autocommit() {
                 return Err("Model audit initialization rolled back database recovery.".into());
@@ -2083,6 +2104,45 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(newest, SCHEMA_VERSION, "bump SCHEMA_VERSION with every new migration step");
+    }
+
+    #[test]
+    fn hot_query_indexes_repair_current_schema_without_replacing_conflicting_objects() {
+        let directory = std::env::temp_dir().join(format!("pandacode-hot-query-indexes-{}", id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("hot-query.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.db.execute_batch("DROP INDEX sessions_project; CREATE TABLE sessions_project(id INTEGER); DROP INDEX sessions_worktree; DROP INDEX messages_session_conversation;").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let object_type: String = store.db.query_row("SELECT type FROM sqlite_schema WHERE name='sessions_project'", [], |row| row.get(0)).unwrap();
+            assert_eq!(object_type, "table");
+            for name in ["sessions_worktree", "messages_session_conversation"] {
+                let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)", [name], |row| row.get(0)).unwrap();
+                assert!(exists, "missing repaired index {name}");
+            }
+            store.db.execute_batch("DROP TABLE sessions_project;").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='sessions_project')", [], |row| row.get(0)).unwrap();
+            assert!(exists);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn hot_query_index_repair_skips_newer_schema() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.db.execute_batch("DROP INDEX sessions_worktree;").unwrap();
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        repair_hot_query_indexes(&store.db, SCHEMA_VERSION + 1).unwrap();
+        let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='sessions_worktree')", [], |row| row.get(0)).unwrap();
+        assert!(!exists);
     }
 
     #[test]

@@ -621,3 +621,7 @@ Project/session storage reconciliation: 34 upstream methods and 32 tests represe
 ## 2026-11-29 — Recovery and batched active-team listing
 
 Partial source reconciliation: JSON-preserving team/subagent recovery and batched active-team listing. One upstream module is byte-exact; three shared Rust files are adapted. Supplementary SQLite checks passed 38 assertions; native Rust and candidate CI are unverified. Frozen source `d88f561b1e5fa95e63ebedbad566973f80f7a3e7`; parent `479ab50cea5a2900db0957ebe4324ee63504a419`. Application baseline 0.3.154; Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Hot-query index recovery
+
+The candidate integrates the frozen upstream hot-query index definitions and launch-query helpers while retaining Extended schema 38 and schedule provenance. Tracker repair and historical upgrade acceptance remain open; app identity remains 0.3.154. See the [parity contract](../upstream/parity-contract.md) for pinned evidence. Extended 0.12.0 remains DRAFT.

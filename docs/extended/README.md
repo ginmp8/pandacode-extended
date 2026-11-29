@@ -508,3 +508,7 @@ The frozen 0.3.165 bot recovery and Connect rooms group was reconciled in source
 ## 2026-11-29 — Project and session storage reconciliation
 
 Session and project storage modules and upstream regression tests are integrated in source. The registered baseline remains 0.3.154, with the frozen 0.3.165 target still open. See the [convergence ledger](upstream/parity-contract.md).
+
+## 2026-11-29 — Hot-query index recovery
+
+The candidate integrates the frozen upstream hot-query index definitions and launch-query helpers while retaining Extended schema 38 and schedule provenance. Tracker repair and historical upgrade acceptance remain open; app identity remains 0.3.154. See the [parity contract](upstream/parity-contract.md) for pinned evidence. Extended 0.12.0 remains DRAFT.

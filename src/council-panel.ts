@@ -179,7 +179,7 @@ export function createCouncil(host: CouncilHost) {
   function selectedError(sessionId: string, error: string): void {
     failures.set(sessionId, error);
     host.announce(notChanged(error));
-    paint(sessionId);
+    paint(sessionId, true);
   }
   function loadReviewerBots(sessionId: string): void {
     const version = (reviewerLoadVersions.get(sessionId) ?? 0) + 1;
@@ -262,7 +262,7 @@ export function createCouncil(host: CouncilHost) {
     inspection.addEventListener('toggle', () => requestAnimationFrame(() => placeNow?.()));
   }
 
-  function paint(sessionId: string): void {
+  function paint(sessionId: string, resetReviewerFields = false): void {
     if (!panel || panelSession !== sessionId) return;
     const shown = shownConfig(sessionId), values = shown ?? councilDefaults();
     // One description under the title: what Council does, then what turning it on costs (or, off, what the choices do).
@@ -307,11 +307,15 @@ export function createCouncil(host: CouncilHost) {
       const focusedPolicyKind = ['data-council-optional-skill', 'data-council-required-check', 'data-council-scoped', 'data-council-path'].find(attribute => activeField?.hasAttribute(attribute));
       const focusedPolicySkill = focusedPolicyKind === 'data-council-optional-skill' ? activeField?.dataset.councilOptionalSkill
         : focusedPolicyKind === 'data-council-required-check' ? activeField?.dataset.councilRequiredCheck : undefined;
-      if (list.innerHTML !== markup) {
-        // A checked input's property is not always reconciled by a DOM attribute morph.
-        // Recreate only the bot rows; preserve keyboard focus and scroll position.
+      // Compare parsed markup with parsed markup. Browser serialization normalizes
+      // boolean attributes and whitespace, so comparing it with the raw template
+      // would detach live controls even when the roster and policy are unchanged.
+      const nextRoster = document.createElement('template');
+      nextRoster.innerHTML = markup;
+      if (resetReviewerFields || list.innerHTML !== nextRoster.innerHTML) {
+        // Actual changes and explicit rejections still reconcile input properties.
         const scroll = list.scrollTop;
-        list.innerHTML = markup;
+        list.replaceChildren(nextRoster.content);
         list.scrollTop = scroll;
       }
       if (focusedBot && !list.contains(document.activeElement)) {
@@ -443,7 +447,7 @@ export function createCouncil(host: CouncilHost) {
       motion(faceThread, 'face-cue', cue, live.querySelector<HTMLElement>('.council-glyph'), element => cue === 'asking' ? pop(element) : []);
     });
   }
-  function refresh(sessionId: string): void {
+  function refresh(sessionId: string, resetReviewerFields = false): void {
     const current = document.querySelector<HTMLElement>(BUTTON);
     if (current?.dataset.sessionId === sessionId) {
       observe(sessionId);
@@ -461,7 +465,7 @@ export function createCouncil(host: CouncilHost) {
     }
     const slot = document.querySelector<HTMLElement>(`#composer .council-strip-slot[data-session-id="${CSS.escape(sessionId)}"]`), team = host.team(sessionId);
     if (slot) paintStrip(slot, team, host.loaded(sessionId));
-    paint(sessionId);
+    paint(sessionId, resetReviewerFields);
     keepOpener();
   }
 
@@ -512,7 +516,7 @@ export function createCouncil(host: CouncilHost) {
           // Read aloud whether or not the panel is open (it also shows it, in its alert).
           host.announce(notChanged(reason));
         }
-        refresh(sessionId);
+        refresh(sessionId, Boolean(reason));
       }
     });
     return entry.tail;

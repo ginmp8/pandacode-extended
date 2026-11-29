@@ -2419,15 +2419,35 @@ test('M3 one selected bot and one automatic seat persist native reviewer grants 
   await expect.poll(async () => (await calls(page)).at(-1)?.reviewPermissions?.grants?.[0]?.resource).toBe('src/example.ts');
   expect((await calls(page)).at(-1)?.reviewPermissions?.authorizationId).toMatch(/^[a-f0-9-]{36}$/);
 
+  // Force the native acknowledgement between Space down and up on the next
+  // control. An unchanged roster repaint must not replace the focused input.
+  await expect(button(page)).toHaveAttribute('aria-busy', 'false');
+  await page.evaluate(() => {
+    const state = window as any;
+    state.__hold = state.__hold ?? {};
+    state.__hold.architect_set_council = new Promise<void>(resolve => {
+      state.__releaseOptionalCouncil = resolve;
+    });
+  });
   const optional = panel(page).getByRole('group', { name: 'Optional reviewer skills' }).getByRole('checkbox', { name: 'risk-scan' });
   await optional.focus();
   await page.keyboard.press('Space');
   await expect(optional).toBeFocused();
   await expect.poll(async () => (await calls(page)).at(-1)?.optionalSkillIds).toEqual(['risk-scan']);
+  await expect(button(page)).toHaveAttribute('aria-busy', 'true');
 
   const required = panel(page).getByRole('group', { name: 'Required native skill checks' }).getByRole('checkbox', { name: 'risk-scan' });
   await required.focus();
-  await page.keyboard.press('Space');
+  const originalRequired = await required.elementHandle();
+  await page.keyboard.down('Space');
+  await page.evaluate(() => {
+    const state = window as any;
+    delete state.__hold.architect_set_council;
+    state.__releaseOptionalCouncil();
+  });
+  await expect(button(page)).toHaveAttribute('aria-busy', 'false');
+  expect(await originalRequired!.evaluate(node => node.isConnected && document.activeElement === node)).toBe(true);
+  await page.keyboard.up('Space');
   await expect(required).toBeFocused();
   await expect.poll(async () => (await calls(page)).at(-1)?.requiredCheckSkillIds).toEqual(['risk-scan']);
   const final = (await calls(page)).at(-1);

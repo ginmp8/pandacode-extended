@@ -354,6 +354,92 @@ fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
+/// The ordinary page cache (8 MiB), restored after migration and repair.
+const STEADY_CACHE: i64 = -8192;
+
+pub(super) fn set_steady_storage_pragmas(db: &Connection) -> Result<()> {
+    let cache = db.pragma_update(None, "cache_size", STEADY_CACHE);
+    let temp_store = db.execute_batch("PRAGMA temp_store=MEMORY;");
+    cache.and(temp_store).map_err(|error| error.to_string())
+}
+
+struct MigrationPragmasGuard<'db> {
+    db: &'db Connection,
+    restore_sidebar_trigger: bool,
+}
+
+impl Drop for MigrationPragmasGuard<'_> {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let pragmas = set_steady_storage_pragmas(self.db);
+        let sidebar_trigger = if self.restore_sidebar_trigger {
+            rank_published_drafts(self.db)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = pragmas.and(sidebar_trigger) {
+            let _ = writeln!(std::io::stderr(), "Restoring database storage settings: {error}");
+        }
+    }
+}
+
+/// Lets migration sorts spill to disk. The callback must finish any transaction it
+/// starts before the guard restores the steady-state pragmas.
+pub(crate) fn with_migration_pragmas<T>(
+    db: &Connection,
+    large_cache: bool,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Changing temp_store clears SQLite's TEMP schema. Bot startup may run after
+    // the Store has installed the connection-local sidebar ranking trigger.
+    let restore_sidebar_trigger = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND name='rank_published_draft')",
+        [],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let _guard = MigrationPragmasGuard { db, restore_sidebar_trigger };
+    db.execute_batch("PRAGMA temp_store=FILE;").map_err(|error| error.to_string())?;
+    if large_cache {
+        db.execute_batch("PRAGMA cache_size=-65536;").map_err(|error| error.to_string())?;
+    }
+    work()
+}
+
+
+#[cfg(test)]
+mod migration_pragma_tests {
+    use super::*;
+
+    fn scalar<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
+        db.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn migration_pragmas_can_leave_the_work_cache_unchanged() {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "cache_size", -4096).unwrap();
+        let temp_store = with_migration_pragmas(&db, false, || {
+            assert_eq!(scalar::<i64>(&db, "PRAGMA cache_size"), -4096);
+            Ok(scalar::<i64>(&db, "PRAGMA temp_store"))
+        }).unwrap();
+        assert_eq!(temp_store, 1);
+        assert_eq!(scalar::<i64>(&db, "PRAGMA temp_store"), 2);
+        assert_eq!(scalar::<i64>(&db, "PRAGMA cache_size"), -8192);
+    }
+
+    #[test]
+    fn migration_pragmas_restore_the_sidebar_ranking_trigger() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let db = &store.db;
+        rank_published_drafts(db).unwrap();
+        for outcome in [Ok(()), Err("migration failed".to_owned())] {
+            assert_eq!(with_migration_pragmas(db, true, || outcome.clone()), outcome);
+            assert!(scalar::<bool>(db, "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema
+                WHERE type='trigger' AND name='rank_published_draft')"));
+        }
+    }
+}
+
 fn settle_unfinished_tools(db: &Connection, sid: Option<&str>, notice: &str) -> Result<()> {
     db.execute("UPDATE messages SET content=json_set(content,'$.status','failed','$.output',
         COALESCE(json_extract(content,'$.output'),'') || ?2)
@@ -524,7 +610,7 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
         db.set_prepared_statement_cache_capacity(256);
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0;
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
               title TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
@@ -533,6 +619,7 @@ impl Store {
               role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
             CREATE INDEX IF NOT EXISTS messages_handoffs ON messages(session_id, id) WHERE role='handoff';").map_err(|e| e.to_string())?;
+        set_steady_storage_pragmas(&db)?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| e.to_string())?;

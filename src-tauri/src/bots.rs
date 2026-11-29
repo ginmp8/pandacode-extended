@@ -1653,7 +1653,7 @@ mod startup_tests {
         }
 
         let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
-        let store = Store::open(&path.0).unwrap();
+        let mut store = Store::open(&path.0).unwrap();
         let writer = rusqlite::Connection::open(&path.0).unwrap();
         writer.execute_batch(
             "PRAGMA foreign_keys=OFF;

@@ -173,6 +173,33 @@ export function replaceSharedChannelThread(transcript: HTMLElement, markup: stri
   if (current && next && currentHeader && nextHeader
     && current.dataset.channelId === next.dataset.channelId
     && currentHeader.outerHTML === nextHeader.outerHTML) {
+    const currentHistory = current.querySelector<HTMLElement>(':scope > .bc-history');
+    const nextHistory = next.querySelector<HTMLElement>(':scope > .bc-history');
+    const focused = document.activeElement;
+    const focusedRow = focused?.closest<HTMLElement>('.bc-assigned[data-message-id]');
+    // The same native delivery can be refreshed between pointer-down and
+    // pointer-up (or while a keyboard user reads its Council controls). Keep
+    // only the unchanged, uniquely identified row connected. A changed
+    // revision, membership, missing delivery or ambiguous ID replaces it.
+    if (currentHistory && nextHistory && focusedRow?.dataset.messageId
+      && focusedRow.parentElement === currentHistory && focused?.closest('.bc-council-summary')
+      && current.childElementCount === 2 && next.childElementCount === 2
+      && currentHistory.cloneNode(false).isEqualNode(nextHistory.cloneNode(false))) {
+      const matchingRows = (history: HTMLElement) => [...history.querySelectorAll<HTMLElement>(':scope > [data-message-id]')]
+        .filter(row => row.dataset.messageId === focusedRow.dataset.messageId);
+      const matches = matchingRows(nextHistory);
+      const replacement = matches[0];
+      if (matchingRows(currentHistory).length === 1 && matches.length === 1
+        && replacement.outerHTML === focusedRow.outerHTML) {
+        while (focusedRow.previousSibling) focusedRow.previousSibling.remove();
+        while (focusedRow.nextSibling) focusedRow.nextSibling.remove();
+        while (nextHistory.firstChild && nextHistory.firstChild !== replacement) {
+          currentHistory.insertBefore(nextHistory.firstChild, focusedRow);
+        }
+        while (replacement.nextSibling) currentHistory.append(replacement.nextSibling);
+        return;
+      }
+    }
     // Keep the live settings button connected, including an in-flight click.
     // The history and archive notice still come from the latest native detail.
     while (currentHeader.nextSibling) currentHeader.nextSibling.remove();

@@ -62,6 +62,81 @@ test.describe('shared bot channels', () => {
     await expect(page.getByRole('dialog', { name: 'Channel settings' })).toBeVisible();
   });
 
+  test('keeps a focused Channel Council acceptance action connected through a native refresh', async ({ page }) => {
+    test.setTimeout(60_000);
+    await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const acceptance = page.locator('.bc-history [data-delivery-id="delivery-one"]')
+      .and(page.getByRole('button', { name: 'Accept with reason' }));
+    await expect(acceptance).toBeVisible();
+    const original = await acceptance.elementHandle();
+    expect(original).not.toBeNull();
+    await acceptance.focus();
+    await acceptance.hover();
+    // Use a removable marker rather than requiring the entire history node to
+    // be replaced. Its removal proves the real refresh reached the thread.
+    await page.evaluate(() => {
+      const marker = document.createElement('span');
+      marker.dataset.councilRefreshMarker = 'true';
+      marker.hidden = true;
+      document.querySelector('.bc-history')!.append(marker);
+    });
+    await page.mouse.down();
+    try {
+      await page.evaluate(() => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' }));
+      await expect(page.locator('[data-council-refresh-marker]')).toHaveCount(0);
+      expect(await page.evaluate(old => old === document.activeElement && old?.isConnected, original)).toBe(true);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(page.getByRole('dialog', { name: 'Accept Council exception' })).toBeVisible();
+  });
+
+  test('replaces focused Council actions when the native delivery identity or acceptance revision changes', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const result = await page.evaluate(async () => {
+      const modulePath = '/src/bot-shared-channels.ts';
+      const { replaceSharedChannelThread, sharedChannelThreadHtml } = await import(modulePath);
+      const wrapper = document.createElement('div');
+      document.body.append(wrapper);
+      const delivery = {
+        id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'In progress', createdAt: 1,
+        council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Needs correction',
+          round: 1, target: 9, lowest: 7, artifactRevision: 'artifact', acceptanceRevision: 'revision-one', reviewers: [] },
+      };
+      const detail = { id: 'channel-one', name: 'launch', memberIds: [], leadBotId: null,
+        archived: false, updatedAt: 1, activeBotIds: [], messages: [delivery] };
+      const selector = '[data-action="channel-council-accept"]';
+      const render = (channel: typeof detail) => replaceSharedChannelThread(wrapper, sharedChannelThreadHtml(channel, []));
+      const reset = () => {
+        wrapper.innerHTML = sharedChannelThreadHtml(detail, []);
+        const button = wrapper.querySelector<HTMLButtonElement>(selector)!;
+        button.focus();
+        return button;
+      };
+      try {
+        const oldRevision = reset();
+        render({ ...detail, messages: [{ ...delivery, council: { ...delivery.council, acceptanceRevision: 'revision-two' } }] });
+        const revision = !oldRevision.isConnected
+          && wrapper.querySelector<HTMLButtonElement>(selector)?.dataset.acceptanceRevision === 'revision-two';
+        const oldDelivery = reset();
+        render({ ...detail, messages: [] });
+        const removed = !oldDelivery.isConnected && !wrapper.querySelector(selector);
+        const oldChannel = reset();
+        render({ ...detail, id: 'other-channel' });
+        const switched = !oldChannel.isConnected;
+        const oldDuplicate = reset();
+        render({ ...detail, messages: [delivery, delivery] });
+        const ambiguous = !oldDuplicate.isConnected;
+        return { revision, removed, switched, ambiguous };
+      } finally {
+        wrapper.remove();
+      }
+    });
+    expect(result).toEqual({ revision: true, removed: true, switched: true, ambiguous: true });
+  });
+
   test('bot collaboration: Council opens from the channel footer, keeps settings in the form and closes with Escape', async ({ page }) => {
     // The full preview initializes channel state before exercising the Council controls.
     test.setTimeout(60_000);

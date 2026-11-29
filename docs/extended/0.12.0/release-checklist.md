@@ -918,3 +918,7 @@ Partial code checkpoint, no release approval or version bump. Rust, release and 
 ## 2026-11-29 — Hot-query index recovery
 
 The candidate integrates the frozen upstream hot-query index definitions and launch-query helpers while retaining Extended schema 38 and schedule provenance. Tracker repair and historical upgrade acceptance remain open; app identity remains 0.3.154. See the [parity contract](../upstream/parity-contract.md) for pinned evidence. Extended 0.12.0 remains DRAFT.
+
+## 2026-11-29 — Recovery helper and benchmark assets
+
+The native regression and release checks remain pending; no approval or app-version bump. Extended 0.12.0 remains DRAFT.

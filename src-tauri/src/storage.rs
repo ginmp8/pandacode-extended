@@ -165,23 +165,9 @@ pub struct Store {
 pub(crate) mod model_audit;
 mod messages;
 mod sessions;
+#[cfg(test)]
 use sessions::rank_published_drafts;
 
-pub(crate) fn resolve_workspace_root(project_path: PathBuf, worktree: Option<PathBuf>) -> Result<PathBuf> {
-    let is_worktree = worktree.is_some();
-    let kind = if is_worktree { "Worktree" } else { "Project" };
-    let path = worktree
-        .unwrap_or(project_path)
-        .canonicalize()
-        .map_err(|e| format!("{kind} folder is unavailable: {e}"))?;
-    if !path.is_dir() {
-        return Err(format!("{kind} folder is unavailable."));
-    }
-    if is_worktree && !path.join(".git").is_file() {
-        return Err("Worktree checkout is unavailable. Its Git metadata is missing.".into());
-    }
-    Ok(path)
-}
 mod sql;
 mod subagents;
 #[cfg(test)]
@@ -190,128 +176,9 @@ mod tests_messages;
 mod tests_sessions;
 type Result<T> = std::result::Result<T, String>;
 
-// Transaction helpers from upstream storage/helpers.rs. Keep the Extended schema and
-// migration code intact until the complete storage split can be reconciled.
-/// Detects when SQLite itself rolled back an active transaction (I/O, disk full, or
-/// `RAISE(ROLLBACK)`), so best-effort batch loops stop instead of committing later rows
-/// in autocommit mode.
-pub(crate) struct RollbackGuard<'a> {
-    db: &'a Connection,
-    in_tx: bool,
-}
-
-impl<'a> RollbackGuard<'a> {
-    pub(crate) fn new(db: &'a Connection) -> Self {
-        Self { db, in_tx: !db.is_autocommit() }
-    }
-    pub(crate) fn rolled_back(&self) -> bool {
-        self.in_tx && self.db.is_autocommit()
-    }
-}
-
-/// Runs `work` inside a SQLite savepoint named `name`, rolling back only the savepoint on
-/// error or failed `RELEASE`. If cleanup itself fails, logs it; falls back to a full
-/// `ROLLBACK` only when `standalone` (the savepoint opened the transaction), never silently
-/// putting a caller's outer transaction into autocommit mode.
-pub(crate) fn run_savepoint<T, E: std::fmt::Display>(
-    db: &Connection,
-    name: &str,
-    work: impl FnOnce() -> std::result::Result<T, E>,
-    map_sqlite: impl Fn(rusqlite::Error) -> E,
-) -> std::result::Result<T, E> {
-    let standalone = db.is_autocommit();
-    let identifier = format!("\"{}\"", name.replace('"', "\"\""));
-    db.execute_batch(&format!("SAVEPOINT {identifier}")).map_err(&map_sqlite)?;
-    // Identically named savepoints nest; ROLLBACK TO / RELEASE target the innermost one.
-    let release = format!("RELEASE SAVEPOINT {identifier}");
-    let result = work().and_then(|value| {
-        db.execute_batch(&release).map_err(&map_sqlite)?;
-        Ok(value)
-    });
-    if result.is_err() && !db.is_autocommit() {
-        let cleanup = format!("ROLLBACK TO SAVEPOINT {identifier}; {release}");
-        if let Err(error) = db.execute_batch(&cleanup) {
-            eprintln!("Rolling back savepoint {name}: {error}");
-            if standalone && !db.is_autocommit() {
-                if let Err(error) = db.execute_batch("ROLLBACK") {
-                    eprintln!("Rolling back transaction opened by savepoint {name}: {error}");
-                }
-            }
-        }
-    }
-    result
-}
-
-/// Error from `Store::try_in_transaction_immediate`: distinguishes failing to acquire the
-/// immediate write lock (before `work` ever ran) from any other error.
-#[derive(Debug)]
-pub(crate) enum ImmediateTxError {
-    Busy(String),
-    Other(String),
-}
-
-fn is_sqlite_lock_error(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
-}
-
-impl Store {
-    /// Runs `work` in one (deferred) transaction, or in a savepoint inside the caller's when one
-    /// is already open. Either way an error rolls back exactly what `work` wrote: standalone its
-    /// own transaction, nested its savepoint, leaving the caller's earlier and later writes in
-    /// the outer transaction (unless SQLite itself rolled that whole transaction back).
-    pub(crate) fn in_transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.run_in_transaction(rusqlite::TransactionBehavior::Deferred, work)
-    }
-
-    /// `in_transaction`, but a standalone transaction takes the write lock up front (`BEGIN
-    /// IMMEDIATE`). Use it when `work` reads before it writes: under WAL a deferred transaction
-    /// that read a snapshot and then tries to write after another connection committed fails at
-    /// once with `SQLITE_BUSY_SNAPSHOT`, without waiting for the busy timeout.
-    pub(crate) fn in_transaction_immediate<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.run_in_transaction(rusqlite::TransactionBehavior::Immediate, work)
-    }
-
-    /// Runs an immediate transaction, but when starting a standalone transaction fails with
-    /// `SQLITE_BUSY` or `SQLITE_LOCKED` (before `work` runs), returns `ImmediateTxError::Busy`.
-    pub(crate) fn try_in_transaction_immediate<T>(
-        &self,
-        work: impl FnOnce() -> Result<T>,
-    ) -> std::result::Result<T, ImmediateTxError> {
-        if self.db.is_autocommit() {
-            let transaction = rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )
-            .map_err(|e| {
-                if is_sqlite_lock_error(&e) {
-                    ImmediateTxError::Busy(e.to_string())
-                } else {
-                    ImmediateTxError::Other(e.to_string())
-                }
-            })?;
-            let value = work().map_err(ImmediateTxError::Other)?;
-            transaction
-                .commit()
-                .map_err(|e| ImmediateTxError::Other(e.to_string()))?;
-            return Ok(value);
-        }
-        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
-            .map_err(ImmediateTxError::Other)
-    }
-
-    fn run_in_transaction<T>(&self, behavior: rusqlite::TransactionBehavior, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        if self.db.is_autocommit() {
-            let transaction = rusqlite::Transaction::new_unchecked(&self.db, behavior).map_err(|e| e.to_string())?;
-            let value = work()?;
-            transaction.commit().map_err(|e| e.to_string())?;
-            return Ok(value);
-        }
-        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
-    }
-}
+mod helpers;
+pub(crate) use helpers::{resolve_workspace_root, run_savepoint, serialize_subagent, ImmediateTxError, RollbackGuard, with_migration_pragmas};
+use helpers::{recover_after_restart, tracked_recovery};
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
 pub const SCHEMA_VERSION: i64 = 38;
@@ -366,6 +233,7 @@ macro_rules! interrupt_teams {
     };
 }
 const TEAM_RECOVERY: &str = interrupt_teams!("session_id IN (SELECT session_id FROM architect_team_status WHERE status IN ('running','waiting')) AND ");
+const TEAM_RECOVERY_FALLBACK: &str = interrupt_teams!("");
 const TEAM_STATUS_SAVED: &str = "SELECT status FROM architect_team_status WHERE session_id=?1";
 const TEAM_STATUS_BY_ROW: &str = concat!("SELECT ", team_status_sql!(), " FROM architect_teams WHERE session_id=?1");
 const TEAM_SAVE: &str = "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content";
@@ -376,57 +244,9 @@ pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 use sql::SIDEBAR_ORDER;
 
 
-/// The ordinary page cache (8 MiB), restored after migration and repair.
-const STEADY_CACHE: i64 = -8192;
-
 pub(super) fn set_steady_storage_pragmas(db: &Connection) -> Result<()> {
-    let cache = db.pragma_update(None, "cache_size", STEADY_CACHE);
-    let temp_store = db.execute_batch("PRAGMA temp_store=MEMORY;");
-    cache.and(temp_store).map_err(|error| error.to_string())
+    helpers::set_steady_storage_pragmas(db)
 }
-
-struct MigrationPragmasGuard<'db> {
-    db: &'db Connection,
-    restore_sidebar_trigger: bool,
-}
-
-impl Drop for MigrationPragmasGuard<'_> {
-    fn drop(&mut self) {
-        use std::io::Write as _;
-        let pragmas = set_steady_storage_pragmas(self.db);
-        let sidebar_trigger = if self.restore_sidebar_trigger {
-            rank_published_drafts(self.db)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = pragmas.and(sidebar_trigger) {
-            let _ = writeln!(std::io::stderr(), "Restoring database storage settings: {error}");
-        }
-    }
-}
-
-/// Lets migration sorts spill to disk. The callback must finish any transaction it
-/// starts before the guard restores the steady-state pragmas.
-pub(crate) fn with_migration_pragmas<T>(
-    db: &Connection,
-    large_cache: bool,
-    work: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    // Changing temp_store clears SQLite's TEMP schema. Bot startup may run after
-    // the Store has installed the connection-local sidebar ranking trigger.
-    let restore_sidebar_trigger = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND name='rank_published_draft')",
-        [],
-        |row| row.get(0),
-    ).map_err(|error| error.to_string())?;
-    let _guard = MigrationPragmasGuard { db, restore_sidebar_trigger };
-    db.execute_batch("PRAGMA temp_store=FILE;").map_err(|error| error.to_string())?;
-    if large_cache {
-        db.execute_batch("PRAGMA cache_size=-65536;").map_err(|error| error.to_string())?;
-    }
-    work()
-}
-
 
 #[cfg(test)]
 mod migration_pragma_tests {
@@ -491,14 +311,6 @@ fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, status: &str)
         .and_then(|mut statement| statement.execute(params![sid, status, now()]))
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// A subagent snapshot as saved in `subagents.content`, after checking its id.
-pub(crate) fn serialize_subagent(activity: &crate::providers::SubagentActivity) -> Result<String> {
-    if activity.id.is_empty() || activity.id.len() > 1024 {
-        return Err("Subagent activity has an invalid ID.".into());
-    }
-    serde_json::to_string(activity).map_err(|error| error.to_string())
 }
 
 /// Stored paths canonicalized per launch lookup at most (`launch_project_at`).
@@ -608,15 +420,14 @@ impl Store {
     /// Creates the status table and its triggers and drops the old status index. Without all
     /// three triggers (first open by this build, or a migration that rebuilt `architect_teams`)
     /// the entries may be stale, so they are cleared for `TEAM_STATUS_BACKFILL` to rebuild.
-    fn prepare_team_status(db: &mut Connection) -> Result<()> {
-        let tx = db.transaction().map_err(|e| e.to_string())?;
-        let triggers: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='architect_teams' AND name IN (?1,?2,?3)",
+    fn prepare_team_status(db: &Connection) -> Result<()> {
+        let triggers: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='architect_teams' AND name IN (?1,?2,?3)",
             TEAM_STATUS_TRIGGERS, |row| row.get(0)).map_err(|e| e.to_string())?;
-        tx.execute_batch(TEAM_STATUS_SCHEMA).map_err(|e| e.to_string())?;
+        db.execute_batch(TEAM_STATUS_SCHEMA).map_err(|e| e.to_string())?;
         if triggers != TEAM_STATUS_TRIGGERS.len() as i64 {
-            tx.execute_batch("DELETE FROM architect_team_status").map_err(|e| e.to_string())?;
+            db.execute_batch("DELETE FROM architect_team_status").map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub(crate) fn launch_session_project(&self, sid: &str) -> Result<Option<(String, String)>> {
@@ -669,8 +480,15 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
         db.set_prepared_statement_cache_capacity(256);
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0;
-            CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; PRAGMA journal_size_limit=67108864;").map_err(|e| e.to_string())?;
+        set_steady_storage_pragmas(&db)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|e| e.to_string())?;
+        // Existing Extended base-object repair is allowed only on supported schemas.
+        if version <= SCHEMA_VERSION {
+            let base = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let locked_version: i64 = base.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|e| e.to_string())?;
+            if locked_version <= SCHEMA_VERSION {
+                base.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
               title TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
               created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, resume_id TEXT);
@@ -678,10 +496,9 @@ impl Store {
               role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
             CREATE INDEX IF NOT EXISTS messages_handoffs ON messages(session_id, id) WHERE role='handoff';").map_err(|e| e.to_string())?;
-        set_steady_storage_pragmas(&db)?;
-        let version: i64 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|e| e.to_string())?;
+            }
+            base.commit().map_err(|e| e.to_string())?;
+        }
         if version < SCHEMA_VERSION {
             // One transactional backfill, using the existing session/message
             // index. Listing tasks subsequently reads only session metadata.
@@ -1044,90 +861,16 @@ impl Store {
             }
             migration.commit().map_err(|e| e.to_string())?;
         }
-        Self::prepare_team_status(&mut db)?;
-        let recovery = db.transaction().map_err(|e| e.to_string())?;
-        let recovery_version: i64 = recovery
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        // Additive source objects: do not replay the Extended provenance migration or
-        // change user_version. A newer schema is not ours to repair.
-        let model_audit_usable = if recovery_version <= SCHEMA_VERSION {
-            repair_hot_query_indexes(&recovery, recovery_version)?;
-            let usable = model_audit::initialize(&recovery);
-            if recovery.is_autocommit() {
-                return Err("Model audit initialization rolled back database recovery.".into());
-            }
-            usable
-        } else {
-            false
-        };
-        // Existing Extended v38 databases predate the upstream schedule creator index.
-        // Install the additive index without replaying provenance migrations or changing user_version.
-        recovery.execute_batch("CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;").map_err(|e| e.to_string())?;
-        // Only rows from before typed coordination existed are eligible for the
-        // narrowly scoped legacy display projection. New user copies stay user text.
-        Self::record_legacy_prompt_cutoff(&recovery)?;
-        settle_unfinished_tools(
-            &recovery,
-            None,
-            "\n\n[PandaCode was interrupted before this tool reported a result.]",
-        )?;
-        settle_unfinished_subagents(&recovery, None, "stopped")?;
-        // Archived tasks are left out: the page shows no Interrupted badge for them.
-        let restart_interrupted: i64 = recovery
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        recovery
-            .execute(
-                // Marked `restart_interrupted`: the restart, not the user, stopped them, so a
-                // machine-thread wake may still start their next turn. A task the user stopped
-                // (`stop_requested`) was not interrupted by the restart. A machine thread keeps
-                // its status: its host runs it, and the subscription catches up, so its parent
-                // is never told it settled.
-                "UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-        // A remote start PandaCode quit during never got its host task: the row is a local
-        // draft again (an empty one is discarded with the other drafts). A machine thread
-        // stays: its start is asked about again by its id (`mirror::load_starts`).
-        recovery
-            .execute(
-                "UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads)",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-        recovery
-            .execute(
-                "UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
-            WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-        // Every snapshot written since the last open (or all of them after `prepare_team_status`
-        // cleared the entries) gets its entry first, so the side table names every running or
-        // waiting team and the recovery parses only those snapshots. Its writes drop the entries
-        // of the teams it interrupted (the update trigger), so a second backfill in the same
-        // transaction records them as interrupted.
-        recovery.execute_batch(TEAM_STATUS_BACKFILL).map_err(|e| e.to_string())?;
-        recovery.execute_batch(TEAM_RECOVERY).map_err(|e| e.to_string())?;
-        recovery.execute_batch(TEAM_STATUS_BACKFILL).map_err(|e| e.to_string())?;
-        recovery.commit().map_err(|e| e.to_string())?;
+        let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         crate::bots::ensure_model_switch_index(&db)?;
-        let ranked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE sidebar_order IS NOT NULL)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if ranked { rank_published_drafts(&db)?; }
         let store = Self {
             db,
             path: path.to_path_buf(),
-            restart_interrupted: usize::try_from(restart_interrupted).unwrap_or(0),
+            restart_interrupted,
             model_audit_usable,
         };
-        crate::architect::profiles::initialize(&store)?;
-        store.settle_archived()?;
+        tracked_recovery(&store.db, recovery_version, "team library", |_| crate::architect::profiles::initialize(&store))?;
+        tracked_recovery(&store.db, recovery_version, "archived tasks", |_| store.settle_archived())?;
         Ok(store)
     }
     /// Older team releases stored scheduler prompts as user rows. Reuse their exact
@@ -2133,6 +1876,34 @@ mod tests {
             assert!(exists);
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn future_schema_incompatible_recovery_skips_failed_steps_without_persistent_ddl() {
+        for version in [SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+            let directory = std::env::temp_dir().join(format!("pandacode-recovery-version-{}", id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("store.sqlite");
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+            store.db.execute("UPDATE sessions SET status='running' WHERE id=?1", [&task.id]).unwrap();
+            store.db.execute_batch("ALTER TABLE machine_threads RENAME TO future_machine_threads; DROP INDEX task_schedules_creator;").unwrap();
+            store.db.pragma_update(None, "user_version", version).unwrap();
+            let cookie: i64 = store.db.pragma_query_value(None, "schema_version", |row| row.get(0)).unwrap();
+            drop(store);
+            let reopened = Store::open(&path);
+            if version == SCHEMA_VERSION {
+                assert!(reopened.err().unwrap().contains("machine_threads"));
+            } else {
+                let reopened = reopened.unwrap();
+                assert_eq!(reopened.restart_interrupted, 0);
+                assert_eq!(reopened.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), version);
+                assert_eq!(reopened.db.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0)).unwrap(), cookie);
+                assert_eq!(reopened.db.query_row("SELECT status FROM sessions WHERE id=?1", [&task.id], |row| row.get::<_, String>(0)).unwrap(), "running");
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]

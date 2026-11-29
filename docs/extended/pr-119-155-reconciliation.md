@@ -64,3 +64,88 @@ This commit records the checkpoint only. It does not install the separate candid
 ### Validation and publication state
 
 The local sandbox's Git 2.47.3 is present, but an actual `git ls-remote` failed with DNS resolution for github.com and gh is unavailable. The Git-data connector successfully read pinned blobs and created and re-read the candidate tree. Structural checks and targeted content assertions were executed; no TypeScript, Rust, browser, mobile or release build/test run was executed on the candidate. Do not publish this incomplete source tree to the branch or claim that CI proves parity. The branch remains a coherent destination implementation plus English checkpoint documentation only until the complete reviewed source candidate is ready. Resume from the newest candidate tree (not the older tree in the initial checkpoint), preserving all reviewed changes and updating the evidence document. If the tree is no longer accessible, reconstruct it from pinned blobs and the per-path decisions.
+
+
+## Implementation checkpoint — 2026-11-29 (iteration 3)
+
+- Previous published checkpoint: `660b269b78d0b483f197129f355d0bdf0c6c7579`.
+- Previous candidate tree: `889bb0b60098d672da61b2cdce1d3100255b4214`.
+- **Latest unattached candidate tree: `3c85e3c03826009b5ed8d1c0bb7a942f1a5cd303`.**
+- **43 additional divergent paths adapted** in this iteration. Total structural classification/adaptation: **275 of 290** (94.83%); 15 paths await first-pass semantic resolution. This is not a functional completion percentage.
+- Full recursive tree comparison against the pinned actual merge base, source and destination confirmed all 873 source-only, 60 destination-only, 331 identical-change and 844 unchanged paths match expected blob identity, mode and type. Zero mismatches. Exactly 43 concurrent paths changed compared with the previous candidate; no unrelated paths changed.
+- Disjoint edit replay used the historical source snapshot where appropriate; each replay was checked to reproduce both original file contents, and overlapping edits were individually adapted. Cross-file semantic and executable validation remain outstanding. The original branches remain unchanged.
+
+### Additional candidate resolutions (mode 100644)
+
+| Path | Candidate blob SHA | Decision |
+| --- | --- | --- |
+| `.github/workflows/release.yml` | `dbfc78761d4664e92ac552c7fd1dc0697e5a272d` | Preserve the bounded macOS busy-DMG retry wrapper and current source release/security/provenance guards. |
+| `docs/agent-reference.md` | `ed2716668bb90c03e744a230e8b1f978ec7bbc6b` | Retain Council composition contract alongside source Team documentation. |
+| `docs/architect-workers.md` | `6234e9c6c88682b99a7fa5ed7030316c0c6a7379` | Retain native Council schema v1 and task-review contracts with source worker features and explicit verification caveats. |
+| `docs/bots.md` | `50633d7a5f779fe3df8d6865048f4d4c0eb9c4d5` | Retain Extended collaboration, history, manifest and Council documentation with current source documentation. |
+| `docs/extended/0.12.0/dependency-security.md` | `372950d38e7271269c4dcaf1a99744d054eb3761` | Source contains the destination additions verbatim; retain complete newer security history. |
+| `docs/extended/0.12.0/feature-controls.md` | `e0ac1aa77f343b7ce7fbb2cc5b07e9aed87f9350` | Restore issue #121–123 feature controls without losing newer source records. |
+| `docs/extended/0.12.0/known-issues.md` | `392fa95da9dbb086706d2ed7e18fa6e18db348a5` | Restore destination limitations without asserting validation. |
+| `docs/extended/0.12.0/README.md` | `ccb174eb9fc25fecacc7103aabaf6c83840bd02c` | Keep destination feature contracts and full newer source chronology. |
+| `docs/extended/0.12.0/release-checklist.md` | `180bda596bc5b9a3f498741c63831f3f8633988b` | Retain destination acceptance gates and newer source provenance; leave checks unmarked. |
+| `docs/extended/README.md` | `914c57678d784d6e0ce70df830ece52670bf306f` | Retain attribution, licensing, dated history and feature links; label old source evidence as historical. |
+| `docs/headless.md` | `5ff7fddfd73a06f2d791b1969231232dfad3a6fa` | Retain native SuperAgent and manifest CLI contracts, authorization and read-only boundaries with source headless options. |
+| `docs/skill-manager.md` | `65df87dbb8570fceb4159931a8d464509371a01b` | Preserve catalog compatibility and separation of Customize Skills and native runtime switches. |
+| `docs/skills-library.md` | `ea2330a11ab42be7331a33113a35902466503860` | Keep catalog discovery, library-only import boundaries and current source library documentation. |
+| `README.md` | `e1a382fabad5e874c65c485f9a18446dad622b9c` | Combine fork attribution, download distinctions, and Extended feature documentation with current source documentation; remove stale shipment assertions. |
+| `releases/extended/0.12.0.md` | `c0a8ddcbf3ea539ea047d898c11bdbe7f859f28c` | Retain source release chronology and destination feature/recovery entries; avoid stale evidence claims. |
+| `src-tauri/src/agent_tools.rs` | `0f5b61180831b01141fd17f59a468796e78a4bfe` | Combine reviewer RunConfig fields with source resume fallback field. |
+| `src-tauri/src/bots.rs` | `d16be5e350edf368fe2fb8c981ef5a8bd4aa2590` | Preserve Council/collaboration sidecars, transactional mandate revocation, source schema/index recovery and lasting-approval APIs; gate callbacks on compatible recovery. |
+| `src-tauri/src/bots/gateway.rs` | `ccd171b194d63098f5a27d81eab11204ee2e4085` | Combine Full-access admission/held queue with native SuperAgent isolation, current bot-policy recheck, approval expiry and terminal settlement; prevent ambient Ticket log leaks. |
+| `src-tauri/src/bots/tests.rs` | `1412a1a8ec302993093330fda6b20d6225bc1198` | Retain all Council, provisioning, callback/privacy tests and new upstream early-check, corrupt-team and image-clear tests. |
+| `src-tauri/src/connections.rs` | `b050c33d8207bda0a439aba8a81d153befce0365` | Keep explicit reviewer fixture defaults with source connection changes. |
+| `src-tauri/src/headless.rs` | `0c943fcfc35276e4184f768222d3b22e6a796c3b` | Combine native one-shot Ticket/manifest commands and local pre-setup decisions with web serving, version reporting, crash guard and strict modifier tests. |
+| `src-tauri/src/provider_settings.rs` | `d8a3d1f1d53d58083934556adcc437a4135c9661` | Keep reviewer-specific environment retrieval excluding global shared secrets alongside current provider settings. |
+| `src-tauri/src/remote/host.rs` | `75434c92068b6085344410e1b75fe87424454fcb` | Retain reviewer binding default and current source remote changes. |
+| `src-tauri/src/skill_manager/tests.rs` | `63219d488bc9255aa41257cb9697cd4ba7b9b5b3` | Preserve library/native activation regression and explicit reviewer fixture alongside source tests. |
+| `src-tauri/src/skills/tests.rs` | `7a7e791a4e8052cfbbf63a31b1a9e45f9c1535c0` | Retain consent/backup and current-activation slash command regressions alongside upstream safety tests; finalize read_local and adapter signatures in pending core skill integration. |
+| `src-tauri/src/slash_commands.rs` | `6585a800644a3388786dbe1a2d83e4ca638eef45` | Preserve local library overlay, source known-only resolver, skill switches, bounded/symlink checks and tests. |
+| `src-tauri/src/usage_ledger.rs` | `ca048b884300662ec99b5d4d7f9f10ab6d564111` | Retain deterministic Council cost estimate and source pricing/usage support, including Pi. |
+| `src/architect-types.ts` | `7356337a0bb7b9768aa5a52e9fc0beb5a4aa84cb` | Combine native Council contract fields with source worker metadata. |
+| `src/architect.ts` | `b68281db8a2b5a478551d6c7b5950f8aa2d5a356` | Preserve current-cycle snapshot admission and authorized file-link handling alongside current source UI. |
+| `src/bot-shared-channels.ts` | `67bf5df3bf0d8d9b1d887e2e3eebb10c504001c0` | Combine Council composition, selected/nested review, acceptance/evidence and collaboration UI with source error reporting and Markdown rendering. |
+| `src/bots.ts` | `41c09655b7b8277a793217fcd90e1b3c67a6429b` | Preserve per-channel history controls, explicit collaboration guidance, settings textarea size and profile navigation with current source settings refresh/error behavior. |
+| `src/bridge.ts` | `2ce94f10aa3b8ace89f5b66d49107a4d5e11766d` | Keep skill progress and native ZIP selection; explicitly refuse the native picker in live web mode pending server IPC review. |
+| `src/council.css` | `f61ee0f7940f2a8b7faa9c3f0f4839a9f2b91e8f` | Retain selected reviewer/inspector/composition styles with source typography and radius vocabulary; final CSS guard and browser verification pending. |
+| `src/preview-architect.ts` | `9163f2d572f145c678ee33216fdd7dd86660ab07` | Combine Council validation, composition and ledger previews with current source provider/workers fixtures. |
+| `src/preview-bots.ts` | `9e137401782ac3481be1644668108d48c882c3ad` | Preserve local channel overrides, cleanup and preview IPC alongside source previews. |
+| `src/preview-skills.ts` | `f7906623ccf568e857de3587d0dae9b2b3a0c379` | Preserve catalog/consent/backup and import progress preview behavior; union Copilot with source Alibaba and Cursor harnesses. |
+| `src/preview.ts` | `82f5ce5cd3f3be821b9d91a388574605c94f8d86` | Retain SuperAgent, shared-channel posting, reviewer options and Extended skills preview dispatch with upstream dispatch. |
+| `src/skills-library.ts` | `a70d14d36fe3e8b7034505300adb8de47ecd9076` | Preserve catalog discovery/import, ZIP and metadata types, catalog actions and library-only semantics with source UI updates. |
+| `tests/architect.spec.ts` | `6babacca4590bb83ed30da3a2973c995e9106da8` | Retain current-cycle ledger and missing ledger regressions alongside all source Architect browser tests. |
+| `tests/bots-channels.spec.ts` | `1e4734771dd828c814ebfbe5d88b4dafb1fdc764` | Retain Council/channel coverage and source draft persistence. |
+| `tests/bots.spec.ts` | `95825bbd88311602bfd05642a1511da918b927f3` | Keep Extended menu alignment, resize persistence, history override and collaboration coverage alongside source settings-load/deletion/error tests. |
+| `tests/council.spec.ts` | `912791a51176c1d1fa7c5972d5bb5a526227a270` | Retain all native Council UI/security/ledger tests and source transcript wait/type-token fixes. |
+| `tests/skills-library.spec.ts` | `4cf50f30ef22d7a3be35584c05f37cb0209b0074` | Retain catalog discovery/import and preview coverage with source role/radius assertions. |
+
+### Remaining first-pass paths (15)
+
+- `.github/workflows/ci.yml`
+- `src-tauri/Cargo.lock`
+- `src-tauri/src/architect.rs`
+- `src-tauri/src/architect/council.rs`
+- `src-tauri/src/architect/tests.rs`
+- `src-tauri/src/bots/shared_channels.rs`
+- `src-tauri/src/lib.rs`
+- `src-tauri/src/providers.rs`
+- `src-tauri/src/providers/mcp_host.rs`
+- `src-tauri/src/skills.rs`
+- `src-tauri/src/skills/adapter.rs`
+- `src-tauri/src/storage.rs`
+- `src/main.ts`
+- `website/package-lock.json`
+- `website/package.json`
+
+### Cross-file validation gates
+
+- Resolve storage v38/v44 migration compatibility, Council grants and durable state before opening or upgrading any real database.
+- Reconcile provider/worker admission, tool restrictions, native and web IPC allowlists, and cold/stdio MCP boundaries. Do not expose privileged native commands merely because their frontend bridge exists.
+- Integrate skill library and adapter contracts: retain explicit-consent replacement/backup while preserving the source's project link containment, hard-link refusal, bounded regular-file reads, rollback and filesystem safety. Align tests and callers; do not weaken source guards.
+- Resolve Rust and website dependency graphs and lockfiles together; preserve security fixes and run lockfile/audit checks.
+- Check all candidate Rust/TypeScript call sites, migrations, UI tokens and generated fixtures. The structural inventory and candidate blobs were verified through GitHub; executable builds, native tests, browser tests, security audits and exact-candidate CI have not been run because a native checkout was not available in the execution environment.
+- Resume from the latest candidate tree above. The isolated branch currently receives checkpoint documentation only; do not claim that the source candidate has been installed or verified. Publish a reviewed coherent candidate in a single-parent conventional commit once all remaining files and cross-file contracts are resolved, and obtain exact-head verification. Do not merge or approve PR #163.

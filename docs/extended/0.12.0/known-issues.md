@@ -607,3 +607,7 @@ The parent Rust build failed because of duplicate Tauri debug export commands. T
 ## 2026-11-29 — Conversation and subagent storage modules
 
 Remaining: tracker repair and schema/session split, rooms, version/build identity; Linux remote orchestrate wake test failed on one parent CI run. Candidate Rust checks remain pending. See the [pinned convergence ledger](../upstream/parity-contract.md).
+
+## 2026-11-29 — Bot recovery and Connect rooms
+
+Storage/schema_v38 tracker repair and session split, build/identity reconciliation and the newer source HEAD delta remain pending. Room native acceptance is not established.

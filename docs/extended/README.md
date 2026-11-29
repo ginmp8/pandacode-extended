@@ -495,3 +495,7 @@ The exact parent CI runs [46227317319](https://github.com/ginmp8/pandacode-exten
 ## 2026-11-29 — Conversation and subagent storage modules
 
 Inherited conversation and subagent storage methods and message regressions are separated into modules. Tracker repair and schema/session compatibility remain pending; the application identity and planned Extended cycle are unchanged. See the [pinned convergence ledger](upstream/parity-contract.md).
+
+## 2026-11-29 — Bot recovery and Connect rooms
+
+The frozen 0.3.165 bot recovery and Connect rooms group was reconciled in source; current source HEAD advanced without a version bump. See the [convergence ledger](upstream/parity-contract.md).

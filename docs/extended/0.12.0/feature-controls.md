@@ -465,3 +465,7 @@ No Settings or permissions changed. Debug export retains the exact upstream path
 ## 2026-11-29 — Conversation and subagent storage modules
 
 No Settings or permission changes; existing settlement retained until tracker compatibility is resolved. Native On/Off acceptance remains pending. See the [pinned convergence ledger](../upstream/parity-contract.md).
+
+## 2026-11-29 — Bot recovery and Connect rooms
+
+Room listing and posting retain the existing Connect admission and bot history/fresh-context policies in source; the existing Full-mode and team gates apply before fan-out. Native On/Off tests are pending.

@@ -529,3 +529,7 @@ No dependency or lockfile changes. Atomic project removal rejects malformed snap
 ## 2026-11-29 — Conversation and subagent storage modules
 
 No dependency or lockfile changes; existing schema-38 migration and recovery paths remain intact. See the [pinned convergence ledger](../upstream/parity-contract.md).
+
+## 2026-11-29 — Bot recovery and Connect rooms
+
+No dependency changes. The existing remote Full switch gate is applied to every room recipient, preserving the authorization boundary already used for direct bot messages. Regression tests are included, not locally executed.

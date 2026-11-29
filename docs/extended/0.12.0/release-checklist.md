@@ -893,3 +893,7 @@ Seven supplemental SQLite cases passed; Rust, full Node release tests, native Se
 ## 2026-11-29 — Conversation and subagent storage modules
 
 Ten supplemental SQLite assertions passed; the original 23 message tests and one new upstream regression are included but not executed locally. No baseline or app version change. See the [pinned convergence ledger](../upstream/parity-contract.md).
+
+## 2026-11-29 — Bot recovery and Connect rooms
+
+Static room group review completed; Rust, release and native checks not run locally. Exact parent CI: push 11/11 success; PR 10/11 successful with one job in progress. Baseline/app version remains 0.3.154.

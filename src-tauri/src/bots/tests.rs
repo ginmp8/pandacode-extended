@@ -296,6 +296,38 @@ fn startup_reconciles_active_bot_deliveries_as_failed() {
 }
 
 #[test]
+fn reconcile_queued_deliveries_isolates_malformed_post_text_blob() {
+    let f = fixture();
+    let scout = bot(&f);
+    let (session, _) = thread_session(&f.store, &scout, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    let channel = shared_channels::create(&f.store, "launch", std::slice::from_ref(&scout.id)).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('malformed',?1,'user',X'deadbeef','queued',1),
+               ('healthy',?1,'user','ship it','queued',2)",
+        [&channel.id],
+    ).unwrap();
+    // The healthy delivery's queue entry was consumed just before the crash.
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+         VALUES('malformed-delivery',?1,'malformed',?2,?3,'queued',1,1),
+               ('healthy-delivery',?1,'healthy',?2,?3,'queued',2,2)",
+        params![channel.id,scout.id,session],
+    ).unwrap();
+
+    let error = shared_channels::reconcile_in_progress(&f.store).unwrap_err();
+    assert!(error.contains("Invalid column type Blob") && error.contains("name: text"), "{error}");
+    let statuses = |id| f.store.db.query_row(
+        "SELECT d.status,m.status FROM bot_shared_channel_deliveries d
+         JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.id=?1",
+        [id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ).unwrap();
+    assert_eq!(statuses("healthy-delivery"), ("failed".into(), "failed".into()));
+    assert_eq!(statuses("malformed-delivery"), ("queued".into(), "queued".into()));
+}
+
+#[test]
 fn channel_post_status_follows_retries_and_bot_resets() {
     let f = fixture();
     let scout = bot(&f);
@@ -805,6 +837,92 @@ fn upgrade_adds_profile_columns_to_older_bot_tables() {
     for table in ["bot_shared_channels", "bot_shared_channel_members", "bot_shared_channel_messages", "bot_shared_channel_deliveries", "bot_messages"] {
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).unwrap();
         assert!(exists, "upgrade creates {table}");
+    }
+}
+
+#[test]
+fn has_bot_column_and_upgrade_schema_are_case_insensitive() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE bots(id TEXT PRIMARY KEY, name TEXT NOT NULL, COLOR TEXT NOT NULL DEFAULT '', PROJECT_ID TEXT);
+         INSERT INTO bots VALUES('b', 'Old', '#112233', 'proj');",
+    ).unwrap();
+    assert!(has_bot_column(&db, "color").unwrap());
+    assert!(has_bot_column(&db, "COLOR").unwrap());
+    assert!(has_bot_column(&db, "Color").unwrap());
+    assert!(has_bot_column(&db, "project_id").unwrap());
+    assert!(!has_bot_column(&db, "notify").unwrap());
+
+    upgrade_schema(&db).unwrap();
+    upgrade_schema(&db).unwrap();
+    upgrade(&db).unwrap();
+
+    for (column, _) in ADDED_COLUMNS {
+        assert!(has_bot_column(&db, column).unwrap(), "missing bots.{column}");
+    }
+    let color: String = db.query_row("SELECT color FROM bots WHERE id='b'", [], |r| r.get(0)).unwrap();
+    assert_eq!(color, "#112233");
+    let has_project_index: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='bots_project')",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert!(has_project_index, "bots_project created when PROJECT_ID exists in uppercase");
+}
+
+#[test]
+fn partial_v25_bot_activity_does_not_block_added_columns() {
+    // Direct upgrade_schema + upgrade on a partial-v25 DB lacking bot_activity.bot_id
+    // and lacking all 7 ADDED_COLUMNS on bots.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE bots(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE bot_activity(id INTEGER PRIMARY KEY);
+         INSERT INTO bots VALUES('b', 'Legacy');
+         INSERT INTO bot_activity VALUES(1);",
+    ).unwrap();
+
+    upgrade_schema(&db).unwrap();
+    for (column, _) in ADDED_COLUMNS {
+        assert!(has_bot_column(&db, column).unwrap(), "upgrade_schema missing bots.{column}");
+    }
+    upgrade(&db).unwrap();
+    for (column, _) in ADDED_COLUMNS {
+        assert!(has_bot_column(&db, column).unwrap(), "upgrade missing bots.{column}");
+    }
+    for index in ["bot_memories_bot", "bot_schedules_due", "bot_messages_target", "bot_shared_channel_deliveries_message"] {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [index], |r| r.get(0)).unwrap();
+        assert!(exists, "buildable index {index} should be created");
+    }
+    for blocked in ["bot_activity_bot", "bot_activity_model_switch"] {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [blocked], |r| r.get(0)).unwrap();
+        assert!(!exists, "blocked index {blocked} should be skipped without failing");
+    }
+
+    // startup_prepare on a Store with the same partial-v25 shape preserves all 7 ADDED_COLUMNS
+    // in the committed transaction even though bot_activity_bot / bot_activity_model_switch fail.
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE bots;
+         CREATE TABLE bots(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+         DROP TABLE bot_activity;
+         CREATE TABLE bot_activity(id INTEGER PRIMARY KEY);
+         DROP INDEX IF EXISTS bot_memories_bot;
+         DROP INDEX IF EXISTS bot_shared_channel_deliveries_message;
+         PRAGMA foreign_keys=ON;",
+    ).unwrap();
+    startup_prepare(&store).unwrap();
+    for (column, _) in ADDED_COLUMNS {
+        assert!(has_bot_column(&store.db, column).unwrap(), "startup_prepare missing bots.{column}");
+    }
+    for index in ["bot_memories_bot", "bot_shared_channel_deliveries_message"] {
+        let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [index], |r| r.get(0)).unwrap();
+        assert!(exists, "startup_prepare should create buildable index {index}");
+    }
+    for blocked in ["bot_activity_bot", "bot_activity_model_switch"] {
+        let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [blocked], |r| r.get(0)).unwrap();
+        assert!(!exists, "startup_prepare should skip blocked index {blocked}");
     }
 }
 

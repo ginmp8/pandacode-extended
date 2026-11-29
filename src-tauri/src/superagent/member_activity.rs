@@ -275,6 +275,10 @@ pub(crate) fn assignment_usage_scope(
     Ok(AssignmentUsageScope::Bound { assignment_id, ticket_id, agent, links })
 }
 
+// Bound work while holding the native Store lock. Fetch one sentinel row
+// above this limit so a large history never masquerades as complete usage.
+const MAX_USAGE_ASSIGNMENTS: usize = 1000;
+
 #[derive(Debug, PartialEq, Eq)]
 struct DemandUsageSnapshot {
     revision: i64,
@@ -295,15 +299,15 @@ fn demand_usage_snapshot(
     let attempts = {
         let mut stmt = tx.prepare(
             "SELECT id,session_id FROM sa_assignments WHERE ticket_id=?1
-             ORDER BY id LIMIT 101",
+             ORDER BY id LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([ticket_id], |r| {
+        let rows = stmt.query_map(params![ticket_id, MAX_USAGE_ASSIGNMENTS as i64 + 1], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
-    if attempts.len() > 100 {
-        return Err("Demand usage exceeds the 100-assignment scan limit; totals unavailable.".into());
+    if attempts.len() > MAX_USAGE_ASSIGNMENTS {
+        return Err("Demand usage exceeds the 1000-assignment scan limit; totals unavailable.".into());
     }
     let mut assignments = Vec::with_capacity(attempts.len());
     for (id, session_id) in attempts {
@@ -394,9 +398,9 @@ fn team_usage_snapshot(store: &Store, orchestration_id: &str) -> Result<TeamUsag
         let mut stmt = tx.prepare(
             "SELECT DISTINCT t.id,t.revision FROM sa_assignments a
              JOIN sa_tickets t ON t.id=a.ticket_id
-             WHERE t.orchestration_id=?1 ORDER BY t.id LIMIT 101",
+             WHERE t.orchestration_id=?1 ORDER BY t.id LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([orchestration_id], |r| {
+        let rows = stmt.query_map(params![orchestration_id, MAX_USAGE_ASSIGNMENTS as i64 + 1], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
@@ -405,15 +409,15 @@ fn team_usage_snapshot(store: &Store, orchestration_id: &str) -> Result<TeamUsag
         let mut stmt = tx.prepare(
             "SELECT a.id,a.session_id,a.ticket_id FROM sa_assignments a
              JOIN sa_tickets t ON t.id=a.ticket_id
-             WHERE t.orchestration_id=?1 ORDER BY a.id LIMIT 101",
+             WHERE t.orchestration_id=?1 ORDER BY a.id LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([orchestration_id], |r| {
+        let rows = stmt.query_map(params![orchestration_id, MAX_USAGE_ASSIGNMENTS as i64 + 1], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
-    if attempts.len() > 100 {
-        return Err("Team usage exceeds the 100-assignment scan limit; totals unavailable.".into());
+    if attempts.len() > MAX_USAGE_ASSIGNMENTS {
+        return Err("Team usage exceeds the 1000-assignment scan limit; totals unavailable.".into());
     }
     let mut assignments = Vec::with_capacity(attempts.len());
     for (id, session_id, ticket_id) in attempts {
@@ -895,6 +899,38 @@ mod tests {
         assert_eq!(large_team.assignments, recovered_team.assignments);
         assert_ne!(large_team, recovered_team, "Total Demand count must invalidate stale observations");
         assert_eq!(team_usage_snapshot(&reopened, &foreign.id).unwrap().demand_count, 0);
+        // Historical attempts whose local sessions have been removed still
+        // contribute to the denominator, never to known observed usage.
+        for attempt in 2..=101 {
+            reopened.db.execute(
+                "INSERT INTO sa_assignments
+                 (id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+                 VALUES(?1,?2,'chat-worker',?3,'finished',?4,0,0)",
+                params![format!("historical-attempt-{attempt}"), &ticket.id,
+                    format!("removed-session-{attempt}"), attempt],
+            ).unwrap();
+        }
+        let expanded = demand_usage_snapshot(&reopened, &team.id, &ticket.id).unwrap();
+        assert_eq!(expanded.assignments.len(), 101);
+        assert_eq!(expanded.assignments.iter().filter(|(_, _, scope)|
+            matches!(scope, AssignmentUsageScope::Unknown)).count(), 100);
+        let expanded_team = team_usage_snapshot(&reopened, &team.id).unwrap();
+        assert_eq!(expanded_team.assignments, expanded.assignments);
+        assert_ne!(expanded_team, large_team, "New historical attempts invalidate stale totals");
+        assert!(team_usage_snapshot(&reopened, &foreign.id).unwrap().assignments.is_empty());
+        reopened.db.execute(
+            "WITH RECURSIVE seq(n) AS (
+                VALUES(102) UNION ALL SELECT n+1 FROM seq WHERE n<1001
+             )
+             INSERT INTO sa_assignments
+             (id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+             SELECT 'bounded-attempt-'||n,?1,'chat-worker','bounded-session-'||n,
+                    'finished',n,0,0 FROM seq",
+            [&ticket.id],
+        ).unwrap();
+        assert!(demand_usage_snapshot(&reopened, &team.id, &ticket.id).is_err());
+        assert!(team_usage_snapshot(&reopened, &team.id).is_err(),
+            "Oversized history must not be presented as complete usage");
         let audit_before: i64 = reopened.db.query_row(
             "SELECT COUNT(*) FROM sa_audit", [], |row| row.get(0),
         ).unwrap();

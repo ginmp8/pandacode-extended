@@ -590,24 +590,47 @@ fn task_usage_from_matching_cache_with_prices(
     usage
 }
 
+/// Native aggregate inputs contain only canonical UUIDs validated by the
+/// SuperAgent attribution boundary. Extract the exact filename identity
+/// without trying every known Assignment against every cached file.
+fn demand_log_identity(agent: Agent, path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    match agent {
+        Agent::Claude => Some(stem),
+        Agent::Codex => {
+            let start = stem.len().checked_sub(36)?;
+            let prefix = stem.get(..start)?;
+            let id = stem.get(start..)?;
+            (prefix.starts_with("rollout-") && prefix.ends_with('-')).then_some(id)
+        }
+    }
+}
+
+fn demand_log_identities(assignments: &[(Agent, Vec<String>)]) -> HashSet<(Agent, &str)> {
+    assignments.iter().flat_map(|(agent, links)| {
+        links.iter().map(move |link| (*agent, link.as_str()))
+    }).collect()
+}
+
 /// Sum the union of all exclusively attributed Assignment log identities.
 /// Do not add independent Assignment totals: resumed Claude replies may be
 /// present in more than one log. The existing ledger deduplicates reply keys.
 fn demand_usage_from_cache(
     cache: &Cache, assignments: &[(Agent, Vec<String>)], book: &pricing::PriceBook,
 ) -> (TaskUsage, usize) {
+    let identities = demand_log_identities(assignments);
     let usage = task_usage_from_matching_cache_with_prices(cache, 0, &|agent, path| {
-        assignments.iter().any(|(expected, links)| {
-            assignment_log_matches(*expected, links, agent, path)
-        })
+        demand_log_identity(agent, path).is_some_and(|id| identities.contains(&(agent, id)))
     }, Some(book));
+    let observed_links: HashSet<_> = cache.files.iter().filter_map(|(path, entry)| {
+        let agent = entry.agent?;
+        let id = demand_log_identity(agent, Path::new(path))?;
+        (identities.contains(&(agent, id)) && entry.records.iter().any(|record| record.hour >= 0))
+            .then_some((agent, id))
+    }).collect();
     let observed = assignments.iter().filter(|(expected, links)| {
         !links.is_empty() && links.iter().all(|link| {
-            cache.files.iter().any(|(path, entry)| {
-                entry.agent.is_some_and(|agent| {
-                    assignment_log_matches(*expected, std::slice::from_ref(link), agent, Path::new(path))
-                }) && entry.records.iter().any(|record| record.hour >= 0)
-            })
+            observed_links.contains(&(*expected, link.as_str()))
         })
     }).count();
     (usage, observed)
@@ -623,9 +646,10 @@ pub(crate) async fn demand_task_usage(
     let mut state = state().lock().await;
     let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
     with_cache(&mut state, &dir, move |cache| {
-        let keep = |actual, path: &Path| assignments.iter().any(|(agent, links)| {
-            assignment_log_matches(*agent, links, actual, path)
-        });
+        let identities = demand_log_identities(&assignments);
+        let keep = |actual, path: &Path| {
+            demand_log_identity(actual, path).is_some_and(|id| identities.contains(&(actual, id)))
+        };
         let changed = refresh_matching(cache, &agent_roots(), since_scan, &keep);
         // Reuse the existing public price cache, with offline bundled fallback.
         // Inspecting a Team or Demand must not initiate a price-list network request.

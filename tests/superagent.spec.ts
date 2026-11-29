@@ -101,14 +101,14 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
       if(command==='superagent_team_usage') return {
         orchestrationId:(window as unknown as {saTamperTeamUsage?:boolean}).saTamperTeamUsage
           ? 'another-team' : 'team',
-        policyRevision:2,demandCount:102,assignmentCount:3,observedAssignmentCount:1,
+        policyRevision:2,demandCount:102,assignmentCount:102,observedAssignmentCount:1,
         usage:{input:30,cacheRead:0,cacheWrite:0,output:7,
           costEstimate:{estimatedUsd:null,pricedRecords:0,unpricedRecords:2,source:"bundled",fetchedAt:null}},
       } as never;
       if(command==='superagent_demand_usage') return {
         orchestrationId: (window as unknown as {saTamperUsage?:boolean}).saTamperUsage
           ? 'another-team' : 'team',
-        ticketId:'task', ticketRevision:1, assignmentCount:2, observedAssignmentCount:1,
+        ticketId:'task', ticketRevision:1, assignmentCount:101, observedAssignmentCount:1,
         usage:{input:25,cacheRead:0,cacheWrite:0,output:5,
           costEstimate:{estimatedUsd:0.125,pricedRecords:1,unpricedRecords:1,source:"saved",fetchedAt:1767225600000}},
       } as never;
@@ -148,7 +148,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   await host.getByRole('button',{name:'Load Team usage'}).click();
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('30 input');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('102 Demands');
-  await expect(host.getByRole('region',{name:'Team usage'})).toContainText('1 / 3');
+  await expect(host.getByRole('region',{name:'Team usage'})).toContainText('1 / 102');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('Cost unknown');
   await expect(host.getByRole('region',{name:'Team usage'})).toContainText('2 unpriced records');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
@@ -198,7 +198,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   });
   await host.getByRole('button',{name:'Load observed usage'}).click();
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('25 input');
-  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('1 / 2');
+  await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('1 / 101');
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('Partial estimated API cost: $0.125');
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('LiteLLM saved prices');
   await expect(host.getByRole('region',{name:'Demand usage'})).toContainText('1 unpriced records');

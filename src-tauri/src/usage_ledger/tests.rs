@@ -260,6 +260,41 @@ fn demand_usage_deduplicates_resumed_replies_and_reports_missing_links() {
 }
 
 #[test]
+fn historical_demand_usage_matches_large_native_log_union_without_cross_provider_leaks() {
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let mut assignments = Vec::new();
+    for i in 0..105 {
+        let id = format!("aaaa1111-b222-4c33-8d44-{i:012}");
+        let agent = if i % 2 == 0 { Agent::Claude } else { Agent::Codex };
+        let name = if agent == Agent::Claude {
+            id.clone()
+        } else {
+            format!("rollout-2026-09-26T08-58-01-{id}")
+        };
+        let record = Record {
+            key: None, hour: 2, model: "m".into(), class: 0, input: 1,
+            cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 1,
+        };
+        cache.files.insert(format!("/logs/{name}.jsonl"), FileEntry {
+            agent: Some(agent), records: vec![record.clone()], ..FileEntry::default()
+        });
+        // A different provider with the same suffix and a non-rollout
+        // Codex filename cannot contribute even when the UUID is known.
+        cache.files.insert(format!("/foreign/unrelated-{id}.jsonl"), FileEntry {
+            agent: Some(Agent::Codex), records: vec![record], ..FileEntry::default()
+        });
+        assignments.push((agent, vec![id]));
+    }
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "m": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (usage, observed) = demand_usage_from_cache(&cache, &assignments, &book);
+    assert_eq!(observed, 105);
+    assert_eq!((usage.input, usage.output), (105, 105));
+    assert_eq!(usage.cost_estimate.unwrap().estimated_usd, Some(78.75));
+}
+
+#[test]
 fn model_names_are_shared_between_records_and_survive_a_cache_round_trip() {
     let first = parse::claude_line(&claude("msg_1", "req_1", "2026-09-26T08:58:01Z", json!({"input_tokens":1}))).unwrap();
     let second = parse::claude_line(&claude("msg_2", "req_2", "2026-09-26T08:58:02Z", json!({"input_tokens":1}))).unwrap();

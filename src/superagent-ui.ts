@@ -2476,7 +2476,7 @@ let demandArchived = false;
         if (!result || result.orchestrationId !== chosen.id ||
             result.policyRevision !== current()?.policyRevision ||
             !count(result.demandCount) ||
-            !count(result.assignmentCount) || result.assignmentCount > 100 ||
+            !count(result.assignmentCount) || result.assignmentCount > 1000 ||
             !count(result.observedAssignmentCount) || result.observedAssignmentCount > result.assignmentCount ||
             (result.usage === null ? result.observedAssignmentCount !== 0 :
               !result.usage || ![result.usage.input, result.usage.cacheRead,
@@ -2496,7 +2496,7 @@ let demandArchived = false;
         const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
         if (!result || result.ticketId !== ticketId || result.orchestrationId !== orchestrationId ||
             result.ticketRevision !== ticketDetails?.ticket.revision ||
-            !count(result.assignmentCount) || result.assignmentCount > 100 ||
+            !count(result.assignmentCount) || result.assignmentCount > 1000 ||
             !count(result.observedAssignmentCount) || result.observedAssignmentCount > result.assignmentCount ||
             (result.usage === null ? result.observedAssignmentCount !== 0 :
               !result.usage || ![result.usage.input, result.usage.cacheRead,

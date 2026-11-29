@@ -459,3 +459,7 @@ override invalidates native provider admission and result settlement even when
 the project ID still matches. Ordinary unstarted tasks retain their worktree
 conversion. Explicitly authorized assignment-owned worktrees remain a future
 scoped-write capability; this guard does not enable writes.
+
+### Bounded historical usage aggregation
+
+The Team and Demand usage inspectors scan up to 1,000 historical native Assignment identities, including attempts whose local sessions no longer exist. Missing or ambiguous log attribution remains unknown rather than zero. A provider/UUID index matches only eligible native log identities without summing individual Assignment totals, preserving reply deduplication and price provenance. Histories above the explicit scan bound return an unavailable error rather than silently truncating totals. The native snapshot is rechecked after scanning; ordinary task usage remains unchanged. This is not budget enforcement or billing reconciliation.

@@ -114,11 +114,13 @@ fn require_independent_coordinator(store: &Store, root_id: &str, bot_id: &str) -
 }
 
 // A task-owned native child or leaf cannot also be a persistent bot's
-// ordinary conversation or assigned task, even before it has a transcript.
+// ordinary conversation, assigned task or Channel delivery, even before it
+// has a transcript or an opt-in Council record.
 fn require_no_ordinary_bot_owner(store: &Store, session_id: &str) -> Result<()> {
     let owned: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1
-                       UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1)",
+                       UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
+                       UNION ALL SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)",
         [session_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if owned {

@@ -9167,9 +9167,44 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
     ).unwrap(), 1, "review admission must not delete unrelated history");
     store.db.execute("DELETE FROM messages WHERE id=?1", [foreign_message]).unwrap();
 
-    // Neither an empty persistent bot conversation nor a bot task is a
+    // Neither an ordinary bot conversation, bot task nor Channel delivery is a
     // task-owned native reviewer. Check both leaf and coordinator ownership.
+    let now = storage::now();
+    store.db.execute(
+        "INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+         VALUES('foreign-child-channel','Foreign child channel',?1,?1)",
+        [now],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('foreign-child-message','foreign-child-channel','user','Review','in_progress',?1)",
+        [now],
+    ).unwrap();
+    let attach_channel = |native_sid: &str| {
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_deliveries
+             (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+             VALUES('foreign-child-delivery','foreign-child-channel','foreign-child-message',
+                    'queued-live-security',?1,'queued',0,?2,?2)",
+            rusqlite::params![native_sid, now],
+        ).unwrap();
+    };
+    let detach_channel = || {
+        store.db.execute(
+            "DELETE FROM bot_shared_channel_deliveries WHERE id='foreign-child-delivery'", [],
+        ).unwrap();
+    };
     for native_sid in [&leaf_sid, &child_id] {
+        attach_channel(native_sid);
+        let denied = child_council::next_leaf_launch(
+            &store, &std::collections::HashMap::new(), &root,
+        ).err().expect("a Channel delivery cannot also be a native child review session");
+        assert!(denied.contains("native child review session has ordinary bot ownership"), "{denied}");
+        assert_eq!(serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap(),
+            child_before, "denied Channel ownership must not consume a queued seat");
+        assert!(child_council::inspect(&store, &root).is_err(),
+            "a Channel-owned child or leaf must not expose native review evidence");
+        detach_channel();
         store.db.execute(
             "INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'queued-live-security')",
             [native_sid],
@@ -9218,6 +9253,16 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
     ).unwrap().unwrap();
     assert_eq!(launch.sid, leaf_sid);
     child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    // Ownership can change after admission. Recheck before accepting the
+    // provider callback, not only before scheduling the initial review.
+    for native_sid in [&leaf_sid, &child_id] {
+        attach_channel(native_sid);
+        let denied = child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+            .unwrap_err();
+        assert!(denied.contains("native child review session has ordinary bot ownership"), "{denied}");
+        detach_channel();
+        child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    }
 }
 
 #[test]

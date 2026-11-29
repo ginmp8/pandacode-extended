@@ -98,7 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { readSharedChannelDetail, sharedChannelActionsHtml, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, sharedChannelThreadHtml, replaceSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelActionsHtml, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, sharedChannelThreadHtml, replaceSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
@@ -114,6 +114,7 @@ import { createPullView } from './github-pull';
 import { createSearchPanel } from './search-panel';
 import { createTokenSaver } from './token-saver-panel';
 import { createCouncil } from './council-panel';
+import { createCouncilInspector } from './council-inspector';
 import { councilNotice } from './council';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
 import { attachmentChips, parseAttachments } from './message-attachments';
@@ -7301,10 +7302,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const acceptanceRevision = element.dataset.acceptanceRevision;
       const channelId = state.sharedChannelId;
       if (deliveryId && acceptanceRevision && channelId) {
-        const { openSharedChannelCouncilAcceptance } = await import('./bot-shared-channels');
-        if (state.sharedChannelId === channelId) {
-          openSharedChannelCouncilAcceptance(deliveryId, acceptanceRevision, sharedChannelUi());
-        }
+        openSharedChannelCouncilAcceptance(deliveryId, acceptanceRevision, sharedChannelUi());
       }
       break;
     }
@@ -7319,7 +7317,6 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       if (!deliveryId || !channelId || !expectedSessionId) break;
       // Native resolves and revalidates the delivery's owning channel, policy,
       // isolated task and frozen cycle. DOM-provided task ids have no authority.
-      const { createCouncilInspector } = await import('./council-inspector');
       const dialog = modal('Council inspection',
         '<div class="bc-council-inspector-host" role="region" aria-label="Native Council evidence"></div>',
         'bc-council-inspector-dialog');

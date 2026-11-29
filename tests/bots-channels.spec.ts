@@ -1267,7 +1267,13 @@ test.describe('shared bot channels', () => {
     });
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
-    await page.locator('.bc-assigned').getByRole('button', { name: 'Accept with reason' }).click();
+    const acceptButton = page.locator('.bc-assigned').getByRole('button', { name: 'Accept with reason' });
+    // Opening must commit to the current click, not resume later and replace
+    // a newer modal. The native acceptance itself still requires a reason.
+    expect(await acceptButton.evaluate(button => {
+      (button as HTMLButtonElement).click();
+      return !!document.querySelector('#dialog[open][aria-label="Accept Council exception"]');
+    })).toBe(true);
     const acceptance = page.getByRole('dialog', { name: 'Accept Council exception' });
     await acceptance.getByRole('textbox', { name: 'Acceptance reason' }).fill('Accept this reviewed result.');
     await acceptance.getByRole('button', { name: 'Accept with reason' }).click();
@@ -1328,7 +1334,11 @@ test.describe('shared bot channels', () => {
     // A foreign response on the FIRST native read must never become the bound
     // Channel task or display its private findings/approval.
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);
-    await page.getByRole('button', { name: 'Inspect Council evidence' }).click();
+    // Do not defer opening across a newer Channel or modal intent.
+    expect(await page.getByRole('button', { name: 'Inspect Council evidence' }).evaluate(button => {
+      (button as HTMLButtonElement).click();
+      return !!document.querySelector('#dialog[open][aria-label="Council inspection"]');
+    })).toBe(true);
     const dialog = page.getByRole('dialog', { name: 'Council inspection' });
     await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
     await expect(dialog).not.toContainText('Other Channel secret finding');

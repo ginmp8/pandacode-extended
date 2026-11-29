@@ -1,5 +1,12 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-11-29 — RustSec X25519 dependency remediation
+
+Exact parent `92a3c6fda00a25b683904235868375806f30bb2a` [RustSec job](https://github.com/ginmp8/pandacode-extended/actions/runs/46286459767/job/141420094905) reports RUSTSEC-2026-0620 in curve25519-dalek 4.1.3. The [advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620) limits the arithmetic flaw to AVX-512 Edwards/Ristretto operations and explicitly excludes X25519 x-only multiplication; this is a dependency finding, not proven exploitation of PandaConnect. Upgrade x25519-dalek 2.0.1 to 3.0.0, resolving curve25519-dalek to 5.1.0 and fiat-crypto to 0.3.0 using their registry metadata/checksums. The new getrandom feature provides OS randomness via StaticSecret::random(), avoiding incompatible rand_core versions while retaining default zeroization, static key serialization, contributory checking and the v1 HKDF transcript. An RFC 7748 key/derived-key regression is included; its expected values were independently computed with Python cryptography. Static lock reference validation passed; Cargo resolution, locked Rust compilation, native pairing and the regression itself have not run locally. Keep the audit gate unchanged and verify candidate CI before approval. No Settings, upstream baseline or app-version change; no distribution publication.
+
+The current pinned fork remains 0.3.165 (`ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`). Parent tree inventory: 2,234 source paths, 2,136 byte/mode-exact, 98 shared differences, zero missing, 58 Extended-only. This remediation changes the previously exact remote crypto file intentionally; static completeness does not establish full behavioral parity.
+
+
 ## 2026-11-29 — Upstream 0.3.165 source integration checkpoint
 
 Application identity and registered upstream baseline are now 0.3.165, pinned to fork main `ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`. The earlier 0.3.154 checkpoints below are historical. The Extended distribution remains 0.12.0 DRAFT; this is a source integration checkpoint, not release approval.

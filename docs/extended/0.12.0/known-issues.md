@@ -1,5 +1,10 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-11-29 — Pending cryptographic dependency verification
+
+The candidate addresses [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) via the compatible X25519 3 API and curve25519-dalek 5.1.0. Locked Rust build, audit, and native pairing verification are pending; see [dependency security](dependency-security.md). No audit exception or release approval.
+
+
 ## 2026-11-29 — Upstream 0.3.165 source integration checkpoint
 
 Application identity and registered upstream baseline are now 0.3.165, pinned to fork main `ceae561cff1e465fe2062c8691d7a38bbc7e2c8f`. The earlier 0.3.154 checkpoints below are historical. The Extended distribution remains 0.12.0 DRAFT; this is a source integration checkpoint, not release approval. The storage and identity source integration gaps are addressed. Native migration/recovery and CI remain unverified; the prior Colab stalled-error-body failure has not been demonstrated fixed. Stock schema-37 read-only rollback is not an Extended compatibility guarantee.

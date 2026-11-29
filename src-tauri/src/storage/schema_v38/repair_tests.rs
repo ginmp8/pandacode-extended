@@ -397,7 +397,7 @@ pub(super) fn assert_repair_skips_without_write_lock(path: &std::path::Path, db:
     assert!(db.execute_batch("BEGIN IMMEDIATE;").is_err());
     assert!(BUSY_CALLS.with(|calls| calls.get()) > 0, "the busy handler sees lock attempts");
     writer.execute_batch("COMMIT;").unwrap();
-    db.busy_handler(None).unwrap();
+    db.busy_handler(None::<fn(i32) -> bool>).unwrap();
 }
 
 #[test]

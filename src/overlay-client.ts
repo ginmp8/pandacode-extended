@@ -31,6 +31,8 @@ const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   devin:[{id:'swe-2-high',name:'SWE-2',description:'Sample Devin model.'}],
   zcode:[{id:'zcproxy/GLM-5.3',name:'zcproxy/GLM-5.3',description:'OmniRouter'}],
   hermes:[{id:'nous/hermes-3-llama-3.1-405b',name:'Hermes 3 Llama 3.1 405B',description:'Sample Hermes model.'}],
+  alibaba:[{id:'qwen3.8-max',name:'Qwen3.8-Max',description:'Sample Alibaba Token Plan model.'}],
+  cursor:[{id:'composer-2.5',name:'Composer 2.5',description:'Sample Cursor model.'}],
 };
 const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id}`,version:'Sample provider',models:[]}));
 const tasks: OverlayTask[] = [

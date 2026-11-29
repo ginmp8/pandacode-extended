@@ -149,3 +149,39 @@ The local sandbox's Git 2.47.3 is present, but an actual `git ls-remote` failed 
 - Resolve Rust and website dependency graphs and lockfiles together; preserve security fixes and run lockfile/audit checks.
 - Check all candidate Rust/TypeScript call sites, migrations, UI tokens and generated fixtures. The structural inventory and candidate blobs were verified through GitHub; executable builds, native tests, browser tests, security audits and exact-candidate CI have not been run because a native checkout was not available in the execution environment.
 - Resume from the latest candidate tree above. The isolated branch currently receives checkpoint documentation only; do not claim that the source candidate has been installed or verified. Publish a reviewed coherent candidate in a single-parent conventional commit once all remaining files and cross-file contracts are resolved, and obtain exact-head verification. Do not merge or approve PR #163.
+
+
+### Iteration 3 continuation — final checkpoint for this run
+
+- **Latest candidate tree: `5bbe1b53e87c56940cd4b699ac7626f7e052d832`**, superseding `3c85e3c03826009b5ed8d1c0bb7a942f1a5cd303`.
+- **45 additional paths adapted during this run** (43 in the preceding checkpoint and two below). Total structural classification/adaptation: **277/290 (95.52%)**. Thirteen paths still require first-pass reconciliation. This is not functional completion.
+- Re-read all pinned recursive trees; no truncation and zero mismatches in all exclusive, identical and unchanged paths. Exactly two additional concurrent blobs changed.
+
+| Path | Candidate blob SHA | Decision |
+| --- | --- | --- |
+| `.github/workflows/ci.yml` | `82300546c4e72a07b02aadce3c6415bfb7f60426` | Preserve every source job and all destination bot-workflow, SuperAgent, selected reviewer, reviewer and Customize Skills browser/Windows jobs; checked the job-key union and absence of duplicate keys. No test gate removed. |
+| `src-tauri/src/providers/mcp_host.rs` | `c641d9dc91441f74fb4340e84776a759b6753101` | Retain the scoped reviewer grant/catalog/handler regression alongside all source MCP host changes, including team-worker Always Ask refusal. Provider admission integration remains open. |
+
+Remaining paths (supersedes the earlier 15-path list):
+
+- `src-tauri/Cargo.lock`
+- `src-tauri/src/architect.rs`
+- `src-tauri/src/architect/council.rs`
+- `src-tauri/src/architect/tests.rs`
+- `src-tauri/src/bots/shared_channels.rs`
+- `src-tauri/src/lib.rs`
+- `src-tauri/src/providers.rs`
+- `src-tauri/src/skills.rs`
+- `src-tauri/src/skills/adapter.rs`
+- `src-tauri/src/storage.rs`
+- `src/main.ts`
+- `website/package-lock.json`
+- `website/package.json`
+
+Further source inspection identified the following integration constraints to retain:
+
+- Shared channels: retain upstream independent immediate-transaction recovery phases, malformed-row isolation, cached SQL, queue-change notifications, Connect's ordinary post entrypoint and stop behavior. Integrate the destination's durable Council outcome/callback/restart recovery and explicit user-only follow-up authorization without nested SQLite transactions, replaying external issues, or granting Council authority to remote callers implicitly. The Council terminal settlement function owns its own transaction.
+- Skill adapter: destination consent-based unmanaged-folder replacement must be adapted to upstream project containment, exclusive file writes, symlink and hard-link guards and rollback semantics. Do not restore its original unguarded project write behavior. Align read_local hidden-file policy and activation callers/tests across the core skill files.
+- Website: destination Astro 7.4.12 is newer than source 7.4.7, but the two lockfiles differ in 124 package records, with some source transitive packages newer. Resolve the dependency graph with executable install/audit evidence rather than blindly choosing a lockfile or splicing arbitrary records.
+
+Candidate execution and cross-file verification remain outstanding. The published branch remains checkpoint-only because an incomplete candidate may be incompatible. Resume from the latest tree above. Original branches unchanged.

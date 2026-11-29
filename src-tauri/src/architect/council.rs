@@ -964,15 +964,25 @@ pub(super) fn current_finding_origin_is_authorized(
     } else if !legacy_automatic {
         return false;
     }
-    // Legacy M1 snapshots lack modern seat bindings but still require a
-    // durable native parent/worker/session link before reading report text.
-    // A changed worker.session_id cannot expose an unrelated private session.
+    finding_session_is_isolated(store, team, worker)
+}
+
+// Both current and retired findings require the exact native reviewer link.
+// A recorded grant is not permission to read an ordinary bot conversation,
+// assignment or Channel delivery that subsequently owns the reviewer session.
+fn finding_session_is_isolated(
+    store: &storage::Store, team: &TeamSnapshot, worker: &Worker,
+) -> bool {
     store.db.query_row(
         "SELECT 1 FROM architect_workers AS w
          JOIN sessions AS reviewer ON reviewer.id=w.session_id
          JOIN sessions AS root ON root.id=w.parent_session_id
          WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND w.session_id=?3
-           AND reviewer.project_id=root.project_id LIMIT 1",
+           AND reviewer.project_id=root.project_id
+           AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=w.session_id)
+           AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE session_id=w.session_id)
+           AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id)
+           LIMIT 1",
         params![team.session_id, worker.id, worker.session_id],
         |row| row.get::<_, i64>(0),
     ).optional().ok().flatten() == Some(1)
@@ -1089,13 +1099,7 @@ pub(super) fn historical_reported_findings(
             {
                 continue;
             }
-            let native_parent_link = store.db.query_row(
-                "SELECT 1 FROM architect_workers
-                 WHERE parent_session_id=?1 AND worker_id=?2 AND session_id=?3 LIMIT 1",
-                params![team.session_id, worker.id, worker.session_id],
-                |row| row.get::<_, i64>(0),
-            ).optional().ok().flatten() == Some(1);
-            if !native_parent_link
+            if !finding_session_is_isolated(store, team, worker)
                 || super::reviewer_security::validate_recorded_authority(
                     store, &team.session_id, binding,
                 ).is_err()

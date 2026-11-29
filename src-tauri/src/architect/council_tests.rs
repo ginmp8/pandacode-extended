@@ -301,6 +301,36 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
     assert_eq!(council_inspection_state(&store, &sid).unwrap().unwrap()
         .reported_findings.len(), 1,
         "the real linked native review remains visible");
+    // An intact native grant and matching score do not authorize reading an
+    // ordinary bot conversation/task that subsequently owns the same session.
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('finding-owner','Finding owner',?1,'codex','default','plan',1,1)",
+        rusqlite::params![project],
+    ).unwrap();
+    let assert_isolated_findings = |historical: bool| {
+        for (insert, delete) in [
+            ("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'finding-owner')",
+             "DELETE FROM bot_tasks WHERE session_id=?1"),
+            ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+              VALUES('finding-owner','direct','finding-thread',?1,1)",
+             "DELETE FROM bot_threads WHERE session_id=?1"),
+        ] {
+            store.db.execute(insert, [&reviewer_session]).unwrap();
+            let hidden = council_inspection_state(&store, &sid).unwrap().unwrap();
+            assert!(hidden.reported_findings.is_empty());
+            assert!(hidden.historical_reported_findings.is_empty(),
+                "competing bot ownership cannot expose a native review as history");
+            store.db.execute(delete, [&reviewer_session]).unwrap();
+            let restored = council_inspection_state(&store, &sid).unwrap().unwrap();
+            if historical {
+                assert_eq!(restored.historical_reported_findings.len(), 1);
+            } else {
+                assert_eq!(restored.reported_findings.len(), 1);
+            }
+        }
+    };
+    assert_isolated_findings(false);
     // The same identity boundary applies when a new turn moves the score
     // into same-cycle history; historical claims are not approval evidence.
     store.message(&reviewer_session, "coordination", "A new native turn").unwrap();
@@ -315,6 +345,7 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
     assert_eq!(council_inspection_state(&store, &sid).unwrap().unwrap()
         .historical_reported_findings.len(), 1,
         "same-cycle native history is restored under its original session");
+    assert_isolated_findings(true);
     team.council_since = reviewer_created_at + 1;
     save(&store, &mut team).unwrap();
     let inspected = council_inspection_state(&store, &sid).unwrap().unwrap();
@@ -326,6 +357,7 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
     assert!(!prior.evidence_verified && !prior.location_verified);
     assert!(prior.verified_evidence_refs.is_empty());
     assert!(!inspected.verified_pass);
+    assert_isolated_findings(true);
 
     // A mutable historical worker must not rewrite the lens attributed to
     // an originally authorized and independently scored native reviewer.

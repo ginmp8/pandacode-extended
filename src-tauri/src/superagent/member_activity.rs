@@ -481,6 +481,50 @@ pub(crate) async fn superagent_team_usage(
     })
 }
 
+/// Local operator inspection uses the same native snapshots and response
+/// contract as the workspace. Open without startup recovery, never hold a
+/// SQLite transaction during filesystem IO, and recheck the full attribution
+/// before returning. No shared usage-cache write or price-list request.
+pub(crate) fn inspect_headless_usage(
+    database: &std::path::Path, orchestration_id: &str, ticket_id: Option<&str>,
+) -> Result<String> {
+    let dir = database.parent().ok_or("Missing native app data directory.")?;
+    let store = Store::open_read_only(database)?;
+    let links = |assignments: &[(String, String, AssignmentUsageScope)]| {
+        assignments.iter().filter_map(|(_, _, scope)| match scope {
+            AssignmentUsageScope::Bound { agent, links, .. } => Some((*agent, links.clone())),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    if let Some(ticket_id) = ticket_id {
+        let snapshot = demand_usage_snapshot(&store, orchestration_id, ticket_id)?;
+        let (usage, observed_assignment_count) = crate::usage_ledger::detached_demand_task_usage(
+            dir, &links(&snapshot.assignments),
+        );
+        if demand_usage_snapshot(&store, orchestration_id, ticket_id)? != snapshot {
+            return Err("Native Demand usage identity changed during scan; refresh usage.".into());
+        }
+        serde_json::to_string(&DemandUsage {
+            orchestration_id: orchestration_id.into(), ticket_id: ticket_id.into(),
+            ticket_revision: snapshot.revision, assignment_count: snapshot.assignments.len(),
+            observed_assignment_count, usage: usage.last_used.map(|_| usage),
+        }).map_err(|e| e.to_string())
+    } else {
+        let snapshot = team_usage_snapshot(&store, orchestration_id)?;
+        let (usage, observed_assignment_count) = crate::usage_ledger::detached_demand_task_usage(
+            dir, &links(&snapshot.assignments),
+        );
+        if team_usage_snapshot(&store, orchestration_id)? != snapshot {
+            return Err("Native Team usage identity changed during scan; refresh usage.".into());
+        }
+        serde_json::to_string(&TeamUsage {
+            orchestration_id: orchestration_id.into(), policy_revision: snapshot.policy_revision,
+            demand_count: snapshot.demand_count, assignment_count: snapshot.assignments.len(),
+            observed_assignment_count, usage: usage.last_used.map(|_| usage),
+        }).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssignmentChatLink {
@@ -781,6 +825,29 @@ mod tests {
         ).is_err());
         let assignment_id = item.assignment_id.clone();
         let session_id = item.session_id.clone();
+        // Detached inspection must not start recovery or interpret unobserved
+        // native sessions as free work. Cross-Team access fails before log IO.
+        let before = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let usage: serde_json::Value = serde_json::from_str(
+            &inspect_headless_usage(&path, &team.id, Some(&ticket.id)).unwrap(),
+        ).unwrap();
+        assert_eq!(usage["ticketId"], ticket.id);
+        assert_eq!(usage["ticketRevision"], before.revision);
+        assert_eq!(usage["assignmentCount"], 1);
+        assert_eq!(usage["observedAssignmentCount"], 0);
+        assert!(usage["usage"].is_null());
+        let team_usage: serde_json::Value = serde_json::from_str(
+            &inspect_headless_usage(&path, &team.id, None).unwrap(),
+        ).unwrap();
+        assert_eq!(team_usage["demandCount"], 1);
+        assert_eq!(team_usage["assignmentCount"], 1);
+        assert_eq!(team_usage["observedAssignmentCount"], 0);
+        assert!(team_usage["usage"].is_null());
+        assert!(inspect_headless_usage(&path, &foreign.id, Some(&ticket.id)).is_err());
+        assert!(inspect_headless_usage(&path, "missing-team", None).is_err());
+        let after = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.state, before.state);
         let harness_id = "aaaa1111-b222-4c33-8d44-555566667777";
         assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(),
             AssignmentUsageScope::Unknown, "No provider logs are not zero usage");

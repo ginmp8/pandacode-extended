@@ -329,6 +329,30 @@ fn sample_logs(root: &Path) -> (Roots, Vec<String>, PathBuf) {
 }
 
 #[test]
+fn detached_demand_usage_reads_native_logs_without_persisting_shared_cache() {
+    let root = std::env::temp_dir().join(format!("pandacode-detached-usage-{}", uuid::Uuid::new_v4()));
+    let (roots, links, linked) = sample_logs(&root);
+    let cache_file = cache_path(&root);
+    std::fs::write(&cache_file, b"existing live-host cache").unwrap();
+    let assignments = vec![
+        (Agent::Claude, vec![links[0].clone()]),
+        (Agent::Codex, vec![links[1].clone()]),
+    ];
+    let book = pricing::PriceBook::bundled();
+    let (first, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!((first.input, first.cache_read, first.output), (830, 1200, 200));
+    assert!(first.cost_estimate.is_some());
+    assert_eq!(std::fs::read(&cache_file).unwrap(), b"existing live-host cache");
+    std::fs::remove_file(&linked).unwrap();
+    let (after, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 1);
+    assert_eq!(after.input, 800);
+    assert_eq!(std::fs::read(&cache_file).unwrap(), b"existing live-host cache");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn linked_refresh_matches_a_full_scan_through_appends_and_deletes() {
     let root = std::env::temp_dir().join(format!("pandacode-ledger-{}", uuid::Uuid::new_v4()));
     let (roots, links, linked) = sample_logs(&root);

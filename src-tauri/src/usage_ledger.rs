@@ -636,6 +636,33 @@ fn demand_usage_from_cache(
     (usage, observed)
 }
 
+/// A detached operator must not share the desktop/serve process's writable
+/// usage cache or janitor. Parse only the admitted log identities into a
+/// private ephemeral cache, then reuse the native aggregate and pricing logic.
+fn scan_detached_demand_usage(
+    roots: &Roots, since_scan: i64, assignments: &[(Agent, Vec<String>)],
+    book: &pricing::PriceBook,
+) -> (TaskUsage, usize) {
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let identities = demand_log_identities(assignments);
+    refresh_matching(&mut cache, roots, since_scan, &|agent, path| {
+        demand_log_identity(agent, path).is_some_and(|id| identities.contains(&(agent, id)))
+    });
+    demand_usage_from_cache(&cache, assignments, book)
+}
+
+pub(crate) fn detached_demand_task_usage(
+    dir: &Path, assignments: &[(Agent, Vec<String>)],
+) -> (TaskUsage, usize) {
+    if assignments.is_empty() {
+        return (TaskUsage::default(), 0);
+    }
+    let book = pricing::load_saved(&dir.join("usage-prices.json"))
+        .unwrap_or_else(pricing::PriceBook::bundled);
+    let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+    scan_detached_demand_usage(&agent_roots(), since_scan, assignments, &book)
+}
+
 pub(crate) async fn demand_task_usage(
     dir: PathBuf, assignments: Vec<(Agent, Vec<String>)>,
 ) -> crate::Result<(TaskUsage, usize)> {

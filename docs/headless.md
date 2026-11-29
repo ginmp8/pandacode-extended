@@ -679,6 +679,8 @@ pandacode serve --list-ticket-activity <ticket-id>
 pandacode serve --list-ticket-activity <ticket-id> --before <audit-id>
 pandacode serve --list-team-member-activity <team-id> <bot-id>
 pandacode serve --list-team-member-activity <team-id> <bot-id> --before <created-at-ms> <assignment-id>
+pandacode serve --inspect-team-usage <team-id>
+pandacode serve --inspect-demand-usage <team-id> <ticket-id>
 pandacode serve --list-review-inbox
 pandacode serve --list-review-inbox --before <updated-at-ms> <ticket-id>
 pandacode serve --list-team-review-inbox <team-id>
@@ -690,6 +692,19 @@ pandacode serve --reject-ticket <ticket-id> <expected-revision> "Needs changes"
 pandacode serve --stop-ticket <ticket-id>
 pandacode serve --stop-ticket-at-revision <ticket-id> <expected-revision>
 ```
+
+The usage commands return the same native Team/Demand usage projection as
+the desktop workspace: total Assignment count, observed Assignment count,
+observed token totals, and public-rate cost estimates with price provenance
+when available. A Demand must belong to the supplied Team. The inspection
+reads only exclusively attributed native provider logs within the existing
+history and 1,000-Assignment bounds. Missing logs are unknown, not zero;
+a partial total is not a billing receipt or permission to launch work.
+A detached scan uses a private in-memory cache and the existing offline
+price book, never modifies the live host's shared log cache, starts
+recovery, dispatches a provider, or requests prices over the network.
+If native attribution changes during the scan, retry the inspection.
+Hard monetary budget enforcement remains unsupported.
 
 The legacy `--list-tickets` command retains its original 200-item JSON array
 for existing clients. `--list-tickets-page` returns `items`, `nextCursor`,

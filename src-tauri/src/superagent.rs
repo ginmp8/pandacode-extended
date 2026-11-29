@@ -2382,17 +2382,16 @@ fn headless_ticket_status(ticket: &Ticket) -> Result<String> {
 /// A detached headless Stop revokes durable authority, but cannot attest that
 /// another live serve process has stopped its provider handle. Preserve this
 /// distinction and the unresolved remote-effect count in the response.
-fn headless_stopped_ticket_status(store: &Store, ticket: &Ticket) -> Result<String> {
-    let unresolved = effects::unresolved_count(store, &ticket.id)?;
+fn headless_stopped_ticket_status(receipt: &StopReceipt) -> Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({
-        "ticketId": ticket.id,
-        "state": ticket.state,
-        "revision": ticket.revision,
+        "ticketId": receipt.ticket.id,
+        "state": receipt.ticket.state,
+        "revision": receipt.ticket.revision,
         "providerStoppedByCommand": false,
         "liveProviderState": "unknown",
-        "unresolvedExternalEffects": unresolved,
-        "requiresLiveHostVerification": unresolved > 0,
-        "requiresIndependentRemoteReconciliation": unresolved > 0,
+        "unresolvedExternalEffects": receipt.unresolved_external_effects,
+        "requiresLiveHostVerification": receipt.requires_live_host_verification,
+        "requiresIndependentRemoteReconciliation": receipt.unresolved_external_effects > 0,
         "externalEffectReplayAllowed": false,
     })).map_err(|e| e.to_string())
 }
@@ -2706,8 +2705,8 @@ pub(crate) fn headless_disable_orchestration(
 /// callback is denied by the existing state/mandate checks in on_run_finished.
 pub(crate) fn headless_stop_ticket(database_path: &std::path::Path, ticket_id: &str) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
-    let (ticket, _session) = stop_with_origin(&store, ticket_id, None, true)?;
-    headless_stopped_ticket_status(&store, &ticket)
+    let receipt = stop_with_origin(&store, ticket_id, None, true)?;
+    headless_stopped_ticket_status(&receipt)
 }
 
 /// Revision-bound headless Stop prevents a stale observation from revoking
@@ -2716,9 +2715,8 @@ pub(crate) fn headless_stop_ticket_at_revision(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
-    let (ticket, _session) =
-        stop_with_origin(&store, ticket_id, Some(expected_revision), true)?;
-    headless_stopped_ticket_status(&store, &ticket)
+    let receipt = stop_with_origin(&store, ticket_id, Some(expected_revision), true)?;
+    headless_stopped_ticket_status(&receipt)
 }
 
 /// CLI and Desktop share one revision-guarded visibility transition. This
@@ -5192,12 +5190,22 @@ fn stop(store: &Store, ticket_id: &str) -> Result<(Ticket,Option<String>)> {
 fn stop_with_expected_revision(
     store: &Store, ticket_id: &str, expected_revision: Option<i64>,
 ) -> Result<(Ticket,Option<String>)> {
-    stop_with_origin(store, ticket_id, expected_revision, false)
+    let receipt = stop_with_origin(store, ticket_id, expected_revision, false)?;
+    Ok((receipt.ticket, receipt.session_id))
+}
+
+// The detached operator's receipt describes the exact revocation transaction,
+// not a later Ticket revision or reconciliation performed by another process.
+struct StopReceipt {
+    ticket: Ticket,
+    session_id: Option<String>,
+    unresolved_external_effects: i64,
+    requires_live_host_verification: bool,
 }
 
 fn stop_with_origin(
     store: &Store, ticket_id: &str, expected_revision: Option<i64>, detached: bool,
-) -> Result<(Ticket,Option<String>)> {
+) -> Result<StopReceipt> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let ticket = get_ticket(store,ticket_id)?;
     if expected_revision.is_some_and(|revision| revision != ticket.revision) {
@@ -5228,7 +5236,7 @@ fn stop_with_origin(
     // Stop every still-running task-owned attempt, including a detached
     // legacy/orphan assignment. The live host observes these stopped rows and
     // cancels the corresponding provider sessions; no callback may revive them.
-    tx.execute(
+    let stopped_assignments = tx.execute(
         "UPDATE sa_assignments SET state='stopped',updated_at=?2
          WHERE ticket_id=?1 AND state='running'",
         params![ticket_id,now],
@@ -5243,7 +5251,8 @@ fn stop_with_origin(
     // Persist the detached Stop provenance in the same transaction as
     // revocation and receipt quarantine. A later read-only inspector must
     // not infer live-provider termination from cleared Assignment pointers.
-    if detached && effects::unresolved_count(store, ticket_id)? > 0 {
+    let unresolved_external_effects = effects::unresolved_count(store, ticket_id)?;
+    if detached && unresolved_external_effects > 0 {
         tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
              VALUES(?1,'headless_stop_provider_unverified',
@@ -5256,8 +5265,17 @@ fn stop_with_origin(
          VALUES(?1,'stopped',?2,?3)",
         params![ticket_id,stop_reason,now],
     ).map_err(|e| e.to_string())?;
+    let requires_live_host_verification = detached
+        && (ticket.state == "running" || ticket.active_assignment_id.is_some()
+            || stopped_assignments > 0 || unresolved_external_effects > 0);
+    let receipt = StopReceipt {
+        ticket: get_ticket(store, ticket_id)?,
+        session_id: session,
+        unresolved_external_effects,
+        requires_live_host_verification,
+    };
     tx.commit().map_err(|e| e.to_string())?;
-    Ok((get_ticket(store,ticket_id)?,session))
+    Ok(receipt)
 }
 
 
@@ -11809,6 +11827,42 @@ mod tests {
     }
 
     #[test]
+    fn detached_stop_receipt_preserves_live_attempt_warning_and_transaction_revision() {
+        for staged in [false, true] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect disposable project",
+                "detached-stop-receipt", false, false, staged,
+            ).unwrap();
+            assert_eq!(launched, !staged);
+            let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+            let path = store.path.clone();
+            let receipt = stop_with_origin(&store, &ticket.id, Some(revision), true).unwrap();
+
+            // Another operator may archive a settled Ticket before the
+            // first command serializes its receipt. Do not report that newer
+            // revision as the revision of the original Stop.
+            let other = open_headless_transition_store(&path).unwrap();
+            let archived = change_demand_archive(
+                &other, &ticket.id, revision + 1, true,
+            ).unwrap();
+            assert_eq!(archived.revision, revision + 2);
+            let result: serde_json::Value = serde_json::from_str(
+                &headless_stopped_ticket_status(&receipt).unwrap(),
+            ).unwrap();
+            assert_eq!(result["state"], "stopped");
+            assert_eq!(result["revision"], revision + 1);
+            assert_eq!(result["providerStoppedByCommand"], false);
+            assert_eq!(result["requiresLiveHostVerification"], !staged);
+            assert_eq!(result["unresolvedExternalEffects"], 0);
+            assert_eq!(result["requiresIndependentRemoteReconciliation"], false);
+            assert_eq!(result["externalEffectReplayAllowed"], false);
+            assert!(mandate(&other, &ticket.id).unwrap().revoked);
+        }
+    }
+
+    #[test]
     fn headless_revision_bound_stop_denies_stale_observation_without_revocation() {
         let mut store = fixture();
         let cfg = enabled(&store);
@@ -11829,6 +11883,8 @@ mod tests {
         ).unwrap();
         assert_eq!(result["state"], "stopped");
         assert_eq!(result["revision"], ticket.revision + 1);
+        assert_eq!(result["requiresLiveHostVerification"], true);
+        assert_eq!(result["requiresIndependentRemoteReconciliation"], false);
         assert!(mandate(&store, &ticket.id).unwrap().revoked);
         assert_eq!(history(&store, &ticket.id, 20).unwrap().len(), audit_before + 1);
         assert!(headless_stop_ticket_at_revision(

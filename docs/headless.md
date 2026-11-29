@@ -149,6 +149,12 @@ while their affected receipts are unresolved, even if the Assignment is no
 longer running. Verify the owning process before remote reconciliation;
 clearing a database pointer does not establish that a provider has stopped.
 Receipt inspection is read-only and never clears this warning or replays work.
+The detached Stop response also reports `requiresLiveHostVerification: true`
+when it revoked a running or potentially live native Assignment, even if no
+external receipt exists. An undispatched Demand with no unresolved effects
+requires no such live-host check. The returned Ticket revision and unresolved
+effect count describe the Stop transaction itself, not a subsequent archive or
+reconciliation by another process.
 
 ### Quarantine a running Ticket's detached native session
 

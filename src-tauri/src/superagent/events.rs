@@ -1409,19 +1409,30 @@ fn set_mode(store: &Store, id: &str, expected_revision: i64, mode: &str) -> Resu
     if mode != "off" && mode != "observe" {
         return Err("Auto is unavailable without an authenticated source and native side-effect grants.".into());
     }
+    // Desktop and detached operators use separate SQLite connections. Pin the
+    // policy receipt to this exact mutation; a peer must not replace it between
+    // the CAS and readback, nor may an unreadable receipt commit activation.
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e| e.to_string())?;
     let current = source(store,id)?;
     if current.policy_revision != expected_revision {
         return Err("Event source policy revision changed; reload before editing.".into());
     }
-    if current.mode == mode { return Ok(current); }
+    if current.mode == mode {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(current);
+    }
     let now = storage::now();
-    let updated = store.db.execute(
+    let updated = tx.execute(
         "UPDATE sa_event_sources SET mode=?2,policy_revision=policy_revision+1,updated_at=?3
          WHERE id=?1 AND policy_revision=?4",
         params![id,mode,now,expected_revision],
     ).map_err(|e| e.to_string())?;
     if updated != 1 { return Err("Concurrent source policy change; update rejected.".into()); }
-    source(store,id)
+    let receipt = source(store,id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(receipt)
 }
 
 fn valid_event(event: &EventEnvelope) -> bool {
@@ -8509,6 +8520,41 @@ mod tests {
             event_kind:"issues.opened".into(),subject_key:"issue:42".into(),
             sequence:seq,
         }
+    }
+
+    #[test]
+    fn source_mode_transition_rolls_back_when_native_receipt_is_unreadable() {
+        let (store, path) = fixture();
+        let off = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        // Inject a storage fault after the CAS but before decoding the receipt.
+        // A failed native command must not silently activate observation.
+        store.db.execute_batch(
+            "CREATE TRIGGER unreadable_source_receipt AFTER UPDATE OF mode ON sa_event_sources
+             BEGIN UPDATE sa_event_sources SET actor_filter=X'FF' WHERE id=NEW.id; END;",
+        ).unwrap();
+        assert!(set_mode(&store, &off.id, off.policy_revision, "observe").is_err());
+        let peer = Store::open_read_only(&path).unwrap();
+        let unchanged = source(&peer, &off.id).unwrap();
+        assert_eq!(unchanged.mode, "off");
+        assert_eq!(unchanged.policy_revision, off.policy_revision);
+        assert_eq!(unchanged.actor_filter, off.actor_filter);
+        drop(peer);
+        store.db.execute_batch("DROP TRIGGER unreadable_source_receipt;").unwrap();
+
+        let active = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        assert_eq!(active.policy_revision, off.policy_revision + 1);
+        assert_eq!(active.mode, "observe");
+        let same = set_mode(&store, &off.id, active.policy_revision, "observe").unwrap();
+        assert_eq!(same.policy_revision, active.policy_revision);
+        assert!(set_mode(&store, &off.id, off.policy_revision, "off").is_err());
+        let disabled: serde_json::Value = serde_json::from_str(
+            &headless_set_source_mode(&path, &off.id, active.policy_revision, "off").unwrap(),
+        ).unwrap();
+        assert_eq!(disabled["mode"], "off");
+        assert_eq!(disabled["policyRevision"], active.policy_revision + 1);
+        assert_eq!(source(&store, &off.id).unwrap().last_sequence, off.last_sequence);
+        assert!(store.db.is_autocommit());
     }
 
     #[test]

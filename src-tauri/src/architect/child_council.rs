@@ -3071,6 +3071,9 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
     }
     require_live_root_session(store, &root_sid)?;
     let config = root.config.council.as_ref().ok_or("Council is off.")?;
+    // Membership and delivery authority can change after a leaf was admitted.
+    // Revalidate at the provider/callback boundary, not only at reservation.
+    crate::bots::shared_channels::validate_delivery_council(store, &root_sid, config)?;
     require_current_child_reservation_roster(store, &root, config.nested_bot_reviewers.len())?;
     let mut authorized = false;
     for choice in &config.nested_bot_reviewers {

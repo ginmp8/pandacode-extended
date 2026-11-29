@@ -9263,6 +9263,23 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
         detach_channel();
         child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
     }
+    // A Channel opt-in attached to the root without its matching isolated
+    // thread cannot inherit direct-Council callback authority.
+    attach_channel(&sid);
+    store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES('foreign-child-message',?1,'[]',?2)",
+        rusqlite::params![serde_json::to_string(root.config.council.as_ref().unwrap()).unwrap(), now],
+    ).unwrap();
+    let before = serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap();
+    let denied = child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap_err();
+    assert!(denied.contains("channel_council_scope_missing"), "{denied}");
+    assert_eq!(serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap(), before);
+    store.db.execute(
+        "DELETE FROM extended_channel_council_requests WHERE message_id='foreign-child-message'", [],
+    ).unwrap();
+    detach_channel();
+    child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
 }
 
 #[test]

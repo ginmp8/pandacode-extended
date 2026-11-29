@@ -301,22 +301,39 @@ fn validate_delivery_sources(
     store: &Store, session_id: &str, direct: &[String], selected: &[String],
     expected: Option<&crate::architect::CouncilConfig>,
 ) -> Result<()> {
-    let thread: Option<String> = store.db.query_row(
-        "SELECT external_id FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%'",
-        [session_id], |row| row.get(0),
+    let thread: Option<(String, String)> = store.db.query_row(
+        "SELECT external_id,bot_id FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%'",
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let Some(thread) = thread else { return Ok(()) }; // Native/direct Council is unchanged.
+    let Some((thread, thread_bot)) = thread else {
+        // Losing the isolated thread marker must not turn an opted-in Channel
+        // delivery into an ordinary direct Council with a broader reviewer scope.
+        let channel_bound: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
+             WHERE d.session_id=?1 AND (
+                 EXISTS(SELECT 1 FROM extended_channel_council_deliveries c WHERE c.delivery_id=d.id)
+                 OR EXISTS(SELECT 1 FROM extended_channel_council_requests r WHERE r.message_id=d.message_id)))",
+            [session_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if channel_bound {
+            return Err("channel_council_scope_missing: isolated reviewer delivery has no matching native thread.".into());
+        }
+        return Ok(()); // Native/direct Council is unchanged.
+    };
     let delivery: Option<(String, String, String, String, String, String)> = store.db.query_row(
         "SELECT c.delivery_id,c.channel_id,c.source_message_id,c.executor_bot_id,d.bot_id,d.status
          FROM extended_channel_council_deliveries c
          JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
+             AND d.channel_id=c.channel_id AND d.message_id=c.source_message_id
          WHERE d.session_id=?1",
         [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional().map_err(|e| e.to_string())?;
     let Some((delivery_id, channel_id, message_id, executor, assigned_bot, status)) = delivery else {
         return Err("channel_council_scope_missing: isolated reviewer delivery has no durable authorization.".into());
     };
-    if thread != format!("channel-council:{delivery_id}") || executor != assigned_bot {
+    if thread != format!("channel-council:{delivery_id}") || executor != assigned_bot
+        || thread_bot != executor
+    {
         return Err("channel_council_scope_mismatch: reviewer delivery identity changed.".into());
     }
     if !matches!(status.as_str(), "queued" | "in_progress") {

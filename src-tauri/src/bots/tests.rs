@@ -351,6 +351,42 @@ fn channel_nested_council_rechecks_frozen_policy_membership_and_executor() {
     assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &missing_nested)
         .unwrap_err().contains("roster changed"));
     assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    // A lost or retagged native thread must not bypass the frozen Channel
+    // roster. The durable opt-in and delivery remain authoritative.
+    for sql in [
+        "UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1",
+        "DELETE FROM bot_threads WHERE session_id=?1",
+    ] {
+        f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+        f.store.db.execute(sql, [&session_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        // Even a partially recovered delivery with only the message opt-in
+        // must remain Channel-bound, rather than fall through to direct review.
+        f.store.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+            [&delivery_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    }
+    f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+    f.store.db.execute("UPDATE bot_threads SET bot_id=?2 WHERE session_id=?1",
+        params![session_id, a.id]).unwrap();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+        .unwrap_err().contains("channel_council_scope_mismatch"));
+    f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+    for sql in [
+        "UPDATE extended_channel_council_deliveries SET channel_id='foreign-channel' WHERE delivery_id=?1",
+        "UPDATE extended_channel_council_deliveries SET source_message_id='foreign-message' WHERE delivery_id=?1",
+    ] {
+        f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+        f.store.db.execute(sql, [&delivery_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    }
     let mut weakened = config.clone();
     weakened.nested_bot_reviewers[0].child_target = 8.0;
     assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &weakened)

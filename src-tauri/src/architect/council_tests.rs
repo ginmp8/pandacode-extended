@@ -10718,6 +10718,31 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
         assert_eq!(persist(), 0, "stale scope must deny receipt write: {sql}");
         store.db.execute_batch("ROLLBACK TO council_scope_change; RELEASE council_scope_change").unwrap();
     }
+    // A session can lose native proof authority without changing the team
+    // snapshot or scope fields. The shared CAS must reject a new receipt
+    // in every state denied by root_session_allows_council_proof.
+    for (status, archived, allowed) in [
+        ("paused", false, false), ("stopped", false, false),
+        ("error", false, false), ("interrupted", false, false),
+        ("running", true, false), ("completed", true, false),
+        ("completed", false, true),
+    ] {
+        store.db.execute_batch("SAVEPOINT council_receipt_lifecycle").unwrap();
+        assert_eq!(store.db.execute(
+            "UPDATE sessions SET status=?2,archived=?3 WHERE id=?1",
+            rusqlite::params![sid, status, archived],
+        ).unwrap(), 1);
+        assert_eq!(persist(), if allowed { 1 } else { 0 },
+            "receipt persistence must honor current root authority: {status}, archived={archived}");
+        let actual: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(actual.as_str(), if allowed { updated.as_str() } else { raw.as_str() });
+        store.db.execute_batch(
+            "ROLLBACK TO council_receipt_lifecycle; RELEASE council_receipt_lifecycle"
+        ).unwrap();
+    }
     // A display title is not part of the frozen task authority.
     store.db.execute("UPDATE sessions SET title=title || '-renamed' WHERE id=?1", [&sid]).unwrap();
     let mut team = load(&store, &sid).unwrap().unwrap();

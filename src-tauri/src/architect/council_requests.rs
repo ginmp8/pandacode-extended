@@ -900,6 +900,8 @@ pub(crate) fn active_native_task_for_checks(
 // Receipt persistence must retain the same root authority that was observed
 // before native verification. The record CAS alone cannot detect another
 // connection changing the root team, ownership or assignment uniqueness.
+// Match root_session_allows_council_proof at write time, including revocation
+// by archive, interruption, error, pause or stop. Completed roots may settle.
 pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET content=?1 WHERE parent_session_id=?2
          AND key=?3 AND kind='council_native_task' AND worker_id=?2 AND content=?4
          AND EXISTS (SELECT 1 FROM architect_teams WHERE session_id=?2 AND content=?5)
@@ -910,7 +912,8 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
                     OR json_extract(content,'$.request.cycleId')=''
                     OR json_extract(content,'$.request.cycleId')=?6
                 ) ELSE 1 END) = 1
-         AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND project_id=?7 AND remote_device IS NULL)
+         AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND project_id=?7 AND remote_device IS NULL
+                     AND archived=0 AND status NOT IN ('interrupted','error','paused','stopped'))
          AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?2)
          AND NOT EXISTS (SELECT 1 FROM architect_requests WHERE kind='council_child' AND worker_id=?2)
          AND NOT EXISTS (

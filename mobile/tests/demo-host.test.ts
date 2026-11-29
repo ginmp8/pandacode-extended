@@ -155,6 +155,7 @@ test('the demo host.hello carries access, methodAccess and fullAccessSwitch, so 
   assert.ok(reply.features.includes('remoteFullAccess'));
   for (const method of reply.methods) assert.ok(['view', 'control', 'full'].includes(reply.methodAccess[method]), method);
   assert.deepEqual([reply.methodAccess['tasks.list'], reply.methodAccess['task.send'], reply.methodAccess['task.start']], ['view', 'control', 'full']);
+  assert.deepEqual([reply.methodAccess['rooms.list'], reply.methodAccess['rooms.messages'], reply.methodAccess['rooms.post']], ['view', 'view', 'full']);
   const caps = parseHello(reply)!;
   assert.equal(caps.access, 'full');
   for (const method of reply.methods) assert.ok(allows(caps, method), method);

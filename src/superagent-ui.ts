@@ -3429,18 +3429,26 @@ let demandArchived = false;
             selected !== detail.ticket.orchestrationId || !effectReceipts.includes(receipt)) {
           throw new Error('Demand or receipt changed before quarantine confirmation.');
         }
+        // An IPC failure can happen after the native transaction commits.
+        // Invalidate the old pending projection before invoking the command.
+        // Only a fresh native read may expose a further quarantine action.
+        effectReceipts = []; effectReceiptsLoaded = false;
         const result = await call<{
           ticketId:string; ticketRevision:number; effectKey:string; payloadSha256:string;
-          state:string; remoteResultVerified:boolean; providerDispatchedByCommand:boolean;
+          state:string; changed:boolean; remoteResultVerified:boolean; providerDispatchedByCommand:boolean;
           providerStoppedByCommand:boolean; externalEffectReplayAllowed:boolean;
           requiresIndependentRemoteReconciliation:boolean; requiresLiveHostVerification:boolean;
         }>('superagent_quarantine_pending_effect', {
           ticketId, expectedRevision:revision, effectKey:receipt.effectKey,
           payloadSha256:receipt.payloadSha256,
+        }).catch(cause => {
+          throw new Error('Native quarantine outcome was not acknowledged; refresh the Demand and inspect receipts before retrying. ' +
+            (cause instanceof Error ? cause.message : String(cause)));
         });
         if (!result || result.ticketId !== ticketId || result.ticketRevision !== revision ||
             result.effectKey !== receipt.effectKey || result.payloadSha256 !== receipt.payloadSha256 ||
-            result.state !== 'uncertain' || result.remoteResultVerified !== false ||
+            result.state !== 'uncertain' || typeof result.changed !== 'boolean' ||
+            typeof result.requiresLiveHostVerification !== 'boolean' || result.remoteResultVerified !== false ||
             result.providerDispatchedByCommand !== false || result.providerStoppedByCommand !== false ||
             result.externalEffectReplayAllowed !== false ||
             result.requiresIndependentRemoteReconciliation !== true) {

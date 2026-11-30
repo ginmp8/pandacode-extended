@@ -4579,15 +4579,30 @@ pub(crate) fn read_only_policy(
 pub(crate) fn guard_prepared_provider_launch(
     store: &Store, config: &crate::providers::RunConfig,
 ) -> Result<()> {
+    guard_prepared_provider_launch_with_skill(store, config, || {
+        roster::worker_skill_suffix(store, &config.session_id)
+    })
+}
+
+fn guard_prepared_provider_launch_with_skill(
+    store: &Store, config: &crate::providers::RunConfig,
+    resolve_skill: impl FnOnce() -> Result<Option<String>>,
+) -> Result<()> {
     use crate::architect::reviewer_security::ReviewerToolPolicy;
-    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    if read_only_policy(store, &config.session_id)? != Some(ReviewerToolPolicy::NativeReadOnly)
-        || !config.reviewer_boundary
+    if !config.reviewer_boundary
         || config.reviewer_policy.as_ref() != Some(&ReviewerToolPolicy::NativeReadOnly)
         || config.mode != "plan"
         || config.skill.is_some() || config.goal.is_some() || config.codex_settings.is_some()
         || !config.images.is_empty()
     {
+        return Err("policy_unsupported: prepared SuperAgent provider authority changed.".into());
+    }
+    // Package resolution can perform filesystem I/O. Complete it before
+    // pinning the final SQLite authority snapshot: a detached operator may
+    // revoke the Mandate while the package is being verified.
+    let suffix = resolve_skill()?;
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if read_only_policy(store, &config.session_id)? != Some(ReviewerToolPolicy::NativeReadOnly) {
         return Err("policy_unsupported: prepared SuperAgent provider authority changed.".into());
     }
     let session = store.session(&config.session_id)?;
@@ -4597,8 +4612,7 @@ pub(crate) fn guard_prepared_provider_launch(
     {
         return Err("policy_unsupported: prepared SuperAgent provider or checkout changed.".into());
     }
-    if roster::worker_skill_suffix(store,&config.session_id)?
-        .is_some_and(|suffix|!config.prompt.contains(suffix.as_str()))
+    if suffix.is_some_and(|suffix| !config.prompt.contains(suffix.as_str()))
     {
         return Err("policy_unsupported: prepared Worker Skill prompt differs from admitted package.".into());
     }
@@ -15294,6 +15308,60 @@ mod tests {
         assert!(guard_prepared_provider_launch(&store, &config).is_err(),
             "A prepared provider launch must not survive native Stop");
         std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn prepared_provider_launch_denies_detached_revocation_during_skill_resolution() {
+        let mut store = fixture();
+        let root = std::env::temp_dir().join(format!("sa-provider-revocation-{}", storage::id()));
+        std::fs::create_dir(&root).unwrap();
+        store.db.execute(
+            "UPDATE projects SET path=?1 WHERE id='project'",
+            [root.to_string_lossy().into_owned()],
+        ).unwrap();
+        store.db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let team = enabled(&store);
+        let (ticket, started) = admit(
+            &mut store, &team.id, "Inspect disposable fixture",
+            "provider-revocation-during-skill-resolution", false,
+        ).unwrap();
+        assert!(started);
+        let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let session = store.session(&sid).unwrap();
+        let config = crate::providers::RunConfig {
+            session_id: sid.clone(),
+            provider: session.provider,
+            model: session.model,
+            reasoning_effort: session.reasoning_effort,
+            mode: "plan".into(),
+            reviewer_boundary: true,
+            reviewer_policy: read_only_policy(&store, &sid).unwrap(),
+            cwd: store.workspace_root(&session.project_id, Some(&sid)).unwrap(),
+            resume_id: None,
+            prompt: "Inspect".into(),
+            instructions: String::new(),
+            skill: None,
+            goal: None,
+            codex_settings: None,
+            images: Vec::new(),
+        };
+        assert!(guard_prepared_provider_launch(&store, &config).is_ok());
+        let detached = rusqlite::Connection::open(&store.path).unwrap();
+        let error = guard_prepared_provider_launch_with_skill(&store, &config, || {
+            assert!(store.db.is_autocommit(),
+                "Slow Skill resolution must not pin stale native authority");
+            assert_eq!(detached.execute(
+                "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",
+                [&ticket.id],
+            ).unwrap(), 1);
+            Ok(None)
+        }).unwrap_err();
+        assert!(error.contains("mandate is inactive or stale"), "{error}");
+        assert!(guard_prepared_provider_launch(&store, &config).is_err());
+        assert!(store.db.is_autocommit(), "Rejected launch must release its snapshot");
+        let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
+        assert!(read_only_policy(&store, &ordinary.id).unwrap().is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

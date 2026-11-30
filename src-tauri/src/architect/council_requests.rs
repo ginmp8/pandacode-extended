@@ -412,11 +412,21 @@ pub enum NativeTaskHostCheckMatchState {
     MatchesCurrentBoundedSnapshot,
 }
 
+/// Review checkpoint correlation is independent of the bounded filesystem match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTaskHostCheckReviewState {
+    LegacyUnpinned,
+    ReviewStateChanged,
+    MatchesCurrentReviewState,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTaskHostCheckMatch {
     pub observation_id: String,
     pub state: NativeTaskHostCheckMatchState,
+    pub review_state: NativeTaskHostCheckReviewState,
 }
 
 /// A native host's completed manifest-declared check, correlated to an
@@ -854,6 +864,7 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
         if after.request != inspected.request
             || after.host_checks != inspected.host_checks
             || after.native.team_revision != inspected.native.team_revision
+            || after.native.status.round != inspected.native.status.round
         {
             return Err("council_task_stale: native task changed during host evidence inspection.".into());
         }
@@ -877,7 +888,17 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
         } else {
             MatchState::CurrentSnapshotUnavailable
         };
-        NativeTaskHostCheckMatch { observation_id: receipt.observation_id.clone(), state }
+        use NativeTaskHostCheckReviewState as ReviewState;
+        let review_state = if receipt.schema_version != 3 {
+            ReviewState::LegacyUnpinned
+        } else if receipt.review_team_revision == Some(inspected.native.team_revision)
+            && receipt.review_round == Some(inspected.native.status.round)
+        {
+            ReviewState::MatchesCurrentReviewState
+        } else {
+            ReviewState::ReviewStateChanged
+        };
+        NativeTaskHostCheckMatch { observation_id: receipt.observation_id.clone(), state, review_state }
     }).collect();
     Ok(inspected)
 }

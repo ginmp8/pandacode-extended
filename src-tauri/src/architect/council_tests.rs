@@ -10128,6 +10128,8 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
     assert_eq!(current.host_check_matches.len(), 1);
     assert_eq!(current.host_check_matches[0].observation_id, receipt.observation_id);
     assert_eq!(current.host_check_matches[0].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert_eq!(current.host_check_matches[0].review_state,
+        council_requests::NativeTaskHostCheckReviewState::LegacyUnpinned);
     assert!(!current.native.verified_pass, "matching source bytes cannot approve the Council");
     assert!(!inspected.native.verified_pass, "a passing command cannot approve the Council");
     assert!(council_requests::record_native_terminal(
@@ -10406,6 +10408,15 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     assert_eq!(receipt.review_team_revision, Some(binding.team_revision));
     assert_eq!(receipt.review_round, Some(binding.review_round));
     assert_eq!(council_requests::record_native_host_check(&store, &request, &passed).unwrap(), receipt);
+    use council_requests::{NativeTaskHostCheckMatchState as MatchState,
+        NativeTaskHostCheckReviewState as ReviewState};
+    let inspect_current = || council_requests::inspect_native_task_with_current_host_checks(
+        &store, &sid, &project, "real-host-check-task", &artifact, &request.request_id,
+    ).unwrap();
+    let current = inspect_current();
+    assert_eq!(current.host_check_matches[0].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert_eq!(current.host_check_matches[0].review_state, ReviewState::MatchesCurrentReviewState);
+    assert!(!current.native.verified_pass);
 
     // A real compilation error is an observed failure, never a passed check.
     std::fs::write(root.join("src/lib.rs"), "pub fn checked() -> u32 { \"wrong type\" }\n").unwrap();
@@ -10440,6 +10451,14 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     assert_eq!(fresh_receipt.review_round, Some(fresh_binding.review_round));
     assert!(!fresh_receipt.check_passed);
     assert_ne!(fresh_receipt.review_team_revision, view.host_checks[0].review_team_revision);
+    let current = inspect_current();
+    // Identical failing source snapshots can belong to different review revisions.
+    assert_eq!(current.host_check_matches[1].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert_eq!(current.host_check_matches[1].review_state, ReviewState::ReviewStateChanged);
+    assert_eq!(current.host_check_matches[2].state, MatchState::MatchesCurrentBoundedSnapshot);
+    assert_eq!(current.host_check_matches[2].review_state, ReviewState::MatchesCurrentReviewState);
+    assert!(!current.host_checks[2].check_passed);
+    assert!(!current.native.verified_pass);
     assert!(council_requests::record_native_terminal(
         &store, &sid, &project, "real-host-check-task", &artifact, &request.request_id,
     ).is_err());

@@ -145,18 +145,60 @@ pub(super) fn stop_silent(
     Ok(stopped)
 }
 
+/// The teams `settle_stale` looks at, in save order: every team that is not running or waiting,
+/// and every row that is not even JSON, so the load reports it instead of the query failing.
+/// A JSON team without a status is not listed. Each range reads the `architect_team_meta_status`
+/// index on the trigger-kept tracker rather than parsing every snapshot: `NOT IN` is split into
+/// the ranges around the two active statuses (the untyped `status` column keeps
+/// `json_extract`'s types, so they order exactly as the old expression did), and only rows with
+/// a NULL status are checked for invalid JSON.
+const STALE_CANDIDATES_SQL: &str = "SELECT session_id FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status<'running' OR (status>'running' AND status<'waiting') OR status>'waiting' UNION ALL SELECT session_id FROM architect_team_meta WHERE status IS NULL AND valid_json=0) ORDER BY rowid";
+
+/// The working teams `reconcile` settles, in save order, through the `architect_team_meta_status`
+/// index (the same test as `architect::ACTIVE_TEAMS`).
+const RECONCILE_CANDIDATES_SQL: &str = "SELECT session_id FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')) ORDER BY rowid";
+
+fn session_ids(db: &rusqlite::Connection, sql: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(sql).map_err(|e| e.to_string())?;
+    let rows = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// The tracker query for the v38 benchmark and query-plan fixtures.
+#[cfg(test)]
+pub(crate) fn stale_candidates(db: &rusqlite::Connection) -> Result<Vec<String>> {
+    session_ids(db, STALE_CANDIDATES_SQL)
+}
+
+/// The tracker query for the v38 benchmark and query-plan fixtures.
+#[cfg(test)]
+pub(crate) fn reconcile_candidates(db: &rusqlite::Connection) -> Result<Vec<String>> {
+    session_ids(db, RECONCILE_CANDIDATES_SQL)
+}
+
+/// `stale_candidates`' rows from the snapshots themselves, for a newer schema without a usable
+/// `architect_team_meta`.
+const STALE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END ORDER BY session_id";
+/// `reconcile_candidates`' rows from the snapshots themselves.
+const RECONCILE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') IN ('running','waiting') END ORDER BY session_id";
+
+/// `stale_candidates`, through the snapshots when `store`'s team tracker is unusable.
+pub(crate) fn stale_candidates_in(store: &Store) -> Result<Vec<String>> {
+    crate::architect::tracker_or_snapshot(store, STALE_CANDIDATES_SQL, STALE_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
+}
+
+/// `reconcile_candidates`, through the snapshots when `store`'s team tracker is unusable.
+pub(crate) fn reconcile_candidates_in(store: &Store) -> Result<Vec<String>> {
+    crate::architect::tracker_or_snapshot(store, RECONCILE_CANDIDATES_SQL, RECONCILE_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
+}
+
 /// Teams saved by older versions can be failed, paused or completed with workers still saved as
 /// running: `reconcile` never looks at inactive teams, so this runs once at startup and settles
 /// every active worker without a process in such a team as stopped. Returns how many it settled.
 pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapshot)) -> Result<usize> {
     let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let teams = {
-        // A row that is not even JSON is listed too, so the load below reports it instead of the query failing.
-        let mut query = store.db.prepare("SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END").map_err(|e| e.to_string())?;
-        let rows = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
-    };
+    let teams = stale_candidates_in(&store)?;
     let mut settled = 0;
     for sid in &teams {
         // This pass runs once: one unreadable team must not cost the others theirs.
@@ -201,9 +243,7 @@ pub(super) fn reconcile(
     }
     let teams = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let mut query = store.db.prepare("SELECT session_id FROM architect_teams WHERE json_valid(content) AND json_extract(content,'$.status') IN ('running','waiting')").map_err(|e| e.to_string())?;
-        let rows = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        reconcile_candidates_in(&store)?
     };
     for sid in &teams {
         if let Err(error) = reconcile_team(state, &agents, sid, now, notify) {
@@ -253,4 +293,122 @@ fn release_reservation(
     save(&store, &mut team)?;
     notify(&team);
     Ok(())
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    /// The queries these helpers replaced, kept to prove the rewrites list the same rows.
+    const OLD_STALE: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END";
+    const OLD_ACTIVE: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content) AND json_extract(content,'$.status') IN ('running','waiting')";
+    /// A real store, so the tests run against the migrated schema and its indexes, with the
+    /// two indexes these queries are written for dropped when `indexed` is false.
+    fn store(indexed: bool) -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = &store.db;
+        if !indexed {
+            db.execute_batch("DROP INDEX architect_team_meta_status; DROP INDEX sessions_active_status;").unwrap();
+        }
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','p','/p')", []).unwrap();
+        let session = |id: &str, status: &str| {
+            db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'p',?1,'codex','default','full',?2,0,0)", [id, status]).unwrap();
+        };
+        let teams = [
+            ("a", r#"{"status":"running","updatedAt":5}"#),
+            ("b", r#"{"status":"waiting","updatedAt":3}"#),
+            ("c", r#"{"status":"paused","updatedAt":3}"#),
+            ("d", r#"{"status":"completed","updatedAt":1}"#),
+            ("e", "not json"),
+            ("f", "{}"),
+            ("g", r#"{"status":5}"#),
+            ("h", r#"{"status":"s"}"#),
+            ("i", r#"{"status":"zzz"}"#),
+            ("j", r#"{"status":null}"#),
+            ("k", r#"{"status":["running"]}"#),
+            ("l", r#"{"status":"Running"}"#),
+            ("m", r#"{"status":"failed"}"#),
+            ("n", r#"{"status":true}"#),
+            ("o", r#"{"status":123}"#),
+            ("q", "{bad"),
+        ];
+        for (sid, content) in teams {
+            session(sid, "idle");
+            db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [sid, content]).unwrap();
+        }
+        // Workers still running under inactive, broken and active teams, and a settled one.
+        for (parent, worker, status) in [("c", "c1", "running"), ("d", "d1", "idle"), ("e", "e1", "waiting"), ("m", "m1", "waiting"), ("m", "m2", "running"), ("a", "a1", "running")] {
+            session(worker, status);
+            db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?2)", [parent, worker]).unwrap();
+        }
+        store
+    }
+
+    fn column<T: rusqlite::types::FromSql>(db: &rusqlite::Connection, sql: &str) -> Vec<T> {
+        let mut query = db.prepare(sql).unwrap();
+        let rows = query.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn plan(db: &rusqlite::Connection, sql: &str) -> String {
+        let mut query = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = query.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+    }
+
+    #[test]
+    fn watchdog_queries_list_what_the_old_ones_did() {
+        for indexed in [false, true] {
+            let store = store(indexed);
+            let db = &store.db;
+            assert_eq!(stale_candidates(db).unwrap(), column::<String>(db, OLD_STALE), "indexed: {indexed}");
+            assert_eq!(stale_candidates(db).unwrap(), ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
+            assert_eq!(reconcile_candidates(db).unwrap(), column::<String>(db, OLD_ACTIVE), "indexed: {indexed}");
+            assert_eq!(reconcile_candidates(db).unwrap(), ["a", "b"]);
+        }
+    }
+
+    #[test]
+    fn watchdog_fallback_matches_tracker_for_json5_and_malformed_snapshots() {
+        let store = store(true);
+        let db = &store.db;
+        for (session_id, content) in [
+            ("a", "{status:'running',}"),
+            ("b", "{status:'waiting',}"),
+            ("c", "{status:'paused',}"),
+            ("f", "{updatedAt:3,}"),
+            ("j", "{status:null,}"),
+        ] {
+            db.execute(
+                "UPDATE architect_teams SET content=?1 WHERE session_id=?2",
+                [content, session_id],
+            ).unwrap();
+        }
+
+        let active = reconcile_candidates(db).unwrap();
+        let stale = stale_candidates(db).unwrap();
+        assert_eq!(active, ["a", "b"]);
+        assert_eq!(stale, ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
+        assert_eq!(session_ids(db, RECONCILE_CANDIDATES_FALLBACK_SQL).unwrap(), active);
+        assert_eq!(session_ids(db, STALE_CANDIDATES_FALLBACK_SQL).unwrap(), stale);
+    }
+
+    #[test]
+    fn watchdog_queries_read_the_status_index_instead_of_every_snapshot() {
+        let store = store(true);
+        let db = &store.db;
+        for sql in [STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL] {
+            let plan = plan(db, sql);
+            assert!(!plan.contains("SCAN architect_teams") && plan.contains("architect_team_meta_status"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn watchdog_uses_snapshot_fallback_when_tracker_disappears() {
+        let store = store(true);
+        store.db.execute_batch("DROP TRIGGER architect_team_meta_insert; DROP TRIGGER architect_team_meta_update_clear; DROP TRIGGER architect_team_meta_update_sync; DROP TABLE architect_team_meta;").unwrap();
+        assert_eq!(reconcile_candidates_in(&store).unwrap(), ["a", "b"]);
+        assert_eq!(stale_candidates_in(&store).unwrap(), ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
+        assert!(!store.team_meta_usable());
+    }
 }

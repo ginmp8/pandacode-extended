@@ -125,7 +125,7 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
             "UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
             [],
         ).map_err(|e| e.to_string())?;
-        Ok(usize::try_from(count).unwrap_or(0))
+        usize::try_from(count).map_err(|_| "Invalid startup interrupted session count.".to_string())
     })?.unwrap_or(0);
     // An unresolved remote start becomes a draft again. Machine threads retain their
     // starts so the viewer can query the host by request ID.
@@ -134,6 +134,13 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     tracked("interrupted teams", &|db| {
         let sql = if trackers_usable { INTERRUPT_TEAMS_SQL } else { INTERRUPT_TEAMS_FALLBACK_SQL };
         db.execute_batch(sql).map_err(|e| e.to_string())
+    })?;
+    // Keep SuperAgent settlement in the same startup transaction as the
+    // native task/team recovery. Never replay external effects on restart.
+    tracked("SuperAgent recovery", &|db| {
+        db.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
+        db.execute_batch(crate::superagent::effects::RECOVER).map_err(|e| e.to_string())?;
+        Ok(())
     })?;
     tracked("sidebar ranking", &|db| {
         if trackers_usable || has_sidebar_ranking_columns(db)? {

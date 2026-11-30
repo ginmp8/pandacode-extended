@@ -724,12 +724,12 @@ fn startup_recovery_uses_schema_advanced_by_another_connection() {
 
     let reopened = Store::open_with_before_recovery(&path, || {
         Connection::open(&path).unwrap().execute_batch(
-            "BEGIN IMMEDIATE;
+            &format!("BEGIN IMMEDIATE;
              DROP TRIGGER running_tools_insert;
              DROP TRIGGER running_subagents_insert;
              DELETE FROM running_tools; DELETE FROM running_subagents;
-             PRAGMA user_version=39;
-             COMMIT;",
+             PRAGMA user_version={};
+             COMMIT;", SCHEMA_VERSION + 1),
         ).unwrap();
     }).unwrap();
     assert_eq!(reopened.session(&task.id).unwrap().status, "interrupted");
@@ -756,7 +756,7 @@ fn newer_schema_sidebar_trigger_ranks_published_drafts_without_persistent_ddl() 
     let store = Store::open(&path).unwrap();
     let project = store.add_project(&directory).unwrap();
     let older = store.create_session(&project.id, "codex", "default", "ask").unwrap();
-    store.db.execute_batch("UPDATE sessions SET sidebar_order=0; PRAGMA user_version=39;").unwrap();
+    store.db.execute_batch(&format!("UPDATE sessions SET sidebar_order=0; PRAGMA user_version={};", SCHEMA_VERSION + 1)).unwrap();
     let objects = |db: &Connection| {
         db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").unwrap()
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))).unwrap()
@@ -781,7 +781,7 @@ fn newer_schema_without_sidebar_order_skips_the_sidebar_trigger() {
     let path = std::env::temp_dir().join(format!("pandacode-sidebar-{}.sqlite", id()));
     let store = Store::open(&path).unwrap();
     store.db.execute_batch(
-        "DROP INDEX sessions_sidebar; ALTER TABLE sessions DROP COLUMN sidebar_order; PRAGMA user_version=39;",
+        &format!("DROP INDEX sessions_sidebar; ALTER TABLE sessions DROP COLUMN sidebar_order; PRAGMA user_version={};", SCHEMA_VERSION + 1),
     ).unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
@@ -862,7 +862,7 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
         ).unwrap();
         assert!(shared, "new upstream bot tables must be created");
         let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, SCHEMA_VERSION);
     }
     // The schema reconciliation must not need to run again on next start.
     let reopened = Store::open(&path).unwrap();
@@ -872,9 +872,9 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
 }
 
 
-/// Repairing the additive upstream trackers on Extended v38 must not replay schedule provenance.
+/// Repairing additive upstream trackers on the current schema must not replay schedule provenance.
 #[test]
-fn extended_v38_tracker_repair_preserves_local_schedule_provenance() {
+fn current_tracker_repair_preserves_local_schedule_provenance() {
     let dir = std::env::temp_dir().join(format!("pandacode-extended-provenance-{}", id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store.db");
@@ -890,9 +890,145 @@ fn extended_v38_tracker_repair_preserves_local_schedule_provenance() {
         store.db.execute_batch("DROP TRIGGER running_tools_insert;").unwrap();
     }
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 38);
+    assert_eq!(reopened.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     assert_eq!(reopened.db.query_row("SELECT saved_remotely FROM task_schedules WHERE id='local'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert!(reopened.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='running_tools_insert')", [], |r| r.get::<_, bool>(0)).unwrap());
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+
+/// An opener that read an old version before waiting for the write lock
+/// must not replay provenance after another opener has completed v45.
+#[test]
+fn stale_migration_attempt_does_not_reclassify_current_schedules() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch("INSERT INTO projects(id,name,path) VALUES('p','Project','/tmp/project');").unwrap();
+    let session = store.create_session("p", "claude", "sonnet", "ask").unwrap();
+    for (id, creator, remote) in [("local", "user", 0), ("remote", "user", 1), ("agent", "agent", 0)] {
+        store.db.execute(
+            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next_run_at,created_by,saved_remotely,created_at,updated_at)
+             VALUES(?1,?2,'Keep','Keep','interval',20,500,?3,?4,1,1)",
+            params![id, session.id, creator, remote],
+        ).unwrap();
+    }
+    assert_eq!(Store::migrate(&store.db).unwrap(), SCHEMA_VERSION);
+    let mark = |id: &str| -> i64 {
+        store.db.query_row("SELECT saved_remotely FROM task_schedules WHERE id=?1", [id], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((mark("local"), mark("remote"), mark("agent")), (0, 1, 0));
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+}
+
+/// Both historical layouts used overlapping version numbers. An upstream v38
+/// store has trusted provenance but no SuperAgent tables; the Extended v44
+/// store has SuperAgent state but no provenance column. Neither may lose data.
+#[test]
+fn reconciliation_upgrades_both_v38_and_v44_layouts_without_replaying_provenance() {
+    for (legacy_version, extended, provenance_column) in [
+        (37_i64, false, true), (38, false, true), (37, true, false), (38, true, false), (44, true, false),
+        // A mixed installation might retain the column from upstream but
+        // Extended did not maintain it. Fail closed on both Extended layouts.
+        (37, true, true), (38, true, true), (44, true, true),
+    ] {
+        let dir = std::env::temp_dir().join(format!("pandacode-reconciled-v{legacy_version}-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&dir).unwrap();
+            let session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+            store.message(&session.id, "user", "Keep this conversation").unwrap();
+            for (id, creator, remote) in [("local", "user", 0), ("remote", "user", 1), ("agent", "agent", 0)] {
+                store.db.execute(
+                    "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next_run_at,created_by,saved_remotely,created_at,updated_at)
+                     VALUES(?1,?2,'Keep','Keep','interval',20,500,?3,?4,1,1)",
+                    params![id, session.id, creator, remote],
+                ).unwrap();
+            }
+            if !extended {
+                // Reconstruct the upstream layout: no SuperAgent tables or their triggers.
+                let names: Vec<String> = {
+                    let mut statement = store.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'sa_*'").unwrap();
+                    let names = statement.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                    names
+                };
+                assert!(!names.is_empty());
+                store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+                for name in names {
+                    store.db.execute_batch(&format!("DROP TABLE \"{}\";", name.replace('"', "\"\""))).unwrap();
+                }
+                store.db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            } else {
+                if !provenance_column {
+                    store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely;").unwrap();
+                }
+                store.db.execute(
+                    "INSERT INTO sa_orchestrations(id,name,coordinator_bot_id,worker_bot_id,project_id,created_at,updated_at)
+                     VALUES('retained','Retained','coordinator','worker',?1,1,1)",
+                    [&project.id],
+                ).unwrap();
+            }
+            store.db.pragma_update(None, "user_version", legacy_version).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        let provenance = |db: &Connection, id: &str| -> i64 {
+            db.query_row("SELECT saved_remotely FROM task_schedules WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(provenance(&store.db, "local"), if extended { 1 } else { 0 });
+        assert_eq!(provenance(&store.db, "remote"), 1);
+        assert_eq!(provenance(&store.db, "agent"), 0);
+        let retained: i64 = store.db.query_row("SELECT count(*) FROM sa_orchestrations WHERE id='retained' AND enabled=0", [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, if extended { 1 } else { 0 });
+        for trigger in ["sa_project_lease_insert", "sa_project_lease_update", "sa_original_admission_assignment_immutable", "running_tools_insert"] {
+            assert!(store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?1)", [trigger], |r| r.get::<_, bool>(0)).unwrap(), "missing {trigger}");
+        }
+        assert_eq!(store.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        assert!(!store.db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(store.db.query_row("SELECT count(*) FROM messages WHERE content='Keep this conversation'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        // A local save after migration must stay local on subsequent opens.
+        store.db.execute("UPDATE task_schedules SET saved_remotely=0 WHERE id='local'", []).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(provenance(&reopened.db, "local"), 0);
+        assert_eq!(provenance(&reopened.db, "remote"), 1);
+        assert_eq!(provenance(&reopened.db, "agent"), 0);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn nested_failure_preserves_outer_writes() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch("CREATE TABLE reconciliation_tx (id INTEGER PRIMARY KEY)").unwrap();
+    store.in_transaction_immediate(|| {
+        store.db.execute("INSERT INTO reconciliation_tx VALUES (1)", []).map_err(|e| e.to_string())?;
+        let nested: Result<()> = store.in_transaction(|| {
+            store.db.execute("INSERT INTO reconciliation_tx VALUES (2)", []).map_err(|e| e.to_string())?;
+            Err("nested failure".into())
+        });
+        assert!(nested.is_err());
+        assert!(!store.db.is_autocommit());
+        store.db.execute("INSERT INTO reconciliation_tx VALUES (3)", []).map_err(|e| e.to_string())?;
+        Ok(())
+    }).unwrap();
+    let count: i64 = store.db.query_row("SELECT count(*) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+    let sum: i64 = store.db.query_row("SELECT sum(id) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+    assert_eq!((count, sum), (2, 4));
+}
+
+#[test]
+fn failed_top_level_transaction_rolls_back() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch("CREATE TABLE reconciliation_tx (id INTEGER PRIMARY KEY)").unwrap();
+    let result: Result<()> = store.in_transaction_immediate(|| {
+        store.db.execute("INSERT INTO reconciliation_tx VALUES (1)", []).map_err(|e| e.to_string())?;
+        Err("failure".into())
+    });
+    assert!(result.is_err());
+    assert!(store.db.is_autocommit());
+    let count: i64 = store.db.query_row("SELECT count(*) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
 }

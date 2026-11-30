@@ -353,7 +353,7 @@ fn json5_running_snapshots_are_tracked_and_recovered() {
 #[test]
 fn read_only_store_accepts_supported_and_future_versions() {
     let (fixture, db) = TestDatabase::v37();
-    for schema in [36, 37, 38, 39] {
+    for schema in [36, 37, 38, 39, 44, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
         db.pragma_update(None, "user_version", schema).unwrap();
         let current = Store::open_read_only(&fixture.path());
         if schema < SCHEMA_VERSION {

@@ -209,7 +209,7 @@ fn assert_tracker_trigger_repaired(parent: &str) {
 
 #[test]
 fn opening_a_newer_database_without_trackers_leaves_its_schema_untouched() {
-    let (_directory, path, sid) = database_without_trackers(39);
+    let (_directory, path, sid) = database_without_trackers(SCHEMA_VERSION + 1);
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE INDEX turn_changes_retained ON turn_changes(created_at,id) WHERE diff_bytes>0;
         DROP INDEX sessions_worktree; DROP INDEX turn_changes_retained_bytes; DROP INDEX messages_handoffs;
@@ -217,7 +217,7 @@ fn opening_a_newer_database_without_trackers_leaves_its_schema_untouched() {
     let schema_version = |db: &Connection| db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0)).unwrap();
     let before = schema_version(&db);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 39);
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION + 1);
     assert_eq!(schema_version(&store.db), before, "startup did not change the newer schema");
     let temp_objects = store.db.prepare("SELECT type, name FROM sqlite_temp_master").unwrap()
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap()
@@ -268,8 +268,9 @@ fn repair_skips_bots_upgrade_when_only_schema_index_blocked_and_never_alters_new
     assert_eq!(bot_columns(&db), legacy, "bots::upgrade never ran");
     assert_eq!(v38_counts(&db), (V38_OBJECTS - 1, V38_TRACKER_OBJECTS, BOT_INDEXES));
     // (b) A newer schema leaves the missing bot index and legacy columns alone.
-    db.execute_batch("DROP INDEX bot_activity_model_switch; PRAGMA user_version=39;").unwrap();
-    repair_v38_objects(&mut db, 39).unwrap();
+    db.execute_batch("DROP INDEX bot_activity_model_switch;").unwrap();
+    db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+    repair_v38_objects(&mut db, SCHEMA_VERSION + 1).unwrap();
     let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='bot_activity_model_switch')", [], |r| r.get(0)).unwrap();
     assert!(!present, "the newer schema did not get the v38 index");
     assert_eq!(bot_columns(&db), legacy, "a newer schema's bots table is never altered");
@@ -312,7 +313,8 @@ fn repair_skips_incompatible_tracker_rebuild_on_newer_schema() {
     // `SCHEMA_38_RUNNING` cannot run, plus a missing optional index.
     let (_directory, path) = current_database("newer-trackers");
     let mut db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE subagents; DROP INDEX sessions_worktree; PRAGMA user_version=39;").unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE subagents; DROP INDEX sessions_worktree;").unwrap();
+    db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
     let broken = v38_counts(&db);
     assert!(broken.1 < V38_TRACKER_OBJECTS, "a tracker object is missing: {broken:?}");
     {
@@ -320,11 +322,11 @@ fn repair_skips_incompatible_tracker_rebuild_on_newer_schema() {
         assert!(probe.execute_batch(SCHEMA_38_RUNNING).is_err(), "the tracker rebuild cannot succeed");
     }
     // The newer schema skips even the buildable index without asking for a write lock.
-    assert_eq!(repair_v38_objects(&mut db, 39), Ok(()));
+    assert_eq!(repair_v38_objects(&mut db, SCHEMA_VERSION + 1), Ok(()));
     assert!(db.is_autocommit());
     assert!(has_object(&db, "running_tools_insert"), "the failed rebuild was rolled back");
     assert_eq!(v38_counts(&db), broken, "no schema object changed");
-    assert_repair_skips_without_write_lock(&path, &mut db, 39);
+    assert_repair_skips_without_write_lock(&path, &mut db, SCHEMA_VERSION + 1);
     // At this binary's own version the same broken state fails the open.
     db.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
     assert!(repair_v38_objects(&mut db, SCHEMA_VERSION).is_err(), "tracker repair stays fatal");
@@ -355,7 +357,7 @@ fn repair_bot_indexes_restores_indexes_even_when_upgrade_alter_fails() {
 
 #[test]
 fn newer_schema_settles_tools_and_teams_when_subagents_was_dropped() {
-    let (_directory, path, sid) = database_without_trackers(39);
+    let (_directory, path, sid) = database_without_trackers(SCHEMA_VERSION + 1);
     Connection::open(&path).unwrap().execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE subagents;").unwrap();
     let store = Store::open(&path).unwrap();
     assert!(!has_object(&store.db, "subagents"));

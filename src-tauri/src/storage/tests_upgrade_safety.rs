@@ -612,13 +612,24 @@ fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, old
                     THEN json_set(content,'$.legacyPromptThroughId',coalesce((SELECT max(id) FROM messages WHERE session_id=old.session_id),0))
                     ELSE content END AS stamped))"
             .into(),
-        ("scheduler_settings", "content") if older < 38 => "CASE WHEN id=1 AND json_valid(content)
-            THEN json_remove(content,'$.remoteSaved') ELSE content END"
-            .into(),
-        ("task_schedules", "saved_remotely") if older < 38 => "CASE WHEN created_by='user' OR id IN (
-            SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{}' END,'$.remoteSaved') j
-            WHERE s.id=1) THEN 1 ELSE saved_remotely END"
-            .into(),
+        ("scheduler_settings", "content") | ("task_schedules", "saved_remotely") if older < SCHEMA_VERSION => {
+            // The backup may come from either stock or Extended schema history.
+            // Determine the expected migration from the original layout, not the upgraded store.
+            let extended = table_names(db).iter().any(|name| name == "sa_tickets");
+            let recorded = columns(db, "task_schedules").iter().any(|name| name == "saved_remotely");
+            if older >= 38 && recorded && !extended {
+                return None;
+            }
+            if table == "scheduler_settings" {
+                "CASE WHEN id=1 AND json_valid(content)
+                    THEN json_remove(content,'$.remoteSaved') ELSE content END".into()
+            } else {
+                let unknown = if older < 37 || extended || !recorded { "created_by='user' OR " } else { "" };
+                format!("CASE WHEN {unknown}id IN (
+                    SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{{}}' END,'$.remoteSaved') j
+                    WHERE s.id=1) THEN 1 ELSE saved_remotely END")
+            }
+        },
         _ => return None,
     };
     let sql = format!("SELECT {expression} FROM {} AS old WHERE _rowid_=?1 AND ?2 IS NOT NULL", ident(table));

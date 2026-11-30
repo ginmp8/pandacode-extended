@@ -148,9 +148,9 @@ fn assert_newer_schema_skips_repair_and_preserves_custom_trigger(stale_version: 
              CREATE TRIGGER running_tools_insert AFTER INSERT ON messages WHEN NEW.role='tool'
              BEGIN INSERT INTO v39_audit VALUES(NEW.session_id); END;
              DROP TRIGGER running_tools_update_start;
-             DROP INDEX running_tools_session;
-             PRAGMA user_version=39;",
+             DROP INDEX running_tools_session;",
         ).unwrap();
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         task
     };
 
@@ -163,7 +163,7 @@ fn assert_newer_schema_skips_repair_and_preserves_custom_trigger(stale_version: 
     };
     assert_eq!(v38_counts(&db), (V38_OBJECTS - 3, V38_TRACKER_OBJECTS - 2, BOT_INDEXES));
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, 39);
+    assert_eq!(version, SCHEMA_VERSION + 1);
     let running = r#"{"type":"tool_activity","version":1,"status":"running"}"#;
     db.execute(
         "INSERT INTO messages(session_id,role,content,tool_id,created_at) VALUES(?1,'tool',?2,'running',0)",
@@ -191,7 +191,8 @@ fn newer_schema_preserves_existing_tracker_rows() {
             "UPDATE architect_team_meta SET status='v39-paused' WHERE session_id=?1",
             [&task.id],
         ).unwrap();
-        store.db.execute_batch("DROP TRIGGER architect_team_meta_insert; DROP INDEX running_tools_session; PRAGMA user_version=39;").unwrap();
+        store.db.execute_batch("DROP TRIGGER architect_team_meta_insert; DROP INDEX running_tools_session;").unwrap();
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         store.db.execute_batch(CUSTOM_TRIGGER).unwrap();
         task
     };
@@ -204,7 +205,7 @@ fn newer_schema_preserves_existing_tracker_rows() {
     ).unwrap();
     assert!(!index_present);
     let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, 39);
+    assert_eq!(version, SCHEMA_VERSION + 1);
     let status: String = store.db.query_row(
         "SELECT status FROM architect_team_meta WHERE session_id=?1",
         [&task.id],
@@ -242,7 +243,8 @@ fn newer_schema_settles_live_tools_with_archived_or_noop_triggers() {
         db.execute_batch(r#"UPDATE sessions SET status='running';
             INSERT INTO messages(session_id,role,content,tool_id,created_at)
                 SELECT id,'tool','{"type":"tool_activity","version":1,"status":"running"}','live',1 FROM sessions;
-            PRAGMA user_version=39;"#).unwrap();
+            "#).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         let tracked: i64 = db.query_row("SELECT COUNT(*) FROM running_tools", [], |row| row.get(0)).unwrap();
         assert_eq!(tracked, 0, "fixture: no tracker entry for the live tool");
         let schema_version = |db: &Connection| db.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0)).unwrap();
@@ -361,10 +363,11 @@ fn failed_migration_rolls_back_before_restoring_steady_pragmas() {
 fn newer_schema_repair_skips_the_optional_step() {
     let (_directory, path) = current_database("repair-newer");
     let mut db = Connection::open(&path).unwrap();
-    db.execute_batch("DROP INDEX sessions_worktree; DROP TRIGGER running_tools_insert; PRAGMA user_version=39;").unwrap();
+    db.execute_batch("DROP INDEX sessions_worktree; DROP TRIGGER running_tools_insert;").unwrap();
+    db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
     let before = v38_counts(&db);
     let unexpected = |_: &Connection, _: MissingIndexes| panic!("newer schema attempted index repair");
-    assert_eq!(repair_v38_objects_with(&mut db, 39, unexpected), Ok(()));
+    assert_eq!(repair_v38_objects_with(&mut db, SCHEMA_VERSION + 1, unexpected), Ok(()));
     assert_eq!(v38_counts(&db), before);
 }
 

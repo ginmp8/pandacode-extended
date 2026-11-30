@@ -454,6 +454,11 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
             rows: Vec::new(),
         }).is_none(), "{table} existed before its migration");
     }
+    // Recovery initializes the new AUTOINCREMENT audit sequence even when
+    // neither INSERT ... SELECT matches a ticket. No audit rows are created.
+    before.get_mut("sqlite_sequence").unwrap().rows.push(vec![
+        Value::Text("sa_audit".into()), Value::Integer(0),
+    ]);
     assert_eq!(snapshot(&store.db, false), before);
     let upgraded = snapshot(&store.db, true);
     drop(store);
@@ -742,6 +747,18 @@ fn assert_backup_rows_preserved(before: &Connection, after: &Connection, recover
                 );
                 changed += 1;
             }
+        }
+        // The v39 SuperAgent schema introduces sa_audit. SQLite initializes its
+        // AUTOINCREMENT sequence to zero on the empty recovery INSERTs, even
+        // when no ticket or audit entry exists. Only this new counter may be
+        // appended; every historical row and rowid above remains exact.
+        if table == "sqlite_sequence" && older < 39 && recovery_started.is_some()
+            && !table_names(before).iter().any(|name| name == "sa_audit")
+        {
+            let new_sequence = actual.next().unwrap().expect("new sa_audit sequence");
+            assert_eq!(new_sequence.get::<_, String>(1).unwrap(), "sa_audit");
+            assert_eq!(new_sequence.get::<_, i64>(2).unwrap(), 0);
+            assert_eq!(scalar::<i64>(after, "SELECT count(*) FROM sa_audit"), 0);
         }
         assert!(actual.next().unwrap().is_none(), "{table} gained rows");
     }

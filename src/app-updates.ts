@@ -105,10 +105,10 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     try { await call('local_sign_app'); } catch (cause) { console.warn('Local signing failed:', cause); }
   }
 
-  async function restart(): Promise<void> {
+  async function restart(automatic = false): Promise<void> {
     if (!pending || !installable) return;
-    // The user asked for it: restart as soon as no agent is working, idle or not.
-    approved = true;
+    // Only an explicit request grants approval independent of the current update mode.
+    if (!automatic) approved = true;
     const busy = host.busy();
     if (busy) host.notify('PandaCode will restart to update when your agents finish.');
     if (state.kind === 'available') { try { await download(pending); } catch (cause) { set({ kind: 'error', message: message(cause) }); return; } }
@@ -118,6 +118,11 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     try {
       // Waits out the startup signing pass so it never touches a bundle mid-install.
       await localSign();
+      // Settings, agent activity and user input may change while signing is pending.
+      if (!restartNow(mode, approved, host.busy(), lastInput)) {
+        set({ kind: 'ready', version });
+        return;
+      }
       await pending.install();
       await localSign();
       // Restart through our own command: Tauri's macOS relaunch opens the bundle with
@@ -132,7 +137,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     window.setTimeout(() => { if (mode !== 'off') void check(); }, FIRST_CHECK);
     window.setInterval(() => {
       if (mode !== 'off' && Date.now() - lastCheck >= CHECK_EVERY) void check();
-      if (state.kind === 'ready' && restartNow(mode, approved, host.busy(), lastInput)) void restart();
+      if (state.kind === 'ready' && restartNow(mode, approved, host.busy(), lastInput)) void restart(true);
     }, 30_000);
   }
 

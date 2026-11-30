@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-11-30 — Desktop updater admission regression
+
+The candidate rechecks the existing update policy after asynchronous pre-install signing, preserving manual installation and preventing automatic installation after opt-out, a switch to Notify, new agent activity or renewed user input. Five controller regressions passed against Git-verified candidate blobs (four reproduced on the parent). These use synthetic native IPC, not a real installer. Native update, cross-platform acceptance and candidate CI remain pending. See the [parity contract](../upstream/parity-contract.md) for exact evidence. Application 0.3.165 and planned Extended 0.12.0 DRAFT remain unchanged.
+
 ## 2026-11-30 — CI evidence for the pinned application snapshot
 
 The reviewed application snapshot `f1366911ba42742b2a28734e0871e523499fc030` (upstream `b83127129b9bd1da7380d6694352c45b0fbbf285`, app 0.3.165) passed both [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46316019850) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46316024795), 11/11 each. Build/release tests and locked Rust tests were successful; cross-platform Clippy and dependency audits passed. This is evidence for that exact snapshot, not for a future commit. The [parity contract](../upstream/parity-contract.md) records the 13 differing test-file source review and remaining native/Playwright acceptance gaps. The six platform installers and SBOM from [run 46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311) belong to earlier `a2d1b0a08c56565aad3643457b12708d8ea92fee`. No release approval, full functional parity or new-SHA CI claim. Extended 0.12.0 remains DRAFT.

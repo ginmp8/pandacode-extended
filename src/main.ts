@@ -98,7 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelActionsHtml, replaceSharedChannelActions, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, sharedChannelThreadHtml, replaceSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, sharedChannelThreadHtml, replaceSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
@@ -2834,18 +2834,11 @@ function renderComposer(): void {
   if (state.sharedChannelId) {
     voiceDictation.bind(null);
     const channel = state.sharedChannelDetail;
-    // Refreshes rewrite the actions; an open Reassign menu for the same message stays open.
-    const reassign = document.querySelector<HTMLElement>('#composer-area .bc-reassign-menu:not([hidden]) [data-message]')?.dataset.message;
     const oldChannelComposer = document.querySelector<HTMLFormElement>('#shared-channel-composer');
     const composerArea = $('#composer-area');
     const posting = state.sharedChannelPosting.has(state.sharedChannelId);
     const actionsMarkup = channel ? sharedChannelActionsHtml(channel, sidebarBots) : '';
     const formMarkup = channel ? sharedChannelComposerHtml(channel, sidebarBots) : '';
-    const nextMarkup = actionsMarkup + formMarkup;
-    const restoreReassignMenu = (): void => {
-      const menu = reassign ? composerArea.querySelector<HTMLElement>(`.bc-reassign-menu:has([data-message="${CSS.escape(reassign)}"])`) : null;
-      if (menu) { menu.hidden = false; menu.previousElementSibling?.setAttribute('aria-expanded', 'true'); }
-    };
     const previousMarkup = oldChannelComposer && sharedChannelComposerMarkup.get(oldChannelComposer);
     // A history or activity refresh must not destroy a live Council control
     // when its own form is unchanged. Refresh the sibling activity controls
@@ -2858,7 +2851,6 @@ function renderComposer(): void {
       && oldChannelComposer.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')?.disabled === false) {
       if (previousMarkup.actions !== actionsMarkup) {
         replaceSharedChannelActions(composerArea, oldChannelComposer, previousMarkup.actions, actionsMarkup);
-        restoreReassignMenu();
         sharedChannelComposerMarkup.set(oldChannelComposer, { form: formMarkup, actions: actionsMarkup });
       }
       return;
@@ -2888,7 +2880,8 @@ function renderComposer(): void {
       && oldPrompt && document.activeElement === oldPrompt ? {
         start: oldPrompt.selectionStart, end: oldPrompt.selectionEnd, direction: oldPrompt.selectionDirection,
       } : null;
-    composerArea.innerHTML = nextMarkup;
+    replaceSharedChannelComposer(composerArea, oldChannelComposer, state.sharedChannelId,
+      previousMarkup?.actions, actionsMarkup, formMarkup);
     const channelComposer = document.querySelector<HTMLFormElement>('#shared-channel-composer');
     if (channelComposer) sharedChannelComposerMarkup.set(channelComposer, { form: formMarkup, actions: actionsMarkup });
     if (!posting && channelComposer) {
@@ -2917,7 +2910,6 @@ function renderComposer(): void {
         nextPanel.scrollTop = councilScrollTop;
       }
     }
-    restoreReassignMenu();
     const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
     if (prompt) {
       prompt.value = state.sharedChannelDrafts.get(state.sharedChannelId) ?? '';

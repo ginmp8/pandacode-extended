@@ -265,6 +265,21 @@ export function replaceSharedChannelActions(composerArea: HTMLElement, composer:
   composer.insertAdjacentHTML('beforebegin', nextMarkup);
 }
 
+/** A Council form rebuild must not detach unchanged, same-Channel activity controls. */
+export function replaceSharedChannelComposer(composerArea: HTMLElement, oldForm: HTMLFormElement | null,
+  channelId: string, previousActionsMarkup: string | undefined, actionsMarkup: string, formMarkup: string): void {
+  if (oldForm?.parentElement === composerArea && oldForm.dataset.channelId === channelId
+    && previousActionsMarkup !== undefined && formMarkup) {
+    if (previousActionsMarkup !== actionsMarkup) {
+      replaceSharedChannelActions(composerArea, oldForm, previousActionsMarkup, actionsMarkup);
+    }
+    oldForm.outerHTML = formMarkup;
+    return;
+  }
+  // A different Channel or unavailable composer cannot inherit an open menu.
+  composerArea.innerHTML = actionsMarkup + formMarkup;
+}
+
 /** Keep the manual criterion draft separate from an explicitly selected native check. */
 function syncSharedChannelFileCheckFields(row: HTMLElement, inactive: boolean): void {
   const kind = row.querySelector<HTMLSelectElement>('[data-file-check-kind]')!;

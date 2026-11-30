@@ -200,6 +200,67 @@ test.describe('shared bot channels', () => {
     });
   });
 
+  test('Council form rebuild retains only unchanged same-Channel Reassign controls', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.goto('/?bots=sample');
+    const result = await page.evaluate(async () => {
+      const modulePath = '/src/bot-shared-channels.ts';
+      const { replaceSharedChannelComposer, sharedChannelActionsHtml } = await import(modulePath);
+      const wrapper = document.createElement('div');
+      document.body.append(wrapper);
+      const bots = [{ id: 'scout', name: 'Scout', avatar: 'S' }, { id: 'writer', name: 'Writer', avatar: 'W' }];
+      const detail = {
+        id: 'channel-one', name: 'launch', memberIds: ['scout', 'writer'],
+        leadBotId: 'scout', archived: false, updatedAt: 1, activeBotIds: ['scout'],
+        messages: [{ id: 'message-one', kind: 'user', status: 'Stopped', authorBotId: null, text: '', createdAt: 1 }],
+      };
+      const render = (channel: typeof detail) => sharedChannelActionsHtml(channel, bots);
+      const formMarkup = (id: string) => '<form data-channel-id="' + id + '"><textarea></textarea></form>';
+      const run = (next: typeof detail) => {
+        const prior = render(detail);
+        wrapper.innerHTML = prior + formMarkup(detail.id);
+        const oldForm = wrapper.querySelector('form')!;
+        const oldMenu = wrapper.querySelector<HTMLElement>('.bc-reassign-menu')!;
+        const target = oldMenu.querySelector<HTMLButtonElement>('[data-bot="scout"]')!;
+        oldMenu.hidden = false;
+        oldMenu.previousElementSibling!.setAttribute('aria-expanded', 'true');
+        target.focus();
+        replaceSharedChannelComposer(wrapper, oldForm, next.id, prior, render(next),
+          next.archived ? '' : formMarkup(next.id));
+        const menu = wrapper.querySelector<HTMLElement>('.bc-reassign-menu');
+        return {
+          retained: menu === oldMenu && target.isConnected && document.activeElement === target,
+          open: menu ? !menu.hidden : false,
+          replacedForm: !oldForm.isConnected,
+          channel: wrapper.querySelector('form')?.dataset.channelId ?? null,
+          stop: wrapper.querySelector('[data-shared-action="stop"]')?.textContent ?? null,
+        };
+      };
+      try {
+        return {
+          unchanged: run({ ...detail }),
+          changedStop: run({ ...detail, activeBotIds: ['writer'] }),
+          changedRoster: run({ ...detail, memberIds: ['writer'], leadBotId: 'writer' }),
+          changedStatus: run({ ...detail, messages: [{ ...detail.messages[0], status: 'Failed' }] }),
+          changedChannel: run({ ...detail, id: 'channel-two' }),
+          archived: run({ ...detail, archived: true }),
+        };
+      } finally {
+        wrapper.remove();
+      }
+    });
+    const retained = { retained: true, open: true, replacedForm: true, channel: 'channel-one', stop: 'Stop Scout' };
+    const closed = { ...retained, retained: false, open: false };
+    expect(result).toEqual({
+      unchanged: retained,
+      changedStop: { ...retained, stop: 'Stop Writer' },
+      changedRoster: closed,
+      changedStatus: closed,
+      changedChannel: { ...closed, channel: 'channel-two' },
+      archived: { ...closed, channel: null, stop: null },
+    });
+  });
+
   test('bot collaboration: Council opens from the channel footer, keeps settings in the form and closes with Escape', async ({ page }) => {
     // The full preview initializes channel state before exercising the Council controls.
     test.setTimeout(60_000);

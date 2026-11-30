@@ -45,7 +45,8 @@ export function machines(status: VmStatus | undefined, cloud: CloudMachine[]): M
 /** Things the New menu can make: local images once Tart is set up, and cloud kinds per connected provider. */
 export function createOptions(status: VmStatus | undefined, connections: CloudConnection[]): CreateOption[] {
   const local = status?.installed ? status.images.map(image => ({ id: `image:${image.id}`, label: image.name, description: `Local · ${image.downloadGb} GB download · ${memory(image.memoryMb)}`, cloud: false })) : [];
-  const on = (provider: CloudConnection['provider']) => connections.some(c => c.provider === provider && c.connected);
+  // Optional upstream providers are offered only when reported as connected by the native backend.
+  const on = (provider: string) => connections.some(c => c.provider === provider && c.connected);
   const cloud: CreateOption[] = [
     ...(on('daytona') ? [{ id: 'cloud:daytona', label: 'Daytona desktop', description: 'Linux with a screen · billed by Daytona', cloud: true }] : []),
     ...(connections.some(c => c.provider === 'cloudflare' && c.connected && c.sandboxes) ? [{ id: 'cloud:cloudflare', label: 'Cloudflare container', description: 'Linux, commands only · your Cloudflare account', cloud: true }] : []),

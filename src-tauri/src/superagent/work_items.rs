@@ -842,6 +842,23 @@ pub(super) fn bind_attempt(
     Ok(())
 }
 
+/// A completed Demand must retain the correlated evidence of every accepted
+/// WorkItem, not only the last Worker result. Independent work may still
+/// progress while earlier evidence is unavailable, but it cannot finalize
+/// the entire plan. Reuse the dependency evidence predicate.
+fn require_complete_accepted_evidence(store: &Store, ticket_id: &str) -> Result<()> {
+    let (items, truncated) = list(store, ticket_id, 100)?;
+    if truncated {
+        return Err("Demand WorkItem plan exceeds the native acceptance limit.".into());
+    }
+    for item in items.iter().filter(|item| item.state == "accepted") {
+        if super::accepted_work_item_evidence(store, ticket_id, &item.id)?.is_none() {
+            return Err("An accepted WorkItem has no correlated native evidence; recover it before completing the Demand.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Accept only the exact item bound to the already validated Worker evidence.
 /// Return whether another item remains. Historical prompt-only context is not
 /// a binding and can never be promoted to accepted WorkItems.
@@ -867,6 +884,7 @@ pub(super) fn accept_current_attempt(
         if pending()? {
             return Err("Current Worker evidence has no individual WorkItem binding; reject it and dispatch a current item.".into());
         }
+        require_complete_accepted_evidence(store, ticket_id)?;
         return Ok(false);
     };
     store.db.execute(
@@ -880,7 +898,11 @@ pub(super) fn accept_current_attempt(
             "workItemId":item_id,"assignmentId":assignment_id,"acceptedRevision":revision,
         }).to_string(),now],
     ).map_err(|e| e.to_string())?;
-    pending()
+    let more_items = pending()?;
+    if !more_items {
+        require_complete_accepted_evidence(store, ticket_id)?;
+    }
+    Ok(more_items)
 }
 
 /// Headless operators share Desktop WorkItem policy and Ticket CAS without
@@ -993,6 +1015,85 @@ mod headless_tests {
         assert!(plans.iter().all(|item|item.state=="cancelled"));
     }
 
+
+    #[test]
+    fn final_acceptance_requires_evidence_from_every_accepted_work_item() {
+        let path = std::env::temp_dir().join(format!(
+            "sa-final-plan-evidence-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-final-plan-evidence')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id, storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Final plan evidence".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Inspect independent components", "final-plan-evidence",
+            false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let items = plan_batch(&store, &ticket.id, ticket.revision,
+            &decode_plan(r#"[{"requestKey":"first","summary":"Inspect component one"},{"requestKey":"second","summary":"Inspect component two"}]"#).unwrap(),
+        ).unwrap();
+        assert_eq!(items.len(), 2);
+        let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+        superagent::retry_blocked_at_revision(&mut store, &ticket.id, revision, false).unwrap();
+        let first_session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(superagent::on_run_finished(&store, &first_session, true, "First evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let blocked = superagent::accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        let accepted_item = list(&store, &ticket.id, 100).unwrap().0.into_iter()
+            .find(|item| item.state == "accepted").unwrap();
+
+        // Simulate missing persisted evidence after native human acceptance.
+        // The immutable acceptance receipt alone must not imply final delivery.
+        assert_eq!(store.db.execute(
+            "UPDATE sa_assignments SET result='' WHERE session_id=?1", [&first_session],
+        ).unwrap(), 1);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        superagent::retry_blocked_at_revision(&mut store, &ticket.id, blocked.revision, false).unwrap();
+        let second_session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert_ne!(first_session, second_session);
+        assert!(superagent::on_run_finished(&store, &second_session, true, "Second evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("An accepted WorkItem has no correlated native evidence"));
+        let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(unchanged.revision, waiting.revision);
+        assert_eq!(unchanged.state, "waiting_approval");
+        let persisted = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(persisted.iter().filter(|item| item.state == "accepted").count(), 1);
+        assert!(persisted.iter().any(|item| item.id == accepted_item.id && item.state == "accepted"));
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+
+        // Restoring the original evidence in this isolated fixture permits
+        // the same explicit operator approval, without replaying either Worker.
+        store.db.execute(
+            "UPDATE sa_assignments SET result='First evidence' WHERE session_id=?1", [&first_session],
+        ).unwrap();
+        assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+        assert_eq!(superagent::assignments(&store, &ticket.id, 10).unwrap().len(), 2);
+        assert!(list(&store, &ticket.id, 100).unwrap().0.iter().all(|item| item.state == "accepted"));
+        assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+    }
 
     #[test]
     fn work_item_mutation_receipts_preserve_the_revision_observed_in_the_transaction() {

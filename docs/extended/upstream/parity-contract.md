@@ -1,5 +1,42 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-11-30 — Automatic agent update in-flight control and provider/cloud parity
+
+Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (0.3.165; tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and parent `90d76b4e4d93d0b91f1fe89774e07b2bf040b2fc` were re-read via authenticated GitHub. Full non-truncated tree inventories: 2,234 source paths, 2,135 exact by blob/type/mode, 99 shared differences, zero missing, 58 Extended-only. Registered baseline and six application-version fields (root package, both npm lock entries, Cargo manifest and application lock entry, Tauri config) match 0.3.165. No new source delta or version change. Extended 0.12.0 remains DRAFT.
+
+Concrete defect: an automatic agent-update request can finish after the user disables automatic checks. Its completion previously re-enabled the popup, overriding the disabled-setting event's suppression. Gate only automatic presentation on the current setting; still retain results for manual viewing, and keep manual checks and enabled behavior. A Node 22.16.0 isolated test executing the exact pinned TypeScript check() fragment (mocked IPC, render and scheduling) reproduced true instead of false (1 failing, 2 passing); the identical candidate fragment with the one-condition fix passed all 3 cases (disabled in-flight result, enabled automatic result, disabled manual check). Added a preview/Playwright regression using a delayed IPC result and the existing settings-change event, preserving prior assertions. Full module/browser execution and typecheck of this candidate are not claimed.
+
+Twenty-two additional shared paths were compared by complete ordered line edit scripts. Source/parent blob prefixes and observed adaptation:
+
+| Path | Source | Parent | Review |
+| --- | --- | --- | --- |
+| src-tauri/src/providers.rs | cc92bea1ec3c | ab402ec95b19 | Process-local Codex/Claude external MCP opt-out; internal MCP injection retained. |
+| src-tauri/src/providers/mcp_host.rs | 8d76769d98d1 | 19f8a552a334 | Default-off test expects strict MCP argument; host code unchanged. |
+| src-tauri/src/providers/warm.rs | b0b730ce31d4 | d50cfdbaca95 | External MCP flag included in cache identity and warm launch arguments. |
+| src-tauri/src/cloud/cloudflare.rs | 45bbe320f27f | bf25be8edcfc | SDK/image compatibility test updated. |
+| src-tauri/src/cloud/cloudflare_worker/Dockerfile | 61594f3f8713 | e42ecca9dfb5 | Remediated 1.0.3 helper image. |
+| src-tauri/src/cloud/cloudflare_worker/package.json | 02e4b827217c | a36bb4caf415 | Remediated Sandbox 1.0.3 and Wrangler 4.156.0. |
+| src-tauri/src/cloud/deploy.rs | 1f75eaebf5d3 | 6ba3968ac0d6 | Cloud-management gate at exposure and dispatch; upstream approval path retained. |
+| src-tauri/src/cloud_agents/credentials.rs | f9dbce740c34 | 4393691441f0 | Existing explicit credential-transfer opt-in; enabled path unchanged. |
+| src-tauri/src/vm/tools.rs | bec5dcf9767a | adf10f3400e2 | Read-only tools remain while mutating calls are gated. |
+| src-tauri/src/architect/coordination.rs | 19d371605ad2 | 8e58d39affc3 | Compact descriptions; schemas and implementation unchanged. |
+| src-tauri/src/architect.rs | e94d134a3e18 | be7e5a3b80f7 | Relative scope normalization, drive-path rejection, descriptive validation; compact tool descriptions. |
+| src-tauri/src/architect/tests.rs | 8c0d2b19f9d7 | 00d63d4d198d | Additional scope normalization, atomicity and follow-up tests. |
+| src-tauri/src/headless.rs | 1629c58059af | 89f56ea089a0 | Explicit headless serve enables Connect; queue lock/event regression retained. |
+| src-tauri/src/web_server.rs | 00d7d15aa027 | 797b72b93ab1 | Extended commands added to authenticated web allowlist, debug save blocked; bounded retry still demands actual persistence failure. |
+| src-tauri/src/crash_guard/link.rs | 38243a6dc474 | 0f10fd4132ea | Dead guard retirement without respawn on exit; orphan pipe regression. |
+| mobile/src/demo-host.ts | 755f007cc2ca | 8aad8fb8360c | rooms.post classified Full, consistent with native authorization. |
+| mobile/src/ui/push.ts | 35ff579e9293 | d4e563eef0ef | Named Expo enum imports for compatibility; permission checks unchanged. |
+| mobile/tests/demo-host.test.ts | bedc39b757b2 | 2830f1cf85b2 | Room access classification assertion added. |
+| src/app-updates-policy.ts | e0dc63ef5198 | 4fe07f8fa352 | Default Off, explicit and legacy opt-ins retained. |
+| src/app-updates.ts | 164d947a5533 | 4012b0eb1f1d | Default Off on storage failure; clears approval when switched Off. |
+| src/agent-updates.ts | b4419976c5b8 | e729da4989d2 | Background checks opt-in; in-flight presentation defect corrected in this commit. |
+| src/about-settings.ts | 2f3e4da38027 | 53561d2e5873 | Accurate opt-in labels; same About notices action. |
+
+[Parent push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46457694177) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46457710404) each reported nine successful jobs, two macOS Clippy jobs running, zero failures. [Linux Rust job](https://github.com/ginmp8/pandacode-extended/actions/runs/46457694177/job/141989822366) explicitly reports 4,221 passed, 0 failed, 110 ignored, plus one passing real-audio test, including upstream_v37_upgrade_preserves_existing_schedule_provenance. The prior compilation repair and schedule regression therefore pass on this parent. Node/release, npm audit, RustSec and mobile CI jobs also passed on the parent. Installer run [46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311) remains a different SHA, with six available platform artifacts and SBOM at 0.3.165.
+
+63 of 99 differences now have explicit static review entries (the prior agent-update browser test entry is updated by this commit); 36 remain without individual entries, not necessarily defects. Runtime acceptance still includes live MCP launch/reuse on both settings, cloud/VM/credential operations with authorized fixtures, native/browser settings transitions and external service availability. Next group: remaining frontend/bridge/settings and dependency/build adaptations. Local Git DNS failed; Cargo and GH CLI unavailable. No full parity or distribution approval claimed.
+
 ## 2026-11-30 — Schedule projection compilation repair and bot lifecycle review
 
 Frozen source `b83127129b9bd1da7380d6694352c45b0fbbf285` (0.3.165; tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and parent `ede44fc6af57878b53b71e1e54579746d0f1475b` were read again through the authenticated GitHub API. Complete non-truncated inventories: 2,234 source paths, 2,135 exact by blob/type/mode, 99 shared differences, no missing paths, 58 Extended-only. Registered baseline still pins this source. No upstream delta or version change.

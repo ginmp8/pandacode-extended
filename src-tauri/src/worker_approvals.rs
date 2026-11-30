@@ -2,7 +2,8 @@
 //! those here before they reach bots, the tray or the window. A Command Code plan exit
 //! requires a human decision. Other requests that cannot be resolved end the worker's
 //! turn with a reason for its lead.
-use crate::{architect::Admission, lock_agents, providers::RunInput, remove_pending_request, storage::Store, AgentEvent, RunningAgent};
+use crate::{architect::Admission, providers::RunInput, remove_pending_request, storage::Store, AgentEvent, RunningAgent};
+use crate::registry_locks::lock_agents;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},

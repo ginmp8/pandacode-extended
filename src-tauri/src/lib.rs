@@ -74,6 +74,7 @@ mod panda_router;
 mod provider_settings;
 mod remote;
 mod registry_locks;
+mod worker_approvals;
 mod providers;
 mod session_titles;
 mod slash_commands;
@@ -136,6 +137,8 @@ struct RunningAgent {
     last_event: Arc<std::sync::atomic::AtomicI64>,
     /// A maintenance command on a team's lead: Stop ends this run and leaves the team alone.
     team_maintenance: bool,
+    /// Only an explicitly admitted, native full-access, non-reviewer worker may auto-answer.
+    team_worker: bool,
 }
 impl RunningAgent {
     fn new(input: UnboundedSender<RunInput>, stopped: Arc<AtomicBool>) -> Self {
@@ -144,6 +147,7 @@ impl RunningAgent {
             stopped,
             run_id: uuid::Uuid::new_v4().to_string(),
             team_maintenance: false,
+            team_worker: false,
             approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
@@ -208,6 +212,9 @@ impl RunningAgent {
     ) -> std::result::Result<(), tokio::sync::mpsc::error::SendError<RunInput>> {
         if matches!(input, RunInput::Stop) {
             self.stopped.store(true, Ordering::SeqCst);
+            if self.team_worker {
+                worker_approvals::stopped_by_owner(&self.run_id);
+            }
         } else {
             // An answered approval or question restarts the silence clock.
             self.last_event.store(storage::now(), Ordering::SeqCst);
@@ -227,12 +234,26 @@ fn save_approval(
     save_approval_with_pending(store, approvals, None, run_id, activity)
 }
 
+/// The pending-request save with the task status following it (tests use it directly).
+#[cfg(test)]
 fn save_approval_with_pending(
     store: &Mutex<Store>,
     approvals: &Mutex<HashSet<String>>,
     pending_requests: Option<&Mutex<HashMap<String, AgentEvent>>>,
     run_id: &str,
     activity: &mut AgentEvent,
+) -> Result<()> {
+    save_pending_request(store, approvals, pending_requests, run_id, activity, true)
+}
+
+/// `write_status`: whether the task's running/waiting status follows the pending list.
+fn save_pending_request(
+    store: &Mutex<Store>,
+    approvals: &Mutex<HashSet<String>>,
+    pending_requests: Option<&Mutex<HashMap<String, AgentEvent>>>,
+    run_id: &str,
+    activity: &mut AgentEvent,
+    write_status: bool,
 ) -> Result<()> {
     let request_id = activity
         .request_id
@@ -243,6 +264,9 @@ fn save_approval_with_pending(
     let mut approvals = approvals.lock().map_err(|error| error.to_string())?;
     let mut pending_requests = pending_requests.map(|requests| requests.lock().map_err(|error| error.to_string())).transpose()?;
     update_pending_request(&mut approvals, pending_requests.as_deref_mut(), &request_id, activity);
+    if !write_status {
+        return Ok(());
+    }
     store.lock().map_err(|error| error.to_string())?.status(
         &activity.session_id,
         if approvals.is_empty() {
@@ -251,6 +275,89 @@ fn save_approval_with_pending(
             "waiting"
         },
     )
+}
+
+/// Saves an approval or question and, for a team worker, resolves it or stops the run at once,
+/// even when it could not be saved (no request ID, a storage error). Command Code plan exits
+/// require explicit human approval and are recorded like other interactive requests.
+///
+/// # Locking
+/// Resolving a worker's request locks the agents registry (`worker_approvals::resolve_if_worker`)
+/// with a plain `std::sync::Mutex`, which is not reentrant: the run's event sink, and so this
+/// function, must never be called on a thread that already holds `agents`, or it deadlocks.
+/// Providers emit events from their own tasks with no registry lock held; keep it that way, and
+/// release any `agents` guard before emitting from code that holds one. Debug builds assert it
+/// for guards taken through `lock_agents`, which every non-test registry lock uses; a plain
+/// `agents.lock()` is not tracked, so don't add one.
+pub(crate) fn record_request_event(
+    store: &Arc<Mutex<Store>>,
+    run: &worker_approvals::Run,
+    worker: bool,
+    agents: &Arc<Mutex<HashMap<String, RunningAgent>>>,
+    event: &mut AgentEvent,
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    debug_assert!(!registry_locks::registry_held(), "the run's event sink was called with the agents registry locked");
+    let had_id = event.request_id.is_some();
+    // The harness cancelled its own request: a decline reason kept for it has nothing to reach.
+    if event.kind == "approval_cancelled" {
+        if let Some(id) = &event.request_id {
+            providers::take_decline_reason(&event.session_id, id);
+        }
+    }
+    // Automatically resolved requests only join the internal approvals set. Human
+    // approvals also enter the snapshot payload list and set the task's waiting status.
+    let quiet = worker && worker_approvals::resolves_automatically(event);
+    let requests = (!quiet).then_some(&*run.requests);
+    let saved = save_pending_request(store, &run.approvals, requests, &run.id, event, !quiet);
+    if saved.is_ok() || worker {
+        let handled = worker_approvals::resolve_if_worker(worker, run, agents, store, event);
+        // A worker request resolved or stopped here does not fail the run for its save: the
+        // error is logged, and the run's error slot stays clear.
+        if worker && handled {
+            if let Err(error) = &saved {
+                if had_id {
+                    eprintln!("PandaCode: could not save team worker {} request: {error}", event.session_id);
+                }
+            }
+            return Ok(());
+        }
+    }
+    saved
+}
+
+/// Records and shows a confirmed automatic stop: its transcript notes and its error event.
+pub(crate) fn show_settled_stop(app: &tauri::AppHandle, store: &Arc<Mutex<Store>>, settled: worker_approvals::Settled) {
+    if !settled.notes.is_empty() {
+        if let Ok(db) = store.lock() {
+            for (session_id, text) in &settled.notes {
+                if let Err(error) = db.message(session_id, "system", text) {
+                    eprintln!("PandaCode: could not record a team worker stop: {error}");
+                }
+            }
+        }
+    }
+    for event in settled.shown {
+        let _ = app.emit("agent-event", event);
+    }
+}
+
+/// A pooled run moved to another account (any run, a user's too): the old account's open
+/// requests are cleared, the task reads as running again, approval cards forwarded to a bot
+/// conversation are withdrawn, and the returned cancel events drop the window's cards.
+pub(crate) fn settle_account_switch(store: &Arc<Mutex<Store>>, run: &worker_approvals::Run, session_id: &str) -> Vec<AgentEvent> {
+    let cancelled = worker_approvals::account_switched(run, session_id);
+    if cancelled.is_empty() {
+        return cancelled;
+    }
+    if let Ok(db) = store.lock() {
+        if let Err(error) = db.status(session_id, "running") {
+            eprintln!("PandaCode: could not update task {session_id} after an account switch: {error}");
+        }
+    }
+    let withdrawn: Vec<String> = cancelled.iter().filter(|e| e.kind == "approval_cancelled").filter_map(|e| e.request_id.clone()).collect();
+    bots::gateway::approvals_withdrawn(session_id, &withdrawn);
+    cancelled
 }
 
 fn update_pending_request(
@@ -1725,6 +1832,25 @@ struct PreparedRun {
     assistant: Arc<Mutex<String>>,
     last_event: Arc<std::sync::atomic::AtomicI64>,
     team: Option<architect::Admission>,
+    team_worker: bool,
+}
+
+/// Reviewer boundaries and human-approval modes are never elevated by upstream worker automation.
+fn automatic_worker_approvals_allowed(team: Option<&architect::Admission>, session_id: &str, mode: &str, reviewer: bool) -> bool {
+    mode == "full" && !reviewer && worker_approvals::is_worker_launch(team, session_id)
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_worker_approvals_require_explicit_full_worker_admission() {
+    let admission = architect::Admission { parent: "lead".into(), generation: 1 };
+    assert!(automatic_worker_approvals_allowed(Some(&admission), "worker", "full", false));
+    for mode in ["ask", "plan", "unknown"] {
+        assert!(!automatic_worker_approvals_allowed(Some(&admission), "worker", mode, false));
+    }
+    assert!(!automatic_worker_approvals_allowed(Some(&admission), "worker", "full", true));
+    assert!(!automatic_worker_approvals_allowed(Some(&admission), "lead", "full", false));
+    assert!(!automatic_worker_approvals_allowed(None, "worker", "full", false));
 }
 
 #[cfg(test)]
@@ -1967,6 +2093,8 @@ fn prepare_task_run_in_project(
     architect::mark_started(&store, &session_id, admission.team.as_ref()).map_err(restore)?;
     let mut agent = RunningAgent::new(tx, stopped.clone());
     agent.team_maintenance = team_maintenance;
+    let team_worker = automatic_worker_approvals_allowed(admission.team.as_ref(), &session_id, &config.mode, config.reviewer_boundary);
+    agent.team_worker = team_worker;
     let run_id = agent.run_id.clone();
     let pending_approvals = agent.approvals.clone();
     let pending_requests = agent.pending_requests.clone();
@@ -1987,6 +2115,7 @@ fn prepare_task_run_in_project(
         assistant,
         last_event,
         team: admission.team,
+        team_worker,
     })
 }
 
@@ -2039,6 +2168,8 @@ fn prepare_cloud_attach(
         assistant: agent.assistant.clone(),
         last_event: agent.last_event.clone(),
         team: None,
+        // A cloud re-attach does not itself confer a new team-worker authorization.
+        team_worker: false,
     };
     agents.insert(session_id, agent);
     Ok(prepared)
@@ -2268,6 +2399,7 @@ async fn launch_operation_admitted(
         })
         .collect::<Result<Vec<_>>>()?;
     let (tx, rx) = unbounded_channel();
+    let own_input = tx.downgrade();
     let stopped = Arc::new(AtomicBool::new(false));
     let PreparedRun {
         mut config,
@@ -2282,6 +2414,7 @@ async fn launch_operation_admitted(
         assistant,
         last_event,
         team,
+        team_worker,
     } = prepare_task_run_in_project(
         &state,
         session_id.clone(),
@@ -2359,13 +2492,25 @@ async fn launch_operation_admitted(
         |admission| admission.parent != session_id,
     );
     providers::mark_worker_run(&session_id, &run_id, managed_worker);
-    struct WorkerRunMarker { session: String, run: String }
-    impl Drop for WorkerRunMarker {
-        fn drop(&mut self) { providers::clear_worker_run(&self.session, &self.run); }
+    struct WorkerRunMarker { session: String, run: String, settled: bool }
+    impl WorkerRunMarker {
+        fn settle(&mut self, stopped: bool) -> worker_approvals::Settled {
+            self.settled = true;
+            let settled = worker_approvals::settle_run(&self.run, stopped);
+            providers::clear_worker_run(&self.session, &self.run);
+            settled
+        }
     }
-    let worker_marker = WorkerRunMarker { session: session_id.clone(), run: run_id.clone() };
+    impl Drop for WorkerRunMarker {
+        fn drop(&mut self) {
+            if !self.settled {
+                worker_approvals::forget_run(&self.run);
+                providers::clear_worker_run(&self.session, &self.run);
+            }
+        }
+    }
+    let mut worker_marker = WorkerRunMarker { session: session_id.clone(), run: run_id.clone(), settled: false };
     tauri::async_runtime::spawn(async move {
-        let _worker_marker = worker_marker;
         let changes_root = config.cwd.clone();
         let changes_cache = app
             .path()
@@ -2396,12 +2541,19 @@ async fn launch_operation_admitted(
         let assistant_sink = assistant.clone();
         let store_sink = store.clone();
         let app_sink = app.clone();
-        let pending_requests_sink = pending_requests.clone();
         let subagents_sink = subagents.clone();
         let goal_reply_sink = goal_reply.clone();
         let goal_agents_sink = agents.clone();
         let native_turn_sink = Mutex::new(String::new());
         let team_sink = team.clone();
+        let settle_id = run_id.clone();
+        let own_run = worker_approvals::Run {
+            id: run_id.clone(),
+            input: own_input,
+            stopped: stopped.clone(),
+            approvals: pending_approvals.clone(),
+            requests: pending_requests.clone(),
+        };
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let coalescer_sink = coalescer.clone();
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
@@ -2456,6 +2608,20 @@ async fn launch_operation_admitted(
                     }
                 });
             }
+            if e.kind == providers::ACCOUNT_SWITCHED {
+                let cancelled = settle_account_switch(&store_sink, &own_run, &e.session_id);
+                if !cancelled.is_empty() {
+                    for event in cancelled {
+                        emit_coalesced(&app_sink, &coalescer_sink, event);
+                    }
+                    tray::refresh(&app_sink);
+                }
+                return;
+            }
+            if e.kind == providers::UNANSWERED_APPROVAL && team_worker {
+                worker_approvals::stop_unanswered(team_worker, &own_run, &e);
+                return;
+            }
             if e.kind == "text" {
                 if let Ok(mut text) = assistant_sink.lock() {
                     text.push_str(&e.text);
@@ -2471,7 +2637,7 @@ async fn launch_operation_admitted(
                     e.kind.as_str(),
                     "approval" | "approval_cancelled" | "input_request" | "input_cancelled"
                 ) {
-                    let saved = save_approval_with_pending(&store_sink, &pending_approvals, Some(&pending_requests_sink), &run_id, &mut e);
+                    let saved = record_request_event(&store_sink, &own_run, team_worker, &goal_agents_sink, &mut e);
                     if saved.is_ok() && e.kind == "approval" {
                         if let Some(request_id) = &e.request_id {
                             let lasting_only = e.data.as_ref().is_some_and(|data| data[providers::LASTING_ONLY] == true);
@@ -2672,6 +2838,7 @@ async fn launch_operation_admitted(
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
         let reached_harness = Arc::new(AtomicBool::new(false));
+        let loop_took_stop = Arc::new(AtomicBool::new(false));
         let result = if stopped.load(Ordering::SeqCst) {
             Ok(())
         } else if let Some(error) = reviewer_host_error {
@@ -2687,7 +2854,7 @@ async fn launch_operation_admitted(
             }) {
                 eprintln!("Could not save the requested model for this turn.");
             }
-            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), Default::default()).await
+            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
         };
         flush_coalesced(&app, &coalescer);
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
@@ -2747,17 +2914,26 @@ async fn launch_operation_admitted(
         }
         // Match the registry -> store lock order used for Start and Stop. Stop
         // cannot arrive between the final stage decision and registry removal.
-        let mut registry = agents.lock().ok();
-        let was_stopped = stopped.load(Ordering::SeqCst);
+        let mut registry = registry_locks::lock_agents(&agents).ok();
+        if loop_took_stop.load(Ordering::SeqCst) && team_worker {
+            worker_approvals::stop_taken(&settle_id);
+        }
+        let mut settled = worker_marker.settle(stopped.load(Ordering::SeqCst));
+        if settled.reason.is_some() && store.lock().ok().is_some_and(|db| architect::stopped_by_team(&db, team.as_ref(), &session_id)) {
+            settled = worker_approvals::Settled { stopped: true, ..Default::default() };
+        }
+        let unresolved = settled.reason.clone();
+        let was_stopped = settled.stopped && unresolved.is_none();
+        show_settled_stop(&app, &store, settled);
         // Provider completion revokes callbacks too; a delayed collaboration/MCP
         // request must not write into the next run while the team remains active.
         stopped.store(true, Ordering::SeqCst);
-        let mut successful = result.is_ok() && !was_stopped;
+        let mut successful = result.is_ok() && !was_stopped && unresolved.is_none();
         // Only the harness's own outcome counts for model health (Settings → Model routing): a stop
         // says nothing, and PandaCode's own failures before the harness (validation, attachments,
         // connections, team tools) are not the model's.
         let provider_error = match &result {
-            Err(error) if !was_stopped && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
+            Err(error) if !was_stopped && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
             _ => None,
         };
         if let Some(error) = &provider_error {
@@ -2930,7 +3106,11 @@ async fn launch_operation_admitted(
         // Read before the team scheduler can start this task's next turn.
         let launch = providers::warm_epoch(&session_id);
         if let Some(registry) = registry.as_ref() {
-            architect::completed(&app, &session_id, team.as_ref(), successful, was_stopped, provider_error.as_deref(), registry);
+            if let Some(reason) = &unresolved {
+                architect::completed_after_request_failure(&app, &session_id, team.as_ref(), reason, registry);
+            } else {
+                architect::completed(&app, &session_id, team.as_ref(), successful, was_stopped, provider_error.as_deref(), registry);
+            }
         }
         drop(registry);
         // A turn's approval requests expire even if Council is still reviewing

@@ -43,6 +43,18 @@ fn pending() -> &'static Pending {
     PENDING.get_or_init(Default::default)
 }
 
+/// Clears only approvals invalidated by a pooled account switch.
+pub(crate) fn approvals_withdrawn(session_id: &str, request_ids: &[String]) {
+    if let Ok(mut map) = pending().lock() {
+        if let Some(list) = map.get_mut(session_id) {
+            list.retain(|(id, _)| !request_ids.contains(id));
+            if list.is_empty() {
+                map.remove(session_id);
+            }
+        }
+    }
+}
+
 /// What an inbound text asks for, before it is treated as a message to the agent.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {

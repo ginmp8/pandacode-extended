@@ -10029,6 +10029,15 @@ pub(crate) fn activity(app: &tauri::AppHandle, sid: &str, admission: Option<&Adm
         }
     };
 }
+/// Whether the team itself stopped this worker (a pause, stop, cancel or its parent settling),
+/// whatever its generation now: its run's end then reads as stopped, as the team shows it.
+pub(crate) fn stopped_by_team(store: &Store, admission: Option<&Admission>, sid: &str) -> bool {
+    let Some(admission) = admission.filter(|a| a.parent != sid) else { return false };
+    load(store, &admission.parent)
+        .ok()
+        .flatten()
+        .is_some_and(|team| team.workers.iter().any(|w| w.session_id == sid && (w.status == "stopped" || w.abandoned)))
+}
 pub(crate) fn completed(
     app: &tauri::AppHandle,
     sid: &str,
@@ -10046,6 +10055,21 @@ pub(crate) fn completed(
         successful,
         stopped,
         provider_error,
+        &mut |team| emit(app, team),
+    );
+    wake(app.clone());
+}
+/// An automatically unresolved request is a PandaCode failure, not a harness/model failure.
+pub(crate) fn completed_after_request_failure(
+    app: &tauri::AppHandle,
+    sid: &str,
+    admission: Option<&Admission>,
+    reason: &str,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+) {
+    complete_outcome(
+        &app.state::<AppState>(), agents, sid, admission,
+        CompletionOutcome { successful: false, stopped: false, provider_error: None, request_failure: Some(reason) },
         &mut |team| emit(app, team),
     );
     wake(app.clone());
@@ -10110,6 +10134,25 @@ fn completed_with_agents(
     provider_error: Option<&str>,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) {
+    complete_outcome(state, agents, sid, admission, CompletionOutcome { successful, stopped, provider_error, request_failure: None }, notify);
+}
+
+struct CompletionOutcome<'a> {
+    successful: bool,
+    stopped: bool,
+    provider_error: Option<&'a str>,
+    request_failure: Option<&'a str>,
+}
+
+fn complete_outcome(
+    state: &AppState,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    sid: &str,
+    admission: Option<&Admission>,
+    outcome: CompletionOutcome<'_>,
+    notify: &mut impl FnMut(&TeamSnapshot),
+) {
+    let CompletionOutcome { successful, stopped, provider_error, request_failure } = outcome;
     if let Some(admission) = admission {
         if let Ok(store) = state.store.lock() {
             if !nested_council_callback_current(&store, &admission.parent) {
@@ -10196,6 +10239,8 @@ fn completed_with_agents(
                                 watchdog::ORPHANED.into()
                             } else if stopped {
                                 "Worker stopped.".into()
+                            } else if let Some(reason) = request_failure {
+                                bounded(reason, 1024)
                             } else if let Some(error) = provider_error {
                                 bounded(&format!("Worker run failed: {error}"), 1024)
                             } else {

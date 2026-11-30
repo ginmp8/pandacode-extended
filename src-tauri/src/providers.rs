@@ -833,6 +833,8 @@ fn worker_runs() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
 /// A run starts: its session's mark becomes this run's (or none, for a run that is not a worker's).
 pub(crate) fn mark_worker_run(session_id: &str, run_id: &str, worker: bool) {
     let mut runs = worker_runs();
+    // A fresh run never inherits a prior harness request's denial text.
+    forget_decline_reasons(session_id);
     runs.retain(|(session, _)| session != session_id);
     if worker {
         runs.push((session_id.to_owned(), run_id.to_owned()));
@@ -841,7 +843,12 @@ pub(crate) fn mark_worker_run(session_id: &str, run_id: &str, worker: bool) {
 
 /// A run ends: clears its session's mark only while the mark is still this run's.
 pub(crate) fn clear_worker_run(session_id: &str, run_id: &str) {
-    worker_runs().retain(|(session, run)| !(session == session_id && run == run_id));
+    let mut runs = worker_runs();
+    if runs.iter().any(|(session, run)| session == session_id && run == run_id) {
+        // Clear only while this run owns the session mark; a stale Drop cannot erase a newer denial.
+        forget_decline_reasons(session_id);
+        runs.retain(|(session, run)| !(session == session_id && run == run_id));
+    }
 }
 
 /// Whether this session's current run is a managed team worker's.

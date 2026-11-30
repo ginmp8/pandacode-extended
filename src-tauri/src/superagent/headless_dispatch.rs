@@ -140,7 +140,7 @@ fn expire_pending(tx: &Transaction<'_>, ticket_id: Option<&str>, now: i64) -> Re
     Ok(())
 }
 
-/// Retire expired and revision-stale intents at native host startup, after
+/// Retire expired, revision-stale and unauthorized intents at native host startup, after
 /// Ticket recovery has revoked interrupted work. Never launch a provider or
 /// change admitted receipts. A failed optional cleanup is rolled back as a
 /// unit; later native admission still rejects obsolete authorizations.
@@ -148,8 +148,7 @@ pub(crate) fn recover_pending_after_restart(tx: &Transaction<'_>) -> Result<()> 
     tx.execute_batch("SAVEPOINT sa_dispatch_restart_maintenance")
         .map_err(|e| e.to_string())?;
     let now = storage::now();
-    let maintenance = expire_pending(tx, None, now)
-        .and_then(|()| retire_stale_pending(tx, None, now));
+    let maintenance = maintain_pending(tx, None, now);
     if maintenance.is_err() {
         tx.execute_batch("ROLLBACK TO sa_dispatch_restart_maintenance; RELEASE sa_dispatch_restart_maintenance")
             .map_err(|e| e.to_string())?;
@@ -193,6 +192,50 @@ fn retire_stale_pending(
          WHERE {predicate}"),
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A still-current Ticket revision is not a live mandate. Retire unconsumed
+/// requests whose persisted admission scope has expired, been revoked or
+/// become invalid, even when a legacy writer did not bump the revision.
+/// This is a rejection-only preflight; actual admission still validates the
+/// complete native policy, profile, tools and leases.
+fn retire_invalid_authority(
+    tx: &Transaction<'_>, ticket_id: Option<&str>, now: i64,
+) -> Result<usize> {
+    let predicate = "(?1 IS NULL OR ticket_id=?1) AND state='pending' AND NOT EXISTS(
+        SELECT 1 FROM sa_tickets t
+        JOIN sa_mandates m ON m.ticket_id=t.id
+        JOIN sa_orchestrations o ON o.id=t.orchestration_id
+        WHERE t.id=sa_headless_dispatch_requests.ticket_id
+          AND t.actor='local-user' AND t.actor=m.actor
+          AND t.active_assignment_id IS NULL
+          AND ((t.state='queued' AND sa_headless_dispatch_requests.kind='coordinated')
+            OR (t.state='blocked' AND sa_headless_dispatch_requests.kind='retry'))
+          AND m.revoked=0 AND m.expires_at>?2
+          AND length(trim(m.authorization_id))>0
+          AND t.project_id=m.project_id AND m.project_id=o.project_id
+          AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
+          AND o.enabled=1 AND m.allowed_side_effects=0)";
+    tx.execute(
+        &format!("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'headless_dispatch_rejected',
+         'Dispatch request ' || id || ' rejected: Native dispatch authority no longer current',?2
+         FROM sa_headless_dispatch_requests WHERE {predicate}"),
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        &format!("UPDATE sa_headless_dispatch_requests
+         SET state='rejected',rejection='Native dispatch authority no longer current',updated_at=?2
+         WHERE {predicate}"),
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())
+}
+
+fn maintain_pending(tx: &Transaction<'_>, ticket_id: Option<&str>, now: i64) -> Result<()> {
+    expire_pending(tx, ticket_id, now)?;
+    retire_stale_pending(tx, ticket_id, now)?;
+    retire_invalid_authority(tx, ticket_id, now)?;
     Ok(())
 }
 
@@ -389,8 +432,7 @@ fn enqueue_in_transaction(
         if prior.state != "pending" {
             return Ok(prior);
         }
-        expire_pending(tx,Some(ticket_id),now)?;
-        retire_stale_pending(tx,Some(ticket_id),now)?;
+        maintain_pending(tx,Some(ticket_id),now)?;
         return by_key(store,ticket_id,key)?
             .ok_or_else(||"Dispatch request was not persisted.".into());
     }
@@ -398,19 +440,16 @@ fn enqueue_in_transaction(
     // must not prevent a safe independent request when raw capacity remains.
     // Roll back the entire cleanup before retrying only our own Ticket.
     let maintenance_deferred = if let Some(scope) = maintenance_ticket {
-        expire_pending(tx,Some(scope),now)?;
-        retire_stale_pending(tx,Some(scope),now)?;
+        maintain_pending(tx,Some(scope),now)?;
         false
     } else {
         tx.execute_batch("SAVEPOINT sa_dispatch_global_maintenance")
             .map_err(|e|e.to_string())?;
-        let maintenance = expire_pending(tx,None,now)
-            .and_then(|()| retire_stale_pending(tx,None,now));
+        let maintenance = maintain_pending(tx,None,now);
         if maintenance.is_err() {
             tx.execute_batch("ROLLBACK TO sa_dispatch_global_maintenance; RELEASE sa_dispatch_global_maintenance")
                 .map_err(|e|e.to_string())?;
-            expire_pending(tx,Some(ticket_id),now)?;
-            retire_stale_pending(tx,Some(ticket_id),now)?;
+            maintain_pending(tx,Some(ticket_id),now)?;
             true
         } else {
             tx.execute_batch("RELEASE sa_dispatch_global_maintenance")
@@ -522,8 +561,7 @@ pub(super) fn advance_after_acceptance(
     // unrelated Tickets' rejection audits. The live scheduler or an explicit
     // new request can retire those receipts; the raw global capacity check
     // below still counts them and pauses progression when the queue is full.
-    expire_pending(tx,Some(ticket_id),now)?;
-    retire_stale_pending(tx,Some(ticket_id),now)?;
+    maintain_pending(tx,Some(ticket_id),now)?;
     let occupied:bool=tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')
          OR (SELECT COUNT(*) FROM sa_headless_dispatch_requests WHERE state='pending')>=200",
@@ -815,6 +853,7 @@ fn settle_pending(
     // Already admitted receipts above remain immutable across revisions.
     let stale = current_revision != request.expected_revision;
     if defer_if_busy && !stale && is_current(request, now) {
+        retire_invalid_authority(&tx, Some(&request.ticket_id), now)?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(true);
     }
@@ -874,7 +913,11 @@ mod stale_capacity_tests {
         let expired = stage("expired");
         let stale = stage("stale");
         let current = stage("current");
+        let revoked = stage("revoked");
+        let expired_mandate = stage("expired-mandate");
         let cancelled = stage("cancelled");
+        store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&revoked.ticket_id]).unwrap();
+        store.db.execute("UPDATE sa_mandates SET expires_at=1 WHERE ticket_id=?1", [&expired_mandate.ticket_id]).unwrap();
         cancel(&store, &cancelled.ticket_id, cancelled.expected_revision, "cancelled").unwrap();
         store.db.execute(
             "UPDATE sa_headless_dispatch_requests SET created_at=1 WHERE id=?1",
@@ -892,7 +935,7 @@ mod stale_capacity_tests {
         ).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&reopened).unwrap().len(), 3);
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 5);
         reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
         drop(reopened);
 
@@ -901,6 +944,8 @@ mod stale_capacity_tests {
             (&expired, "expired or invalid creation time"),
             (&stale, "Ticket revision changed"),
             (&cancelled, "cancelled by local operator"),
+            (&revoked, "Native dispatch authority no longer current"),
+            (&expired_mandate, "Native dispatch authority no longer current"),
         ] {
             let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
             assert_eq!(receipt.id, request.id);
@@ -923,7 +968,7 @@ mod stale_capacity_tests {
         assert_eq!(again.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
             [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 3);
+        ).unwrap(), 5);
     }
 
     #[test]
@@ -994,9 +1039,16 @@ mod stale_capacity_tests {
         store.db.execute(
             "UPDATE sa_mandates SET authorization_id='' WHERE ticket_id=?1", [id],
         ).unwrap();
-        assert_eq!(enqueue(&store, id, revision, "current").unwrap().id, request.id);
+        let replay = enqueue(&store, id, revision, "current").unwrap();
+        assert_eq!(replay.id, request.id);
+        assert_eq!(replay.state, "rejected");
+        assert_eq!(replay.rejection.as_deref(), Some("Native dispatch authority no longer current"));
         assert!(enqueue(&store, id, revision, "another").is_err());
-        assert_eq!(pending_batch(&store).unwrap().len(), 1);
+        assert!(pending_batch(&store).unwrap().is_empty());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            [id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
     }
 
     #[test]
@@ -1125,6 +1177,18 @@ mod stale_capacity_tests {
         assert_eq!(receipt.state, "rejected");
         assert_eq!(receipt.rejection.as_deref(), Some("Ticket revision changed"));
         assert_eq!(pending_batch(&reopened).unwrap()[0].id, next.id);
+        // A delayed busy result must also retire an unconsumed request whose
+        // mandate was revoked without changing the Ticket revision.
+        store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&fresh]).unwrap();
+        assert!(settle_poll_failure(&store, &next, super::super::RETRY_WORKER_OCCUPIED).unwrap());
+        let revoked = by_key(&store, &fresh, "new").unwrap().unwrap();
+        assert_eq!(revoked.state, "rejected");
+        assert_eq!(revoked.rejection.as_deref(), Some("Native dispatch authority no longer current"));
+        assert!(settle_poll_failure(&store, &next, super::super::RETRY_WORKER_OCCUPIED).unwrap());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            [&fresh], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
         assert_eq!(reopened.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
             [&current], |row| row.get::<_, i64>(0),

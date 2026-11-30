@@ -40,6 +40,9 @@ also carries:
 - `latest.json`, written by `scripts/release/updater-manifest.mjs`, naming the version,
   notes and each platform's file and signature.
 
+The check and the download verify TLS with the operating system's certificate store,
+so a root installed there is trusted.
+
 Settings → About → Updates is Automatic (install when idle and no agent works), Notify
 me (check, then ask with Install and restart / Later in the header) or Off; the old
 `on`/`off` preference maps to Automatic/Off. On Linux a run without `APPIMAGE` (an
@@ -48,8 +51,9 @@ returns false and the app only reports new versions.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
-and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; without them the installers still build but
-the release updates nobody. The matching public key is in `tauri.conf.json`.
+and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Forks without these secrets can still
+publish installers without automatic updates. The matching public key is in
+`tauri.conf.json`.
 
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
@@ -65,16 +69,29 @@ release (it never blocks publishing; a failed job just means they are missing):
 - `<asset>.cdx.json`: a CycloneDX SBOM that syft generates from each installer
   (`.dmg`, `-setup.exe`, `.AppImage`) and macOS updater archive;
 - `pandacode-npm.cdx.json` and `pandacode-rust.cdx.json`: inventories of
-  `package-lock.json` and `Cargo.lock` at the release commit. The website, relay and
-  npx package are not shipped in the app and are excluded;
+  `package-lock.json` and `Cargo.lock` at the release commit. The mobile app
+  (`mobile/`), website, relay and npx package are excluded from the npm inventory;
+  none of them is shipped in the desktop app;
 - `SBOM-COVERAGE.json` and `SBOM-COVERAGE.md`: scanner names and versions, the
   vulnerability database build time, the commit, the version, each artifact's SHA-256
   and platform, the component count, grype's finding counts by severity, and the limits.
+  `SBOM-COVERAGE.json` also lists each subject's `advisories` (Critical and High
+  advisories by ID, severity, package and version), and `SBOM-COVERAGE.md` adds a
+  `Critical and High advisories` section when any are found. If grype's database build
+  time cannot be read, it is reported as `unknown` and the job logs a warning.
 
 An inventory that errors or finds no components is listed as **incomplete** and its scan
 as `not-scanned`; it is never reported as clean. Compressed installers often end up
-incomplete, which is why the lockfile SBOMs are published beside them. The WebView and
-other operating-system libraries are supplied by the host, not bundled, and not scanned.
+incomplete, which is why the lockfile SBOMs are published beside them.
+
+On macOS and Windows, the host supplies the WebView (`WKWebView` or `WebView2`) and
+other operating-system libraries. These libraries are not bundled or scanned.
+Linux AppImages bundle `WebKitGTK`, `JavaScriptCoreGTK`, `GTK`, and supporting shared
+libraries under `usr/lib`. The host supplies `glibc`, Wayland/EGL, and GPU drivers.
+Syft finds no identifiable package inventory inside the compressed AppImages, so
+both Linux AppImages remain `incomplete` / `not-scanned` and their bundled shared
+libraries are not scanned.
+
 The same summary appears on the workflow run page. Findings are reported, not gating;
 record any reviewed exception (scope, reason, owner, expiry) in the release notes.
 If the report is missing or empty, the job summary explicitly says coverage is
@@ -146,21 +163,64 @@ Local checks are not enough. Push the release commit to `main` first and wait
 for CI to pass on it before tagging (step 3): every row, including the per-platform
 clippy rows. CI installs the floating stable Rust toolchain, so a new clippy lint can
 appear on any push, even one that changes no Rust, and fail a row your local toolchain
-passes. The Release workflow refuses a tag whose commit has not passed CI.
+passes. The Release workflow installs floating stable Rust too, so a release built
+later can use a newer `rustc` than the CI run that passed: if a new stable Rust
+lands between CI passing and tagging, re-run CI on the commit first. The Release
+workflow refuses a tag whose commit has not passed CI.
 
-## 3. Commit, wait for CI, then tag
+## 3. Commit, wait for CI, preflight, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
   src-tauri/Cargo.lock website/src/data/release-dates.json "releases/$release_version.md"
 git commit -m "chore: release $release_version"
 git push origin main
-# Wait for CI on this exact commit; exits non-zero if it fails. If gh finds no run
-# yet, give GitHub a few seconds to start it and repeat.
-gh run watch --exit-status "$(gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)" \
-  --event push --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"
-git tag "v$release_version"
-git push origin "v$release_version"
+release_commit=$(git rev-parse HEAD)
+# Wait for CI on this exact commit (polls up to ~2 min for GitHub to create the
+# run); exits non-zero if it fails or never appears.
+run_id=; for i in $(seq 24); do
+  run_id=$(gh run list --workflow ci.yml --commit "$release_commit" --event push \
+    --branch main --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+  [ -n "$run_id" ] && break; sleep 5
+done
+[ -n "$run_id" ] && gh run watch --exit-status "$run_id"
+```
+
+For an **official release**, freeze this final commit on `main`. Before creating
+or pushing any tag, inspect the newest exact-SHA `ci.yml` main-push run and require
+success across all jobs. Then run the existing artifact-only workflow:
+
+```sh
+# Stop if remote main differs from the frozen release commit.
+test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
+  gh workflow run release.yml --ref main -f publish=false
+gh run list --workflow release.yml --event workflow_dispatch --commit "$release_commit" --limit 5
+# Set preflight_run to this dispatch's run ID; do not reuse an older run.
+gh run watch --exit-status "$preflight_run"
+gh run view "$preflight_run" --json headSha,status,conclusion,jobs
+```
+
+Require the run's `headSha` to equal `$release_commit` and `main` to remain at
+that SHA. The `verify_preflight` job downloads all six platform artifacts and
+the SBOM artifact and checks all six installer SHA-256 checksums. Official
+preflights and forks with an updater signing key also require all six updater
+minisign signatures to verify against the app's configured public key and
+validate the generated `latest.json`. Both official macOS build jobs must pass
+Developer ID signing, notarization, stapling and Gatekeeper assessment.
+
+For official `aicodeking/pandacode` publishes, `prepare` requires a successful
+manual Release run on `main` for the exact commit, with `publish` skipped and
+`verify_preflight` successful. It logs the accepted run ID and URL. The
+`publish` job verifies the rebuilt assets before creating the GitHub Release.
+
+If `main` drifts or the release commit changes, repeat CI and this preflight for
+the new final commit. Once all gates pass, recheck remote `main` immediately
+before tagging the frozen commit (the tag workflow rebuilds and publishes):
+
+```sh
+test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
+  git tag "v$release_version" "$release_commit" &&
+  git push origin "v$release_version"
 ```
 
 The workflow refuses a tag that does not match the version in
@@ -170,16 +230,19 @@ successful (its `prepare` job checks with `gh run list --commit --event push
 --branch main`, using only `actions: read`; pull request and other branch runs
 of the same commit do not count, so the commit must be on `main` and pushed).
 If CI was still running, re-run the Release workflow once it passes; if CI was
-cancelled (CI never cancels a `main` run that holds the concurrency slot, even
-one still `queued` for a runner, but a `pending` run waiting for that slot is
-replaced when a newer push to `main` arrives, and a manual cancel also does
-this), the gate names the run: re-run it with `gh run rerun <id>`, push
+cancelled (the `ci.yml` concurrency group is per ref and only a pull request
+run is cancelled in progress, so a push or manual `workflow_dispatch` run on
+`main` that holds the slot is never cancelled, even one still `queued` for a
+runner; a `pending` run waiting for the slot is replaced when a newer push or
+manual run on `main` arrives, and a manual cancel also does this. A manual run
+on `main` holds the slot like a push run and replaces a pending push run, so do
+not dispatch CI on `main` while waiting for a release gate run), the gate names the run: re-run it with `gh run rerun <id>`, push
 nothing newer to `main` until it finishes, then re-run the Release workflow. If
 CI failed, the gate reads the run's latest conclusion and names the run: if the
 failure was flaky or infrastructure (for example a job cancelled because the
 runner never picked it up), re-run that run's failed jobs with `gh run rerun <id> --failed` and re-run
 the Release workflow once it is green; otherwise fix it in a new commit and
-release a higher version. Because CI never cancels a `main` run holding the
+release a higher version. Because CI never cancels a `main` push run holding the
 concurrency slot, a job stuck waiting for a runner (GitHub keeps a queued job up
 to 24 hours, and `timeout-minutes` does not apply while it is queued) blocks
 every later `main` CI run: cancel that run with `gh run cancel <id>` to unblock
@@ -190,8 +253,9 @@ version.
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow) and leave **publish** unchecked: the installers are kept
 as workflow artifacts for 14 days, and the CI check is skipped. Checking
-**publish** on a manual run requires the same green CI run, then creates the
-release and the `vX.Y.Z` tag at the selected commit.
+**publish** on a manual run requires green CI and, for the official repository,
+green preflight for that commit. The workflow then creates the release and the
+`vX.Y.Z` tag at the selected commit.
 
 ## 4. Watch and verify
 
@@ -200,6 +264,11 @@ gh run list --workflow release.yml --limit 5
 gh run watch RUN_ID
 gh release view "v$release_version"
 ```
+
+After publishing, validate the release's versioned download URLs and the
+`releases/latest/download/<asset>` URLs for all six installers, checksums, updater
+files and signatures, plus `latest.json`. Require the expected version, complete
+six-platform manifest, matching checksums and valid updater signatures again.
 
 The Windows and Linux jobs install or launch the packaged app on the runner and
 check that it stays alive (`scripts/release/ci-startup-smoke.mjs`). That proves
@@ -239,8 +308,10 @@ raw `tauri build` output.
 
 ## Optional signing
 
-Signing is optional for local and fork builds: without Apple credentials, macOS
-gets an ad-hoc signature. The official
+Official macOS builds require a Developer ID Application certificate and Apple
+notarization credentials. Both official macOS runners check for
+`APPLE_CERTIFICATE` and `APPLE_SIGNING_IDENTITY` before compiling.
+Local and fork builds without Apple credentials use ad-hoc signing. The official
 [v0.3.103 macOS release builds](https://github.com/aicodeking/pandacode/actions/runs/42462913784)
 passed Apple notarization and Gatekeeper assessment as `Notarized Developer ID` on
 both Apple silicon and Intel. Notarization does not suppress macOS's normal

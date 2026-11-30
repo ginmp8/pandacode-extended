@@ -2475,3 +2475,44 @@ mod tests {
         assert!(legacy_worktree_parent(&unrelated, std::slice::from_ref(&fixture.root)).is_none());
     }
 }
+
+
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_bounded_file(path, limit, false)
+}
+
+fn read_bounded_file(path: &Path, limit: u64, follow: bool) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let not_regular = || Error::new(ErrorKind::InvalidInput, "not a regular file");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(if follow { libc::O_NONBLOCK } else { libc::O_NOFOLLOW | libc::O_NONBLOCK });
+    }
+    #[cfg(not(unix))]
+    if !follow && fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(not_regular());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+        // ELOOP: the final component is a symlink; ENXIO: a socket.
+        Err(e) => return Err(Error::new(ErrorKind::InvalidInput, e)),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    let too_large = || Error::new(ErrorKind::InvalidData, "file too large");
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}

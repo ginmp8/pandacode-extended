@@ -34,7 +34,7 @@ const IDLE_DROP_MS: i64 = 600_000;
 const COUNCIL_ESTIMATE_CHARS_PER_TOKEN: u64 = 4;
 const COUNCIL_REVIEW_PROMPT_OVERHEAD_TOKENS: u64 = 256;
 pub(crate) const COUNCIL_REVIEW_OUTPUT_TOKEN_CAP: u64 = 2_048;
-const COUNCIL_BUNDLED_PRICE_CARDS: &str = include_str!("usage_ledger/council_prices.json");
+const COUNCIL_BUNDLED_PRICE_CARDS: &str = include_str!("usage_ledger/prices.json");
 
 /// A local-only, reproducible estimate for one frozen Council review prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub(crate) fn estimate_council_review_cost(
 ) -> Option<CouncilPriceEstimate> {
     let input_tokens = council_prompt_token_budget(frozen_prompt)?;
     let output_tokens = COUNCIL_REVIEW_OUTPUT_TOKEN_CAP;
-    let book = pricing::PriceBook::council_bundled();
+    let book = pricing::PriceBook::bundled();
     let record = parse::Record {
         model: parse::Model::from(model),
         class: parse::size_class(input_tokens),
@@ -78,7 +78,7 @@ pub(crate) fn estimate_council_review_cost(
         output: output_tokens,
         ..Default::default()
     };
-    let (usd, _) = book.council_cost(&record)?;
+    let (usd, _) = book.cost(&record)?;
     let micros = usd * 1_000_000.0;
     if !micros.is_finite() || micros < 0.0 || micros.ceil() > u64::MAX as f64 {
         return None;
@@ -538,8 +538,8 @@ async fn build(dir: PathBuf, refresh: bool) -> crate::Result<std::sync::Arc<Ledg
 }
 
 #[tauri::command]
-pub(crate) async fn usage_ledger(app: tauri::AppHandle, window: tauri::WebviewWindow, refresh: Option<bool>) -> crate::Result<Ledger> {
-    if window.label() != "main" {
+pub(crate) async fn usage_ledger(app: tauri::AppHandle, webview: tauri::Webview, refresh: Option<bool>) -> crate::Result<Ledger> {
+    if !crate::is_main_webview(webview.label()) {
         return Err("Usage estimates are available only in the main application window.".into());
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;

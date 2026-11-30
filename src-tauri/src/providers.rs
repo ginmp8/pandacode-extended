@@ -6547,3 +6547,8 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+
+pub(crate) fn valid_service_tier(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}

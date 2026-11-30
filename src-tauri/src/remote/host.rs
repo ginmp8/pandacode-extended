@@ -1354,6 +1354,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Providers { force } => {
             let mut providers = serde_json::to_value(crate::local_providers(force).await).map_err(|e| e.to_string())?;
+            phone_provider_paths(&mut providers, crate::agent_usage_providers::home().as_deref());
             fit_providers(&mut providers);
             Ok(providers)
         }
@@ -3006,6 +3007,25 @@ pub(crate) fn fit_list(list: &mut Vec<Value>, budget: usize) {
         size <= budget
     }).count();
     list.truncate(keep);
+}
+
+/// A harness's install path as a phone may see it (Round 19): `~/…` under the home folder,
+/// else only the file name, so `providers.list` (View) names no absolute local path.
+pub(crate) fn phone_provider_path(path: &str, home: Option<&Path>) -> String {
+    let path = Path::new(path);
+    if let Some(rest) = home.filter(|home| home.as_os_str().len() > 1).and_then(|home| path.strip_prefix(home).ok()) {
+        return format!("~/{}", rest.to_string_lossy());
+    }
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Rewrites every provider row's `path` with [`phone_provider_path`].
+pub(crate) fn phone_provider_paths(providers: &mut Value, home: Option<&Path>) {
+    for row in providers.as_array_mut().into_iter().flatten() {
+        if let Some(path) = row.get("path").and_then(Value::as_str).map(|path| phone_provider_path(path, home)) {
+            row["path"] = json!(path);
+        }
+    }
 }
 
 /// Trims the longest model lists until the provider list fits one reply.
@@ -4951,4 +4971,20 @@ mod tests {
         assert_eq!(before["hasOlder"], true);
         assert_eq!(before["hasMore"], true);
     }
+    /// Round 19: `providers.list` names no absolute local path.
+    #[test]
+    fn provider_paths_are_home_relative_or_file_names() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(phone_provider_path("/Users/someone/.local/bin/claude", Some(home)), "~/.local/bin/claude");
+        assert_eq!(phone_provider_path("/opt/homebrew/bin/codex", Some(home)), "codex");
+        assert_eq!(phone_provider_path("/Users/someone2/bin/gemini", Some(home)), "gemini", "a component match, not a prefix");
+        assert_eq!(phone_provider_path("/usr/bin/kimi", None), "kimi");
+        let mut rows = json!([{"id": "claude", "path": "/Users/someone/bin/claude"}, {"id": "codex", "path": null}, {"id": "x"}]);
+        phone_provider_paths(&mut rows, Some(home));
+        assert_eq!(rows, json!([{"id": "claude", "path": "~/bin/claude"}, {"id": "codex", "path": null}, {"id": "x"}]));
+        let source = include_str!("host.rs");
+        let call = &source[source.find("Call::Providers { force } => {").unwrap()..];
+        assert!(call[..call.find("Ok(providers)").unwrap()].contains("phone_provider_paths(&mut providers"));
+    }
+
 }

@@ -3035,6 +3035,8 @@ pub(crate) async fn local_providers(force: bool) -> Vec<providers::ProviderInfo>
         providers::acp_catalog::invalidate("devin");
         providers::acp_catalog::invalidate("zcode");
         providers::acp_catalog::invalidate("hermes");
+        providers::acp_catalog::invalidate("cursor");
+        providers::forget_versions();
     }
     tauri::async_runtime::spawn_blocking(providers::discover)
         .await
@@ -4285,6 +4287,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     secret_store::setup(&dir);
     feature_controls::setup();
+    providers::load_version_cache(&dir);
     providers::sweep_cline_mcp_settings(&dir);
     provider_settings::setup(&dir)?;
     connections::setup(&dir)?;
@@ -4768,6 +4771,7 @@ pub fn run() {
                 conversation_import::list_importable_conversations,
                 conversation_import::import_conversations,
                 provider_settings::provider_set_claude_connection_mode,
+                provider_settings::provider_set_claude_cli_refresh,
                 providers::privacy::harness_privacy,
                 providers::privacy::harness_privacy_set,
                 providers::claude_auth::provider_claude_status,
@@ -4783,6 +4787,8 @@ pub fn run() {
                 provider_settings::provider_remove_glm_key,
                 provider_settings::provider_save_mimo_key,
                 provider_settings::provider_remove_mimo_key,
+                provider_settings::provider_save_alibaba_key,
+                provider_settings::provider_remove_alibaba_key,
                 provider_settings::provider_save_deepseek_key,
                 provider_settings::provider_remove_deepseek_key,
                 provider_settings::provider_save_commandcode_key,

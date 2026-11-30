@@ -118,6 +118,63 @@ test.describe('shared bot channels', () => {
     await expect(page.getByRole('dialog', { name: 'Accept Council exception' })).toBeVisible();
   });
 
+  test('retains all unchanged native Council delivery actions without requiring focus', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const result = await page.evaluate(async () => {
+      const modulePath = '/src/bot-shared-channels.ts';
+      const { replaceSharedChannelThread, sharedChannelThreadHtml } = await import(modulePath);
+      const wrapper = document.createElement('div');
+      const outside = document.createElement('button');
+      document.body.append(wrapper, outside);
+      const delivery = {
+        id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'In progress', createdAt: 1,
+        council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Needs correction',
+          round: 1, target: 9, lowest: 7, artifactRevision: 'artifact', acceptanceRevision: 'revision-one', reviewers: [] },
+      };
+      const second = { ...delivery, id: 'delivery-two' };
+      const detail = { id: 'channel-one', name: 'launch', memberIds: [], leadBotId: null,
+        archived: false, updatedAt: 1, activeBotIds: [], messages: [delivery, second] };
+      const selector = '[data-action="channel-council-accept"]';
+      const render = (channel: typeof detail) => replaceSharedChannelThread(wrapper, sharedChannelThreadHtml(channel, []));
+      const reset = () => {
+        wrapper.innerHTML = sharedChannelThreadHtml(detail, []);
+        outside.focus();
+        return [...wrapper.querySelectorAll<HTMLButtonElement>(selector)];
+      };
+      try {
+        let [first, other] = reset();
+        render(detail);
+        const unfocused = first.isConnected && other.isConnected;
+        [first, other] = reset();
+        first.focus();
+        render(detail);
+        const focused = first.isConnected && other.isConnected && document.activeElement === first;
+        [first, other] = reset();
+        render({ ...detail, messages: [delivery, { ...second, council: { ...second.council, acceptanceRevision: 'revision-two' } }] });
+        const revision = first.isConnected && !other.isConnected
+          && wrapper.querySelector<HTMLButtonElement>('[data-delivery-id="delivery-two"]' + selector)?.dataset.acceptanceRevision === 'revision-two';
+        [first, other] = reset();
+        render({ ...detail, messages: [second] });
+        const removed = !first.isConnected && other.isConnected;
+        [first, other] = reset();
+        render({ ...detail, messages: [delivery, delivery, second] });
+        const duplicate = !first.isConnected && other.isConnected;
+        [first, other] = reset();
+        render({ ...detail, id: 'other-channel' });
+        const switched = !first.isConnected && !other.isConnected;
+        [first, other] = reset();
+        render({ ...detail, messages: [second, delivery] });
+        const reordered = first.isConnected && other.isConnected
+          && [...wrapper.querySelectorAll<HTMLButtonElement>(selector)].map(button => button.dataset.deliveryId).join(',') === 'delivery-two,delivery-one';
+        return { unfocused, focused, revision, removed, duplicate, switched, reordered };
+      } finally {
+        wrapper.remove();
+        outside.remove();
+      }
+    });
+    expect(result).toEqual({ unfocused: true, focused: true, revision: true, removed: true, duplicate: true, switched: true, reordered: true });
+  });
+
   test('replaces focused Council actions when the native delivery identity or acceptance revision changes', async ({ page }) => {
     await page.goto('/?bots=sample');
     const result = await page.evaluate(async () => {

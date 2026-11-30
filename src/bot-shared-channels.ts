@@ -188,30 +188,45 @@ export function replaceSharedChannelThread(transcript: HTMLElement, markup: stri
     && currentHeader.outerHTML === nextHeader.outerHTML) {
     const currentHistory = current.querySelector<HTMLElement>(':scope > .bc-history');
     const nextHistory = next.querySelector<HTMLElement>(':scope > .bc-history');
-    const focused = document.activeElement;
-    const focusedRow = focused?.closest<HTMLElement>('.bc-assigned[data-message-id]');
-    // The same native delivery can be refreshed between pointer-down and
-    // pointer-up (or while a keyboard user reads its Council controls). Keep
-    // only the unchanged, uniquely identified row connected. A changed
-    // revision, membership, missing delivery or ambiguous ID replaces it.
-    if (currentHistory && nextHistory && focusedRow?.dataset.messageId
-      && focusedRow.parentElement === currentHistory && focused?.closest('.bc-council-summary')
+    // Retain unchanged, uniquely identified delivery rows even before a
+    // control receives focus. A refresh must not break an in-flight click
+    // on one delivery merely because another delivery is focused.
+    if (currentHistory && nextHistory
       && current.childElementCount === 2 && next.childElementCount === 2
       && currentHistory.cloneNode(false).isEqualNode(nextHistory.cloneNode(false))) {
-      const matchingRows = (history: HTMLElement) => [...history.querySelectorAll<HTMLElement>(':scope > [data-message-id]')]
-        .filter(row => row.dataset.messageId === focusedRow.dataset.messageId);
-      const matches = matchingRows(nextHistory);
-      const replacement = matches[0];
-      if (matchingRows(currentHistory).length === 1 && matches.length === 1
-        && replacement.outerHTML === focusedRow.outerHTML) {
-        while (focusedRow.previousSibling) focusedRow.previousSibling.remove();
-        while (focusedRow.nextSibling) focusedRow.nextSibling.remove();
-        while (nextHistory.firstChild && nextHistory.firstChild !== replacement) {
-          currentHistory.insertBefore(nextHistory.firstChild, focusedRow);
+      const byId = (history: HTMLElement) => {
+        const rows = new Map<string, HTMLElement[]>();
+        for (const row of history.querySelectorAll<HTMLElement>(':scope > [data-message-id]')) {
+          const id = row.dataset.messageId!;
+          const matches = rows.get(id) ?? [];
+          matches.push(row);
+          rows.set(id, matches);
         }
-        while (replacement.nextSibling) currentHistory.append(replacement.nextSibling);
-        return;
+        return rows;
+      };
+      const oldRows = byId(currentHistory), newRows = byId(nextHistory);
+      const retained = new Set<Node>();
+      const desired = [...nextHistory.childNodes].map(node => {
+        if (!(node instanceof HTMLElement) || !node.matches('.bc-assigned[data-message-id]')) return node;
+        const id = node.dataset.messageId!;
+        const old = oldRows.get(id);
+        if (id && old?.length === 1 && newRows.get(id)?.length === 1 && old[0].outerHTML === node.outerHTML) {
+          retained.add(old[0]);
+          return old[0];
+        }
+        return node;
+      });
+      // Remove stale/ambiguous rows first. Avoid moving retained rows when
+      // their order is unchanged, so focused and pointer targets stay live.
+      for (const node of [...currentHistory.childNodes]) {
+        if (!retained.has(node)) node.remove();
       }
+      let cursor = currentHistory.firstChild;
+      for (const node of desired) {
+        if (node === cursor) cursor = cursor.nextSibling;
+        else currentHistory.insertBefore(node, cursor);
+      }
+      return;
     }
     // Keep the live settings button connected, including an in-flight click.
     // The history and archive notice still come from the latest native detail.

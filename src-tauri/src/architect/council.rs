@@ -472,6 +472,12 @@ impl CouncilConfig {
             (false, false, false) => unreachable!("a Council without explicit sources is automatic"),
         }
     }
+    /// New composed modes require complete reports even in parallel.
+    /// Original M1/M2 parallel reviews retain their compatibility boundary.
+    pub(super) fn requires_bounded_report(&self) -> bool {
+        self.strategy != CouncilExecutionStrategy::Parallel
+            || !matches!(self.mode(), "m1" | "m2")
+    }
     pub(super) fn needed(&self) -> usize {
         if !self.reviewer_bot_ids.is_empty() || !self.nested_bot_reviewers.is_empty() {
             self.reviewer_bot_ids.len() + self.nested_bot_reviewers.len() + self.automatic_reviewers
@@ -1010,7 +1016,7 @@ fn matching_report_findings(
 pub(super) fn reported_findings(store: &storage::Store, team: &TeamSnapshot) -> Vec<CouncilReportedFinding> {
     let mut findings = Vec::new();
     let strict = team.config.council.as_ref().is_some_and(|config|
-        config.strategy != CouncilExecutionStrategy::Parallel);
+        config.requires_bounded_report());
     for (worker, seat) in seats(team) {
         if worker.status != "completed" || !counts(worker, seat) || seat.score.is_none()
             || !current_finding_origin_is_authorized(store, team, worker)
@@ -1116,7 +1122,7 @@ pub(super) fn historical_reported_findings(
         // The current cycle has a known strategy. A retired cycle may have
         // different settings; retain its existing explicitly unverified history.
         let strict = !prior_cycle && team.config.council.as_ref().is_some_and(|config|
-            config.strategy != CouncilExecutionStrategy::Parallel);
+            config.requires_bounded_report());
         let latest = store.db.query_row(
             "SELECT m.id, CASE WHEN ?2 AND length(CAST(m.content AS BLOB)) > 8192
                     THEN NULL ELSE substr(m.content,-8192) END,
@@ -1457,26 +1463,33 @@ pub(super) fn scored_report_is_current(
     scored_report_is_current_for_strategy(store, session_id, seat, CouncilExecutionStrategy::Parallel)
 }
 
-/// S2 trigger and receipt decisions and S3 adversarial results require a complete bounded native report.
+/// Non-parallel strategy callers require a complete bounded native report.
 /// Do not let the legacy score-tail read discard an earlier critical finding.
 /// A too-large latest report is invalid, not a reason to reuse an older report.
 pub(super) fn scored_report_is_current_for_strategy(
     store: &storage::Store, session_id: &str, seat: &CouncilSeat,
     strategy: CouncilExecutionStrategy,
 ) -> bool {
+    scored_report_is_current_for_boundary(
+        store, session_id, seat, strategy != CouncilExecutionStrategy::Parallel,
+    )
+}
+
+/// Admission and terminal verification use the same report boundary selected
+/// by the root Council policy, including its isolated child reviewers.
+pub(super) fn scored_report_is_current_for_boundary(
+    store: &storage::Store, session_id: &str, seat: &CouncilSeat, require_complete: bool,
+) -> bool {
     if seat.score.is_none() { return false; }
-    let require_complete = strategy != CouncilExecutionStrategy::Parallel;
-    latest_report_for_strategy(store, session_id, strategy)
+    latest_report_for_boundary(store, session_id, require_complete)
         .is_some_and(|report| matching_report_findings(&report, seat, require_complete).is_some())
 }
 
-/// Admission and terminal verification share the complete native report boundary.
-/// Keep S1's historical score-tail semantics; S2/S3 cannot truncate findings or
-/// admit a report preceding the most recent tool event.
-fn latest_report_for_strategy(
-    store: &storage::Store, session_id: &str, strategy: CouncilExecutionStrategy,
+/// Only original M1/M2 parallel reviews retain score-tail compatibility.
+/// Composed modes and S2/S3 may not truncate findings or reuse an older turn.
+fn latest_report_for_boundary(
+    store: &storage::Store, session_id: &str, require_complete: bool,
 ) -> Option<String> {
-    let require_complete = strategy != CouncilExecutionStrategy::Parallel;
     store.db.query_row(
         "SELECT CASE WHEN ?3 AND length(CAST(content AS BLOB)) > abs(?2)
           THEN NULL ELSE substr(content,?2) END FROM messages WHERE session_id=?1 AND role='assistant' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND (role IN ('user','coordination') OR (?4 AND role='tool'))) ORDER BY id DESC LIMIT 1",
@@ -1485,13 +1498,13 @@ fn latest_report_for_strategy(
     ).optional().ok().flatten().flatten()
 }
 
-pub(super) fn latest_score_for_strategy(
-    store: &storage::Store, session_id: &str, strategy: CouncilExecutionStrategy,
+pub(super) fn latest_score_for_boundary(
+    store: &storage::Store, session_id: &str, require_complete: bool,
 ) -> Option<f64> {
-    if strategy == CouncilExecutionStrategy::Parallel {
+    if !require_complete {
         return latest_score(store, session_id);
     }
-    let report = latest_report_for_strategy(store, session_id, strategy)?;
+    let report = latest_report_for_boundary(store, session_id, require_complete)?;
     complete_reported_findings(&report)?;
     parse_score(&report)
 }

@@ -827,7 +827,7 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
                 && reviewer_security::validate_recorded_authority(store, &team.session_id, binding).is_ok()
                 && native_root_reviewer_session_is_current(store, &team.session_id, worker)
                 && worker.council.as_ref().is_some_and(|seat|
-                    council::scored_report_is_current_for_strategy(store, &worker.session_id, seat, config.strategy))
+                    council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report()))
         });
     }
     if !matches!(mode, "m3" | "m5" | "m6" | "m7") { return true; }
@@ -878,7 +878,7 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
             // M3 also requires a real native reviewer callback: recorded
             // authority is not proof that the model supplied this score.
             if !worker.council.as_ref().is_some_and(|seat|
-                council::scored_report_is_current_for_strategy(store, &worker.session_id, seat, config.strategy))
+                council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report()))
             {
                 return false;
             }
@@ -933,7 +933,7 @@ fn selected_direct_native_authority_current(store: &Store, team: &TeamSnapshot) 
                         store, &team.session_id, binding,
                     ).is_ok()
                     && bot_reviewers::validate_frozen_seat(store, binding, false).is_ok()
-                    && council::scored_report_is_current_for_strategy(store, &worker.session_id, seat, config.strategy)
+                    && council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report())
             })
     })
 }
@@ -4301,12 +4301,12 @@ fn completed_with_agents(
     if let Some(admission) = admission {
         if let Ok(store) = state.store.lock() {
             // Completion is not an authority grant. Ignore spoofed child callbacks.
-            let root_strategy = match parent_of(&store, &admission.parent) {
+            let root_report_boundary = match parent_of(&store, &admission.parent) {
                 Ok(Some(root_sid)) => {
                     if child_council::authorize_leaf(&store, sid, admission).is_err() { return; }
                     let Ok(Some(root)) = load(&store, &root_sid) else { return; };
                     let Some(config) = root.config.council.as_ref() else { return; };
-                    Some(config.strategy)
+                    Some(config.requires_bounded_report())
                 }
                 Ok(None) => {
                     if reject_task_owned_child_lead(&store, &admission.parent).is_err() { return; }
@@ -4331,13 +4331,12 @@ fn completed_with_agents(
                         let silent = successful && !stopped && !replied;
                         let ran_tools = silent && store.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='tool')", [sid], |r| r.get(0)).unwrap_or(false);
                         // A child uses an automatic local Council, but its leaf
-                        // evidence must satisfy the owning root's strategy.
-                        let strategy = root_strategy.or_else(||
-                            team.config.council.as_ref().map(|config| config.strategy)).unwrap_or_default();
-                        let bounded_report = strategy != council::CouncilExecutionStrategy::Parallel;
+                        // evidence must satisfy the owning root's report boundary.
+                        let bounded_report = root_report_boundary.unwrap_or_else(||
+                            team.config.council.as_ref().is_some_and(|config| config.requires_bounded_report()));
                         let worker = &mut team.workers[index];
                         let score = if worker.council.is_some() && successful && !stopped {
-                            council::latest_score_for_strategy(&store, sid, strategy)
+                            council::latest_score_for_boundary(&store, sid, bounded_report)
                         } else { None };
                         let unscored = worker.council.is_some() && score.is_none();
                         // A reply ends the silence: a later silent run is asked once again.

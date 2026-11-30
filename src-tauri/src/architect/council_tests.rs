@@ -14137,6 +14137,25 @@ fn nested_m4_parallel_task_receipt_requires_both_child_council_callbacks() {
     ).unwrap(), terminal,
         "M4: restoring the original native session revalidates the same receipt");
 
+    // Parallel nested reports must retain the full native report boundary.
+    // A score tail or a later tool event must never replay a terminal receipt.
+    for reservation in &children {
+        let child = load(&store, &reservation.child_session_id).unwrap().unwrap();
+        for leaf in &child.workers {
+            assert_bounded_native_report(&store, &leaf.session_id, || {
+                assert!(!verified_council_pass(&store, &root));
+                assert!(council_requests::read_native_terminal(
+                    &store, &sid, &project, "nested-m4-parallel-task",
+                    &artifact, &request.request_id,
+                ).is_err());
+            });
+        }
+    }
+    assert_eq!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m4-parallel-task",
+        &artifact, &request.request_id,
+    ).unwrap(), terminal);
+
     // A corrupted second child's saved leaf must not count as another
     // independent reviewer after the native root already settled.
     let first_child = load(&store, &children[0].child_session_id).unwrap().unwrap();
@@ -14477,8 +14496,9 @@ fn native_s2_s3_callbacks_reject_invalid_reports_before_recording_a_score() {
 }
 
 #[test]
-fn native_s2_s3_child_callbacks_inherit_the_root_report_boundary() {
-    for strategy in [council::CouncilExecutionStrategy::Escalated,
+fn native_composed_child_callbacks_inherit_the_root_report_boundary() {
+    for strategy in [council::CouncilExecutionStrategy::Parallel,
+        council::CouncilExecutionStrategy::Escalated,
         council::CouncilExecutionStrategy::TwoPhase] {
         let (state, sid) = state_fixture();
         {
@@ -16327,14 +16347,14 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                                     store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
                                         rusqlite::params![report_id, &original]).unwrap();
                                 }
-                                if strategy == council::CouncilExecutionStrategy::Escalated {
+                                if mode == "m3" || strategy == council::CouncilExecutionStrategy::Escalated {
                                     assert_bounded_native_report(&store, &reviewer.session_id, || {
                                         assert!(!verified_council_pass(&store, &snapshot),
-                                            "{mode}/S2: invalid native report must revoke pass");
+                                            "{mode}/{strategy:?}: invalid native report must revoke pass");
                                         assert!(council_requests::read_native_terminal(
                                             &store, &sid, &project, "root-matrix-task",
                                             &artifact, &request.request_id,
-                                        ).is_err(), "{mode}/S2: invalid report must revoke receipt");
+                                        ).is_err(), "{mode}/{strategy:?}: invalid report must revoke receipt");
                                     });
                                 }
                                 assert_eq!(council_requests::read_native_terminal(

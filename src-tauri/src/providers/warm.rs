@@ -40,6 +40,7 @@ pub fn supported(config: &RunConfig) -> bool {
     config.provider == "claude" && config.goal.is_none() && config.skill.is_none()
         && !config.reviewer_boundary && config.reviewer_policy.is_none()
         && config.native_reviewer_host.is_none()
+        && !super::is_worker_run(&config.session_id)
 }
 
 /// Everything that shapes the launch: the command line, the folder and the tool catalog.

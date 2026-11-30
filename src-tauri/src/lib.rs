@@ -1942,6 +1942,7 @@ fn prepare_task_run_in_project(
         reviewer_boundary,
         reviewer_policy,
         native_reviewer_host: None,
+        no_fresh_resume_fallback: false,
         cwd,
         resume_id: session.resume_id,
         prompt,
@@ -2002,6 +2003,7 @@ fn prepare_cloud_attach(
         reviewer_boundary: false,
         reviewer_policy: None,
         native_reviewer_host: None,
+        no_fresh_resume_fallback: false,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -2338,7 +2340,20 @@ async fn launch_operation_admitted(
             }
         }
     }
+    // Keep the managed-worker marker scoped to this exact admitted run.
+    // Unknown ancestry is restricted rather than granting worker-only tools.
+    let managed_worker = team.as_ref().map_or_else(
+        || store.lock().map_or(true, |db| architect::parent_of(&db, &session_id).map_or(true, |parent| parent.is_some())),
+        |admission| admission.parent != session_id,
+    );
+    providers::mark_worker_run(&session_id, &run_id, managed_worker);
+    struct WorkerRunMarker { session: String, run: String }
+    impl Drop for WorkerRunMarker {
+        fn drop(&mut self) { providers::clear_worker_run(&self.session, &self.run); }
+    }
+    let worker_marker = WorkerRunMarker { session: session_id.clone(), run: run_id.clone() };
     tauri::async_runtime::spawn(async move {
+        let _worker_marker = worker_marker;
         let changes_root = config.cwd.clone();
         let changes_cache = app
             .path()
@@ -2383,6 +2398,12 @@ async fn launch_operation_admitted(
             }
             last_event.store(storage::now(), Ordering::SeqCst);
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
+                return;
+            }
+            if e.kind == storage::model_audit::REPORTED_MODEL_EVENT {
+                if store_sink.lock().is_ok_and(|db| db.record_reported_model(turn_message_id, &e.text).is_err()) {
+                    eprintln!("Could not save the reported model for this turn.");
+                }
                 return;
             }
             let usage = if e.kind == "usage" {
@@ -2631,7 +2652,6 @@ async fn launch_operation_admitted(
         // What the next turn's warm agent needs: this launch and the tools it listed.
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
-        let managed_worker = team.as_ref().is_some_and(|admission| admission.parent != session_id);
         let warm_next = (providers::warms(&config) && !managed_worker && !cloud).then(|| {
             let tools = host.as_ref().map(|host| (host.tools.clone(), host.approval_tools.clone())).unwrap_or_default();
             (config.clone(), tools)
@@ -2649,7 +2669,12 @@ async fn launch_operation_admitted(
                     .into(),
             )
         } else {
-            providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
+            if !cloud_attach && store.lock().is_ok_and(|db| {
+                db.record_requested_model(turn_message_id, &config.provider, &config.model, config.reasoning_effort.as_deref()).is_err()
+            }) {
+                eprintln!("Could not save the requested model for this turn.");
+            }
+            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), Default::default()).await
         };
         flush_coalesced(&app, &coalescer);
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {

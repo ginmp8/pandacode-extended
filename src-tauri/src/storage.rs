@@ -154,9 +154,12 @@ pub struct MessagePage {
     pub has_older: bool,
 }
 
+pub(crate) mod model_audit;
+
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
+    model_audit_usable: bool,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
@@ -243,6 +246,7 @@ impl Store {
         Ok(Self {
             db,
             path: path.into(),
+            model_audit_usable: false,
         })
     }
 
@@ -749,6 +753,11 @@ impl Store {
             migration.commit().map_err(|e| e.to_string())?;
         }
         let recovery = db.transaction().map_err(|e| e.to_string())?;
+        let recovery_version: i64 = recovery.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
+        let model_audit_usable = recovery_version <= SCHEMA_VERSION && model_audit::initialize(&recovery);
+        if recovery.is_autocommit() {
+            return Err("Model audit initialization rolled back database recovery.".into());
+        }
         // Only rows from before typed coordination existed are eligible for the
         // narrowly scoped legacy display projection. New user copies stay user text.
         Self::record_legacy_prompt_cutoff(&recovery)?;
@@ -797,6 +806,7 @@ impl Store {
         let store = Self {
             db,
             path: path.to_path_buf(),
+            model_audit_usable,
         };
         crate::architect::profiles::initialize(&store)?;
         store.settle_archived()?;

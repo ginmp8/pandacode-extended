@@ -1413,8 +1413,8 @@ struct Protocol {
     /// Steering messages this run has accepted but not yet delivered.
     steers: steering::Steers,
     acp_steers: acp::Steers,
-    /// Latest Codex rate-limit snapshot, for the reset time of a usage-limit error.
-    codex_limits: Value,
+    /// Rate-limit windows reported by this app-server connection.
+    codex_limits: limits::CodexLimits,
     /// Claude echoes the opening prompt first; later echoes are steering messages.
     prompt_replayed: bool,
     pending: HashMap<String, Value>,
@@ -1550,7 +1550,7 @@ impl Protocol {
             phase: 0,
             steers: Default::default(),
             acp_steers: Default::default(),
-            codex_limits: Value::Null,
+            codex_limits: limits::CodexLimits::default(),
             prompt_replayed: false,
             pending: HashMap::new(),
             inputs: HashMap::new(),

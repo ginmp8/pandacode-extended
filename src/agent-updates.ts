@@ -174,7 +174,7 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
         const result = await call<AgentUpdate[]>('check_agent_updates', { force });
         if (disposed) return;
         updates = result; failures.clear();
-        if (automatic && presentation === manualRevision) allowPopup = true;
+        if (automatic && backgroundEnabled && presentation === manualRevision) allowPopup = true;
       } catch (error) { if (!disposed) checkError = errorText(error); }
       finally { checking = undefined; if (!disposed) { render(); schedule(); } }
     })();

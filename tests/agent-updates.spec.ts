@@ -7,7 +7,7 @@ async function open(page: Page, autoCheck = true): Promise<void> {
   await page.clock.install();
   await page.addInitScript((enabled: boolean) => {
     const update = (provider: string, name: string, providers = [provider]) => ({ provider, name, providers, installedVersion: '1.0.0', latestVersion: '1.1.0', status: 'available', method: 'Native updater', canUpdate: true, message: null, checkedAt: Date.now(), docsUrl: null });
-    (window as any).__agentUpdates = { calls: [], hold: false, failure: '', checkFailure: false, autoCheck: enabled, results: [
+    (window as any).__agentUpdates = { calls: [], hold: false, failure: '', checkFailure: false, holdCheck: false, completedChecks: 0, autoCheck: enabled, results: [
       update('claude', 'Claude Code', ['claude', 'glm', 'mimo']), update('codex', 'Codex'),
       { ...update('kimi', 'Kimi Code'), status: 'current', latestVersion: '1.0.0' },
       { ...update('opencode', 'OpenCode'), status: 'unsupported', canUpdate: false, latestVersion: null, method: null, message: 'Update this custom installation using its package manager.', docsUrl: 'https://opencode.ai/docs/cli/' },
@@ -20,10 +20,18 @@ async function open(page: Page, autoCheck = true): Promise<void> {
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `
       const fixture = window.__agentUpdates;
-      if (command === 'feature_controls_get') return {agentUpdateChecks: fixture.autoCheck};
+      if (command === 'feature_controls_get') {
+        fixture.setAutoCheck = enabled => {
+          fixture.autoCheck = enabled;
+          emit('feature-controls-changed', {agentUpdateChecks: enabled});
+        };
+        return {agentUpdateChecks: fixture.autoCheck};
+      }
       if (['check_agent_updates', 'update_agent', 'list_providers'].includes(command)) fixture.calls.push({command, args: structuredClone(args)});
       if (command === 'check_agent_updates') {
         if (fixture.checkFailure) throw new Error('Update service unavailable.');
+        if (fixture.holdCheck) await new Promise(resolve => fixture.releaseCheck = resolve);
+        fixture.completedChecks++;
         return structuredClone(fixture.results);
       }
       if (command === 'update_agent') {
@@ -59,6 +67,25 @@ test.describe('Agent updates', () => {
     await expect(popup(page)).toBeHidden();
     await manual(page);
     expect(await calls(page, 'check_agent_updates')).toHaveLength(1);
+  });
+
+  test('disabling automatic checks while a request is in flight suppresses its popup', async ({ page }) => {
+    await open(page);
+    await page.evaluate(() => { (window as any).__agentUpdates.holdCheck = true; });
+    await page.clock.fastForward(9000);
+    await expect.poll(() => calls(page, 'check_agent_updates')).toHaveLength(1);
+    await page.evaluate(() => {
+      const fixture = (window as any).__agentUpdates;
+      fixture.setAutoCheck(false);
+      fixture.holdCheck = false;
+      fixture.releaseCheck();
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__agentUpdates.completedChecks)).toBe(1);
+    await page.clock.runFor(100);
+    await expect(popup(page)).toBeHidden();
+    await manual(page);
+    await expect(dialog(page).getByRole('button', { name: 'Update Codex', exact: true })).toBeEnabled();
+    expect(await calls(page, 'check_agent_updates')).toHaveLength(2);
   });
 
   test('checks after startup without stealing prompt focus and groups shared Claude installations', async ({ page }) => {

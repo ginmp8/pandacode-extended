@@ -431,6 +431,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembered_images_are_scoped_to_the_current_prompt_and_session() {
+        let first = crate::storage::id();
+        let second = crate::storage::id();
+        remember_images(&first, &["first-image".into()]);
+        remember_images(&second, &["second-image".into()]);
+        assert_eq!(remembered_images(&first), Some(vec!["first-image".into()]));
+        remember_images(&first, &["replacement".into()]);
+        assert_eq!(remembered_images(&first), Some(vec!["replacement".into()]));
+        remember_images(&first, &[]);
+        assert_eq!(remembered_images(&first), None);
+        assert_eq!(remembered_images(&second), Some(vec!["second-image".into()]));
+        clear_images(&second);
+        assert_eq!(remembered_images(&second), None);
+    }
+
+    #[test]
     fn switches_read_only_model_switch_rows_through_the_partial_index() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let plan: Vec<String> = {

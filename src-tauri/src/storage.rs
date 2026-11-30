@@ -1990,14 +1990,40 @@ impl Store {
         sid: &str,
         activity: &crate::providers::SubagentActivity,
     ) -> Result<()> {
-        let content = serde_json::to_string(activity).map_err(|error| error.to_string())?;
-        if activity.id.is_empty() || activity.id.len() > 1024 {
+        let content = serialize_subagent(activity)?;
+        self.save_subagent_rows(sid, &[(activity.id.as_str(), content.as_str(), activity.updated_at)])
+    }
+
+    /// Atomically upsert the subagent snapshots, including inside a caller transaction.
+    pub(crate) fn save_subagent_rows(&self, sid: &str, rows: &[(&str, &str, i64)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            for (id, content, updated_at) in rows {
+                self.upsert_subagent_row(sid, id, content, *updated_at)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Upsert one snapshot without opening a transaction; the caller owns atomicity.
+    pub(crate) fn upsert_subagent_row(
+        &self,
+        sid: &str,
+        id: &str,
+        content: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        if id.is_empty() || id.len() > 1024 {
             return Err("Subagent activity has an invalid ID.".into());
         }
-        self.db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(session_id,id) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at",
-            params![sid,activity.id,content,activity.updated_at]).map_err(|error| error.to_string())?;
-        Ok(())
+        self.db
+            .prepare_cached("INSERT INTO subagents(session_id,id,content,updated_at) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(session_id,id) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at")
+            .and_then(|mut upsert| upsert.execute(params![sid, id, content, updated_at]))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub fn subagents(&self, sid: &str) -> Result<Vec<crate::providers::SubagentActivity>> {

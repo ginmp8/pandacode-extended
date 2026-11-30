@@ -2228,6 +2228,23 @@ fn emit(app: &tauri::AppHandle, team: &TeamSnapshot) {
     }
     let _ = app.emit("sessions-changed", ());
 }
+/// Whether a task leads a team: has one saved, configured, active or not. Every gate that keeps
+/// remote devices, bots and schedules from driving full-access workers asks this.
+pub(crate) fn leads_team(store: &Store, sid: &str) -> Result<bool> {
+    store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)")
+        .and_then(|mut query| query.query_row([sid], |row| row.get(0)))
+        .map_err(|e| e.to_string())
+}
+/// A transcript fork of a worker takes its lead's mode, falling back to ask on unknown ownership.
+pub(crate) fn fork_mode(store: &Store, source: &storage::Session) -> String {
+    match parent_of(store, &source.id) {
+        Ok(Some(lead)) => store.session(&lead).map_or_else(|_| "ask".to_string(), |lead| lead.mode),
+        Ok(None) => source.mode.clone(),
+        // Unknown: the cautious mode.
+        Err(_) => "ask".to_string(),
+    }
+}
+
 pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
     store
         .db

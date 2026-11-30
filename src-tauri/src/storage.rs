@@ -1044,10 +1044,7 @@ impl Store {
             task_stage: r.get(16)?,
             task_description: r.get(17)?,
             completed_at: r.get(18)?,
-            goal_state: r
-                .get::<_, Option<String>>(19)?
-                .and_then(|s| serde_json::from_str::<crate::goal_state::GoalState>(&s).ok())
-                .filter(|g| g.is_valid()),
+            goal_state: crate::goal_state::GoalState::parse(r.get::<_, Option<String>>(19)?.as_deref()),
             codex_settings: r
                 .get::<_, Option<String>>(20)?
                 .and_then(|s| serde_json::from_str(&s).ok()),

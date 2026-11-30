@@ -40,7 +40,7 @@ import './voice-dictation.css';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
-import { initWakeups, openWakeComposer, scheduledMark, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
+import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
@@ -50,12 +50,13 @@ import { installedCatalog, setTeamRecency } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
-import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, replyHtml, timeHtml, watchReplies } from './turn-card';
+import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, replyHtml, replyOpen, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
 import { mountTileWindows } from './transcript-view';
-import { turnIds, windowShort } from './transcript-rows';
+import { markupCache, turnIds, windowShort } from './transcript-rows';
+import { lastHandoff, markupShared, turnMessages } from './transcript-host';
 import { parseSkyTime } from './sky-math';
 import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
 import type { BrowserPanel } from './browser';
@@ -1793,8 +1794,11 @@ function botCrumb(bot: import('./bots').Bot): string {
   return botThread.crumbHtml(bot, { where, status: bot.paused ? 'Paused' : working ? 'Working' : 'Ready', nextModel: s && next ? { running: modelLabel(s), next: next.label } : undefined });
 }
 /** Where a turn's spawned workers appear: right after what the architect said in that turn. */
+function turnWorkerStart(turn: { user?: Message; coordination?: Message; workerStart?: number }): number | undefined {
+  return turn.workerStart ?? turn.user?.createdAt ?? turn.coordination?.createdAt;
+}
 function workerSlot(turn: { user?: Message; coordination?: Message; workerStart?: number }, sessionId = state.sessionId): string {
-  const start = turn.workerStart ?? turn.user?.createdAt ?? turn.coordination?.createdAt;
+  const start = turnWorkerStart(turn);
   return teams.has(sessionId) && start !== undefined ? `<div class="team-progress-slot" data-turn-start="${start}" hidden></div>` : '';
 }
 /** Each spawned worker shows in the turn it was spawned in; while that turn is still running,
@@ -1852,7 +1856,8 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     const thread = { messages: page.messages, provider: state.sessions.find(task => task.id === id)?.provider ?? state.defaultProvider };
     const turns = mergeLeadTurns(groupTurns(messages));
     const { saved, earlier } = live ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
-    const { from, added } = tileWindows.draw(rows, saved, turn => turnHtml(turn, id, false, thread), `${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`, () => restoreAccountSwitches(rows, switches));
+    const env = markupEnv(id, false, thread);
+    const { from, added } = tileWindows.draw(rows, saved, turn => savedTurnHtml(turn, id, false, env, thread), `${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`, () => restoreAccountSwitches(rows, switches));
     rows.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
     const byId = new Map(messages.map(message => [String(message.id), message]));
     for (const node of added) if (node instanceof Element) node.querySelectorAll<HTMLElement>('[data-markdown]').forEach(target => { const message = byId.get(target.dataset.markdown!); if (message) void markdown(target, message.content, scroller).catch(report); });
@@ -1892,11 +1897,37 @@ function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
   const shown = changes.filter(set => set.attributed && set.files.length);
   return shown.length > 1 ? changesFoot(sessionId, combineChanges(shown)) : shown[0] ? changesFoot(sessionId, shown[0]) : '';
 }
+const turnInputs = markupShared();
+const turnMarkup = markupCache<Message>();
+function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread()): string {
+  const task = state.sessions.find(task => task.id === sessionId);
+  return JSON.stringify([
+    sessionId, sessionId === state.sessionId, chatRows, thread.provider,
+    Boolean(task?.remoteDevice), teams.has(sessionId), activityExpanded(),
+    state.view === 'board', projectRunner.available(), lastHandoff(thread.messages),
+    thread.messages.filter(message => message.role === 'handoff').map(message => [message.id, message.sessionId, message.content]),
+    state.providers.map(provider => [provider.id, provider.name]), schedulesVersion(),
+    new Intl.DateTimeFormat().resolvedOptions().timeZone, ...turnInputs.inputs(),
+  ]);
+}
+function savedTurnHtml(turn: TranscriptTurn, sessionId: string, chatRows: boolean, env: string, thread = shownThread()): string {
+  const messages = turnMessages(turn);
+  const head = messages.find((message): message is Message => Boolean(message));
+  if (!head || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
+  const parts = [turn.key, turn.durationMs, turn.estimated, turnWorkerStart(turn), replyOpen(turn.key),
+    ...messages.flatMap(message => message ? [message, message.id, message.sessionId, message.role, message.content, message.createdAt, message.authorProvider] : [undefined]),
+    turn.changes, ...(turn.earlierChanges ?? []),
+  ];
+  return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
+}
+function cardless(turn: TranscriptTurn): boolean {
+  return !turn.activity.length && !turn.final && !turn.errors.length;
+}
 function turnHtml(turn: TranscriptTurn, sessionId: string, chatRows: boolean, thread = shownThread()): string {
   const lead = turnLeadHtml(turn, thread);
   const notes = notesHtml(turn, thread);
   if (chatRows) return lead + (turn.activity.length ? savedTurnActivity(turn.key, turnLabel(turn.durationMs, turn.estimated), turn.activity, thread) : '') + turn.errors.map(message => messageHtml(message, false, true, thread)).join('') + (turn.final ? messageHtml(turn.final, turn.activity.some(message => message.role === 'tool'), true, thread) : '') + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
-  if (!turn.activity.length && !turn.final && !turn.errors.length) return lead + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
+  if (cardless(turn)) return lead + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
   return lead + turnCardHtml(turn, sessionId, thread) + notes;
 }
 function turnCardHtml(turn: TranscriptTurn, sessionId: string, thread: Thread): string {
@@ -2025,7 +2056,8 @@ function renderTranscript(preservePosition = false): void {
   const traceReopened = Boolean(liveTrace?.open && liveTrace.dataset.folded !== undefined && liveTrace.dataset.closing === undefined);
   const previousMarkdown = new Map([...transcript.querySelectorAll<HTMLElement>('[data-markdown]')]
     .map(node => [node.dataset.markdown!, node]));
-  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => turnHtml(turn, s.id, Boolean(bot))).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div>`;
+  const env = markupEnv(s.id, Boolean(bot));
+  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div>`;
   paintSavedMarkdown(transcript, state.messages, previousMarkdown, workspaceContext(), followTranscript);
   watchReplies(transcript);
   reusableMarkdown = previousMarkdown;
@@ -2317,6 +2349,7 @@ function loadSentImage(id: string): void {
   call<string | null>('prompt_image', { id }).then(url => {
     if (!url?.startsWith('data:image/')) return;
     sentImages.set(id, url);
+    turnInputs.bump();
     for (const img of document.querySelectorAll<HTMLImageElement>(`img[data-prompt-image="${id}"]`)) {
       img.src = url; img.hidden = false;
       if (img.nextElementSibling?.matches('svg.icon')) img.nextElementSibling.remove();

@@ -9,9 +9,11 @@ import { markupCache } from '../src/transcript-rows.ts';
  * without any test noticing, so the code of turnHtml and the functions it draws a turn with (in main.ts and the modules it calls) is pinned here. When this
  * fails: check every value the changed code reads; anything that is not the turn's own messages must be in savedTurnHtml's
  * `parts` or in `markupEnv`. Then record the new hash below. */
+// Pin the actual merged renderer. Error rows still use messageHtml/cardErrorsHtml; the separate upstream
+// persistent error-dismissal UI and IPC are not yet integrated. Its standalone tests remain unchanged.
 const PINNED = {
-  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'errorsOpenKey', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
-    'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml'],
+  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
+    'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml', 'formatTime', 'loadSentImage', 'activityExpanded', 'provider', 'savedToolKey'],
   'src/message-actions.ts': ['messageActionsHtml'],
   'src/schedules-thread.ts': ['scheduledMark', 'workflowStep'],
   'src/turn-changes.ts': ['renderTurnChanges', 'turnChangesFoot', 'fileTree'],
@@ -19,11 +21,13 @@ const PINNED = {
   'src/turn-activity.ts': ['turnLabel'],
   'src/provider-logos.ts': ['providerLogo'],
   'src/provider-handoff.ts': ['historicalProvider'],
-  'src/tool-activity.ts': ['renderToolGroup', 'renderToolActivity'],
+  'src/tool-activity.ts': ['renderToolGroup', 'renderToolActivity', 'renderToolStatus'],
   'src/turn-card.ts': ['replyHtml', 'timeHtml'],
+  'src/coordination-message.ts': ['renderCoordination'],
+  'src/message-attachments.ts': ['attachmentChips'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = '15eac7ddd3011483';
+const RECORDED = 'd34eaa3edcdfa945';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
@@ -73,4 +77,17 @@ test('markupEnv holds what a changes card\'s file icons read: whether their chun
   assert.ok(functionText('src/main.ts', 'markupEnv').includes('...turnInputs.inputs()'), 'markupEnv must include the shared inputs (transcript-host.ts markupShared)');
   const shared = functionText('src/transcript-host.ts', 'markupShared');
   for (const read of ['iconsLoaded', "document.documentElement.dataset.theme === 'light'"]) assert.ok(shared.includes(read), `markupShared must read \`${read}\``);
+});
+
+test('the merged saved-row renderers use the cache and invalidate it for external state', () => {
+  const source = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const env = functionText('src/main.ts', 'markupEnv');
+  for (const input of ['teams.has(sessionId)', 'activityExpanded()', 'state.providers.map', 'schedulesVersion()', 'thread.provider', 'task?.remoteDevice', 'state.view', 'timeZone']) assert.ok(env.includes(input), input);
+  const saved = functionText('src/main.ts', 'savedTurnHtml');
+  assert.ok(saved.includes('replyOpen(turn.key)'));
+  assert.ok(saved.includes('message.id <= 0'));
+  assert.ok(saved.includes('message.content'));
+  assert.ok(functionText('src/main.ts', 'loadSentImage').includes('turnInputs.bump()'));
+  assert.ok(source.includes('savedTurnHtml(turn, s.id, Boolean(bot), env)'));
+  assert.ok(source.includes('savedTurnHtml(turn, id, false, env, thread)'));
 });

@@ -1049,7 +1049,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
                 .into_iter()
                 .filter_map(|choice| {
                     let id = field(choice, "value");
-                    super::validate_reasoning_effort("antigravity", Some(id)).ok()?;
+                    super::validate_reasoning_effort(provider, Some(id)).ok()?;
                     Some(effort_info(id, choice["description"].as_str()))
                 })
                 .collect();

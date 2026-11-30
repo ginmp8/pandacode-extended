@@ -4450,6 +4450,9 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
       .saGlobalReviewTest.setMode('valid'));
   await inbox.getByRole('button',{name:'Reject evidence'}).click();
   await form.getByRole('textbox',{name:'Reason for rejecting evidence'}).fill('Incorrect evidence');
+  const continueIndependent=form.getByRole('checkbox',{name:/Continue independent reviewed WorkItems/});
+  await expect(continueIndependent).not.toBeChecked();
+  await continueIndependent.check();
   await form.getByRole('button',{name:'Review rejection'}).click();
   await host.getByRole('alertdialog').getByRole('button',{name:'Confirm'}).click();
   await expect(inbox.getByRole('button',{name:'Reject evidence'})).toHaveCount(0);
@@ -4459,8 +4462,9 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
     (window as unknown as {saGlobalReviewTest:{trace:{command:string;args?:Record<string,unknown>}[]}})
       .saGlobalReviewTest.trace);
   expect(calls.filter(item=>item.command==='superagent_reject')).toHaveLength(2);
+  expect(calls.filter(item=>item.command==='superagent_reject')[0]?.args?.continueIndependent).toBeUndefined();
   expect(calls.filter(item=>item.command==='superagent_reject')[1]?.args)
-    .toMatchObject({ticketId:'human-review',expectedRevision:7,reason:'Incorrect evidence'});
+    .toMatchObject({ticketId:'human-review',expectedRevision:7,reason:'Incorrect evidence',continueIndependent:true});
   expect(calls.some(item=>/superagent_accept|dispatch|effect_reserve|council_pass/.test(item.command)))
     .toBe(false);
 });

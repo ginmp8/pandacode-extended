@@ -171,8 +171,17 @@ retry of that same item receives the reason in its bounded native packet before
 the next provider admission, even when optional Coordinator advice is truncated.
 The feedback is correction context, not a grant or approval. Accepted items,
 other items and older unbound rejection history are not reused as instructions.
-Rejection never schedules a retry by itself; existing authorization, attempt
-budget and read-only execution limits still apply.
+Ordinary rejection never schedules a retry by itself; existing authorization,
+attempt budget and read-only execution limits still apply. The operator may
+explicitly choose **Continue independent reviewed WorkItems** in the rejection
+form (or use the separate headless `--reject-ticket-and-continue` command).
+The same native transaction records the negative decision and, only when the
+previously authorized plan digest, dependency frontier, assignment correlation
+and live mandate remain valid, queues a new unattempted independent WorkItem.
+The rejected item and its dependents remain unaccepted; the operator must
+explicitly authorize any repair. No positive grant, Council verdict, provider
+completion or external effect is inferred. If the independent continuation
+cannot be queued, the negative decision remains durable with a pause audit.
 
 ### Unsettled assignment pointers in effect recovery views
 

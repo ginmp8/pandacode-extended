@@ -571,13 +571,44 @@ pub(super) fn advance_after_acceptance(
            AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
         params![ticket_id,accepted_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).optional().map_err(|e|e.to_string())?;
+    advance_reviewed_plan(store,tx,ticket_id,accepted_revision,now,prior)
+}
+
+/// Called only from the native local rejection transaction after its exact
+/// WorkItem/Assignment decision and explicit continuation consent are recorded.
+/// A rejected result never becomes accepted evidence or authorizes a retry.
+pub(super) fn advance_after_rejection(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str,
+    assignment_id: &str, rejected_revision: i64, now: i64,
+) -> Result<()> {
+    let prior:Option<(String,String,String)>=tx.query_row(
+        "SELECT r.id,p.plan_sha256,b.assignment_id FROM sa_headless_plan_dispatch p
+         JOIN sa_headless_dispatch_requests r ON r.id=p.request_id
+         JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id
+         JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+         WHERE r.ticket_id=?1 AND b.ticket_id=r.ticket_id AND b.assignment_id=?2
+           AND r.state='admitted' AND a.state='finished'
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=b.item_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
+        params![ticket_id,assignment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    if prior.is_none() || crate::feature_controls::get().bots_paused {
+        return Err("No eligible reviewed plan continuation or bots globally paused.".into());
+    }
+    advance_reviewed_plan(store,tx,ticket_id,rejected_revision,now,prior)
+}
+
+fn advance_reviewed_plan(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str, decision_revision: i64,
+    now: i64, prior: Option<(String,String,String)>,
+) -> Result<()> {
     let Some((previous,digest,assignment_id))=prior else {return Ok(());};
     let ticket=get_ticket(store,ticket_id)?;
     if !matches!(ticket.state.as_str(),"queued"|"blocked")
-        || ticket.revision!=accepted_revision.saturating_add(1) {
+        || ticket.revision!=decision_revision.saturating_add(1) {
         return Ok(());
     }
-    // Human acceptance and its next reviewed intent must not depend on
+    // A human decision and its next reviewed intent must not depend on
     // unrelated Tickets' rejection audits. The live scheduler or an explicit
     // new request can retire those receipts; the raw global capacity check
     // below still counts them and pauses progression when the queue is full.
@@ -599,9 +630,9 @@ pub(super) fn advance_after_acceptance(
         ).map_err(|e|e.to_string())?;
         return Ok(());
     }
-    // The human accepted the previous WorkItem, not a promise that its next
+    // The human decided the previous WorkItem, not a promise that its next
     // dispatch can be persisted. Roll back any partial continuation and keep
-    // the accepted evidence only if a durable pause receipt can be written.
+    // the decision only if a durable pause receipt can be written.
     tx.execute_batch("SAVEPOINT sa_plan_continuation")
         .map_err(|e|e.to_string())?;
     let continuation = (|| -> Result<()> {

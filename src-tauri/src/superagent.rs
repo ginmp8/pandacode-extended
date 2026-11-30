@@ -2697,6 +2697,16 @@ pub(crate) fn headless_reject_ticket(
     headless_ticket_status(&reject(&store, ticket_id, expected_revision, reason)?)
 }
 
+/// Explicit headless opt-in to independent reviewed-plan continuation.
+pub(crate) fn headless_reject_ticket_and_continue(
+    database_path: &std::path::Path, ticket_id: &str, expected_revision: i64, reason: &str,
+) -> Result<String> {
+    let store = open_headless_transition_store(database_path)?;
+    headless_ticket_status(&reject_with_continuation(
+        &store, ticket_id, expected_revision, reason, true,
+    )?)
+}
+
 /// Explicit local operator enable uses the same native policy CAS and
 /// harness/profile admission checks as desktop. Enabled means available for
 /// future manual Demands, never an inferred Ticket, grant or provider launch.
@@ -5252,6 +5262,15 @@ fn accept_with_pause(
 /// new grant. Preserve the rejected result in assignment history; only a
 /// separately authorized, bounded manual retry can produce fresh evidence.
 fn reject(store: &Store, ticket_id: &str, expected_revision: i64, reason: &str) -> Result<Ticket> {
+    reject_with_continuation(store, ticket_id, expected_revision, reason, false)
+}
+
+/// The optional operator decision authorizes only new, independent items from
+/// the same previously reviewed plan. Ordinary rejection remains a stop point.
+fn reject_with_continuation(
+    store: &Store, ticket_id: &str, expected_revision: i64, reason: &str,
+    continue_independent: bool,
+) -> Result<Ticket> {
     let reason = reason.trim();
     if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
         return Err("Provide a nonempty rejection reason of at most 500 bytes.".into());
@@ -5282,7 +5301,7 @@ fn reject(store: &Store, ticket_id: &str, expected_revision: i64, reason: &str) 
            AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)",
         [ticket_id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional().map_err(|e| e.to_string())?;
-    if let Some((item_id,assignment_id))=rejected_item {
+    if let Some((item_id,assignment_id))=&rejected_item {
         let detail=serde_json::json!({
             "workItemId":item_id,"assignmentId":assignment_id,
             "rejectedRevision":expected_revision,"reason":reason,
@@ -5298,8 +5317,48 @@ fn reject(store: &Store, ticket_id: &str, expected_revision: i64, reason: &str) 
          VALUES(?1,'human_rejected',?2,?3)",
         params![ticket_id,reason,now],
     ).map_err(|e| e.to_string())?;
+    if continue_independent {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'human_rejected_continue_requested',
+             'Local operator requested only independent new reviewed WorkItems',?2)",
+            params![ticket_id,now],
+        ).map_err(|e| e.to_string())?;
+        if let Some((_,assignment_id))=&rejected_item {
+            // Preserve the negative decision even if continuation cannot be
+            // scheduled, while requiring an atomic durable pause audit.
+            tx.execute_batch("SAVEPOINT sa_rejection_continuation")
+                .map_err(|e|e.to_string())?;
+            let result=headless_dispatch::advance_after_rejection(
+                store,&tx,ticket_id,assignment_id,expected_revision,now,
+            );
+            if result.is_err() {
+                tx.execute_batch("ROLLBACK TO sa_rejection_continuation; RELEASE sa_rejection_continuation")
+                    .map_err(|e|e.to_string())?;
+                tx.execute(
+                    "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                     VALUES(?1,'headless_plan_progression_paused',
+                     'Rejected WorkItem continuation unavailable; explicit recovery required',?2)",
+                    params![ticket_id,now],
+                ).map_err(|e|e.to_string())?;
+            } else {
+                tx.execute_batch("RELEASE sa_rejection_continuation").map_err(|e|e.to_string())?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                 VALUES(?1,'headless_plan_progression_paused',
+                 'No correlated rejected WorkItem; explicit recovery required',?2)",
+                params![ticket_id,now],
+            ).map_err(|e|e.to_string())?;
+        }
+    }
+    // A detached serve host may consume the queued continuation immediately
+    // after commit. Return the exact negative decision receipt, not a later
+    // running Ticket revision read outside this transaction.
+    let receipt = get_ticket(store,ticket_id)?;
     tx.commit().map_err(|e| e.to_string())?;
-    get_ticket(store,ticket_id)
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -7464,12 +7523,14 @@ pub async fn superagent_accept(window: tauri::WebviewWindow, state: State<'_,App
 }
 
 #[tauri::command]
-pub async fn superagent_reject(window: tauri::WebviewWindow, 
+pub async fn superagent_reject(window: tauri::WebviewWindow,
     state: State<'_, AppState>, ticket_id: String, expected_revision: i64, reason: String,
+    continue_independent: Option<bool>,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    reject(&store, &ticket_id, expected_revision, &reason)
+    reject_with_continuation(&store, &ticket_id, expected_revision, &reason,
+        continue_independent.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -19360,6 +19421,100 @@ mod tests {
             assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
             assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
             assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 5 } else { 4 });
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+
+    #[test]
+    fn explicit_rejection_continues_only_independent_reviewed_work() {
+        for (desktop, requested, revoked) in [
+            (true, true, false), (false, true, false),
+            (true, false, false), (false, true, true),
+        ] {
+            let mut store = fixture();
+            let initial = enabled(&store);
+            let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+            let configured = roster::set_worker_attempt_limit(
+                &store, &disabled.id, disabled.policy_revision, 5,
+            ).unwrap();
+            let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect independent components", "reject-continue-plan",
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let root = work_items::plan(&store, id, ticket.revision,
+                "root", "Inspect root", None).unwrap();
+            let other = work_items::plan(&store, id, get_ticket(&store, id).unwrap().revision,
+                "other", "Inspect independent component", None).unwrap();
+            let child = work_items::plan(&store, id, get_ticket(&store, id).unwrap().revision,
+                "child", "Inspect dependent child", Some(&root.id)).unwrap();
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let first = if desktop {
+                headless_dispatch::enqueue_desktop_plan(&store, id, revision, "original").unwrap()
+            } else {
+                headless_dispatch::enqueue_plan(&store, id, revision, "original").unwrap()
+            };
+            assert_eq!(first.kind, "retry");
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, revision, false, Some(&first),
+            ).unwrap();
+            let (rejected_item, independent) = if packet.contains(root.id.as_str()) {
+                (&root, &other)
+            } else {
+                assert!(packet.contains(other.id.as_str()));
+                (&other, &root)
+            };
+            assert!(!packet.contains(child.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Insufficient evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert!(reject_with_continuation(&store, id, waiting.revision - 1,
+                "Needs correction", true).is_err());
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            if revoked {
+                store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [id]).unwrap();
+            }
+            if desktop {
+                reject_with_continuation(&store, id, waiting.revision, "Needs correction", requested).unwrap();
+            } else if requested {
+                headless_reject_ticket_and_continue(&store.path, id, waiting.revision, "Needs correction").unwrap();
+            } else {
+                headless_reject_ticket(&store.path, id, waiting.revision, "Needs correction").unwrap();
+            }
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert_eq!(blocked.revision, waiting.revision + 1);
+            assert!(!on_run_finished(&store, &session, true, "Late evidence").unwrap());
+            assert!(reject_with_continuation(&store, id, waiting.revision,
+                "Needs correction", true).is_err());
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+            let pending = headless_dispatch::next_pending(&store).unwrap();
+            if !requested || revoked {
+                assert!(pending.is_none());
+                continue;
+            }
+            let request = pending.unwrap();
+            assert_eq!(request.expected_revision, blocked.revision);
+            assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(),
+                if desktop { 1 } else { 0 });
+            let (_, _, _, context) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&request),
+            ).unwrap();
+            assert!(context.contains(independent.id.as_str()));
+            assert!(!context.contains(rejected_item.id.as_str()));
+            assert!(!context.contains(child.id.as_str()));
+            assert!(!context.contains("Needs correction"));
+            let next = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &next, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "blocked");
+            let items = work_items::list(&store, id, 100).unwrap().0;
+            assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
+            assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
+            assert!(items.iter().find(|w| w.id == child.id).unwrap().assignment_id.is_none());
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
     }

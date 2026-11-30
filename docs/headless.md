@@ -700,6 +700,7 @@ pandacode serve --list-recovery-inbox
 pandacode serve --list-team-demands <team-id> blocked
 pandacode serve --accept-ticket <ticket-id> <expected-revision>
 pandacode serve --reject-ticket <ticket-id> <expected-revision> "Needs changes"
+pandacode serve --reject-ticket-and-continue <ticket-id> <expected-revision> "Needs changes"
 pandacode serve --stop-ticket <ticket-id>
 pandacode serve --stop-ticket-at-revision <ticket-id> <expected-revision>
 ```

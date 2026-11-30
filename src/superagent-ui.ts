@@ -211,6 +211,8 @@ let demandArchived = false;
   let reviewQueue: DemandIndex[] = [], reviewQueueLoaded = false, reviewQueueHasMore = false;
   let reviewTeamFilter = '';
   // Human rejection is scoped to one native review receipt, never to a board label.
+  const independentContinuationChoice = '<label><input type="checkbox" name="continueIndependent"> Continue independent reviewed WorkItems (if eligible)</label>' +
+    '<p>Optional: only unattempted items from the same previously authorized plan; no retry, grant or approval. Otherwise the Demand stays blocked.</p>';
   let globalRejection: {id:string; teamId:string; revision:number; evidence:string | null; filter:string} | null = null;
   let globalAcceptance: {id:string; teamId:string; revision:number; evidence:string; filter:string} | null = null;
   let globalDemandLayout: 'board' | 'list' = 'board';
@@ -1309,6 +1311,7 @@ let demandArchived = false;
           ? '<button type="button" data-sa-stop="' + safe(ticket.id) + '">Stop</button>' : '') +
         '</li>').join('') || '<li class="sa-empty">No tickets yet.</li>') + '</ul>' +
         (rejectingTicket ? '<form data-sa-form="reject"><label>Rejection reason<textarea name="reason" maxlength="500" required></textarea></label>' +
+          independentContinuationChoice +
           '<div class="sa-actions"><button type="submit" class="primary-button">Submit rejection</button>' +
           '<button type="button" data-sa-reject-cancel>Cancel</button></div></form>' : '') +
         details + '</section>' : '';
@@ -1531,6 +1534,7 @@ let demandArchived = false;
                 ? '<p>Evidence truncated. Open Demand to inspect the complete native record.</p>' : '') +
               '<label>Reason for rejecting evidence<textarea name="reason" rows="3" ' +
               'maxlength="500" required></textarea></label>' +
+              independentContinuationChoice +
               '<div class="sa-actions"><button type="submit" class="primary-button">' +
               'Review rejection</button><button type="button" ' +
               'data-sa-global-reject-cancel>Cancel rejection</button></div></form>'
@@ -1577,6 +1581,7 @@ let demandArchived = false;
         ).join('') || '<li class="sa-empty">No Tickets awaiting human approval for this Team.</li>') +
         '</ul>' +
         (rejectingTicket ? '<form data-sa-form="reject"><label>Rejection reason<textarea name="reason" maxlength="500" required></textarea></label>' +
+          independentContinuationChoice +
           '<div class="sa-actions"><button type="submit" class="primary-button">Submit rejection</button>' +
           '<button type="button" data-sa-reject-cancel>Cancel</button></div></form>' : '') +
         details + '</section>'
@@ -3833,9 +3838,12 @@ let demandArchived = false;
         error = 'Enter a nonempty rejection reason of at most 500 bytes without control characters.';
         render(); return;
       }
+      const continueIndependent=data.has('continueIndependent');
       ask('Reject native evidence for Demand ' + currentDecision.id +
         ' at revision ' + currentDecision.revision +
-        '? This records a negative human decision and blocks the Ticket; it cannot approve or run work.', async () => {
+        (continueIndependent
+          ? '? This records a negative human decision and permits only an eligible new independent item from the same reviewed plan. No retry or approval.'
+          : '? This records a negative human decision and blocks the Ticket; it cannot approve or run work.'), async () => {
         if (globalRejection !== currentDecision || workspaceView !== 'review' ||
             currentDecision.filter !== reviewTeamFilter) {
           throw new Error('Review selection changed before confirmation.');
@@ -3853,6 +3861,7 @@ let demandArchived = false;
           const rejected = await call<Ticket>('superagent_reject', {
             ticketId:currentDecision.id,
             expectedRevision:currentDecision.revision, reason,
+            ...(continueIndependent?{continueIndependent:true}:{}),
           });
           if (rejected.id !== currentDecision.id ||
               rejected.orchestrationId !== currentDecision.teamId ||
@@ -3861,7 +3870,9 @@ let demandArchived = false;
             throw new Error('Native rejection returned an inconsistent Ticket; inspect the latest history.');
           }
           feedback = 'Native evidence rejection recorded for Demand ' + currentDecision.id +
-            '. It remains blocked until separately authorized recovery.';
+            (continueIndependent
+              ? '. Inspect native Demand activity for any eligible independent continuation; the rejected item remains unaccepted.'
+              : '. It remains blocked until separately authorized recovery.');
         } finally {
           // Even a failed native call may have committed a decision before an
           // IPC error. Clear stale controls and re-read the native inbox.
@@ -4194,9 +4205,12 @@ let demandArchived = false;
       const ticket = tickets.find(item => item.id === rejectingTicket);
       const reason = String(data.get('reason') ?? '').trim();
       if (ticket?.state !== 'waiting_approval' || !reason) return;
+      const continueIndependent=data.has('continueIndependent');
       void work(async () => {
-        await call('superagent_reject',{ ticketId:ticket.id, expectedRevision:ticket.revision, reason });
+        await call('superagent_reject',{ ticketId:ticket.id, expectedRevision:ticket.revision, reason,
+          ...(continueIndependent?{continueIndependent:true}:{}) });
         rejectingTicket = ''; await reload();
+        if (continueIndependent) feedback='Rejection recorded. Inspect native Demand activity for any eligible independent continuation.';
       });
     }
     if (form.dataset.saForm === 'run') {

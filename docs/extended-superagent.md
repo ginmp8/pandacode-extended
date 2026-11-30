@@ -136,6 +136,10 @@ tool/provider grants; this change does not enable them.
 
 Linked PR Check Run observations, including empty and pending-only windows, must match the numeric repository identity of every previously attested same-name source linked to the Ticket. A conflicting repository incarnation is rejected without creating a receipt, pinning the Check Run source, advancing its cursor, or issuing authority. A compatible empty/pending-only window remains observational only; it is not completed CI evidence.
 
+### Local external-effect receipt quarantine
+
+In the Desktop Demand inspector, open **External effect receipts**, inspect the native receipts, and explicitly confirm **Quarantine pending effect** for the specific pending identity. The main-window-only command and headless quarantine use the same native transaction: exact Ticket revision, effect key and payload SHA-256, atomic audit, and idempotent replay of an already uncertain receipt. The operation changes only the local receipt to uncertain; it neither stops a live provider nor verifies a remote outcome or grants replay. Applied receipts cannot be demoted. Independently verify the live host and reconcile the remote outcome before considering further effects.
+
 ### Recovery of unsettled native assignment pointers
 
 Both live watchdog recovery and explicit headless quarantine retire unconsumed dispatch intents against the superseded Ticket revision in the same transaction as Mandate revocation, Assignment interruption, effect quarantine and audit. If the dispatch rejection audit cannot be persisted, the recovery transaction rolls back; an admitted dispatch receipt is never modified. This prevents a stale pending intent from remaining in the offline queue after recovery and does not authorize any provider replay or remote reconciliation.

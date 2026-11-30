@@ -3303,7 +3303,9 @@ test('native effect receipt inspection is lazy, task-scoped and cannot dispatch'
     const host=document.createElement('div');
     host.id='sa-effect-inspector-test'; document.body.appendChild(host);
     const seen:string[] = [];
-    mountSuperagent(host, async command => {
+    let quarantined = false;
+    let quarantineArgs: unknown = null;
+    mountSuperagent(host, async (command,args) => {
       seen.push(command);
       if(command==='bots_list') return [
         {id:'router',name:'Router',paused:false},{id:'worker',name:'Worker',paused:false}
@@ -3327,11 +3329,22 @@ test('native effect receipt inspection is lazy, task-scoped and cannot dispatch'
       } as never;
       if(command==='superagent_effect_receipts') return [
         {effectKey:'github:issue:42',payloadSha256:'f'.repeat(64),
-          state:'uncertain',createdAt:1794400000000,updatedAt:1794400000100}
+          state:'uncertain',createdAt:1794400000000,updatedAt:1794400000100},
+        {effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
+          state:quarantined?'uncertain':'pending',createdAt:1794400000200,updatedAt:1794400000300}
       ] as never;
+      if(command==='superagent_quarantine_pending_effect') {
+        quarantineArgs=args; quarantined=true;
+        return {ticketId:'ticket',ticketRevision:7,effectKey:'github:comment:43',
+          payloadSha256:'a'.repeat(64),state:'uncertain',changed:true,
+          remoteResultVerified:false,providerDispatchedByCommand:false,
+          providerStoppedByCommand:false,externalEffectReplayAllowed:false,
+          requiresIndependentRemoteReconciliation:true,requiresLiveHostVerification:true} as never;
+      }
       throw Error('Unexpected native command: '+command);
     });
     (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls=()=>seen;
+    (window as unknown as {saQuarantineArgs:()=>unknown}).saQuarantineArgs=()=>quarantineArgs;
   });
   const host=page.locator('#sa-effect-inspector-test');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
@@ -3346,7 +3359,26 @@ test('native effect receipt inspection is lazy, task-scoped and cannot dispatch'
   const seen=await page.evaluate(() =>
     (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls());
   expect(seen.filter(value=>value==='superagent_effect_receipts')).toHaveLength(1);
-  expect(seen.some(value=>/submit|dispatch|accept|reserve|acknowledge/.test(value))).toBe(false);
+  expect(seen.some(value=>/submit|dispatch|accept|reserve|acknowledge|quarantine/.test(value))).toBe(false);
+  const quarantine=region.getByRole('button',{name:'Quarantine pending effect github:comment:43'});
+  await expect(region.getByRole('button',{name:'Quarantine pending effect github:issue:42'})).toHaveCount(0);
+  await quarantine.click();
+  await expect(host).toContainText('does not stop a provider');
+  await host.getByRole('button',{name:'Cancel',exact:true}).click();
+  expect(await page.evaluate(() =>
+    (window as unknown as {saQuarantineArgs:()=>unknown}).saQuarantineArgs())).toBeNull();
+  await quarantine.click();
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host).toContainText('Native receipt quarantined as uncertain.');
+  await expect(quarantine).toHaveCount(0);
+  expect(await page.evaluate(() =>
+    (window as unknown as {saQuarantineArgs:()=>unknown}).saQuarantineArgs())).toEqual({
+      ticketId:'ticket',expectedRevision:7,effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
+    });
+  const finalCalls=await page.evaluate(() =>
+    (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls());
+  expect(finalCalls.filter(value=>value==='superagent_quarantine_pending_effect')).toHaveLength(1);
+  expect(finalCalls.some(value=>/submit|dispatch|accept|reserve|acknowledge/.test(value))).toBe(false);
 });
 
 

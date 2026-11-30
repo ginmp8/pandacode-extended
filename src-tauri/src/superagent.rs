@@ -2755,6 +2755,18 @@ pub(crate) fn headless_quarantine_pending_effect(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
     effect_key: &str, payload_sha256: &str,
 ) -> Result<String> {
+    let store = open_headless_transition_store(database_path)?;
+    serde_json::to_string_pretty(&quarantine_pending_effect(
+        &store, ticket_id, expected_revision, effect_key, payload_sha256,
+    )?).map_err(|e| e.to_string())
+}
+
+/// Shared native Desktop/headless quarantine. This is a local receipt
+/// transition only, not a provider stop, remote result or retry grant.
+fn quarantine_pending_effect(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+    effect_key: &str, payload_sha256: &str,
+) -> Result<serde_json::Value> {
     if expected_revision < 0
         || effect_key.is_empty() || effect_key.len() > 128
         || !effect_key.bytes().all(|b| b.is_ascii_alphanumeric()
@@ -2764,8 +2776,9 @@ pub(crate) fn headless_quarantine_pending_effect(
     {
         return Err("Invalid pending effect quarantine identity.".into());
     }
-    let store = open_headless_transition_store(database_path)?;
-    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e| e.to_string())?;
     let revision: i64 = tx.query_row(
         "SELECT revision FROM sa_tickets WHERE id=?1",
         [ticket_id], |row| row.get(0),
@@ -2815,9 +2828,9 @@ pub(crate) fn headless_quarantine_pending_effect(
         [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     let requires_live_host_verification = pending_remains
-        || potentially_live_unresolved_tickets(&store, Some(ticket_id), None)? > 0;
+        || potentially_live_unresolved_tickets(store, Some(ticket_id), None)? > 0;
     tx.commit().map_err(|e| e.to_string())?;
-    serde_json::to_string_pretty(&serde_json::json!({
+    Ok(serde_json::json!({
         "ticketId": ticket_id,
         "ticketRevision": revision,
         "effectKey": effect_key,
@@ -2830,7 +2843,7 @@ pub(crate) fn headless_quarantine_pending_effect(
         "providerDispatchedByCommand": false,
         "providerStoppedByCommand": false,
         "externalEffectReplayAllowed": false,
-    })).map_err(|e| e.to_string())
+    }))
 }
 
 
@@ -6033,6 +6046,17 @@ pub async fn superagent_effect_receipts(
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     effects::receipt_history(&store, &ticket_id, limit.unwrap_or(50))
+}
+
+/// Trusted main-window operator transition using the same receipt CAS as CLI.
+#[tauri::command]
+pub async fn superagent_quarantine_pending_effect(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    ticket_id: String, expected_revision: i64, effect_key: String, payload_sha256: String,
+) -> Result<serde_json::Value> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    quarantine_pending_effect(&store, &ticket_id, expected_revision, &effect_key, &payload_sha256)
 }
 
 #[tauri::command]
@@ -9874,8 +9898,16 @@ mod tests {
         assert_eq!(effects::receipt_history(&store,&ticket.id,5).unwrap()[0].state,"pending");
         store.db.execute_batch("DROP TRIGGER deny_effect_quarantine_audit").unwrap();
 
-        let first: serde_json::Value = serde_json::from_str(
-            &quarantine(revision, &digest).unwrap(),
+        // Desktop uses this exact native transition on the live Store.
+        // CLI replay must return the same receipt without another audit.
+        assert!(quarantine_pending_effect(
+            &store, &ticket.id, revision+1, "github:comment:pending", &digest,
+        ).is_err());
+        assert!(quarantine_pending_effect(
+            &store, &ticket.id, revision, "github:comment:pending", &"b".repeat(64),
+        ).is_err());
+        let first = quarantine_pending_effect(
+            &store, &ticket.id, revision, "github:comment:pending", &digest,
         ).unwrap();
         assert_eq!(first["state"],"uncertain");
         assert_eq!(first["changed"],true);

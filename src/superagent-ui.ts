@@ -870,14 +870,19 @@ let demandArchived = false;
                 ? '<p>Only the first 100 WorkItems are shown.</p>' : '') :
             '<p>Graph not loaded.</p>') + '</section>' +
         '<section class="sa-effect-receipts" role="region" aria-label="Native effect receipts">' +
-        '<h5>External effect receipts</h5><p>Read-only native identity and state. ' +
+        '<h5>External effect receipts</h5><p>Native identity and state. A pending receipt can be quarantined after explicit confirmation. ' +
         'Pending may still be running; uncertain requires independent provider reconciliation. ' +
         'Neither state permits replay, approval or assumed success.</p>' +
         '<button type="button" data-sa-load-effect-receipts>Inspect receipts</button>' +
         (effectReceiptsLoaded ? '<ol>' +
           (effectReceipts.map(item => '<li><code>' + safe(item.effectKey) + '</code> · ' +
             safe(item.state) + ' · SHA-256 <code>' + safe(item.payloadSha256) +
-            '</code> · Updated ' + safe(activityTime(item.updatedAt)) + '</li>').join('') ||
+            '</code> · Updated ' + safe(activityTime(item.updatedAt)) +
+            (item.state === 'pending' && /^[a-f0-9]{64}$/.test(item.payloadSha256) &&
+             /^[A-Za-z0-9_.:-]{1,128}$/.test(item.effectKey)
+              ? ' <button type="button" data-sa-quarantine-effect="' + safe(item.effectKey) +
+                '" aria-label="Quarantine pending effect ' + safe(item.effectKey) +
+                '">Quarantine pending effect</button>' : '') + '</li>').join('') ||
             '<li>No native external effect receipts for this Ticket.</li>') + '</ol>' :
             '<p>Receipts not loaded.</p>') + '</section>' +
         taskTimelineContent +
@@ -3407,6 +3412,51 @@ let demandArchived = false;
         if (inspectedTicket !== ticketId) return;
         effectReceipts = nativeReceipts; effectReceiptsLoaded = true;
       });
+      return;
+    }
+    if (target.dataset.saQuarantineEffect) {
+      const detail = ticketDetails;
+      const ticketId = inspectedTicket;
+      const receipt = effectReceipts.find(item =>
+        item.effectKey === target.dataset.saQuarantineEffect && item.state === 'pending');
+      if (!detail || detail.ticket.id !== ticketId || detail.ticket.orchestrationId !== selected ||
+          !effectReceiptsLoaded || !receipt || !/^[a-f0-9]{64}$/.test(receipt.payloadSha256) ||
+          !/^[A-Za-z0-9_.:-]{1,128}$/.test(receipt.effectKey) || busy) return;
+      const revision = detail.ticket.revision;
+      ask('Mark pending effect ' + receipt.effectKey + ' as uncertain at Ticket revision ' + revision +
+        '? This only quarantines the local receipt. It does not stop a provider, verify its result, or authorize replay. Verify the live host and reconcile independently.', async () => {
+        if (ticketDetails !== detail || inspectedTicket !== ticketId ||
+            selected !== detail.ticket.orchestrationId || !effectReceipts.includes(receipt)) {
+          throw new Error('Demand or receipt changed before quarantine confirmation.');
+        }
+        const result = await call<{
+          ticketId:string; ticketRevision:number; effectKey:string; payloadSha256:string;
+          state:string; remoteResultVerified:boolean; providerDispatchedByCommand:boolean;
+          providerStoppedByCommand:boolean; externalEffectReplayAllowed:boolean;
+          requiresIndependentRemoteReconciliation:boolean; requiresLiveHostVerification:boolean;
+        }>('superagent_quarantine_pending_effect', {
+          ticketId, expectedRevision:revision, effectKey:receipt.effectKey,
+          payloadSha256:receipt.payloadSha256,
+        });
+        if (!result || result.ticketId !== ticketId || result.ticketRevision !== revision ||
+            result.effectKey !== receipt.effectKey || result.payloadSha256 !== receipt.payloadSha256 ||
+            result.state !== 'uncertain' || result.remoteResultVerified !== false ||
+            result.providerDispatchedByCommand !== false || result.providerStoppedByCommand !== false ||
+            result.externalEffectReplayAllowed !== false ||
+            result.requiresIndependentRemoteReconciliation !== true) {
+          effectReceipts = []; effectReceiptsLoaded = false;
+          throw new Error('Native quarantine acknowledgement is inconsistent; inspect receipts again.');
+        }
+        await refreshTicketDetails();
+        if (inspectedTicket === ticketId && ticketDetails?.ticket.id === ticketId) {
+          const nativeReceipts = await call<EffectReceipt[]>('superagent_effect_receipts', {ticketId, limit:50});
+          if (inspectedTicket === ticketId && ticketDetails?.ticket.id === ticketId) {
+            effectReceipts = nativeReceipts; effectReceiptsLoaded = true;
+          }
+        }
+        feedback = 'Native receipt quarantined as uncertain. No provider stop or remote outcome was verified; independent reconciliation is required.';
+      }, () => Array.from(host.querySelectorAll<HTMLElement>('[data-sa-quarantine-effect]'))
+        .find(button => button.dataset.saQuarantineEffect === receipt.effectKey) ?? null);
       return;
     }
     if (target.hasAttribute('data-sa-close-details')) {

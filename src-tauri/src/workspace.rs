@@ -1502,6 +1502,10 @@ pub fn image_data_url(root: &Path, path: &str) -> Result<String, String> {
         Some("svg") => "image/svg+xml",
         _ => return Err("Only PNG, JPEG, GIF, WebP and SVG images can be shown".into()),
     };
+    // Before opening: opening a FIFO blocks until a writer appears, and a device never ends.
+    if !fs::metadata(&target).map_err(|e| e.to_string())?.is_file() {
+        return Err("The image is missing or larger than 8 MB".into());
+    }
     let file = File::open(&target).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
@@ -1556,6 +1560,9 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     let in_git = inside.is_none_or(|relative| relative.components().any(|part| part.as_os_str() == ".git"));
     if !document(&target) || !document(&resolved) || in_git {
         return Err("Only PDF, Word (.docx), spreadsheet and image files can be shown".into());
+    }
+    if !fs::metadata(&resolved).map_err(|e| e.to_string())?.is_file() {
+        return Err("The file is missing or larger than 64 MB".into());
     }
     let file = File::open(&resolved).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -1700,6 +1707,30 @@ mod tests {
         assert!(image_data_url(&f.root, "notes.txt").is_err(), "not an image");
         assert!(image_data_url(&f.root, "../outside.png").is_err(), "outside the project");
         assert!(image_data_url(&f.root, "missing.png").is_err());
+    }
+
+    /// Round 11: a FIFO (or device) named like an image is refused before it is opened,
+    /// which would otherwise block the phone's request until a writer appeared.
+    #[cfg(unix)]
+    #[test]
+    fn fifos_named_like_images_or_documents_are_never_opened() {
+        let f = Fixture::new(false);
+        for name in ["x.png", "x.pdf"] {
+            let status = Command::new("mkfifo").arg(f.root.join(name)).status().unwrap();
+            assert!(status.success());
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let root = f.root.clone();
+        std::thread::spawn(move || {
+            let image = image_data_url(&root, "x.png");
+            let document = read_document_bytes(&root, "x.pdf");
+            let text = read_file(&root, "x.png".into());
+            let _ = done.send((image, document, text));
+        });
+        let (image, document, text) = finished.recv_timeout(std::time::Duration::from_secs(5)).expect("a FIFO blocked the read");
+        assert!(image.is_err());
+        assert!(document.is_err());
+        assert!(text.is_err());
     }
 
     #[test]

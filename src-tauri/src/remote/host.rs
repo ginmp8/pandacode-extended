@@ -21,6 +21,30 @@ pub(crate) fn is_method(method: &str) -> bool {
     METHODS.contains(&method)
 }
 
+fn merges_running() -> &'static StdMutex<HashSet<String>> {
+    static RUNNING: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+const MERGE_RUNNING: &str = "This pull request is already being merged.";
+
+/// Holds a task's place in [`merges_running`] until dropped (also when the call is dropped halfway).
+struct MergeClaim(String);
+
+impl Drop for MergeClaim {
+    fn drop(&mut self) {
+        merges_running().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn claim_merge(session_id: &str) -> Result<MergeClaim> {
+    let mut running = merges_running().lock().unwrap_or_else(|e| e.into_inner());
+    if !running.insert(session_id.to_owned()) {
+        return Err(MERGE_RUNNING.into());
+    }
+    Ok(MergeClaim(session_id.to_owned()))
+}
+
 pub(crate) const OFF: &str = "Remote control is off on this computer";
 pub(crate) const MAX_TEXT: usize = 100 * 1024;
 const SUBSCRIPTION: Duration = Duration::from_secs(10 * 60);
@@ -1612,11 +1636,14 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             }
         }
         Call::PullMerge { session_id, method } => {
+            let merging = claim_merge(&session_id)?;
             let (root, number) = linked_pull(&state, &session_id).await?;
             crate::github_pull::merge_flag(&method)?;
             let store = state.store.clone();
             let cache_session_id = session_id.clone();
             crate::blocking(move || {
+                // Hold the claim until the blocking GitHub call actually returns, even if the async caller drops.
+                let _merging = merging;
                 let link = crate::github_pull::merge(&root, number, &method)?;
                 store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link)).map(|_| ())
             })
@@ -5239,4 +5266,20 @@ mod tests {
         assert!(call[..call.find("Ok(providers)").unwrap()].contains("phone_provider_paths(&mut providers"));
     }
 
+
+    /// Round 23: `task.pullMerge` runs in the background lane, so a retry arriving while the
+    /// first merge runs is refused instead of merging twice; the claim ends with the call.
+    #[test]
+    fn one_pull_merge_per_task_runs_at_a_time() {
+        let first = claim_merge("merge-s1").unwrap();
+        assert_eq!(claim_merge("merge-s1").err().as_deref(), Some(MERGE_RUNNING));
+        let other = claim_merge("merge-s2").expect("another task's merge runs beside it");
+        drop(first);
+        drop(claim_merge("merge-s1").expect("free again once the first ends"));
+        drop(other);
+        let source = include_str!("host.rs");
+        let call = &source[source.find("Call::PullMerge { session_id, method } => {").unwrap()..];
+        let call = &call[..call.find("Ok(json!({}))").unwrap()];
+        assert!(call.find("claim_merge(&session_id)?").unwrap() < call.find("crate::github_pull::merge(").unwrap());
+    }
 }

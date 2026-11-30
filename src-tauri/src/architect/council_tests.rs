@@ -11308,6 +11308,57 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
             [&sid], |row| row.get::<_, i64>(0),
         ).unwrap() == 0, "the root objective cannot launch speculative child reviews");
     }
+    // Even while the underlying native session remains live, a paused or
+    // superseded persisted root must not admit leaves using an older snapshot.
+    {
+        let store = state.store.lock().unwrap();
+        let current = load(&store, &sid).unwrap().unwrap();
+        let raw = |id: &str| -> String {
+            store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1",
+                [id], |row| row.get(0)).unwrap()
+        };
+        let root_before = raw(&sid);
+        let children = child_council::inspect(&store, &current).unwrap();
+        let child_before: Vec<_> = children.iter().map(|child|
+            (child.child_session_id.clone(), raw(&child.child_session_id))).collect();
+        let counts = || -> (i64, i64, i64) {
+            (
+                store.db.query_row("SELECT COUNT(*) FROM architect_requests", [], |row| row.get(0)).unwrap(),
+                store.db.query_row("SELECT COUNT(*) FROM architect_workers", [], |row| row.get(0)).unwrap(),
+                store.db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap(),
+            )
+        };
+        let before = counts();
+        for field in ["status", "generation", "revision", "cycle", "objective", "policy"] {
+            let mut replacement = current.clone();
+            match field {
+                "status" => replacement.status = "paused".into(),
+                "generation" => replacement.generation += 1,
+                "revision" => replacement.revision += 1,
+                "cycle" => replacement.council_since += 1,
+                "objective" => replacement.objective.push_str(" (superseded)"),
+                "policy" => replacement.config.council.as_mut().unwrap().target = 9.5,
+                _ => unreachable!(),
+            }
+            let changed = serde_json::to_string(&replacement).unwrap();
+            store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+                rusqlite::params![&sid, &changed]).unwrap();
+            let denial = child_council::admit_leaves(&store, &current)
+                .expect_err("stale root cannot admit child leaves");
+            assert!(denial.contains(if field == "status" {
+                "child_council_revoked"
+            } else { "child_council_stale" }), "{field}: {denial}");
+            assert_eq!(raw(&sid), changed, "stale admission cannot overwrite the root");
+            assert_eq!(counts(), before, "stale admission cannot allocate native authority");
+            for (id, content) in &child_before {
+                assert_eq!(&raw(id), content, "{field}: child reservation changed");
+            }
+            store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+                rusqlite::params![&sid, &root_before]).unwrap();
+        }
+        assert_eq!(raw(&sid), root_before);
+        assert_eq!(counts(), before);
+    }
     // A copied sibling snapshot must never mint grants or save state under
     // the sibling's ID, even when both reserved configurations are identical.
     let (child_id, sibling_id, original, foreign, sibling_before, root_before, requests_before, workers_before) = {

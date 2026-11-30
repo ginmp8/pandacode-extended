@@ -2765,6 +2765,20 @@ pub(super) fn admit_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool> {
     {
         return Err("child_council_revoked: user accepted the root Council.".into());
     }
+    // A live native session alone does not authorize admission from an old
+    // TeamSnapshot. Use the same persisted root authority fence as the child
+    // scheduler, before pinning the artifact or issuing any new leaf grants.
+    if !super::active(&persisted.status) {
+        return Err("child_council_revoked: root task is no longer active.".into());
+    }
+    if persisted.generation != root.generation
+        || persisted.revision != root.revision
+        || persisted.council_since != root.council_since
+        || persisted.objective != root.objective
+        || persisted.config.council.as_ref() != root.config.council.as_ref()
+    {
+        return Err("child_council_stale: root snapshot changed before child admission.".into());
+    }
     if root.council_since <= 0 || root.objective.trim().is_empty()
         || !super::active(&root.status)
         || root.workers.iter().any(|w| !w.read_only && super::unsettled(&w.status))

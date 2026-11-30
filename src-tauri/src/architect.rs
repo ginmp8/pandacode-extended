@@ -736,6 +736,32 @@ fn native_reviewer_authority_rounds(
     }
 }
 
+/// A native reviewer must have one exact owner and no ordinary bot task,
+/// conversation or Shared Channel delivery, including terminal deliveries.
+fn native_reviewer_has_exclusive_owner(
+    store: &Store, parent_session_id: &str, worker: &Worker,
+) -> bool {
+    let owners: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM architect_workers WHERE session_id=?1
+         AND NOT EXISTS (
+            SELECT 1 FROM bot_threads WHERE session_id=?1
+            UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
+            UNION ALL SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1
+         )",
+        [&worker.session_id], |row| row.get(0),
+    ).unwrap_or(0);
+    if owners != 1 {
+        return false;
+    }
+    let linked: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM architect_workers
+         WHERE parent_session_id=?1 AND worker_id=?2 AND session_id=?3",
+        params![parent_session_id, &worker.id, &worker.session_id],
+        |row| row.get(0),
+    ).unwrap_or(0);
+    linked == 1
+}
+
 /**
  * A recorded reviewer grant and a scored message are not sufficient when the
  * native worker-to-session owner link was revoked or the session archived.
@@ -752,30 +778,14 @@ fn native_root_reviewer_session_is_current(
     {
         return false;
     }
-    // A scheduled review session cannot also belong to an ordinary bot chat
-    // or task. Native ownership and recorded grants alone cannot prove isolation.
-    let owners: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM architect_workers WHERE session_id=?1
-         AND NOT EXISTS (
-            SELECT 1 FROM bot_threads WHERE session_id=?1
-            UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
-         )",
-        [&worker.session_id], |row| row.get(0),
-    ).unwrap_or(0);
-    if owners != 1 {
+    if !native_reviewer_has_exclusive_owner(store, parent_session_id, worker) {
         return false;
     }
-    let linked: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM architect_workers
-         WHERE parent_session_id=?1 AND worker_id=?2 AND session_id=?3",
-        params![parent_session_id, &worker.id, &worker.session_id],
-        |row| row.get(0),
-    ).unwrap_or(0);
     // The native owner link alone does not prove which checkout the reviewer
     // assessed. Recheck the same project/worktree boundary as admission when
     // a persisted score is used for escalation, inspection or terminal proof.
     let Ok(parent) = store.session(parent_session_id) else { return false };
-    linked == 1 && store.session(&worker.session_id).is_ok_and(|session| {
+    store.session(&worker.session_id).is_ok_and(|session| {
         session.project_id == parent.project_id
             && session.worktree_path == parent.worktree_path
             && session.worktree_branch == parent.worktree_branch

@@ -252,7 +252,7 @@ pub(super) fn dispatch_state(
     // Direct Council seats inherit their root's mode; nested child seats
     // inherit plan mode. Compare the original task scope, not a blanket
     // full/plan assumption that would break legacy M1/M2.
-    if super::parent_of(&store, &reviewer_session.id)?.as_deref() != Some(parent)
+    if !super::native_reviewer_has_exclusive_owner(&store, parent, &team.workers[index])
         || reviewer_session.project_id != root_session.project_id
         || reviewer_session.worktree_path != root_session.worktree_path
         || reviewer_session.worktree_branch != root_session.worktree_branch
@@ -368,7 +368,7 @@ fn dispatch_file_state(
     let worker = &team.workers[index];
     let native = store.session(&worker.session_id)
         .map_err(|_| "reviewer_session_mismatch: native reviewer unavailable.".to_string())?;
-    if super::parent_of(&store, &native.id)?.as_deref() != Some(parent)
+    if !super::native_reviewer_has_exclusive_owner(&store, parent, worker)
         || native.project_id != root.project_id || native.worktree_path != root.worktree_path
         || native.worktree_branch != root.worktree_branch
         || native.mode != root.mode || native.archived || native.task_stage == "completed"

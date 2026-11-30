@@ -1251,7 +1251,7 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
     let before_scope_revocation = serde_json::to_value(
         load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
     ).unwrap();
-    for tamper in ["owner", "mode", "checkout", "branch"] {
+    for tamper in ["owner", "mode", "checkout", "branch", "channel"] {
         {
             let store = state.store.lock().unwrap();
             match tamper {
@@ -1280,6 +1280,14 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
                         [&native_reviewer_session.id],
                     ).unwrap();
                 }
+                "channel" => {
+                    store.db.execute(
+                        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                         VALUES('foreign-skill-owner','Foreign skill owner',?1,'codex','default','plan',?2,?2)",
+                        rusqlite::params![&original_root.project_id, storage::now()],
+                    ).unwrap();
+                    attach_executor_delivery_without_council(&store, &native_reviewer_session.id, "foreign-skill-owner");
+                }
                 _ => unreachable!(),
             }
         }
@@ -1296,6 +1304,9 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
         }
         {
             let store = state.store.lock().unwrap();
+            if tamper == "channel" {
+                store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+            }
             store.db.execute(
                 "UPDATE architect_workers SET parent_session_id=?2 WHERE session_id=?1",
                 rusqlite::params![&native_reviewer_session.id, &sid],
@@ -12305,6 +12316,23 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
         };
         let actor = coordination::Actor::Worker { id: worker_id, attempt };
         if assigned && !relink_denied {
+            let before = {
+                let store = state.store.lock().unwrap();
+                attach_executor_delivery_without_council(&store, &launch.sid, "file-security-child");
+                serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap()
+            };
+            let denied = reviewer_skill_evidence::dispatch_state(
+                &state, &launch.admission.parent, generation, &actor,
+                "pandacode_reviewer_file_verify",
+                json!({"criterionId":"child-file-proof"}),
+            ).unwrap_err();
+            assert!(denied.contains("native reviewer scope or read-only authority changed"), "{denied}");
+            {
+                let store = state.store.lock().unwrap();
+                assert_eq!(serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap(),
+                    before, "a Channel-owned leaf cannot create native file evidence");
+                store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+            }
             let other = checkout.join("relinked");
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("proof.txt"), contents).unwrap();
@@ -13233,9 +13261,34 @@ fn assert_native_root_reviewer_checkout(
     expected: &council_requests::NativeTaskCouncilReceipt,
 ) {
     let root = load(store, sid).unwrap().unwrap();
-    for reviewer in root.workers.iter().filter(|worker|
+    let reviewers = root.workers.iter().filter(|worker|
         worker.council.as_ref().is_some_and(|seat| seat.score.is_some())
-    ) {
+    ).collect::<Vec<_>>();
+    if let Some(first) = reviewers.first() {
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('foreign-root-review-owner','Foreign review owner',?1,'codex','default','plan',?2,?2)",
+            rusqlite::params![project, storage::now()],
+        ).unwrap();
+        attach_executor_delivery_without_council(store, &first.session_id, "foreign-root-review-owner");
+        for reviewer in &reviewers {
+            store.db.execute(
+                "UPDATE bot_shared_channel_deliveries SET session_id=?1 WHERE id='executor-only-delivery'",
+                [&reviewer.session_id],
+            ).unwrap();
+            assert!(!verified_council_pass(store, &root),
+                "{assignment}: a Channel-owned reviewer must revoke native approval");
+            assert!(council_requests::read_native_terminal(
+                store, sid, project, assignment, artifact, request_id,
+            ).is_err(), "{assignment}: a Channel-owned reviewer cannot replay terminal proof");
+        }
+        store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+        assert_eq!(council_requests::read_native_terminal(
+            store, sid, project, assignment, artifact, request_id,
+        ).unwrap(), expected.clone(),
+            "{assignment}: restoring exclusive native ownership must recover the same receipt");
+    }
+    for reviewer in reviewers {
         let original = store.session(&reviewer.session_id).unwrap().worktree_path;
         let different = format!("{}-foreign-review-checkout", original.as_deref().unwrap_or(""));
         store.db.execute(

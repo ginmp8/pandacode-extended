@@ -1,5 +1,27 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-11-30 — Storage and schedule provenance reconciliation
+
+Source main `b83127129b9bd1da7380d6694352c45b0fbbf285` (tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and registered baseline remain at app 0.3.165. Parent `0ee2acef61d5bfc645d14c2dc4b6796927752ec5` (tree `6d40c7a62568f532f1650cb9943bc1f70f26940e`) has 2,234 source paths, 2,135 exact (blob/type/mode), 99 shared differences, zero missing and 58 Extended-only. No new upstream delta; all seven application version fields match. Extended 0.12.0 remains DRAFT.
+
+Nine shared storage/scheduler/test paths were compared in full. Source/parent blob prefixes and observed differences:
+
+| Path under src-tauri/src/ | Source | Parent | Review |
+| --- | --- | --- | --- |
+| storage.rs | 1358a3b211d9 | bc202adaf96e | Extended schema 38, compatibility columns and bot repair; provenance replay defect corrected in this commit. |
+| storage/helpers.rs | 438cb7736c4c | f1496134cc33 | Additional rollback detection after model-audit initialization. |
+| storage/schema_v38/repair_tests.rs | 0638b53dfc41 | bd7e51ce82ae | Explicit busy_handler type for retained rusqlite. |
+| storage/sessions.rs | e9bddc7fca73 | a2da08f8efb8 | Two helpers visible to sibling modules; explicit ranking-column check even when trackers are usable. |
+| storage/tests_migrations.rs | f9f0ab7be31b | dd60f33f78de | Entire source line sequence retained; legacy v32 and v38 provenance repair tests added. |
+| storage/tests_upgrade_rollback.rs | e8abc7cedf52 | c1f5a5c5c45c | Historical writes replayed on schema 38; distinguishes stock schema-37 and Extended readers, adapts newer-schema test matrix. Does not claim stock executable rollback. |
+| storage/tests_upgrade_safety.rs | 7e18f932b4c9 | f65165223fa3 | Extended context fixtures and migration projection; projection now preserves already-recorded stock v37 flags. |
+| schedules/tests.rs | 2f0a5f645883 | 1b8265aedb99 | Extended schema/provenance, transaction and index regressions; adds stock v37 local/remote/agent case. |
+| attachments_tests.rs | 059d070b597f | 9f4a2e22bf30 | Mutable Store fixture for retained dependency API. |
+
+Concrete defect: stock schema 37 already stores local/remote provenance, but Extended's migration to 38 unconditionally marked every user schedule remote. This can suppress legitimate desktop-origin team schedules while remote full access is disabled. The schedule-file history on base/development shows `b74eed894a6350984a9f694c6d23e251198dede2` had schema 37 and no provenance column, while `78e73732a541c5363fb2086b3002c435ea5c15d8` first introduced that column together with schema 38. Preserve recorded flags on stock v37; keep the original fail-closed backfill for older schemas or a v37 database lacking the column, and always import any explicitly listed legacy remote IDs. No change to remote team authorization or schema number. Exact current migration SQL reproduced the incorrect local flag on SQLite 3.46.1 (expected 0, got 1). Seven supplemental SQL scenarios passed with the candidate condition (stock v37, missing-column v37, v36 with/without column, explicit legacy IDs, malformed settings, and v38). Native Rust regression and full suite remain unexecuted locally: Git DNS failed, Cargo/GH CLI unavailable. Parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46435631114) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46435643493) each reported nine successful jobs, two macOS Clippy jobs in progress, no failures at inspection. [Installer build](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311) remains a prior SHA with six platform artifacts and SBOM 0.3.165.
+
+The reviewed parent blobs above identify the original differences; the three modified code/test paths are pinned by this commit's tree. 32 of 99 shared differences have explicit review entries including this group, not 32 independently proven runtime equivalences. Remaining native acceptance includes stock/Extended database migration and recovery, scheduling and previously documented external/On-Off paths. Next concrete review group: bot context, queue and scheduler lifecycle, then MCP/cloud/VM, update/UI and dependency/build adaptations. No release approval or full functional parity claimed.
+
 ## 2026-11-30 — Connect source continuity and native test evidence
 
 Source `b83127129b9bd1da7380d6694352c45b0fbbf285` and Extended `684e247a7427ca40fa0f1b41a047454f56b6f585` remain at app 0.3.165. Fresh non-truncated trees confirm 2,234 upstream paths, 2,135 exact (blob/type/mode), 99 shared differences, zero missing and 58 Extended-only. All 210 note hashes and the release-date blob match, as do the seven application version fields. No new upstream delta or application version change. Extended 0.12.0 remains DRAFT.

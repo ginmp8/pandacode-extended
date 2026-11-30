@@ -738,8 +738,14 @@ impl Store {
                 if !exists {
                     migration.execute_batch("ALTER TABLE task_schedules ADD COLUMN saved_remotely INTEGER NOT NULL DEFAULT 0;").map_err(|e| e.to_string())?;
                 }
-                migration.execute_batch("UPDATE task_schedules SET saved_remotely=1 WHERE created_by='user';
-                  UPDATE task_schedules SET saved_remotely=1 WHERE id IN (SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{}' END,'$.remoteSaved') j WHERE s.id=1);
+                // Stock v37 already recorded provenance; historical Extended v37 lacked
+                // this column. Do not mark known local stock schedules as remote on import.
+                // Older schemas (even with an unreleased column) and missing-column v37
+                // still require the original fail-closed backfill.
+                if version < 37 || !exists {
+                    migration.execute_batch("UPDATE task_schedules SET saved_remotely=1 WHERE created_by='user';").map_err(|e| e.to_string())?;
+                }
+                migration.execute_batch("UPDATE task_schedules SET saved_remotely=1 WHERE id IN (SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{}' END,'$.remoteSaved') j WHERE s.id=1);
                   UPDATE scheduler_settings SET content=json_remove(content,'$.remoteSaved') WHERE id=1 AND json_valid(content);
                   PRAGMA user_version=38;").map_err(|e| e.to_string())?;
             }

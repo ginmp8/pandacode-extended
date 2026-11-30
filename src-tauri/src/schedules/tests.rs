@@ -112,6 +112,27 @@ fn extended_37_database_is_upgraded_to_38_without_skipping_remote_schedule_migra
 }
 
 #[test]
+fn upstream_v37_upgrade_preserves_existing_schedule_provenance() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let (local, remote, agent) = {
+        let store = store_at(&path);
+        let local = once(&store).id;
+        let remote = once(&store).id;
+        mark_saved_remotely(&store, &remote, true).unwrap();
+        let agent = create(&store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "agent", None, NOW).unwrap().id;
+        store.db.execute_batch("PRAGMA user_version=37;").unwrap();
+        (local, remote, agent)
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    assert!(!saved_remotely(&store, &local).unwrap(), "an already-migrated desktop schedule must remain local");
+    assert!(saved_remotely(&store, &remote).unwrap(), "remote provenance must not be cleared");
+    assert!(!saved_remotely(&store, &agent).unwrap(), "agent wakeups must remain local");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn weekly_next_run_picks_listed_days_and_daily_is_unchanged() {
     // Thursday 00:00 UTC: Monday and Friday at 09:00 → Friday the 2nd.
     let friday = next_run_on("weekly", None, Some("09:00"), &[1, 5], NOW, 0).unwrap();

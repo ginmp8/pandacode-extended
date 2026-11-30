@@ -348,6 +348,8 @@ fn link_thread(store: &Store, source_id: &str, ticket_id: &str, subject_key: &st
 /// A GitHub rename changes the display name, not the numeric repository
 /// identity. Fence competing Tickets even across explicitly configured names.
 /// Name-only legacy sources still conflict by name until both IDs are known.
+/// An explicitly staged Demand keeps its immutable thread ownership even
+/// when the operator removes its active subscription.
 fn conflicting_thread_ticket(
     tx: &rusqlite::Transaction<'_>, team_id: &str, repository: &str,
     subject_key: &str, ticket_id: &str, source_id: &str,
@@ -361,6 +363,13 @@ fn conflicting_thread_ticket(
            AND (previous_id.repository_id=candidate_id.repository_id
              OR (linked.repository=?2 COLLATE NOCASE
                AND (previous_id.repository_id IS NULL OR candidate_id.repository_id IS NULL)))
+         UNION ALL
+         SELECT a.ticket_id FROM sa_audit a
+         JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sa_source_repository_identity candidate_id ON candidate_id.source_id=?5
+         WHERE t.orchestration_id=?1 AND a.ticket_id<>?4
+           AND a.kind IN ('source_issue_subject','source_pull_subject')
+           AND a.detail=CAST(candidate_id.repository_id AS TEXT)||' / '||?3
          LIMIT 1",
         params![team_id,repository,subject_key,ticket_id,source_id],
         |row| row.get(0),
@@ -1726,6 +1735,25 @@ fn compatible_authenticated_repository_identity(
     ).map_err(|e| e.to_string())?;
     if conflicting_ticket {
         return Err("GitHub repository identity and thread already belong to another Ticket in this Team; reconcile links before observing.".into());
+    }
+    // Unlinking a subscription does not erase the immutable source admission.
+    // A previously name-only link must not acquire that identity on another
+    // Ticket after the original subscription has been removed.
+    let conflicting_admission: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM sa_source_thread_links current_link
+           JOIN sa_event_sources current_source ON current_source.id=current_link.source_id
+           JOIN sa_tickets owner ON owner.orchestration_id=current_source.orchestration_id
+             AND owner.id<>current_link.ticket_id
+           JOIN sa_audit a ON a.ticket_id=owner.id
+           WHERE current_link.source_id=?1
+             AND a.kind IN ('source_issue_subject','source_pull_subject')
+             AND a.detail=CAST(?2 AS TEXT)||' / '||current_link.subject_key
+         )",
+        params![source_id,id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if conflicting_admission {
+        return Err("GitHub repository identity and thread already have an admitted Demand in this Team; reconcile links before observing.".into());
     }
     let existing: Option<i64> = tx.query_row(
         "SELECT repository_id FROM sa_source_repository_identity WHERE source_id=?1",
@@ -4337,12 +4365,43 @@ mod tests {
         assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
             |row| row.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(reopened_demand["allowedSideEffects"], false);
+        // Unlinking the original subscription must not allow another Demand
+        // to acquire the original authenticated issue through manual linking.
+        assert!(link_thread(&store, &reopened_on.id, reopened_id, "issue:42").is_err());
+        let alias = create_source(&store, &team.id, "renamed/repo", "trusted-bot",
+            "issue_comment.created").unwrap();
+        // Legacy, unattested links are only local references. The first
+        // authenticated identity pin must reject the conflicting ownership.
+        link_thread(&store, &alias.id, reopened_id, "issue:42").unwrap();
+        {
+            let tx = store.db.unchecked_transaction().unwrap();
+            assert!(pin_authenticated_repository_identity(&tx, &alias.id, 456).is_err());
+        }
+        assert_eq!(inspect_source_integrity(&store, &alias.id).unwrap().repository_id, None);
+        unlink_thread(&store, &alias.id, reopened_id, "issue:42").unwrap();
+        {
+            let tx = store.db.unchecked_transaction().unwrap();
+            pin_authenticated_repository_identity(&tx, &alias.id, 456).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(link_thread(&store, &alias.id, reopened_id, "issue:42").is_err());
+        // The original owner can explicitly restore its subscription.
+        link_thread(&store, &alias.id, id, "issue:42").unwrap();
+        unlink_thread(&store, &alias.id, id, "issue:42").unwrap();
+        assert_eq!(list_thread_links(&store, reopened_id).unwrap().len(), 1);
+        assert_eq!(list_thread_links(&store, id).unwrap().len(), 0);
         drop(store);
         let reopened = Store::open_read_only(&path).unwrap();
         assert_eq!(count(&reopened), 2);
         assert_eq!(list_thread_links(&reopened, reopened_id).unwrap()[0].subject_key, "issue:43");
         assert_eq!(super::super::get_ticket(&reopened,id).unwrap().objective,
             "Inspect local checkout");
+        // The historical ownership survives a detached read-only restart.
+        let tx = reopened.db.unchecked_transaction().unwrap();
+        assert_eq!(conflicting_thread_ticket(&tx, &team.id, "renamed/repo",
+            "issue:42", reopened_id, &alias.id).unwrap().as_deref(), Some(id));
+        assert!(conflicting_thread_ticket(&tx, &team.id, "renamed/repo",
+            "issue:42", id, &alias.id).unwrap().is_none());
     }
 
     #[test]

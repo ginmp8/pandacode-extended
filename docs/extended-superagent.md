@@ -202,6 +202,13 @@ receipt, cursor or Ticket context writes. This preserves explicit native
 staging of permitted issue receipts; Observe does not launch providers or
 confer Auto execution authority.
 
+A staged Demand retains its immutable numeric repository and typed thread ownership
+when an operator unlinks the active subscription. Another Demand in the same Team
+cannot claim that thread through a manual link or first authenticated attestation
+of a legacy alias. The original owner may restore its subscription explicitly;
+different repository IDs, Teams and thread types remain independent. No new
+execution grant or inferred launch follows from linking or unlinking.
+
 ## Admission-pinned Worker Skill reference delivery (partial S2 / #148)
 
 The read-only Worker launch path now supports bounded, admission-pinned Skill

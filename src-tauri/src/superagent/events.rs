@@ -3139,6 +3139,11 @@ fn authenticated_linked_pr_checks(
     {
         return Err("Authenticated PR does not match the linked thread and immutable repository.".into());
     }
+    let expected_base_url = format!("https://api.github.com/repos/{}", selected.repository);
+    if pull.pointer("/base/repo/url").is_some_and(|url|
+        !url.as_str().is_some_and(|value| value.eq_ignore_ascii_case(&expected_base_url))) {
+        return Err("Authenticated PR base repository URL contradicts its verified identity.".into());
+    }
     let sha = pull.pointer("/head/sha").and_then(serde_json::Value::as_str)
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|ch| ch.is_ascii_hexdigit()))
         .ok_or("Authenticated PR has no valid exact head SHA.")?;
@@ -3185,9 +3190,12 @@ fn authenticated_linked_pr_checks(
         let associations = run.get("pull_requests")
             .and_then(serde_json::Value::as_array)
             .ok_or("Check Run has no verified PR association.")?;
-        let expected_base_url = format!("https://api.github.com/repos/{}", selected.repository);
         if associations.len() != 1
             || associations[0].get("number").and_then(serde_json::Value::as_u64) != Some(number)
+            // Older responses may omit the PR object ID. If supplied, it
+            // must agree with the independently fetched native PR object.
+            || associations[0].get("id").is_some_and(|id|
+                id.as_u64() != pull.get("id").and_then(serde_json::Value::as_u64))
             || associations[0].pointer("/head/sha").and_then(serde_json::Value::as_str) != Some(sha)
             || associations[0].pointer("/base/repo/id").and_then(serde_json::Value::as_u64) != Some(repository_id)
             || !associations[0].pointer("/base/repo/url")
@@ -7383,6 +7391,31 @@ mod tests {
         assert_eq!(found.len(),1);
         assert_eq!(pending,1);
         assert_eq!(app_id, Some(44));
+
+        // A present REST URL or PR numeric identity must not contradict the
+        // authenticated PR even for an empty or pending-only check window.
+        let empty = serde_json::json!({"total_count":0,"check_runs":[]});
+        let mut conflicting_pull = pull.clone();
+        conflicting_pull["base"]["repo"]["url"] =
+            serde_json::json!("https://api.github.com/repos/other/repo");
+        assert!(authenticated_linked_pr_checks(
+            &src,900,"pull:42",&conflicting_pull,&empty).is_err());
+        conflicting_pull["base"]["repo"]["url"] =
+            serde_json::json!("https://api.github.com/repos/owner/repo");
+        assert!(authenticated_linked_pr_checks(
+            &src,900,"pull:42",&conflicting_pull,&empty).is_ok());
+        let mut identified = listing.clone();
+        identified["check_runs"][0]["pull_requests"][0]["id"] = serde_json::json!(99);
+        identified["check_runs"][1]["pull_requests"][0]["id"] = serde_json::json!(99);
+        assert!(authenticated_linked_pr_checks(
+            &src,900,"pull:42",&pull,&identified).is_ok());
+        identified["check_runs"][1]["pull_requests"][0]["id"] = serde_json::json!(100);
+        assert!(authenticated_linked_pr_checks(
+            &src,900,"pull:42",&pull,&identified).is_err());
+        identified["check_runs"][1]["pull_requests"][0]["id"] = serde_json::json!(99);
+        identified["check_runs"][0]["pull_requests"][0]["id"] = serde_json::json!(100);
+        assert!(authenticated_linked_pr_checks(
+            &src,900,"pull:42",&pull,&identified).is_err());
         // All selected app identities, including unfinished runs, must agree
         // before the first per-run transaction could create a receipt.
         let mut broken = listing.clone();

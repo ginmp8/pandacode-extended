@@ -1833,6 +1833,11 @@ pub(crate) fn inspect_headless_effect_receipts_page(
     // its counter. Keep both observations on one SQLite snapshot rather than
     // claiming that an unresolved receipt has no pending remote work.
     let snapshot = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ticket_revision: i64 = snapshot.query_row(
+        "SELECT revision FROM sa_tickets WHERE id=?1",
+        [ticket_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?
+        .ok_or("SuperAgent Ticket not found.")?;
     let (receipts, next_cursor) = effects::receipt_history_page(
         &store, ticket_id, 100, before_created_at.zip(before_key), unresolved_only,
     )?;
@@ -1849,6 +1854,7 @@ pub(crate) fn inspect_headless_effect_receipts_page(
     let total_unresolved = pending_total + uncertain_total;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId": ticket_id,
+        "ticketRevision": ticket_revision,
         "receipts": receipts,
         "nextCursor": next_cursor.map(|(created_at, effect_key)| serde_json::json!({
             "createdAt": created_at, "effectKey": effect_key
@@ -2801,14 +2807,28 @@ pub(crate) fn headless_quarantine_pending_effect(
         "uncertain" => false,
         _ => return Err("Only pending or already uncertain effects may be quarantined.".into()),
     };
+    // The operator needs the same committed identity and live-host warning
+    // as the recovery inbox. A quarantine is not confirmation of provider stop.
+    let pending_remains: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_effect_receipts
+         WHERE ticket_id=?1 AND state='pending')",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let requires_live_host_verification = pending_remains
+        || potentially_live_unresolved_tickets(&store, Some(ticket_id), None)? > 0;
     tx.commit().map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId": ticket_id,
+        "ticketRevision": revision,
         "effectKey": effect_key,
+        "payloadSha256": original_digest,
         "state": "uncertain",
         "changed": changed,
+        "requiresLiveHostVerification": requires_live_host_verification,
+        "requiresIndependentRemoteReconciliation": true,
         "remoteResultVerified": false,
         "providerDispatchedByCommand": false,
+        "providerStoppedByCommand": false,
         "externalEffectReplayAllowed": false,
     })).map_err(|e| e.to_string())
 }
@@ -9807,6 +9827,11 @@ mod tests {
         let quarantine = |revision, digest: &str| headless_quarantine_pending_effect(
             &path, &ticket.id, revision, "github:comment:pending", digest,
         );
+        let inspection: serde_json::Value = serde_json::from_str(
+            &inspect_headless_effect_receipts(&path, &ticket.id).unwrap(),
+        ).unwrap();
+        assert_eq!(inspection["ticketRevision"], revision);
+        assert_eq!(inspection["receipts"][0]["payloadSha256"], digest);
         assert!(quarantine(revision+1, &digest).is_err());
         assert!(quarantine(revision, &"b".repeat(64)).is_err());
         assert!(headless_quarantine_pending_effect(
@@ -9827,12 +9852,20 @@ mod tests {
         ).unwrap();
         assert_eq!(first["state"],"uncertain");
         assert_eq!(first["changed"],true);
+        assert_eq!(first["ticketRevision"], revision);
+        assert_eq!(first["payloadSha256"], digest);
+        assert_eq!(first["requiresLiveHostVerification"], true);
+        assert_eq!(first["requiresIndependentRemoteReconciliation"], true);
+        assert_eq!(first["providerStoppedByCommand"], false);
         assert_eq!(first["remoteResultVerified"],false);
         assert_eq!(first["externalEffectReplayAllowed"],false);
         let repeat: serde_json::Value = serde_json::from_str(
             &quarantine(revision, &digest).unwrap(),
         ).unwrap();
         assert_eq!(repeat["changed"],false);
+        assert_eq!(repeat["ticketRevision"], revision);
+        assert_eq!(repeat["payloadSha256"], digest);
+        assert_eq!(repeat["requiresLiveHostVerification"], true);
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().revision, revision);
         assert_eq!(history(&store,&ticket.id,30).unwrap().iter()
             .filter(|audit|audit.kind=="headless_effect_quarantined").count(),1);
@@ -11346,6 +11379,18 @@ mod tests {
             assert_eq!(status["observationalOnly"], true);
             assert_eq!(status["automaticReplayAllowed"], false);
             assert_eq!(status["mandate"]["allowedSideEffects"], false);
+
+            // The effect-specific page must independently carry the exact
+            // Ticket revision for the operator's next CAS-guarded command.
+            let effects: serde_json::Value = serde_json::from_str(
+                &inspect_headless_effect_receipts(&store.path, &ticket.id).unwrap(),
+            ).unwrap();
+            let effect_revision = effects["ticketRevision"].as_i64().unwrap();
+            assert!(effect_revision == 100 || effect_revision == 101);
+            let expected_total = if effect_revision == 101 { 1 } else { 0 };
+            assert_eq!(effects["totalUnresolved"], expected_total);
+            assert_eq!(effects["receipts"].as_array().unwrap().len(), expected_total as usize);
+            assert_eq!(effects["requiresIndependentRemoteReconciliation"], expected_total != 0);
         }
         writer.join().unwrap();
         assert_eq!(history(&store, &ticket.id, 100).unwrap().len(), audit_before,

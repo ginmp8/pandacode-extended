@@ -6486,21 +6486,21 @@ fn next_work_item_with_preference(
         ready.push(item);
     }
     // A reviewed-plan request authorizes new items across the frozen routes.
-    // A paused Worker is not permission to reroute its item or retry an
-    // attempted item. Leave it planned and advance another independent new
-    // item only. The actual native admission still validates the selected
-    // member, profile, mandate and checkout lease.
+    // A paused, unsupported or profile-drifted Worker is not permission to
+    // reroute its item or retry an attempted item. Leave it planned and
+    // advance another independent new item only. Storage/snapshot failures
+    // still propagate; actual admission rechecks the member and authority.
     if prefer_new && ready.iter().any(|item| item.assignment_id.is_none()) {
         for item in ready.iter().copied().filter(|item| item.assignment_id.is_none()) {
             let worker_id = match item.worker_bot_id.as_deref() {
                 Some(worker) => worker.to_owned(),
                 None => ticket_worker(store, ticket_id)?,
             };
-            if !bots::get(store, &worker_id)?.paused {
+            if roster::reviewed_worker_available(store,ticket_id,&worker_id,item.worker_bot_id.is_some())? {
                 return Ok(Some(item.clone()));
             }
         }
-        return Err("All dependency-ready new WorkItems have paused Workers; inspect or resume their original routes.".into());
+        return Err("All dependency-ready new WorkItems have unavailable Workers (paused, unsupported or changed profile); inspect their original routes.".into());
     }
     let selected = ready.iter().copied()
         .find(|item| item.assignment_id.is_none() == prefer_new)
@@ -6509,17 +6509,29 @@ fn next_work_item_with_preference(
     Ok(Some(selected.clone()))
 }
 
-/// Pick the exact ready item's reviewed route, otherwise the legacy default.
-/// Both dispatch callers repeat this under their admission transaction.
-fn next_dispatch_worker(store: &Store, ticket_id: &str, prefer_new: bool) -> Result<String> {
-    if let Some(worker) = next_work_item_with_preference(store, ticket_id, prefer_new)?.and_then(|item| item.worker_bot_id) {
-        return Ok(worker);
+/// Bind the route and prompt to the same selected item. In particular, live
+/// checkout identity can change independently of the SQLite transaction.
+fn worker_for_selected_item(store: &Store, ticket_id: &str, selected: Option<&work_items::WorkItem>) -> Result<String> {
+    if let Some(worker) = selected.and_then(|item| item.worker_bot_id.as_ref()) {
+        return Ok(worker.clone());
     }
     ticket_worker(store, ticket_id)
 }
 
+#[cfg(test)]
+fn next_dispatch_worker(store: &Store, ticket_id: &str, prefer_new: bool) -> Result<String> {
+    let selected=next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    worker_for_selected_item(store,ticket_id,selected.as_ref())
+}
+
+#[cfg(test)]
 fn manual_work_item_context(store: &Store, ticket_id: &str, prefer_new: bool) -> Result<(String, Vec<String>)> {
-    let Some(selected) = next_work_item_with_preference(store, ticket_id, prefer_new)? else {
+    let selected=next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    selected_work_item_context(store,ticket_id,selected.as_ref())
+}
+
+fn selected_work_item_context(store: &Store, ticket_id: &str, selected: Option<&work_items::WorkItem>) -> Result<(String, Vec<String>)> {
+    let Some(selected) = selected else {
         return Ok((String::new(), Vec::new()));
     };
     if let Some(worker) = selected.worker_bot_id.as_deref() {
@@ -6733,7 +6745,8 @@ fn retry_blocked_with_active(
         return Err("Configured Council reviewers require a native task-bound review.".into());
     }
     let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
-    let selected_worker_id = next_dispatch_worker(store, ticket_id, prefer_new)?;
+    let selected_item = next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    let selected_worker_id = worker_for_selected_item(store,ticket_id,selected_item.as_ref())?;
     if members.worker_bot_ids.len() > 1 {
         // A legacy blocked Ticket must not acquire a new multi-member roster
         // merely because the Team changed while it was waiting. Compare the
@@ -6791,7 +6804,7 @@ fn retry_blocked_with_active(
     {
         return Err(RETRY_WORKER_OCCUPIED.into());
     }
-    let (mut work_context, work_item_ids) = manual_work_item_context(store, ticket_id, prefer_new)?;
+    let (mut work_context, work_item_ids) = selected_work_item_context(store,ticket_id,selected_item.as_ref())?;
     if let [item_id] = work_item_ids.as_slice() {
         if let Some(feedback)=rejected_work_item_feedback(store,ticket_id,item_id)? {
             // Correction feedback is mandatory packet context, not optional
@@ -6924,7 +6937,8 @@ fn prepare_coordinated_worker_with_active(
     }
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
     let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
-    let worker = direct_team_member(store, &config, &next_dispatch_worker(store, ticket_id, prefer_new)?)?;
+    let selected_item = next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    let worker = direct_team_member(store, &config, &worker_for_selected_item(store,ticket_id,selected_item.as_ref())?)?;
     if coordinator.paused || worker.paused || worker.project_id != config.project_id
     {
         return Err("A selected bot is unavailable or outside the immutable project scope.".into());
@@ -6963,7 +6977,7 @@ fn prepare_coordinated_worker_with_active(
     {
         return Err(COORDINATED_WORKER_OCCUPIED.into());
     }
-    let (work_context, work_item_ids) = manual_work_item_context(store, ticket_id, prefer_new)?;
+    let (work_context, work_item_ids) = selected_work_item_context(store,ticket_id,selected_item.as_ref())?;
     // Only the reviewed, persisted item is forwarded for a structured plan.
     // The original proposal remains in the Coordinator Assignment evidence.
     let advice = if structured_coordinator_advice(&plan) { "" } else { plan.as_str() };
@@ -19229,6 +19243,122 @@ mod tests {
             assert!(persisted.iter().any(|w| w.id == second.id && w.state == "accepted"));
 
             store.db.execute("UPDATE bots SET paused=0 WHERE id=?1", [first_worker]).unwrap();
+            let request = enqueue(&store, pending.revision, "resume-original-route").unwrap();
+            let (_, _, worker, packet) = dispatch(&mut store, &request).unwrap();
+            assert_eq!(worker, first_worker);
+            assert!(packet.contains(first.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            assert!(on_run_finished(&store, &session, true, "Original route evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 3 } else { 2 });
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn reviewed_plan_advances_independent_route_after_worker_profile_drift() {
+        for (coordinated, desktop) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('peer','Peer Worker','project','codex','default','plan',?1,?1)",
+                [storage::now()],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+                 VALUES(?1,'worker',1,'peer')", [&team.id],
+            ).unwrap();
+            let (ticket, launched) = admit_role_with_staging_member(
+                &mut store, &team.id, "Inspect independent components", "drifted-reviewed-route",
+                false, ManualAdmissionOptions { coordinate: coordinated, headless_staging: !coordinated,
+                    selected_worker_id: Some("worker") },
+            ).unwrap();
+            assert_eq!(launched, coordinated);
+            let id = &ticket.id;
+            if coordinated {
+                let session = assignment_session(&store, id).unwrap().unwrap();
+                assert!(on_run_finished(&store, &session, true, "Coordinator evidence").unwrap());
+            }
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"backend","summary":"Inspect backend","workerBotId":"worker","routingReason":"Backend specialist"},{"requestKey":"frontend","summary":"Inspect frontend","workerBotId":"peer","routingReason":"Frontend specialist"}]"#,
+            ).unwrap();
+            let items = work_items::plan_batch(
+                &store, id, get_ticket(&store, id).unwrap().revision, &plan,
+            ).unwrap();
+            // The ordering of equally timed WorkItems is by immutable ID.
+            let first = next_work_item(&store, id).unwrap().unwrap();
+            let second = items.iter().find(|item| item.id != first.id).unwrap();
+            let first_worker = first.worker_bot_id.as_deref().unwrap();
+            let second_worker = second.worker_bot_id.as_deref().unwrap();
+            let enqueue = |store: &Store, revision, key: &str| {
+                if desktop { headless_dispatch::enqueue_desktop_plan(store, id, revision, key) }
+                else { headless_dispatch::enqueue_plan(store, id, revision, key) }
+            };
+            let dispatch = |store: &mut Store, request: &headless_dispatch::DispatchRequest| {
+                if request.kind == "coordinated" {
+                    prepare_coordinated_worker_with_request(store, id, request.expected_revision, false, Some(request))
+                } else {
+                    retry_blocked_with_request(store, id, request.expected_revision, false, Some(request))
+                }
+            };
+            let original_model = bots::get(&store, first_worker).unwrap().model;
+            let original_profile: String = store.db.query_row(
+                "SELECT profiles_json FROM sa_ticket_profiles WHERE ticket_id=?1",
+                [id], |row| row.get(0),
+            ).unwrap();
+            // An invalid snapshot is systemic evidence failure, not an
+            // unavailable route; no independent dispatch may consume it.
+            store.db.execute("UPDATE sa_ticket_profiles SET profiles_json='[]' WHERE ticket_id=?1", [id]).unwrap();
+            assert!(next_work_item_with_preference(&store, id, true).unwrap_err()
+                .contains("Admitted Team profile"));
+            store.db.execute("UPDATE sa_ticket_profiles SET profiles_json=?2 WHERE ticket_id=?1",
+                params![id, original_profile]).unwrap();
+            store.db.execute("UPDATE bots SET model='changed-model' WHERE id=?1", [first_worker]).unwrap();
+            let revision = get_ticket(&store, id).unwrap().revision;
+            assert_eq!(next_work_item(&store, id).unwrap().unwrap().id, first.id);
+            // The ordinary one-item dispatch never silently substitutes its route.
+            let ordinary = if coordinated {
+                prepare_coordinated_worker_at_revision(&mut store, id, revision, false)
+            } else {
+                retry_blocked_at_revision(&mut store, id, revision, false)
+            };
+            assert!(ordinary.is_err());
+            store.db.execute("UPDATE bots SET paused=1 WHERE id=?1", [second_worker]).unwrap();
+            assert!(enqueue(&store, revision, "all-unavailable").is_err());
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert_eq!(get_ticket(&store, id).unwrap().revision, revision);
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 1 } else { 0 });
+
+            store.db.execute("UPDATE bots SET paused=0 WHERE id=?1", [second_worker]).unwrap();
+            // Desktop also covers drift after the reviewed request was
+            // durably authorized, before native admission.
+            if desktop {
+                store.db.execute("UPDATE bots SET model=?2 WHERE id=?1", params![first_worker, original_model]).unwrap();
+            }
+            let request = enqueue(&store, revision, "independent-route").unwrap();
+            if desktop {
+                store.db.execute("UPDATE bots SET model='changed-model' WHERE id=?1", [first_worker]).unwrap();
+            }
+            let (_, _, worker, packet) = dispatch(&mut store, &request).unwrap();
+            assert_eq!(worker, second_worker);
+            assert!(packet.contains(second.id.as_str()));
+            assert!(!packet.contains(first.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            let pending = accept(&store, id, waiting.revision).unwrap();
+            assert!(matches!(pending.state.as_str(), "blocked" | "queued"));
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            let persisted = work_items::list(&store, id, 100).unwrap().0;
+            assert!(persisted.iter().any(|w| w.id == first.id && w.state == "planned"
+                && w.assignment_id.is_none() && w.worker_bot_id.as_deref() == Some(first_worker)));
+            assert!(persisted.iter().any(|w| w.id == second.id && w.state == "accepted"));
+
+            store.db.execute("UPDATE bots SET model=?2 WHERE id=?1", params![first_worker, original_model]).unwrap();
             let request = enqueue(&store, pending.revision, "resume-original-route").unwrap();
             let (_, _, worker, packet) = dispatch(&mut store, &request).unwrap();
             assert_eq!(worker, first_worker);

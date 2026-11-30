@@ -10498,7 +10498,8 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     let receipt = council_requests::record_native_host_check(&store, &request, &passed).unwrap();
     assert!(receipt.check_passed);
     assert_eq!(receipt.check_name, "cargo check");
-    assert_eq!(receipt.schema_version, 3);
+    assert_eq!(receipt.schema_version, 4);
+    assert_eq!(receipt.review_snapshot_sha256.as_ref().unwrap().len(), 64);
     assert_eq!(receipt.review_team_revision, Some(binding.team_revision));
     assert_eq!(receipt.review_round, Some(binding.review_round));
     assert_eq!(council_requests::record_native_host_check(&store, &request, &passed).unwrap(), receipt);

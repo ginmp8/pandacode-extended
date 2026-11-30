@@ -456,6 +456,10 @@ pub struct NativeTaskHostCheckReceipt {
     pub review_team_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_round: Option<usize>,
+    /// Digest of the persisted root and current-cycle child review snapshots (v4).
+    /// Not a filesystem digest, a verified finding, or an approval token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_snapshot_sha256: Option<String>,
     pub observed_at: i64,
     pub check_passed: bool,
     pub output_truncated: bool,
@@ -844,10 +848,25 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilInspection> {
-    let mut inspected = inspect_native_task(
-        store, session_id, project_id, assignment_key, artifact_sha256, request_id,
-    )?;
-    let current = if inspected.host_checks.iter().any(|receipt| matches!(receipt.schema_version, 2 | 3)) {
+    // Read the inspector and its review snapshot in the same transaction.
+    // The bounded filesystem scan remains outside that transaction; repeat
+    // the native read afterwards to reject a changed review during inspection.
+    let inspect_with_digest = || native_task_snapshot(store, || {
+        let inspected = inspect_native_task(
+            store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+        )?;
+        let review_digest = if inspected.host_checks.iter().any(|receipt| receipt.schema_version == 4) {
+            Some(native_host_review_digest(
+                &native_receipt_team_snapshot(store, session_id)?,
+                &native_host_child_snapshot(store, session_id, &inspected.request.cycle_id)?,
+            )?)
+        } else {
+            None
+        };
+        Ok((inspected, review_digest))
+    });
+    let (mut inspected, review_digest) = inspect_with_digest()?;
+    let current = if inspected.host_checks.iter().any(|receipt| matches!(receipt.schema_version, 2..=4)) {
         let workspace = store.workspace_root(project_id, Some(session_id))?;
         let authorized = native_task_candidate(
             store, session_id, project_id, assignment_key, artifact_sha256, request_id.to_owned(),
@@ -858,11 +877,10 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
         crate::checks::validate_native_check_workspace(store, session_id, project_id, &workspace)?;
         let identity = crate::checks::current_native_check_identity(&workspace);
         crate::checks::validate_native_check_workspace(store, session_id, project_id, &workspace)?;
-        let after = inspect_native_task(
-            store, session_id, project_id, assignment_key, artifact_sha256, request_id,
-        )?;
+        let (after, after_digest) = inspect_with_digest()?;
         if after.request != inspected.request
             || after.host_checks != inspected.host_checks
+            || after_digest != review_digest
             || after.native.team_revision != inspected.native.team_revision
             || after.native.status.round != inspected.native.status.round
         {
@@ -888,30 +906,51 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
         } else {
             MatchState::CurrentSnapshotUnavailable
         };
-        use NativeTaskHostCheckReviewState as ReviewState;
-        let review_state = if receipt.schema_version != 3 {
-            ReviewState::LegacyUnpinned
-        } else if receipt.review_team_revision == Some(inspected.native.team_revision)
-            && receipt.review_round == Some(inspected.native.status.round)
-        {
-            ReviewState::MatchesCurrentReviewState
-        } else {
-            ReviewState::ReviewStateChanged
-        };
+        let review_state = native_host_check_review_state(
+            receipt, inspected.native.team_revision, inspected.native.status.round,
+            review_digest.as_deref(),
+        );
         NativeTaskHostCheckMatch { observation_id: receipt.observation_id.clone(), state, review_state }
     }).collect();
     Ok(inspected)
 }
 
 
+fn native_host_check_review_state(
+    receipt: &NativeTaskHostCheckReceipt, revision: u64, round: usize,
+    current_digest: Option<&str>,
+) -> NativeTaskHostCheckReviewState {
+    use NativeTaskHostCheckReviewState as ReviewState;
+    // V3 pinned only the root revision and round. A child can change without
+    // either moving; do not upgrade old observations to full snapshot matches.
+    if receipt.schema_version != 4 {
+        ReviewState::LegacyUnpinned
+    } else if receipt.review_team_revision == Some(revision)
+        && receipt.review_round == Some(round)
+        && current_digest.is_some()
+        && receipt.review_snapshot_sha256.as_deref() == current_digest
+    {
+        ReviewState::MatchesCurrentReviewState
+    } else {
+        ReviewState::ReviewStateChanged
+    }
+}
+
 fn native_host_check_is_current(
     receipt: &NativeTaskHostCheckReceipt, request: &NativeTaskCouncilRequest,
 ) -> bool {
-    matches!(receipt.schema_version, 1..=3)
-        && (if receipt.schema_version == 3 {
+    matches!(receipt.schema_version, 1..=4)
+        && (if receipt.schema_version >= 3 {
             receipt.review_team_revision.is_some() && receipt.review_round.is_some()
         } else {
             receipt.review_team_revision.is_none() && receipt.review_round.is_none()
+        })
+        && (if receipt.schema_version == 4 {
+            receipt.review_snapshot_sha256.as_ref().is_some_and(|hash|
+                hash.len() == 64 && hash.bytes().all(|b|
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        } else {
+            receipt.review_snapshot_sha256.is_none()
         })
         && !receipt.observation_id.trim().is_empty()
         && receipt.request_id == request.request_id
@@ -1046,6 +1085,13 @@ fn native_host_child_snapshot(
     let rows = stmt.query_map(params![session_id, pattern], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
+}
+
+/// Hash the same ordered root/child projection used by the launch and receipt
+/// fences. Length-delimited JSON serialization avoids ambiguous concatenation.
+fn native_host_review_digest(team: &str, children: &[String]) -> Result<String> {
+    let bytes = serde_json::to_vec(&(team, children)).map_err(|e| e.to_string())?;
+    Ok(digest(&bytes))
 }
 
 /// Capture the exact persisted native review state before executing the host
@@ -1208,7 +1254,7 @@ fn record_native_host_check_report_in_snapshot(
         return Err("council_task_denied: native check provenance is inconsistent.".into());
     }
     let receipt = NativeTaskHostCheckReceipt {
-        schema_version: if binding.is_some() { 3 } else { 2 }, observation_id: observation_id.to_owned(),
+        schema_version: if binding.is_some() { 4 } else { 2 }, observation_id: observation_id.to_owned(),
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
         cycle_id: request.cycle_id.clone(),
@@ -1219,6 +1265,8 @@ fn record_native_host_check_report_in_snapshot(
         manifest_sha256: manifest_sha256.to_owned(), source_snapshot_sha256,
         review_team_revision: binding.map(|pin| pin.team_revision),
         review_round: binding.map(|pin| pin.review_round),
+        review_snapshot_sha256: binding.map(|pin|
+            native_host_review_digest(&pin.team_snapshot, &pin.child_snapshot)).transpose()?,
         observed_at, check_passed, output_truncated,
     };
     if !native_host_check_is_current(&receipt, request) {
@@ -1433,9 +1481,26 @@ mod native_snapshot_tests {
                 params![child.id, "{\"revision\":2}"]).unwrap();
             assert_ne!(admitted, snapshot());
             let current = snapshot();
+            let current_digest = native_host_review_digest("root unchanged", &current).unwrap();
+            let mut observation = NativeTaskHostCheckReceipt {
+                schema_version: 4, observation_id: "observation".into(), request_id: "request".into(),
+                session_id: root.id.clone(), cycle_id: cycle.clone(), policy_sha256: "a".repeat(64),
+                task_scope_sha256: "b".repeat(64), artifact_correlation_sha256: "c".repeat(64),
+                check_name: "cargo check".into(), manifest_sha256: "d".repeat(64),
+                source_snapshot_sha256: Some("e".repeat(64)),
+                review_team_revision: Some(7), review_round: Some(2),
+                review_snapshot_sha256: Some(current_digest.clone()),
+                observed_at: 1, check_passed: true, output_truncated: false,
+            };
+            use NativeTaskHostCheckReviewState as ReviewState;
+            let matches = |receipt: &NativeTaskHostCheckReceipt| native_host_check_review_state(
+                receipt, 7, 2, Some(&native_host_review_digest("root unchanged", &snapshot()).unwrap()),
+            );
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             insert(&root.id, "native-council-child:41:old", "council_child", "{}");
             insert(&foreign.id, "native-council-child:42:a", "council_child", "{}");
             assert_eq!(current, snapshot(), "unrelated tasks and prior cycles must not invalidate a binding");
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             for (key, kind) in [
                 ("native-council-child-receipt:42:a", "council_child_receipt"),
                 ("native-council-child-s2-receipt:42:a", "council_child_s2_receipt"),
@@ -1448,7 +1513,15 @@ mod native_snapshot_tests {
                 store.db.execute("UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
                     params![root.id, key, "{\"changed\":true}"]).unwrap();
                 assert_ne!(before, snapshot(), "changed child receipt must invalidate an in-flight binding");
+                assert_eq!(matches(&observation), ReviewState::ReviewStateChanged,
+                    "a historical receipt cannot claim a current match after independent child changes");
             }
+            observation.schema_version = 3;
+            observation.review_snapshot_sha256 = None;
+            assert_eq!(matches(&observation), ReviewState::LegacyUnpinned);
+            let legacy_json = serde_json::to_string(&observation).unwrap();
+            assert!(!legacy_json.contains("reviewSnapshotSha256"));
+            assert_eq!(serde_json::from_str::<NativeTaskHostCheckReceipt>(&legacy_json).unwrap(), observation);
             assert!(native_host_child_snapshot(&store, &root.id, &format!("{}:42", foreign.id)).is_err());
         }
         std::fs::remove_dir_all(&directory).unwrap();

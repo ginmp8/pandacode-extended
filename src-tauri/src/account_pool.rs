@@ -668,6 +668,11 @@ mod tests {
     }
 
     #[test]
+    fn default_login_probe_does_not_read_unpooled_harnesses() {
+        assert_eq!(default_signed_in("unpooled-test-harness"), None);
+    }
+
+    #[test]
     fn a_default_setup_with_an_expired_codex_login_is_not_eligible() {
         let root = std::env::temp_dir().join(format!("pool-codex-default-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".codex")).unwrap();

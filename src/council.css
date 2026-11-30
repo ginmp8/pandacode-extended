@@ -94,7 +94,7 @@ html[data-theme] .council-panel.floating-menu{background:color-mix(in srgb,var(-
 @media(forced-colors:active){
   .council-row-mark,.council-row-mark[data-state-tone],.council-strip-state{color:CanvasText}
   .council-panel .ds-seg>.segment-thumb{display:none}
-  .council-panel .ds-seg>button[aria-pressed="true"]{color:CanvasText;font-weight:var(--weight-strong);outline:2px solid CanvasText;outline-offset:-2px}
+  .council-panel .ds-seg>button[aria-pressed="true"]{color:CanvasText;outline:2px solid CanvasText;outline-offset:-2px}
   .council-pulse,.council-glyph::after{forced-color-adjust:none;background:CanvasText;box-shadow:none}
 }
 

@@ -341,7 +341,9 @@ fn a_run_left_behind_forgets_its_reasons_and_answers() {
     let f = fixture();
     record_reason(&f.run_id, "Stopped: x.");
     in_flight(&format!("{}:9", f.run_id), true);
+    assert!(has_run(&f.run_id), "the live run is retained before cleanup");
     forget_run(&f.run_id);
+    assert!(!has_run(&f.run_id), "cleanup removes the registry entry itself");
     assert!(take_unresolved(&f.run_id).is_none());
     assert!(!is_in_flight(&format!("{}:9", f.run_id)));
 }

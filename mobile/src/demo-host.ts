@@ -2,7 +2,7 @@
 // of the relay, so sends, steers, approvals, answers and stops act on the local demo data and
 // nothing touches the network. Pure apart from the injected timer (tested in node).
 import { OFFLINE, UNKNOWN_METHOD, type Method } from './connect/rpc.ts';
-import { DEMO_HANDLERS } from './demo/index.ts';
+import { DEMO_HANDLERS, DEMO_RECONCILED_CORE } from './demo/index.ts';
 import { queueDemoMessage, takeQueuedDemoMessage } from './demo/composer.ts';
 import { SWITCH_METHODS, type Access } from './connect/api/hello.ts';
 import type { Bot, ConfigureParams, Message, StartParams, TaskSummary } from './connect/types.ts';
@@ -218,6 +218,10 @@ export async function demoCall(host: DemoHost, deviceId: string, method: Method,
     case 'bot.pause':
       host.set(next => withBot(next, deviceId, params.botId, { paused: !!params.paused, state: params.paused ? 'paused' : 'ready' }));
       return {};
+    case 'slash.list': return DEMO_RECONCILED_CORE['slash.list']({ host, deviceId, state: s, reply }, params);
+    case 'slash.resolve': return DEMO_RECONCILED_CORE['slash.resolve']({ host, deviceId, state: s, reply }, params);
+    case 'usage.get': return DEMO_RECONCILED_CORE['usage.get']({ host, deviceId, state: s, reply }, params);
+    case 'terminal.list': return DEMO_RECONCILED_CORE['terminal.list']({ host, deviceId, state: s, reply }, params);
     case 'host.hello': return demoHello();
     // The computer's own app: the demo has a release waiting, so App Review sees Update and restart.
     case 'host.updateStatus':
@@ -246,12 +250,12 @@ export async function demoCall(host: DemoHost, deviceId: string, method: Method,
 const DEMO_CORE: readonly Method[] = ['tasks.list', 'task.messages', 'subscribe', 'providers.list', 'providers.models', 'task.send', 'task.steer', 'task.stop',
   'approval.respond', 'input.respond', 'task.configure', 'task.start', 'task.pull', 'task.pullDetect', 'task.pullDiff', 'task.pullMerge', 'task.changes', 'task.diff',
   'task.teamResume', 'task.team', 'task.workerMessages', 'bots.list', 'bot.thread', 'bot.message', 'bot.pause', 'image.put', 'host.hello',
-  'host.updateStatus', 'host.checkUpdate', 'host.updateAndRestart'];
+  'host.updateStatus', 'host.checkUpdate', 'host.updateAndRestart', 'slash.list', 'slash.resolve', 'usage.get', 'terminal.list'];
 
 /** Core methods any approved phone may call, and those only Full may (the rest need Control),
  * as src-tauri/src/remote/grants.rs classifies them. */
 const DEMO_VIEW: ReadonlySet<string> = new Set(['tasks.list', 'task.messages', 'subscribe', 'providers.list', 'providers.models', 'task.pull', 'task.pullDiff',
-  'task.changes', 'task.diff', 'task.team', 'task.workerMessages', 'bots.list', 'bot.thread', 'host.hello', 'host.updateStatus']);
+  'task.changes', 'task.diff', 'task.team', 'task.workerMessages', 'bots.list', 'bot.thread', 'host.hello', 'host.updateStatus', 'slash.list', 'usage.get']);
 const DEMO_FULL_ONLY: ReadonlySet<string> = new Set(['task.start', 'task.pullMerge', 'task.teamResume', ...SWITCH_METHODS,
   // The computer's own update: installing restarts it and stops whatever runs there.
   'host.checkUpdate', 'host.updateAndRestart',

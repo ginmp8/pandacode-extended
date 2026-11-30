@@ -32,7 +32,9 @@ export type HostCapabilities =
 
 /** Methods a host from before host.hello may serve (some older ones lack pulls, bots or teams:
  * their 'Unknown method.' still lands in `missing` or the store's `outdated`). */
-export const LEGACY_METHODS: ReadonlySet<string> = new Set(METHODS.filter(m => m !== 'host.hello'));
+// Newer core methods still require negotiation; legacy hosts must not advertise them.
+const NEGOTIATED_CORE: ReadonlySet<string> = new Set(['host.hello', 'slash.list', 'slash.resolve', 'terminal.list', 'usage.get']);
+export const LEGACY_METHODS: ReadonlySet<string> = new Set(METHODS.filter(m => !NEGOTIATED_CORE.has(m)));
 
 const MAX_METHODS = 1000;
 const NAME = /^[\x21-\x7e]{1,64}$/;

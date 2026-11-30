@@ -168,6 +168,20 @@ test('the demo host.hello carries access, methodAccess and fullAccessSwitch, so 
   assert.equal(blockedBy(switchOff, 'task.send'), null);
 });
 
+test('reconciled core demo methods are advertised once and dispatch', async () => {
+  const { h } = host();
+  const { demoHello, demoMethodAccess } = await import('../src/demo-host.ts');
+  const methods = demoHello().methods;
+  for (const method of ['slash.list', 'slash.resolve', 'usage.get', 'terminal.list']) {
+    assert.equal(methods.filter(name => name === method).length, 1, method);
+  }
+  assert.deepEqual(['slash.list', 'slash.resolve', 'usage.get', 'terminal.list'].map(demoMethodAccess), ['view', 'control', 'view', 'full']);
+  assert.ok(Array.isArray((await demoCall(h, 'mac', 'slash.list', { sessionId: 'a' }) as { commands: unknown[] }).commands));
+  assert.ok(await demoCall(h, 'mac', 'slash.resolve', { sessionId: 'a', text: '/unknown' }));
+  assert.ok((await demoCall(h, 'mac', 'usage.get', {}) as { ledger: unknown }).ledger);
+  assert.ok(Array.isArray((await demoCall(h, 'mac', 'terminal.list', {}) as { terminals: unknown[] }).terminals));
+});
+
 test('feature methods fall through to src/demo handlers; unknown ones answer Unknown method.', async () => {
   const { h, state } = host();
   const { DEMO_GROUPS, DEMO_HANDLERS } = await import('../src/demo/index.ts');

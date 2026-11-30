@@ -44,6 +44,31 @@ async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | '
 
 test.describe('shared bot channels', () => {
 
+  test('retains the Channel Back control through a native detail refresh', async ({ page }) => {
+    test.setTimeout(60_000);
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: /^Chat with Scout/ }).click();
+    await expect(page.locator('#composer #prompt')).toBeVisible();
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(page.locator('#breadcrumb')).toContainText('#launch');
+    const back = page.getByRole('button', { name: 'Back to conversation' });
+    await expect(back).toBeVisible();
+    const original = await back.elementHandle();
+    expect(original).not.toBeNull();
+    await back.focus();
+    await back.hover();
+    await page.mouse.down();
+    try {
+      await refreshUnchangedChannel(page, 'sample-launch');
+      expect(await page.evaluate(old => old === document.querySelector('#breadcrumb .channel-back') && old === document.activeElement && old?.isConnected, original)).toBe(true);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(page.locator('#breadcrumb .bot-crumb')).toContainText('Scout');
+    await expect(page.locator('.conversation-pane')).not.toHaveClass(/channel-thread/);
+    await expect(page.locator('#composer #prompt')).toBeVisible();
+  });
+
   test('keeps the Channel settings button connected through a native detail refresh', async ({ page }) => {
     test.setTimeout(60_000);
     await showBots(page);

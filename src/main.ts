@@ -1717,7 +1717,9 @@ function renderHeader(): void {
   document.body.classList.toggle('shared-channel-thread', Boolean(state.sharedChannelId));
   if (state.sharedChannelId) {
     const channel = state.sharedChannelDetail;
-    $('#breadcrumb').innerHTML = `<button class="channel-back" data-action="close-shared-channel" aria-label="Back to conversation">${icon('chevron')}</button><span>${escape(channel ? `#${channel.name}` : 'Shared channel')}</span>`;
+    const breadcrumb = $('#breadcrumb');
+    const crumb = `<button class="channel-back" data-action="close-shared-channel" data-breadcrumb-channel-id="${escape(state.sharedChannelId)}" aria-label="Back to conversation">${icon('chevron')}</button><span>${escape(channel ? `#${channel.name}` : 'Shared channel')}</span>`;
+    if (!showsHtml(breadcrumb, crumb)) breadcrumb.innerHTML = crumb;
     return;
   }
   // A chat has no project: no project bar, deploy or run script.

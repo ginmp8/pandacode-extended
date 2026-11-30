@@ -71,9 +71,20 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
     if busy("SELECT EXISTS(SELECT 1 FROM sessions WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active')", "Goal")? {
         return Err("Pause active goals before updating an agent.".into());
     }
-    // Admission must inspect every team, including coordinators between turns.
-    if busy("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE json_extract(content,'$.status') IN ('running','waiting'))", "Team")? {
+    // Read the saved snapshots directly so a missing tracker row cannot admit an install.
+    // Accept JSON5 snapshots, like json_extract, and report malformed snapshots separately.
+    let team_checks = "SELECT EXISTS(
+         SELECT 1 FROM architect_teams
+         WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END IN ('running','waiting')
+     ), EXISTS(SELECT 1 FROM architect_teams WHERE NOT json_valid(content, 2))";
+    let (active_team, malformed_team): (bool, bool) = store.db
+        .query_row(team_checks, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|_| "Team state is unavailable.")?;
+    if active_team {
         return Err("Pause active teams before updating an agent.".into());
+    }
+    if malformed_team {
+        return Err("Cannot update an agent while a saved team snapshot is malformed JSON.".into());
     }
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("An agent update is already being installed.".into());
@@ -685,6 +696,31 @@ pub async fn update_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_admission_refuses_active_and_malformed_team_snapshots() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let task = store.create_session(&project_id, "codex", "default", "ask").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')",
+                [&task.id],
+            ).unwrap();
+            task.id
+        };
+        for (snapshot, expected) in [
+            (r#"{"status":"running"}"#, "Pause active teams before updating an agent."),
+            ("{status:'waiting',}", "Pause active teams before updating an agent."),
+            ("{not valid", "Cannot update an agent while a saved team snapshot is malformed JSON."),
+        ] {
+            state.store.lock().unwrap().db.execute(
+                "UPDATE architect_teams SET content=?1 WHERE session_id=?2",
+                rusqlite::params![snapshot, &sid],
+            ).unwrap();
+            assert_eq!(reserve_install(&state).err().as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn parses_bounded_agent_versions_without_lexical_order_or_command_fragments() {

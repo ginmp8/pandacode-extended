@@ -95,7 +95,7 @@ export function createFileTabs(deps: Deps) {
     const body = view.querySelector<HTMLElement>('.file-view-body')!;
     if (active.content === undefined) { body.innerHTML = '<div class="inspector-empty" role="status">Loading file…</div>'; return; }
     if (typeof active.content === 'string') {
-      renderDocument(body, active.path, active.content, path => deps.call<string>('workspace_image', { ...active.context, path }));
+      disposeOffice = renderDocument(body, active.path, active.content, path => deps.call<string>('workspace_image', { ...active.context, path }));
       body.scrollTop = scroll;
       return;
     }

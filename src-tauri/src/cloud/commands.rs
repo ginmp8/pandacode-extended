@@ -398,6 +398,21 @@ pub fn machines() -> Machines {
 }
 
 #[tauri::command]
+pub async fn cloud_digitalocean_catalog() -> Result<Value> {
+    crate::blocking(|| block(super::digitalocean::catalog())).await
+}
+
+/// Save the region and size new DigitalOcean droplets use, from Settings → Cloud.
+#[tauri::command]
+pub async fn cloud_digitalocean_set_options(region: Option<String>, size: Option<String>) -> Result<Vec<Connection>> {
+    crate::blocking(move || {
+        super::digitalocean::set_options(region, size)?;
+        Ok(connections())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn cloud_machines() -> Result<Machines> {
     crate::blocking(|| Ok(machines())).await
 }

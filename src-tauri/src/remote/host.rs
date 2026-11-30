@@ -36,6 +36,7 @@ const JOURNAL_EVENTS: usize = 2000;
 const JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 const JOURNAL_TOTAL: usize = 8 * 1024 * 1024;
 const JOURNAL_TASKS: usize = 2048;
+const JOURNAL_RETIRED: usize = 4096;
 /// A finished task's events are dropped once no viewer has followed it for this long.
 const JOURNAL_IDLE: Duration = Duration::from_secs(10 * 60);
 /// The part of a subscribe reply that replayed events may fill; the rest comes in later
@@ -1846,7 +1847,8 @@ fn cancel_start(start: &HostStart) -> Value {
     answer
 }
 
-/// Recent agent events of subscribed tasks, numbered by one process-wide `seq`, so a
+/// Recent agent events of subscribed tasks, numbered by one process-wide `seq` (each agent
+/// event also names its task's previous one as `prev`, so a viewer sees a gap), so a
 /// viewer that comes back gets exactly what it missed (docs/remote-access.md). `epoch`
 /// is new with every launch, when `seq` starts over.
 pub(crate) struct Journal {
@@ -1854,13 +1856,18 @@ pub(crate) struct Journal {
     seq: u64,
     bytes: usize,
     rings: HashMap<String, Ring>,
+    /// For tasks whose ring was dropped (swept or evicted) and that have had no event since:
+    /// (newest entry `seq`, newest agent event `seq`). A ring made again for one starts there,
+    /// so its first event's `prev` and a viewer's replay follow on with no false gap on a
+    /// long-open thread. An event nobody numbered forgets the task ([`Journal::unseen`]).
+    retired: HashMap<String, (u64, u64)>,
     /// A delayed sweep ([`sweep_later`]) is scheduled.
     sweeping: bool,
 }
 
 impl Default for Journal {
     fn default() -> Self {
-        Self { epoch: uuid::Uuid::new_v4().simple().to_string(), seq: 0, bytes: 0, rings: HashMap::new(), sweeping: false }
+        Self { epoch: uuid::Uuid::new_v4().simple().to_string(), seq: 0, bytes: 0, rings: HashMap::new(), retired: HashMap::new(), sweeping: false }
     }
 }
 
@@ -1869,6 +1876,9 @@ struct Ring {
     since: u64,
     /// The newest `seq` dropped to stay in bounds.
     dropped: u64,
+    /// The `seq` of the task's newest agent event (run ends aside), or `since`: the next
+    /// event's `prev`, so a viewer that never saw it knows it missed something.
+    last_event: u64,
     bytes: usize,
     /// When a viewer last followed the task or its run last ended.
     touched: Instant,
@@ -1904,11 +1914,31 @@ impl Journal {
         self.sweep(now);
         if self.rings.len() >= JOURNAL_TASKS {
             let quiet = self.rings.iter().min_by_key(|(_, ring)| ring.events.back().map_or(ring.since, |(seq, ..)| *seq)).map(|(id, _)| id.clone());
-            if let Some(ring) = quiet.and_then(|id| self.rings.remove(&id)) {
+            if let Some((id, ring)) = quiet.and_then(|id| self.rings.remove_entry(&id)) {
                 self.bytes -= ring.bytes;
+                self.retire(id, &ring);
             }
         }
-        self.rings.insert(session.to_owned(), Ring { since: self.seq, dropped: 0, bytes: 0, touched: now, finished: false, events: Default::default() });
+        let (since, last_event) = self.retired.remove(session).unwrap_or((self.seq, self.seq));
+        self.rings.insert(session.to_owned(), Ring { since, dropped: 0, last_event, bytes: 0, touched: now, finished: false, events: Default::default() });
+    }
+
+    /// Remembers where a dropped ring ended, within [`JOURNAL_RETIRED`] (the oldest go first).
+    fn retire(&mut self, session: String, ring: &Ring) {
+        let newest = ring.events.back().map_or(0, |(seq, _)| *seq).max(ring.since).max(ring.dropped).max(ring.last_event);
+        self.retired.insert(session, (newest, ring.last_event));
+        while self.retired.len() > JOURNAL_RETIRED {
+            let Some(oldest) = self.retired.iter().min_by_key(|(_, (seq, _))| *seq).map(|(id, _)| id.clone()) else { break };
+            self.retired.remove(&oldest);
+        }
+    }
+
+    /// A task had an event nobody numbered: a ring made for it later can't vouch for what
+    /// came before, so it starts at the current `seq` again.
+    fn unseen(&mut self, session: &str) {
+        if !self.retired.is_empty() {
+            self.retired.remove(session);
+        }
     }
 
     /// How long until the first finished ring goes idle, when no sweep is scheduled yet;
@@ -1933,14 +1963,13 @@ impl Journal {
     /// Drops the rings of finished tasks nobody has followed for [`JOURNAL_IDLE`]. Run on
     /// a new ring, a subscribe and a run end, and by [`sweep_later`] once a run end idles.
     fn sweep(&mut self, now: Instant) {
-        let bytes = &mut self.bytes;
-        self.rings.retain(|_, ring| {
-            let keep = !ring.finished || now.saturating_duration_since(ring.touched) < JOURNAL_IDLE;
-            if !keep {
-                *bytes -= ring.bytes;
+        let idle: Vec<String> = self.rings.iter().filter(|(_, ring)| ring.finished && now.saturating_duration_since(ring.touched) >= JOURNAL_IDLE).map(|(id, _)| id.clone()).collect();
+        for id in idle {
+            if let Some(ring) = self.rings.remove(&id) {
+                self.bytes -= ring.bytes;
+                self.retire(id, &ring);
             }
-            keep
-        });
+        }
     }
 
     /// Numbers and keeps an event of a recorded (or, with `subscribed`, newly recorded)
@@ -1953,15 +1982,22 @@ impl Journal {
         }
         if !self.rings.contains_key(session) {
             if !subscribed {
+                self.unseen(session);
                 return None;
             }
             self.watch(session);
         }
         self.seq += 1;
+        let ring = self.rings.get_mut(session)?;
         event["seq"] = json!(self.seq);
+        // Run ends go out in their own frames, after the events flushed with them, so only
+        // agent events chain: a viewer's cursor covers `prev` unless it missed an event.
+        if !finished {
+            event["prev"] = json!(ring.last_event);
+            ring.last_event = self.seq;
+        }
         let text = event.to_string();
         let size = text.len();
-        let ring = self.rings.get_mut(session)?;
         if subscribed || finished {
             ring.touched = now;
         }
@@ -3293,7 +3329,10 @@ async fn sweep_later(app: tauri::AppHandle, mut delay: Duration) {
 /// Run ends are journaled as `kind: "run.finished"` entries carrying the frame's fields; the
 /// live `run.finished` frame carries the same object, `seq` included.
 fn journal_and_enqueue(inner: &mut super::Inner, session_id: &str, mut value: Value, queue: Queue) -> Option<Duration> {
-    let subscribed = followed(inner, session_id)?;
+    let Some(subscribed) = followed(inner, session_id) else {
+        inner.journal.unseen(session_id);
+        return None;
+    };
     if queue == Queue::Settled && inner.subscribers.values().any(|s| s.finished.iter().any(|item| item["sessionId"] == session_id)) {
         return None;
     }
@@ -4619,6 +4658,62 @@ mod tests {
         journal.record("c", event("c", "tool", "x"), false).unwrap();
         assert_eq!(journal.missed("c", 2, REPLAY_BUDGET, true), Missed::Gap);
         assert!(matches!(journal.missed("c", 4, REPLAY_BUDGET, true), Missed::Events { events, .. } if events.len() == 1));
+    }
+
+    #[test]
+    fn each_agent_event_names_its_tasks_previous_event_so_a_viewer_sees_a_gap() {
+        let mut journal = Journal::default();
+        let mut tasks = vec![json!({"sessionId": "a"}), json!({"sessionId": "b"})];
+        journal.resume(&mut tasks, &HashMap::new(), None, REPLAY_BUDGET);
+        assert_eq!(tasks[0]["seq"], 0, "the subscribe's position");
+        let first = journal.record("a", event("a", "text", "x"), true).unwrap();
+        assert_eq!((first["seq"].as_u64(), first["prev"].as_u64()), (Some(1), Some(0)), "the first follows the subscribe's position");
+        journal.record("b", event("b", "tool", "ls"), true).unwrap();
+        let second = journal.record("a", event("a", "tool", "pwd"), true).unwrap();
+        assert_eq!((second["seq"].as_u64(), second["prev"].as_u64()), (Some(3), Some(1)), "another task's events don't count");
+        // A run end goes in its own frame after the events flushed with it: it is not chained,
+        // so the event after it still names the last agent event.
+        let end = journal.record("a", json!({"sessionId": "a", "kind": "run.finished", "text": ""}), true).unwrap();
+        assert!(end.get("prev").is_none());
+        let after = journal.record("a", event("a", "status", "idle"), true).unwrap();
+        assert_eq!(after["prev"], 3);
+        // A ring recorded again from a later point says so: its first event follows that point.
+        let mut fresh = Journal { seq: 41, ..Default::default() };
+        let late = fresh.record("c", event("c", "text", "x"), true).unwrap();
+        assert_eq!((late["seq"].as_u64(), late["prev"].as_u64()), (Some(42), Some(41)));
+        // A replay keeps each event's `prev`, a joined delta the first one's.
+        journal.record("a", event("a", "text", "1"), true).unwrap();
+        journal.record("a", event("a", "text", "2"), true).unwrap();
+        let Missed::Events { events, .. } = journal.missed("a", 5, REPLAY_BUDGET, true) else { panic!("no gap") };
+        assert_eq!((events.len(), events[0]["seq"].as_u64(), events[0]["prev"].as_u64()), (1, Some(7), Some(5)));
+    }
+
+    #[test]
+    fn a_ring_made_again_after_a_sweep_follows_on_from_where_the_task_left_off() {
+        let mut journal = Journal::default();
+        let first = journal.record("a", event("a", "text", "x"), true).unwrap();
+        journal.record("a", json!({"sessionId": "a", "kind": "run.finished", "text": ""}), true).unwrap();
+        for _ in 0..5 {
+            journal.record("b", event("b", "tool", "ls"), true).unwrap();
+        }
+        journal.sweep(Instant::now() + JOURNAL_IDLE + Duration::from_secs(1));
+        assert!(!journal.rings.contains_key("a"), "a's ring was swept");
+        // The thread stayed open: its next event names a's last one, not the current seq.
+        let next = journal.record("a", event("a", "text", "again"), true).unwrap();
+        assert_eq!(next["prev"], first["seq"]);
+        // A viewer that saw the run end replays with no gap.
+        assert!(matches!(journal.missed("a", 2, REPLAY_BUDGET, true), Missed::Events { events, .. } if events.len() == 1));
+
+        // An event nobody numbered while the ring was gone: the next one can't vouch for it.
+        let mut journal = Journal::default();
+        journal.record("c", event("c", "text", "x"), true).unwrap();
+        journal.record("c", json!({"sessionId": "c", "kind": "run.finished", "text": ""}), true).unwrap();
+        journal.record("d", event("d", "text", "y"), true).unwrap();
+        journal.sweep(Instant::now() + JOURNAL_IDLE + Duration::from_secs(1));
+        assert!(journal.record("c", event("c", "text", "unseen"), false).is_none());
+        let later = journal.record("c", event("c", "text", "z"), true).unwrap();
+        assert_eq!(later["prev"], 3, "starts at the seq it was made at");
+        assert_eq!(journal.missed("c", 2, REPLAY_BUDGET, true), Missed::Gap);
     }
 
     #[test]

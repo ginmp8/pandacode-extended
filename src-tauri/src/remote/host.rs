@@ -566,12 +566,15 @@ fn batch_methods<'a>(method: &str, params: &'a Value) -> impl Iterator<Item = &'
 fn cap_mode(call: Call, full_access: bool) -> Result<Call> {
     const SAFE: &str = "ask";
     if full_access {
-        return Ok(call);
+        return Ok(match call {
+            Call::Start(start) => Call::Start(start::Start { team: true, ..start }),
+            other => other,
+        });
     }
     let refuse = || Err(full_access_off());
     Ok(match call {
         Call::Start(start) if start.mode.as_deref() == Some("full") => return refuse(),
-        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), ..start }),
+        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), team: false, ..start }),
         Call::Configure { mode: Some(mode), .. } if mode == "full" => return refuse(),
         other => other,
     })
@@ -589,6 +592,82 @@ fn allow_task_mode(stored: &str, requested: Option<&str>, full_access: bool) -> 
         return Err(full_access_off());
     }
     Ok(())
+}
+
+/// Told to a remote device that would drive a team without "Full access for remote tasks".
+pub(crate) const TEAM_NEEDS_FULL_ACCESS: &str = "Team workers run with full access; allow full access for remote tasks to drive a team remotely.";
+
+/// Without "Full access for remote tasks", a task that leads a team (configured, active or
+/// not) is not prompted, steered or resumed remotely: its lead would dispatch workers, which
+/// always run in full access, whatever the lead's own mode.
+pub(crate) fn allow_remote_team(store: &crate::storage::Store, session_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let leads_team = crate::architect::leads_team(store, session_id)?;
+    if leads_team { Err(TEAM_NEEDS_FULL_ACCESS.into()) } else { Ok(()) }
+}
+
+/// [`allow_remote_team`] for a bot's thread on `channel` (its desktop thread for `bot.message`,
+/// `"schedule"` for `bot.runSchedule`), which the bot prompts; a thread not made yet leads no team.
+pub(crate) fn allow_remote_bot_team(store: &crate::storage::Store, bot_id: &str, channel: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let session: Option<String> = store
+        .db
+        .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?2", [bot_id, channel], |row| row.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    session.map_or(Ok(()), |session| allow_remote_team(store, &session, full_access))
+}
+
+/// `allow_remote_team` off the async runtime.
+pub(crate) async fn allow_remote_team_for(state: &AppState, session_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let (store, id) = (state.store.clone(), session_id.to_owned());
+    crate::blocking(move || allow_remote_team(&*store.lock().map_err(|e| e.to_string())?, &id, full_access)).await
+}
+
+/// Told to a remote device that would approve a request offering only a lasting permission.
+pub(crate) const LASTING_NEEDS_FULL_ACCESS: &str = "This approval would grant a lasting permission; allow full access for remote tasks to approve it remotely, or decline it.";
+
+/// Without "Full access for remote tasks", a request whose only allow choice is lasting
+/// (`providers::LASTING_ONLY`, e.g. ACP `allow_always`) is not approved remotely: the grant
+/// outlives this request. Declining stays allowed.
+fn allow_lasting(requests: &HashMap<String, AgentEvent>, request_id: &str, full_access: bool) -> Result<()> {
+    let lasting = requests.get(request_id).and_then(|event| event.data.as_ref()).is_some_and(|data| data[crate::providers::LASTING_ONLY] == true);
+    if lasting && !full_access { Err(LASTING_NEEDS_FULL_ACCESS.into()) } else { Ok(()) }
+}
+
+/// [`allow_lasting`] against the task's live pending requests (none when it is not running).
+fn allow_remote_lasting(state: &AppState, session_id: &str, request_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    // Not running: no pending request to approve, so the approval itself finds nothing to grant.
+    let Some(agent) = agents.get(session_id) else { return Ok(()) };
+    let requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
+    allow_lasting(&requests, request_id, full_access)
+}
+
+/// The gates an `approval.respond` passes before it is sent: only approving checks them.
+async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &str, approve: bool, full_access: bool) -> Result<()> {
+    if !approve {
+        return Ok(());
+    }
+    allow_remote_team_for(state, session_id, full_access).await?;
+    allow_remote_lasting(state, session_id, request_id, full_access)
+}
+
+/// Whether an `input.respond` response only cancels or declines the question
+/// (`{action: "cancel" | "decline"}`, or a questions form sent back with no answers).
+fn declines_input(response: &Value) -> bool {
+    matches!(response["action"].as_str(), Some("cancel" | "decline"))
+        || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
 }
 
 /// The response to one request frame, or None when it has no usable id.
@@ -1428,6 +1507,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::PutImage(chunk) => images::put(app, from, chunk).await,
         Call::Send { session_id, text, image_ids } => {
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             // Only images this caller just sent; they are now this task's.
             images::claim(app, from, &image_ids)?;
             // Like Enter in the composer: a running task queues the message.
@@ -1467,6 +1547,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::TeamResume { session_id } => {
             // Resuming starts agents again, so it follows the rule for prompts, not for Stop.
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             let store = state.store.clone();
             let id = session_id.clone();
             crate::blocking(move || {
@@ -1479,6 +1560,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Steer { session_id, text } => {
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             message_queue::steer_task(app.clone(), state, session_id, text).await
         }
         Call::Configure { session_id, model, effort, mode } => {
@@ -1500,12 +1582,16 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Approve { session_id, request_id, approve } => {
             local_task(&state, &session_id).await?;
+            allow_remote_approval(&state, &session_id, &request_id, approve, full_access).await?;
             crate::respond_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
             answered(app, session_id, "approval_cancelled", request_id);
             Ok(json!({}))
         }
         Call::Answer { session_id, request_id, response } => {
             local_task(&state, &session_id).await?;
+            if !declines_input(&response) {
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+            }
             crate::respond_user_input(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
             answered(app, session_id, "input_cancelled", request_id);
             Ok(json!({}))
@@ -1583,6 +1669,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             Ok(json!({"sessionId": session_id}))
         }
         Call::BotMessage { bot_id, text } => {
+            let store = state.store.clone();
+            let id = bot_id.clone();
+            crate::blocking(move || {
+                let store = store.lock().map_err(|e| e.to_string())?;
+                allow_task_mode(&crate::bots::get(&store, &id)?.mode, None, full_access)?;
+                allow_remote_bot_team(&store, &id, crate::bots::DESKTOP, full_access)
+            }).await?;
             let session_id = crate::bots::bot_message(app.clone(), bot_id, text, None, None, None).await?;
             Ok(json!({"sessionId": session_id}))
         }
@@ -3947,6 +4040,70 @@ mod tests {
             assert!(parse(true, gone, &json!({})).is_err(), "{gone}");
         }
         assert!(valid_id(&"a".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn a_remote_start_without_full_access_never_gets_the_default_team() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        // A saved default team that new tasks inherit.
+        let library = json!({"enabled": true, "lastSetup": {"architect": {"provider": "codex", "model": "default", "reasoningEffort": null}, "config": {"auto": true, "workers": [], "catalog": [{"id": "a", "name": "A", "provider": "codex", "model": "default", "reasoningEffort": null}], "maxParallel": 0, "maxRounds": 8, "maxAssignments": 24, "workspace": "shared", "summaryLimit": 3072}}, "activeProfileId": null, "profiles": []});
+        store.db.execute("INSERT OR REPLACE INTO architect_library(id,content) VALUES(1,?1)", [library.to_string()]).unwrap();
+        let params = json!({"projectId": project.id, "prompt": "Fix the parser.", "provider": "codex", "model": "default"});
+        let leads_team = |sid: &str| crate::architect::leads_team(&store, sid).unwrap();
+        for (full_access, team) in [(false, false), (true, true)] {
+            let Call::Start(start) = cap_mode(parse(true, "task.start", &params).unwrap(), full_access).unwrap() else { panic!("not a start") };
+            assert_eq!(start.team, team);
+            let task = start::create_task(&store, &project.id, &start).unwrap();
+            assert_eq!(leads_team(&task.id), team, "full access for remote tasks: {full_access}");
+            if !team {
+                // A plain task: nothing it runs can dispatch a worker.
+                assert!(allow_remote_team(&store, &task.id, false).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_team_lead_takes_no_remote_prompt_or_resume_without_full_access() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        // An Ask lead: its own mode passes the task-mode rule, but its workers run in full access.
+        let lead = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let plain = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        assert!(allow_task_mode(&lead.mode, None, false).is_ok());
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&lead.id]).unwrap();
+        // task.send, task.steer and task.teamResume all pass this gate.
+        assert_eq!(allow_remote_team(&store, &lead.id, false), Err(TEAM_NEEDS_FULL_ACCESS.into()));
+        assert!(allow_remote_team(&store, &lead.id, true).is_ok(), "allowed with full access for remote tasks");
+        assert!(allow_remote_team(&store, &plain.id, false).is_ok(), "a task without a team is unaffected");
+    }
+
+    #[test]
+    fn a_bot_thread_that_leads_a_team_takes_no_remote_prompt_without_full_access() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-team-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        assert!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, false).is_ok(), "no thread yet, no team");
+        let (desktop, _) = crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, "Scout · You").unwrap();
+        crate::bots::thread_session(&store, &bot, "schedule", "schedule", "Scout · Scheduled work").unwrap();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&desktop]).unwrap();
+        assert_eq!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, false), Err(TEAM_NEEDS_FULL_ACCESS.into()));
+        assert!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, true).is_ok(), "allowed with the switch");
+        assert!(allow_remote_bot_team(&store, &bot.id, "schedule", false).is_ok(), "the schedule thread leads no team");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A phone without the switch may still cancel or decline a lead's question, but not answer it.
+    #[test]
+    fn only_cancelling_or_declining_a_question_skips_the_team_gate() {
+        for stop in [json!({"action": "cancel", "content": null}), json!({"action": "decline", "content": null}), json!({"answers": {}})] {
+            assert!(declines_input(&stop), "{stop}");
+        }
+        for answer in [json!({"action": "accept", "content": {"a": 1}}), json!({"action": "accept"}), json!({"answers": {"q": {"answers": ["Ship it"]}}}), json!("free text"), json!(null), json!({"action": "accept", "answers": {}})] {
+            assert!(!declines_input(&answer), "{answer}");
+        }
     }
 
     #[test]

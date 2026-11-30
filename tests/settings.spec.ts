@@ -388,6 +388,38 @@ test('settings organization keeps agent diagnostics collapsed and retains the de
   await expect(defaultAgent).toHaveText('Kimi Code');
 });
 
+test('provider version reports update an open diagnostics row without replacing it', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /switch\s*\(command\)\s*\{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, `
+      if (command === 'list_providers') {
+        window.__reportProviderVersions = (versions, done = false) => {
+          listeners.get('provider-versions')?.forEach(callback => callback({ versions, done }));
+        };
+        return structuredClone(providers.map(provider => provider.id === 'claude'
+          ? {...provider, installed:true, path:'/sample/bin/claude', version:''}
+          : provider));
+      }
+      switch (command) {
+    `) });
+  });
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(prompt(page)).toBeEnabled();
+  await expect(page.locator('.task-item.selected')).toHaveCount(1);
+  await settings(page);
+  await tab(page, 'Agents').click();
+  const row = page.locator('.provider-diagnostic[data-provider="claude"]');
+  await row.locator('summary').click();
+  const retained = await row.elementHandle();
+  await expect(row.locator('.settings-provider-version')).toHaveText('Checking…');
+  await page.evaluate(() => (window as any).__reportProviderVersions({claude:'2.1.99'}, true));
+  await expect(row.locator('.settings-provider-version')).toHaveText('2.1.99');
+  expect(await retained!.evaluate(node => node === document.querySelector('.provider-diagnostic[data-provider="claude"]') && (node as HTMLDetailsElement).open)).toBe(true);
+});
+
 test('settings organization does not let a late provider refresh replace wallpaper controls or the draft', async ({ page }) => {
   await open(page);
   await prompt(page).fill('Keep my task draft through settings refresh.');

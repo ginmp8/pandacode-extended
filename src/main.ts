@@ -6024,19 +6024,78 @@ function showDeleteTask(task = session()): void {
   });
 }
 function showRename(task?: Session): void { const s = task ?? session(); if (!s) return; modal('Rename task', `<form id="rename-form" data-session-id="${escape(s.id)}"><label for="task-title" class="field-label">Task name</label><input id="task-title" name="title" value="${escape(s.title)}" maxlength="200" required><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">Save</button></div></form>`); document.querySelector<HTMLInputElement>('#task-title')?.select(); }
-let settingsDiscoveryGeneration = 0;
+/** The last real version seen per harness this launch. */
+const realVersions = new Map<ProviderId, string>();
+/** Versions `provider-versions` reported since the last list request, for a list answer that arrives after them. */
+let reportedVersions = new Map<ProviderId, string>();
+/** When the current probe round stops counting as pending: `done` from `provider-versions`, or the patience running out. */
+let versionsPendingUntil = 0;
+let providerVersionsTimer = 0;
+const PROVIDER_VERSIONS_PATIENCE_MS = 60_000;
+/** Whether a harness's version is still being probed: a round is out and has not reported this harness yet (a failed or
+ *  timed-out probe reports ''). Settings says "Checking…" for an installed harness with no version only then. */
+function providerVersionPending(id: ProviderId): boolean { return Date.now() < versionsPendingUntil && !reportedVersions.has(id); }
+/** Records a version; true when it replaces a different real one (a '' on either side never counts). */
+function versionReplaced(id: ProviderId, version: string): boolean {
+  if (!version) return false;
+  const before = realVersions.get(id);
+  realVersions.set(id, version);
+  return Boolean(before && before !== version);
+}
+let providerListGeneration = 0;
+/** A list request is going out: its probe reports again, so earlier reports no longer apply. */
+function askingProviderList(): number {
+  reportedVersions = new Map();
+  versionsPendingUntil = Date.now() + PROVIDER_VERSIONS_PATIENCE_MS;
+  window.clearTimeout(providerVersionsTimer);
+  providerVersionsTimer = window.setTimeout(() => settingsView?.providersChanged(state.providers), PROVIDER_VERSIONS_PATIENCE_MS + 50);
+  return ++providerListGeneration;
+}
+/** A landed list, merged: versions reported meanwhile fill its blanks, and a harness at the same path keeps the version
+ *  shown until its probe reports (a refresh never blanks it); models found this launch stay unless `keep` says otherwise
+ *  or the harness's version really changed. New objects throughout. */
+function mergeProviderList(found: Provider[], keep: (entry: Provider, previous: Provider) => boolean): Provider[] {
+  return found.map(entry => {
+    const previous = provider(entry.id);
+    const samePath = Boolean(entry.path && previous?.path === entry.path);
+    const version = entry.version || reportedVersions.get(entry.id) || (samePath ? previous!.version : '') || '';
+    if (versionReplaced(entry.id, version)) { modelCatalogs.delete(entry.id); return { ...entry, version, models: [] }; }
+    return { ...entry, version, models: previous && keep(entry, previous) ? previous.models : entry.models };
+  });
+}
+/** `provider-versions`: fills versions in place (Settings rows, no redraw, so open menus stay open) and drops the cached
+ *  models of a harness whose real version changed. */
+function providerVersionsReported(event: unknown): void {
+  const payload = event && typeof event === 'object' ? event as { versions?: unknown; done?: unknown } : undefined;
+  const versions = payload?.versions;
+  if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return;
+  const reported = Object.entries(versions as Record<string, unknown>).filter((pair): pair is [ProviderId, string] => typeof pair[1] === 'string');
+  reportedVersions = new Map([...reportedVersions, ...reported]);
+  // Each reported harness (a failed probe as '') stops pending on its own; `done` ends the round for the rest.
+  if (payload?.done === true) versionsPendingUntil = 0;
+  const byId = new Map(reported), dropped: ProviderId[] = [];
+  state.providers = state.providers.map(entry => {
+    // A probe that found nothing keeps the version already shown.
+    const version = byId.get(entry.id) || entry.version;
+    const replaced = versionReplaced(entry.id, version);
+    if (replaced) { modelCatalogs.delete(entry.id); dropped.push(entry.id); return { ...entry, version, models: [] }; }
+    return version === entry.version ? entry : { ...entry, version };
+  });
+  settingsView?.providersChanged(state.providers);
+  if (!dropped.length) return;
+  const s = session();
+  if (s && !s.remoteDevice && dropped.includes(s.provider)) void loadModels(s.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
+  refreshModelLabels(); refreshTeamProgress();
+}
 async function discoverSettingsProviders(): Promise<Provider[]> {
-  const generation = ++settingsDiscoveryGeneration;
+  const generation = askingProviderList();
   // Refresh also retries unchanged harnesses and invalidates their older in-flight metadata.
   modelCatalogs.clear();
   const providers = await call<Provider[]>('list_providers', { force: true });
-  if (generation !== settingsDiscoveryGeneration) return state.providers;
-  for (const found of providers) {
-    const previous = provider(found.id);
-    if (previous?.path === found.path && previous?.version === found.version) found.models = previous.models;
-  }
-  state.providers = providers;
-  return providers;
+  if (generation !== providerListGeneration) return state.providers;
+  state.providers = mergeProviderList(providers, (entry, previous) => Boolean(entry.path && previous.path === entry.path));
+  settingsView?.providersChanged(state.providers);
+  return state.providers;
 }
 /* Customize remains mounted when hidden so an in-flight import keeps its operation state.
  * It never re-initializes chats, bots or native harnesses. */
@@ -6129,7 +6188,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
     settingsView = mountSettings(host, {
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
-      theme: currentTheme(), preview, section, discover: discoverSettingsProviders,
+      theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending,
       projects: { list: userProjects, remove: removeProject },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
@@ -7690,6 +7749,7 @@ function refreshFileIcons(): void { if (state.inspector && state.inspectorTab ==
 async function boot(): Promise<void> {
   await subscribe('agent-event', onAgent);
   await subscribe('provider-models-changed', event => invalidateModels(event.provider));
+  await subscribe('provider-versions', providerVersionsReported);
   await subscribe('architect-event', onArchitect);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
@@ -7788,7 +7848,11 @@ async function boot(): Promise<void> {
   await connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction);
   await Promise.all([
     (async () => { [state.projects, state.sessions] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions')]); })(),
-    (async () => { state.providers = await call<Provider[]>('list_providers'); })(),
+    (async () => {
+      const generation = askingProviderList();
+      const found = await call<Provider[]>('list_providers');
+      if (generation === providerListGeneration) state.providers = mergeProviderList(found, () => false);
+    })(),
   ]);
   projectsListed = true;
   void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));

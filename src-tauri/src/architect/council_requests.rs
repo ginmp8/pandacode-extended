@@ -1045,7 +1045,7 @@ fn native_host_child_snapshot(
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![session_id, pattern], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
-    Ok(rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())?)
+    rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
 }
 
 /// Capture the exact persisted native review state before executing the host

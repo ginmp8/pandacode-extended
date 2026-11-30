@@ -256,6 +256,13 @@ async fn start_or_queue(
         let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
         return Ok(());
     }
+    if route.channel_id == crate::superagent::CHANNEL {
+        // Ingress pinned the native session. Do not promote ordinary channel
+        // work, select an Architect, or enter the public task launch route.
+        return crate::launch_native_superagent_task(
+            app.clone(), state, session_id.to_owned(), text, bot.project_id.clone(),
+        ).await;
+    }
     super::failover::remember_images(session_id, &image_ids);
     // A task's frozen native Mandate has not authorized provider/model changes.
     // Ordinary bot conversations keep their existing failover behavior.

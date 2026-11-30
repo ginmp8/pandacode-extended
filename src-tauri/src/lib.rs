@@ -1585,6 +1585,7 @@ struct RunAdmission<'a> {
     team: Option<architect::Admission>,
     /// Re-attach to a cloud task's remote run (`cloud_agents::resume`): no new turn.
     cloud_attach: bool,
+    native_superagent_dispatch: bool,
     /// An app-origin turn PandaCode itself starts (`launch_app_turn`).
     kind: Option<architect::internal_turns::CoordinationKind>,
 }
@@ -1652,6 +1653,7 @@ fn prepare_task_run_in_project(
     } else {
         architect::validate_admission(&store, &session_id, admission.team.as_ref())?;
     }
+    superagent::guard_dispatch_origin(&store, &session_id, admission.native_superagent_dispatch)?;
     let mut session = reconcile_inactive_task(&store, &agents, store.session(&session_id)?);
     // Both admission and registration hold agents -> Store in the same order,
     // so a running ordinary task cannot slip between SuperAgent's early busy
@@ -1700,7 +1702,8 @@ fn prepare_task_run_in_project(
         .to_string();
     // Extended bot-only hook after execution admission and before history handoff.
     // All non-bot tasks and special maintenance/Architect turns retain upstream behavior.
-    let text = if admission.team.is_none() && admission.goal.is_none()
+    let text = if !admission.native_superagent_dispatch
+        && admission.team.is_none() && admission.goal.is_none()
         && admission.kind.is_none() && admission.command.is_none()
         && slash_commands::split_command(&text).is_none()
     {
@@ -1942,6 +1945,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
             goal: None,
             team: None,
             cloud_attach: true,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -1969,6 +1973,7 @@ pub(crate) async fn launch_app_turn(
             goal: None,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: Some(kind),
             command: None,
         },
@@ -2006,6 +2011,29 @@ async fn launch_task_in_project(
     .await
 }
 
+/// Only the internal bot gateway invokes this after matching a live Ticket,
+/// Assignment and native thread; no public chat command accepts this origin.
+pub(crate) async fn launch_native_superagent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    expected_project: String,
+) -> Result<()> {
+    launch_operation_admitted(
+        app, state, session_id, Some(text), None,
+        OperationAdmission {
+            expected_project: Some(expected_project),
+            goal: None,
+            team: None,
+            cloud_attach: false,
+            native_superagent_dispatch: true,
+            kind: None,
+            command: None,
+        },
+    ).await
+}
+
 async fn launch_operation(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2026,6 +2054,7 @@ async fn launch_operation(
             goal,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -2052,6 +2081,7 @@ pub(crate) fn launch_team_task<'a>(
             goal: None,
             team: Some(admission),
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -2079,6 +2109,7 @@ pub(crate) fn launch_team_maintenance<'a>(
             goal: None,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: Some(command),
         },
@@ -2090,6 +2121,7 @@ struct OperationAdmission {
     goal: Option<task_controls::GoalLaunch>,
     team: Option<architect::Admission>,
     cloud_attach: bool,
+    native_superagent_dispatch: bool,
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// Already resolved by the caller, so it is not looked up again.
     command: Option<PreparedCommand>,
@@ -2108,15 +2140,23 @@ async fn launch_operation_admitted(
         goal,
         team: team_admission,
         cloud_attach,
+        native_superagent_dispatch,
         kind,
         command: prepared,
     } = admission;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
+    // Reject a generic chat/remote start of a native Assignment before
+    // resolving commands or reading any attachment. The final admission
+    // repeats this under the agents and Store locks.
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        superagent::guard_dispatch_origin(&store, &session_id, native_superagent_dispatch)?;
+    }
     let command = if prepared.is_some() {
         prepared
-    } else if goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
+    } else if !native_superagent_dispatch && goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
         prepare_command(&state, &session_id, text.as_deref(), Some(&app)).await?
     } else {
         None
@@ -2180,6 +2220,7 @@ async fn launch_operation_admitted(
             goal: goal_request,
             team: team_admission,
             cloud_attach,
+            native_superagent_dispatch,
             kind,
         },
     )?;

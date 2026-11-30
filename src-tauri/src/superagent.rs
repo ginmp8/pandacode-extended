@@ -4684,6 +4684,19 @@ pub(crate) fn guard_gateway_inbound(
     Ok(session_id)
 }
 
+/// Native task sessions are not ordinary chat targets. Only the internal
+/// gateway delivery that already resolved the authorized assignment can
+/// enter the provider preparation path; its durable authority is rechecked.
+pub(crate) fn guard_dispatch_origin(
+    store: &Store, session_id: &str, native_superagent_dispatch: bool,
+) -> Result<()> {
+    let task_owned = read_only_policy(store, session_id)?.is_some();
+    if task_owned != native_superagent_dispatch {
+        return Err("policy_unsupported: SuperAgent session requires its native assignment dispatch route.".into());
+    }
+    Ok(())
+}
+
 /// Called while the shared running-agent mutex and then the Store mutex
 /// are held, immediately before native run registration. This is the second
 /// admission fence after a durable SuperAgent lease was reserved: a normal bot
@@ -14606,6 +14619,48 @@ mod tests {
     }
 
     #[test]
+    fn native_provider_preparation_rejects_ordinary_dispatch_origin() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, started) = admit(
+            &mut store, &config.id, "Scoped objective", "native-dispatch-origin", false,
+        ).unwrap();
+        assert!(started);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let routed = guard_gateway_inbound(
+            &store, "worker", &ticket.id, "local-user", true,
+        ).unwrap();
+        assert_eq!(routed, session);
+        assert!(guard_dispatch_origin(&store, &session, true).is_ok());
+        assert!(guard_dispatch_origin(&store, &session, false).is_err());
+        let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
+        assert!(guard_dispatch_origin(&store, &ordinary.id, false).is_ok());
+        assert!(guard_dispatch_origin(&store, &ordinary.id, true).is_err());
+
+        let before_messages = store.messages(&session, None).unwrap().len();
+        let state = crate::AppState {
+            store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            agents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            terminals: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rejected = crate::prepare_task_run(
+            &state, session.clone(), Some("Unrelated chat instruction".into()), Vec::new(),
+            tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(matches!(rejected, Err(ref error) if error.contains("native assignment dispatch route")));
+        assert!(state.agents.lock().unwrap().is_empty());
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.messages(&session, None).unwrap().len(), before_messages);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, ticket.revision);
+        stop(&store, &ticket.id).unwrap();
+        assert!(guard_dispatch_origin(&store, &session, true).is_err());
+        assert!(guard_dispatch_origin(&store, &session, false).is_err());
+        assert!(guard_dispatch_origin(&store, &ordinary.id, false).is_ok());
+    }
+
+    #[test]
     fn native_gateway_route_pins_the_authorized_session_after_thread_remap() {
         let mut store = fixture();
         let config = enabled(&store);
@@ -18734,7 +18789,10 @@ mod tests {
 
     #[test]
     fn authorized_plan_continuation_requires_human_acceptance_and_current_revision() {
-        for (desktop,revoke) in [(false,false),(false,true),(true,false),(true,true)] {
+        for (desktop,revoke,recover) in [
+            (false,false,false),(false,true,false),(true,false,false),(true,true,false),
+            (false,false,true),(false,true,true),(true,false,true),(true,true,true),
+        ] {
             let mut store=fixture();
             let cfg=enabled(&store);
             let (ticket,_)=admit_role(&mut store,&cfg.id,"Inspect project","reviewed-plan",false,true).unwrap();
@@ -18774,14 +18832,37 @@ mod tests {
             store.db.execute_batch(
                 "CREATE TRIGGER deny_plan_continuation BEFORE INSERT ON sa_headless_plan_dispatch
                  WHEN NEW.previous_request_id IS NOT NULL
-                 BEGIN SELECT RAISE(ABORT,'test continuation failure'); END;",
+                 BEGIN SELECT RAISE(ABORT,'test continuation failure'); END;
+                 CREATE TRIGGER deny_continuation_pause BEFORE INSERT ON sa_audit
+                 WHEN NEW.kind='headless_plan_progression_paused'
+                 BEGIN SELECT RAISE(ABORT,'test pause receipt failure'); END;",
             ).unwrap();
+            // When neither continuation nor its durable pause can be persisted,
+            // acceptance must still roll back atomically.
             assert!(accept(&store,id,waiting.revision).is_err());
             assert_eq!(get_ticket(&store,id).unwrap().revision,waiting.revision);
             assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
             assert!(work_items::list(&store,id,100).unwrap().0.iter().all(|w|w.state=="planned"));
-            store.db.execute_batch("DROP TRIGGER deny_plan_continuation;").unwrap();
-            let queued=accept(&store,id,waiting.revision).unwrap();
+            store.db.execute_batch("DROP TRIGGER deny_continuation_pause;").unwrap();
+            let queued=if recover {
+                let paused=accept(&store,id,waiting.revision).unwrap();
+                assert_eq!(paused.revision,waiting.revision+1);
+                assert_eq!(paused.state,"queued");
+                assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+                let items=work_items::list(&store,id,100).unwrap().0;
+                assert!(items.iter().any(|w|w.id==root.id && w.state=="accepted"));
+                assert!(items.iter().any(|w|w.id==child.id && w.state=="planned"));
+                assert_eq!(store.db.query_row(
+                    "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_plan_progression_paused'",
+                    [id],|row|row.get::<_,i64>(0),
+                ).unwrap(),1);
+                store.db.execute_batch("DROP TRIGGER deny_plan_continuation;").unwrap();
+                enqueue(&store,paused.revision,"explicit-recovery").unwrap();
+                paused
+            } else {
+                store.db.execute_batch("DROP TRIGGER deny_plan_continuation;").unwrap();
+                accept(&store,id,waiting.revision).unwrap()
+            };
             assert_eq!(queued.state,"queued");
             assert!(accept(&store,id,waiting.revision).is_err());
             let reopened=Store::open_read_only(&store.path).unwrap();

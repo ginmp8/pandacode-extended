@@ -3478,8 +3478,8 @@ fn configure_command_with_agents(
     disabled: &std::collections::BTreeSet<String>,
     opencode_agents: &crate::skill_manager::OpenCodeAgents,
 ) {
-    claude_auth::configure(command, &config.provider);
     let use_model = !config.model.is_empty() && config.model != "default";
+    claude_auth::configure_model(command, &config.provider, use_model);
     match config.provider.as_str() {
         "codex" => {
             // Process-local options: never change the user's Codex settings.

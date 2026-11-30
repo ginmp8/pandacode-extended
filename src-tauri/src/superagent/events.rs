@@ -1548,10 +1548,9 @@ fn observe_authenticated_in_tx(
               AND observed_id.repository_id=link_id.repository_id
              JOIN sa_tickets ticket ON ticket.id=l.ticket_id
              WHERE l.subject_key=?2 AND linked.orchestration_id=?5
-               AND ticket.orchestration_id=?5
-               AND linked.repository=?6 COLLATE NOCASE",
+               AND ticket.orchestration_id=?5",
             params![&event.source_id,&event.subject_key,detail,at,
-                    &src.orchestration_id,&src.repository],
+                    &src.orchestration_id],
         ).map_err(|e| e.to_string())?;
     }
     // Advance the source cursor even for Off and ignored filters, preventing
@@ -3802,7 +3801,6 @@ fn linked_decisions_page_in_tx(
                    SELECT 1 FROM sa_source_thread_links l
                    JOIN sa_event_sources linked ON linked.id=l.source_id
                    WHERE l.ticket_id=?1 AND l.subject_key=d.subject_key
-                     AND linked.repository=observed.repository COLLATE NOCASE
                      AND linked.orchestration_id=observed.orchestration_id
                      AND (linked.id=observed.id OR EXISTS(
                        SELECT 1 FROM sa_source_repository_identity li
@@ -3822,8 +3820,9 @@ fn linked_decisions_page_in_tx(
         }
     }
     // A same-source legacy receipt remains visible after upgrade. A different
-    // event class needs matching, positive GitHub repository IDs and a
-    // receipt recorded at or after its own source attestation. Later identity
+    // event class needs matching, positive GitHub repository IDs (including
+    // after a rename) and a receipt recorded at or after its own source
+    // attestation. Later identity
     // pins cannot authenticate legacy name-only history retroactively.
     let mut stmt = tx.prepare(
         "SELECT d.source_id,d.delivery_id,d.actor,d.event_kind,d.subject_key,
@@ -3845,7 +3844,6 @@ fn linked_decisions_page_in_tx(
              SELECT 1 FROM sa_source_thread_links l
              JOIN sa_event_sources linked ON linked.id=l.source_id
              WHERE l.ticket_id=?1 AND l.subject_key=d.subject_key
-               AND linked.repository=observed.repository COLLATE NOCASE
                AND linked.orchestration_id=observed.orchestration_id
                AND (linked.id=observed.id OR EXISTS (
                  SELECT 1 FROM sa_source_repository_identity linked_identity
@@ -10094,6 +10092,77 @@ mod tests {
         assert_eq!(fresh.decisions.len(), 1);
         assert_eq!(fresh.decisions[0].delivery_id, "snapshot-other");
         assert_eq!(list_decisions(&store, &on.id, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn authenticated_renamed_repository_context_follows_original_ticket_and_cursor() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "rename-context", "orch");
+        insert_manual_ticket(&store, "unrelated-context", "orch");
+        let old = create_source(&store, "orch", "old/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        let renamed = create_source(&store, "orch", "new/fixture", "trusted-bot",
+            "issue_comment.created").unwrap();
+        let reused = create_source(&store, "orch", "old/fixture", "trusted-bot",
+            "issues.edited").unwrap();
+        let old = set_mode(&store, &old.id, old.policy_revision, "observe").unwrap();
+        let renamed = set_mode(&store, &renamed.id, renamed.policy_revision, "observe").unwrap();
+        let reused = set_mode(&store, &reused.id, reused.policy_revision, "observe").unwrap();
+        link_thread(&store, &old.id, "rename-context", "issue:42").unwrap();
+        let raw = |id: &str, repo: &str, repo_id: u64, kind: &str, action: &str|
+            serde_json::json!([{
+                "id": id, "created_at": "2026-11-12T09:00:00Z",
+                "type": kind, "repo": {"name": repo, "id": repo_id},
+                "actor": {"login": "trusted-bot"},
+                "payload": {"action": action, "issue": {"number": 42}}
+            }]);
+        let opened = raw("5000099001", "old/fixture", 101, "IssuesEvent", "opened");
+        let comment = raw("5000099002", "new/fixture", 101, "IssueCommentEvent", "created");
+        let foreign = raw("5000099003", "old/fixture", 202, "IssuesEvent", "edited");
+        for (src, event, id) in [(&old, &opened, 101), (&renamed, &comment, 101),
+            (&reused, &foreign, 202)] {
+            assert_eq!(poll_authenticated_events_with_repository_id(
+                &store, src, 0, event, "operator", 1, id,
+            ).unwrap().recorded, 1);
+        }
+        assert_eq!(poll_authenticated_events_with_repository_id(
+            &store, &renamed, 0, &comment, "operator", 1, 101,
+        ).unwrap().duplicates, 1);
+        let audit_count = |store: &Store| -> i64 {
+            store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id='rename-context'
+                 AND kind='source_context_observed'", [], |r| r.get(0),
+            ).unwrap()
+        };
+        assert_eq!(audit_count(&store), 2);
+        assert!(linked_decisions(&store, "unrelated-context", 10).unwrap().is_empty());
+        let expected = linked_decisions(&store, "rename-context", 10).unwrap();
+        assert_eq!(expected.len(), 2);
+        assert!(expected.iter().any(|row| row.source_id == renamed.id));
+        assert!(!expected.iter().any(|row| row.source_id == reused.id));
+        // An alias receipt is an authorized pagination anchor, even if
+        // the two source receipts share a timestamp and restart intervenes.
+        let alias = expected.iter().find(|row| row.source_id == renamed.id).unwrap();
+        let alias_cursor = LinkedActivityCursor { at:alias.at, source_id:alias.source_id.clone(),
+            delivery_id:alias.delivery_id.clone() };
+        let first = linked_decisions_page(&store, "rename-context", 1, None).unwrap();
+        let continuation = first.next_cursor.unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(audit_count(&reopened), 2);
+        assert!(linked_decisions_page(&reopened, "rename-context", 1,
+            Some(&alias_cursor)).is_ok());
+        let second = linked_decisions_page(&reopened, "rename-context", 1,
+            Some(&continuation)).unwrap();
+        assert_eq!(second.decisions.len(), 1);
+        assert_ne!(second.decisions[0].delivery_id, first.decisions[0].delivery_id);
+        assert!(second.next_cursor.is_none());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 0);
+        unlink_thread(&reopened, &old.id, "rename-context", "issue:42").unwrap();
+        assert!(linked_decisions_page(&reopened, "rename-context", 1,
+            Some(&alias_cursor)).is_err());
+        assert!(linked_decisions(&reopened, "rename-context", 10).unwrap().is_empty());
     }
 
     #[test]

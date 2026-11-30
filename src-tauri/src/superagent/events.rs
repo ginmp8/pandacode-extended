@@ -345,6 +345,28 @@ fn link_thread(store: &Store, source_id: &str, ticket_id: &str, subject_key: &st
     Ok(link)
 }
 
+/// A GitHub rename changes the display name, not the numeric repository
+/// identity. Fence competing Tickets even across explicitly configured names.
+/// Name-only legacy sources still conflict by name until both IDs are known.
+fn conflicting_thread_ticket(
+    tx: &rusqlite::Transaction<'_>, team_id: &str, repository: &str,
+    subject_key: &str, ticket_id: &str, source_id: &str,
+) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT l.ticket_id FROM sa_source_thread_links l
+         JOIN sa_event_sources linked ON linked.id=l.source_id
+         LEFT JOIN sa_source_repository_identity previous_id ON previous_id.source_id=linked.id
+         LEFT JOIN sa_source_repository_identity candidate_id ON candidate_id.source_id=?5
+         WHERE linked.orchestration_id=?1 AND l.subject_key=?3 AND l.ticket_id<>?4
+           AND (previous_id.repository_id=candidate_id.repository_id
+             OR (linked.repository=?2 COLLATE NOCASE
+               AND (previous_id.repository_id IS NULL OR candidate_id.repository_id IS NULL)))
+         LIMIT 1",
+        params![team_id,repository,subject_key,ticket_id,source_id],
+        |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())
+}
+
 fn link_thread_in_tx(
     store: &Store, tx: &rusqlite::Transaction<'_>, source_id: &str,
     ticket_id: &str, subject_key: &str,
@@ -372,23 +394,9 @@ fn link_thread_in_tx(
     // silently assign that same Team/repository/thread to another Ticket.
     // This check uses only trusted native source configuration and the local
     // operator's explicit thread link, never issue/PR text.
-    let conflicting: Option<String> = tx.query_row(
-        "SELECT l.ticket_id FROM sa_source_thread_links l
-         JOIN sa_event_sources linked ON linked.id=l.source_id
-         WHERE linked.orchestration_id=?1 AND linked.repository=?2 COLLATE NOCASE
-           AND l.subject_key=?3 AND l.ticket_id<>?4
-           -- Different attested GitHub repository IDs are distinct even when
-           -- a deleted repository name is later reused. Unknown stays fenced.
-           AND NOT EXISTS (
-             SELECT 1 FROM sa_source_repository_identity previous_id
-             JOIN sa_source_repository_identity candidate_id
-               ON candidate_id.source_id=?5
-             WHERE previous_id.source_id=linked.id
-               AND previous_id.repository_id<>candidate_id.repository_id
-           ) LIMIT 1",
-        params![&ticket.orchestration_id, &src.repository, subject_key, ticket_id, source_id],
-        |row| row.get(0),
-    ).optional().map_err(|e| e.to_string())?;
+    let conflicting = conflicting_thread_ticket(
+        tx, &ticket.orchestration_id, &src.repository, subject_key, ticket_id, source_id,
+    )?;
     if conflicting.is_some() {
         return Err("Source repository thread already belongs to another Ticket in this Team.".into());
     }
@@ -623,21 +631,9 @@ fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
         "SELECT ticket_id FROM sa_source_thread_links WHERE source_id=?1 AND subject_key=?2",
         params![source_id,pull_key], |r|r.get(0),
     ).optional().map_err(|e|e.to_string())?;
-    let conflicting: Option<String> = tx.query_row(
-        "SELECT l.ticket_id FROM sa_source_thread_links l
-         JOIN sa_event_sources s ON s.id=l.source_id
-         WHERE s.orchestration_id=?1 AND s.repository=?2 COLLATE NOCASE
-           AND l.subject_key=?3 AND l.ticket_id<>?4
-           AND NOT EXISTS (
-             SELECT 1 FROM sa_source_repository_identity previous_id
-             JOIN sa_source_repository_identity candidate_id
-               ON candidate_id.source_id=?5
-             WHERE previous_id.source_id=s.id
-               AND previous_id.repository_id<>candidate_id.repository_id
-           ) LIMIT 1",
-        params![&ticket.orchestration_id,&src.repository,pull_key,ticket_id,source_id],
-        |r|r.get(0),
-    ).optional().map_err(|e|e.to_string())?;
+    let conflicting = conflicting_thread_ticket(
+        &tx, &ticket.orchestration_id, &src.repository, pull_key, ticket_id, source_id,
+    )?;
     if conflicting.is_some() || previous.as_deref().is_some_and(|id|id!=ticket_id) {
         return Err("PR thread is already associated with another Ticket.".into());
     }
@@ -1709,6 +1705,27 @@ fn compatible_authenticated_repository_identity(
     ).map_err(|e| e.to_string())?;
     if conflicting_link {
         return Err("GitHub repository identity conflicts with another source linked to this Ticket; reconcile links before observing.".into());
+    }
+    // Two legacy links with different repository names could have been
+    // admitted before either acquired an ID. Do not attest the second
+    // conflicting Ticket or implicitly move its existing thread association.
+    let conflicting_ticket: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM sa_source_thread_links current_link
+           JOIN sa_event_sources current_source ON current_source.id=current_link.source_id
+           JOIN sa_source_thread_links peer_link
+             ON peer_link.subject_key=current_link.subject_key
+            AND peer_link.ticket_id<>current_link.ticket_id
+           JOIN sa_event_sources peer_source
+             ON peer_source.id=peer_link.source_id
+            AND peer_source.orchestration_id=current_source.orchestration_id
+           JOIN sa_source_repository_identity peer_identity ON peer_identity.source_id=peer_link.source_id
+           WHERE current_link.source_id=?1 AND peer_identity.repository_id=?2
+         )",
+        params![source_id,id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if conflicting_ticket {
+        return Err("GitHub repository identity and thread already belong to another Ticket in this Team; reconcile links before observing.".into());
     }
     let existing: Option<i64> = tx.query_row(
         "SELECT repository_id FROM sa_source_repository_identity WHERE source_id=?1",
@@ -10377,6 +10394,54 @@ mod tests {
         assert_eq!(tasks, 1, "Observation and correlation never admit work");
     }
 
+
+    #[test]
+    fn repository_rename_cannot_assign_one_thread_to_two_tickets() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "old-ticket", "orch");
+        insert_manual_ticket(&store, "new-ticket", "orch");
+        let old = create_source(&store, "orch", "old/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let renamed = create_source(&store, "orch", "new/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let legacy_alias = create_source(&store, "orch", "alias/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let reused = create_source(&store, "orch", "old/fixture",
+            "trusted-bot", "pull_request.reopened").unwrap();
+        let attest = |source_id: &str, repository_id: u64| {
+            let tx = store.db.unchecked_transaction().unwrap();
+            pin_authenticated_repository_identity(&tx, source_id, repository_id)?;
+            tx.commit().map_err(|e| e.to_string())
+        };
+        attest(&old.id, 101).unwrap();
+        attest(&renamed.id, 101).unwrap();
+        attest(&reused.id, 202).unwrap();
+        link_thread(&store, &old.id, "old-ticket", "pull:42").unwrap();
+        link_thread(&store, &renamed.id, "new-ticket", "issue:7").unwrap();
+        assert!(link_thread(&store, &renamed.id, "new-ticket", "pull:42").is_err());
+        assert!(link_issue_to_pull(&store, &renamed.id, "new-ticket",
+            "issue:7", "pull:42").is_err());
+        assert_eq!(list_thread_links(&store, "new-ticket").unwrap().len(), 1);
+        // Explicitly linked legacy aliases cannot acquire a conflicting
+        // numeric identity later, even across different configured names.
+        link_thread(&store, &legacy_alias.id, "new-ticket", "pull:42").unwrap();
+        assert!(attest(&legacy_alias.id, 101).is_err());
+        assert_eq!(inspect_source_integrity(&store, &legacy_alias.id).unwrap().repository_id, None);
+        unlink_thread(&store, &legacy_alias.id, "new-ticket", "pull:42").unwrap();
+        attest(&legacy_alias.id, 101).unwrap();
+        // Different attested repositories may reuse the same display name
+        // and thread number without inheriting the original association.
+        link_thread(&store, &reused.id, "new-ticket", "pull:42").unwrap();
+        assert!(linked_decisions(&store, "old-ticket", 10).unwrap().is_empty());
+        assert!(linked_decisions(&store, "new-ticket", 10).unwrap().is_empty());
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        drop(store);
+        let restarted = Store::open(&path).unwrap();
+        assert!(link_thread(&restarted, &renamed.id, "new-ticket", "pull:42").is_err());
+        assert_eq!(list_thread_links(&restarted, "new-ticket").unwrap().len(), 2);
+        assert_eq!(list_thread_links(&restarted, "old-ticket").unwrap().len(), 1);
+    }
 
     #[test]
     fn first_repository_attestation_cannot_split_preexisting_ticket_links() {

@@ -627,6 +627,17 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
     progress.report("finding", None, None);
     // Before any clone: the images must be ones this caller just sent.
     super::images::claim(app, from, &start.image_ids)?;
+    let image_ids = start.image_ids.clone();
+    let started = start_claimed(app, from, start, progress, cancel).await;
+    // Like `task.send`, `chat.start` and `team.start`: a start that failed gives its images
+    // back, so a retry with the same `startId` finds them.
+    if started.is_err() {
+        super::images::restore(app, from, &image_ids);
+    }
+    started
+}
+
+async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
     require_installed(&start.provider).await?;
     check(cancel)?;
     let handle = app.clone();
@@ -669,18 +680,51 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
     progress.report("starting", None, note.as_deref());
     // The caller mirrors the task from its first event.
     super::host::follow(app, from, &task.id);
-    crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await?;
+    let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
+    if let Err(error) = sent {
+        return Ok(made_but_not_sent(&task.id, error));
+    }
     Ok(match note {
         Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
         None => json!({"sessionId": task.id}),
     })
 }
 
+/// Round 11: the reply of a start whose task (or chat) was made but whose first message did
+/// not go. The start is remembered (`startStatus` reports it done) with the `sessionId`, so
+/// the phone opens the task it made, holding the prompt to retry, instead of an orphan it
+/// can't find; `error` says why the message did not go.
+pub(crate) fn made_but_not_sent(session_id: &str, error: String) -> Value {
+    json!({"sessionId": session_id, "sent": false, "error": error})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_made_task_whose_message_failed_still_answers_with_its_session() {
+        let reply = made_but_not_sent("s1", "Could not start claude.".into());
+        assert_eq!(reply, json!({"sessionId": "s1", "sent": false, "error": "Could not start claude."}));
+        let source = include_str!("start.rs");
+        let body = &source[source.find("progress.report(\"starting\"").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let send = body.find("crate::send_message(").unwrap();
+        assert!(!body[send..].starts_with("crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await?"));
+        assert!(body.find("made_but_not_sent(&task.id, error)").unwrap() > send);
+    }
+
+    #[test]
+    fn a_failed_start_gives_its_images_back() {
+        let source = include_str!("start.rs");
+        let body = &source[source.find("async fn start_task(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let claim = body.find("images::claim(app, from, &start.image_ids)?").expect("claimed first");
+        let restore = body.find("if started.is_err() {\n        super::images::restore(app, from, &image_ids);").expect("restored on failure");
+        assert!(restore > claim);
+    }
 
     fn project(id: &str) -> Project {
         Project { id: id.into(), name: id.into(), path: format!("/p/{id}"), added_order: 0 }

@@ -24,6 +24,21 @@ const TEAM_SAVE: &str =
 const TEAM_STATUS_SAVE: &str =
     "INSERT INTO architect_team_status(session_id,status) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status";
 
+// These Extended SuperAgent tables postdate the v37 fixture. Their
+// dependency-ordered teardown and expected upgraded schemas are explicit.
+const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
+    ("sa_effect_receipts", &["ticket_id", "effect_key", "payload_sha256", "state", "created_at", "updated_at"]),
+    ("sa_source_thread_links", &["source_id", "subject_key", "ticket_id", "created_at"]),
+    ("sa_event_decisions", &["source_id", "delivery_id", "repository", "actor", "event_kind", "subject_key", "sequence", "decision", "policy_revision", "at"]),
+    ("sa_event_sources", &["id", "orchestration_id", "repository", "actor_filter", "event_kind", "mode", "policy_revision", "last_sequence", "created_at", "updated_at"]),
+    ("sa_council_targets", &["ticket_id", "assignment_id", "session_id", "ticket_revision", "policy_revision", "artifact_sha256", "council_since", "council_generation", "council_config_sha256", "bound_at"]),
+    ("sa_audit", &["id", "ticket_id", "kind", "detail", "at"]),
+    ("sa_mandates", &["ticket_id", "actor", "authorization_id", "policy_revision", "project_id", "expires_at", "revoked", "allowed_tools", "allowed_side_effects", "created_at"]),
+    ("sa_assignments", &["id", "ticket_id", "bot_id", "session_id", "state", "attempt", "result", "created_at", "updated_at"]),
+    ("sa_tickets", &["id", "orchestration_id", "request_key", "objective", "actor", "source", "project_id", "worker_bot_id", "policy_revision", "state", "revision", "active_assignment_id", "original_admission_assignment_id", "evidence", "created_at", "updated_at"]),
+    ("sa_orchestrations", &["id", "name", "coordinator_bot_id", "worker_bot_id", "project_id", "enabled", "policy_revision", "created_at", "updated_at"]),
+];
+
 struct TestDatabase(PathBuf);
 
 impl TestDatabase {
@@ -285,6 +300,21 @@ INSERT INTO remote_cursors(device,session,epoch,seq) VALUES('laptop','host-id','
 INSERT INTO task_usage_links(session_id,harness_id,created_at) VALUES('lead','resume-lead',148);
 INSERT INTO extended_bot_context(bot_id,fresh_each_message) VALUES('bot-1',1);
 INSERT INTO extended_bot_channel_history(bot_id,include_history) VALUES('bot-1',0);
+INSERT INTO extended_bot_channel_history_overrides(bot_id,channel_id,mode) VALUES('bot-1','shared','exclude');
+INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,origin_channel_id,origin_external_id,recipients,depth,route,idempotency_key,created_at)
+    VALUES('post','assignment','bot-1','lead','channel','visitor','["bot-2"]',1,'[]','fixture-channel-action',153);
+INSERT INTO extended_bot_channel_results(delivery_id,result,state,updated_at)
+    VALUES('delivery','Evidence preserved','sent',154);
+INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,route)
+    VALUES('bot-mail','delivery','[]');
+INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+    VALUES('post','{"enabled":true}','["bot-2"]',155);
+INSERT INTO extended_channel_council_deliveries(delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at)
+    VALUES('delivery','shared','post','bot-2','fixture-cycle','Verify saved work','fixture-revision',156);
+INSERT INTO extended_channel_council_acceptances(delivery_id,cycle_id,council_since,dispatch_revision,changed_at,actor,reason,accepted_at)
+    VALUES('delivery','fixture-cycle',156,1,157,'local_user','Fixture acceptance',158);
+INSERT INTO extended_channel_council_followups(delivery_id,authorization_id,repository,revision,title,body,state,issue_url,updated_at)
+    VALUES('delivery','fixture-authorization','example/project','fixture-revision','Preserve evidence','Follow-up fixture','succeeded','https://example.test/issues/1',159);
 INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next_run_at,created_by,created_by_session,saved_remotely,created_at,updated_at)
     VALUES('timer','lead','Review later','Check the notes','interval',20,500,'user','worker',1,149,150);
 INSERT INTO task_schedule_runs(id,schedule_id,session_id,title,at,outcome,detail,sequence)
@@ -332,6 +362,11 @@ fn expect_stopped_subagent(before: &mut Snapshot, db: &Connection, worker: &str,
 #[test]
 fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     let (fixture, db) = TestDatabase::v37();
+    // Recreate the historical layout, rather than labeling empty modern
+    // SuperAgent tables as historical user data. Children precede parents.
+    for (table, _) in POST_V37_SUPERAGENT_TABLES {
+        batch(&db, &format!("DROP TABLE {table}"));
+    }
     batch(&db, CORE_ROWS);
     batch(&db, OTHER_USER_ROWS);
     install_legacy_team_status(&db);
@@ -345,7 +380,9 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     assert_eq!(scalar::<i64>(&db, "SELECT count(*) FROM architect_team_status"), 4);
     assert!(integrity_and_foreign_keys(&db).is_empty());
     let mut before = snapshot(&db, false);
-    assert!(before.values().all(|table| !table.rows.is_empty()), "every table needs a fixture row");
+    for (name, table) in &before {
+        assert!(!table.rows.is_empty(), "every historical table needs a fixture row: {name}");
+    }
 
     // Spill large uncommitted records into the WAL, then release the writer. The physical
     // frames survive rollback on the still-open connection and must never become visible.
@@ -411,6 +448,12 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
             .into_iter().map(str::to_owned).collect(),
         rows: Vec::new(),
     });
+    for (table, expected_columns) in POST_V37_SUPERAGENT_TABLES {
+        assert!(before.insert((*table).into(), TableSnapshot {
+            columns: expected_columns.iter().map(|column| (*column).to_owned()).collect(),
+            rows: Vec::new(),
+        }).is_none(), "{table} existed before its migration");
+    }
     assert_eq!(snapshot(&store.db, false), before);
     let upgraded = snapshot(&store.db, true);
     drop(store);
@@ -428,7 +471,20 @@ fn legacy_installs_with_partial_bot_schema_and_corrupt_rows_upgrade_cleanly() {
         let (fixture, db) = TestDatabase::v37();
         batch(
             &db,
-            "DROP TABLE bot_shared_channel_deliveries; DROP TABLE bot_shared_channel_messages;
+            // Recreate the old bot layout without leaving foreign keys to
+            // dropped parent tables. The production upgrade must recreate
+            // all of the sidecars as well as the upstream tables.
+            "DROP TABLE extended_channel_council_followups;
+            DROP TABLE extended_channel_council_acceptances;
+            DROP TABLE extended_channel_council_deliveries;
+            DROP TABLE extended_channel_council_requests;
+            DROP TABLE extended_bot_channel_history_overrides;
+            DROP TABLE extended_bot_channel_results;
+            DROP TABLE extended_bot_direct_routes;
+            DROP TABLE extended_bot_channel_actions;
+            DROP TABLE extended_bot_channel_history;
+            DROP TABLE extended_bot_context;
+            DROP TABLE bot_shared_channel_deliveries; DROP TABLE bot_shared_channel_messages;
             DROP TABLE bot_shared_channel_members; DROP TABLE bot_shared_channels; DROP TABLE bot_messages;",
         );
         if !has_bots {
@@ -522,7 +578,13 @@ fn legacy_installs_with_partial_bot_schema_and_corrupt_rows_upgrade_cleanly() {
             assert_eq!(bot.name, "Legacy bot");
             assert!(bot.color.is_empty());
         }
-        for table in ["bots", "bot_messages", "bot_shared_channels", "bot_shared_channel_deliveries"] {
+        for table in [
+            "bots", "bot_messages", "bot_shared_channels", "bot_shared_channel_deliveries",
+            "extended_bot_context", "extended_bot_channel_history", "extended_bot_channel_history_overrides",
+            "extended_bot_channel_actions", "extended_bot_channel_results", "extended_bot_direct_routes",
+            "extended_channel_council_requests", "extended_channel_council_deliveries",
+            "extended_channel_council_acceptances", "extended_channel_council_followups",
+        ] {
             assert!(
                 table_names(&upgraded.db).iter().any(|name| name == table),
                 "v{old_version}: missing {table}"

@@ -1024,6 +1024,30 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
         .ok_or("council_task_stale: native root team disappeared.".into())
 }
 
+/// Child reservations, child TeamSnapshots and native child receipts can change
+/// without bumping the root TeamSnapshot revision. Keep their current-cycle
+/// persisted projection in the same read transaction as the root binding.
+/// Historical cycles and unrelated root tasks must not invalidate the check.
+fn native_host_child_snapshot(
+    store: &Store, session_id: &str, cycle_id: &str,
+) -> Result<Vec<String>> {
+    let prefix = format!("{session_id}:");
+    let cycle = cycle_id.strip_prefix(prefix.as_str())
+        .and_then(|suffix| suffix.parse::<i64>().ok())
+        .filter(|cycle| *cycle > 0)
+        .ok_or("council_task_stale: invalid native host check cycle.")?;
+    let pattern = format!("native-council-child*:{cycle}:*");
+    let mut stmt = store.db.prepare(
+        "SELECT json_array(r.key,r.kind,r.worker_id,r.content,t.content)
+         FROM architect_requests AS r LEFT JOIN architect_teams AS t ON t.session_id=r.worker_id
+         WHERE r.parent_session_id=?1 AND r.kind IN ('council_child','council_child_receipt','council_child_s2_receipt','council_child_s3_receipt')
+           AND r.key GLOB ?2 ORDER BY r.key",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![session_id, pattern], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    Ok(rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())?)
+}
+
 /// Capture the exact persisted native review state before executing the host
 /// process. The raw snapshot stays in-process and is never returned to clients.
 #[derive(Clone, PartialEq, Eq)]
@@ -1032,6 +1056,7 @@ pub(crate) struct NativeHostCheckBinding {
     pub(crate) team_revision: u64,
     pub(crate) review_round: usize,
     team_snapshot: String,
+    child_snapshot: Vec<String>,
     workspace: std::path::PathBuf,
 }
 
@@ -1051,6 +1076,7 @@ pub(crate) fn prepare_native_host_check(
             return Err("council_task_stale: native host check authority was revoked.".into());
         }
         let team_snapshot = native_receipt_team_snapshot(store, &request.session_id)?;
+        let child_snapshot = native_host_child_snapshot(store, &request.session_id, &request.cycle_id)?;
         let workspace = store.workspace_root(&request.project_id, Some(&request.session_id))?;
         let current = inspect_native_task(
             store, &request.session_id, &request.project_id, &request.assignment_key,
@@ -1061,6 +1087,7 @@ pub(crate) fn prepare_native_host_check(
         )?;
         if current.request != *request
             || native_receipt_team_snapshot(store, &request.session_id)? != team_snapshot
+            || native_host_child_snapshot(store, &request.session_id, &request.cycle_id)? != child_snapshot
         {
             return Err("council_task_stale: native review state changed before host check.".into());
         }
@@ -1069,6 +1096,7 @@ pub(crate) fn prepare_native_host_check(
             team_revision: current.native.team_revision,
             review_round: current.native.status.round,
             team_snapshot,
+            child_snapshot,
             workspace,
         })
     })
@@ -1129,10 +1157,12 @@ fn record_native_host_check_report_in_snapshot(
     }
     let scope_before = native_task_scope_snapshot(store, &request.session_id)?;
     let team_before = native_receipt_team_snapshot(store, &request.session_id)?;
-    if binding.is_some_and(|pin|
-        pin.request_id != request.request_id || pin.team_snapshot != team_before)
-    {
-        return Err("council_task_stale: native review state changed during host check.".into());
+    if let Some(pin) = binding {
+        if pin.request_id != request.request_id || pin.team_snapshot != team_before
+            || pin.child_snapshot != native_host_child_snapshot(store, &request.session_id, &request.cycle_id)?
+        {
+            return Err("council_task_stale: native review state changed during host check.".into());
+        }
     }
     let current = inspect_native_task(
         store, &request.session_id, &request.project_id, &request.assignment_key,
@@ -1371,6 +1401,58 @@ fn read_native_terminal_in_snapshot(
 #[cfg(test)]
 mod native_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn native_host_child_snapshot_tracks_independent_current_cycle_changes() {
+        let directory = std::env::temp_dir().join(format!("council-host-child-snapshot-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        {
+            let store = Store::open(&directory.join("state.sqlite")).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let cycle = format!("{}:42", root.id);
+            let snapshot = || native_host_child_snapshot(&store, &root.id, &cycle).unwrap();
+            let insert = |parent: &str, key: &str, kind: &str, content: &str| {
+                store.db.execute(
+                    "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![parent, key, kind, content, child.id],
+                ).unwrap();
+            };
+            assert!(snapshot().is_empty());
+            insert(&root.id, "native-council-child:42:a", "council_child", "{}");
+            let reserved = snapshot();
+            assert_eq!(reserved.len(), 1);
+            store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                params![child.id, "{}"]).unwrap();
+            let admitted = snapshot();
+            assert_ne!(reserved, admitted);
+            store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+                params![child.id, "{\"revision\":2}"]).unwrap();
+            assert_ne!(admitted, snapshot());
+            let current = snapshot();
+            insert(&root.id, "native-council-child:41:old", "council_child", "{}");
+            insert(&foreign.id, "native-council-child:42:a", "council_child", "{}");
+            assert_eq!(current, snapshot(), "unrelated tasks and prior cycles must not invalidate a binding");
+            for (key, kind) in [
+                ("native-council-child-receipt:42:a", "council_child_receipt"),
+                ("native-council-child-s2-receipt:42:a", "council_child_s2_receipt"),
+                ("native-council-child-s3-receipt:42:a", "council_child_s3_receipt"),
+            ] {
+                let before = snapshot();
+                insert(&root.id, key, kind, "{}");
+                assert_ne!(before, snapshot(), "new child receipt must invalidate an in-flight binding");
+                let before = snapshot();
+                store.db.execute("UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                    params![root.id, key, "{\"changed\":true}"]).unwrap();
+                assert_ne!(before, snapshot(), "changed child receipt must invalidate an in-flight binding");
+            }
+            assert!(native_host_child_snapshot(&store, &root.id, &format!("{}:42", foreign.id)).is_err());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn native_receipt_snapshot_rejects_concurrent_child_evidence_change() {

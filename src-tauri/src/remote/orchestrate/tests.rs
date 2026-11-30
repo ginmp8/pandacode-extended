@@ -626,9 +626,18 @@ fn startup_gives_back_wakes_cut_off_by_a_quit() {
 
 #[test]
 fn an_unread_answer_in_memory_is_delivered_by_recovery() {
-    let (store, _, _) = store();
-    let session = format!("task-{}", uuid::Uuid::new_v4());
+    let (store, project, session) = store();
+    let mirrored = store.create_session(&project, "codex", "gpt", "ask").unwrap().id;
+    store.db.execute("UPDATE sessions SET remote_device='studio' WHERE id=?1", [&mirrored]).unwrap();
+    let missing = format!("task-{}", uuid::Uuid::new_v4());
+    assert!(links::restore_answer(&missing, "An answer for a missing task.".into()));
+    assert!(links::restore_answer(&mirrored, "An answer for a mirrored task.".into()));
     assert!(links::restore_answer(&session, "The user answered.".into()));
+    let recovered = recover_wakes(&store, &Default::default()).unwrap();
+    assert!(!recovered.contains(&missing), "a missing task cannot wake");
+    assert!(!recovered.contains(&mirrored), "a mirrored task cannot wake locally");
+    links::take_answer(&missing);
+    links::take_answer(&mirrored);
     assert!(recover_wakes(&store, &Default::default()).unwrap().contains(&session));
     let running: std::collections::HashSet<String> = [session.clone()].into();
     assert!(!recover_wakes(&store, &running).unwrap().contains(&session), "not while it runs");

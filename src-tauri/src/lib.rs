@@ -4110,7 +4110,9 @@ async fn start_terminal(
     }
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
-    blocking(move || {
+    let start_app = app.clone();
+    let terminal_id = blocking(move || {
+        let app = start_app;
         let state = app.state::<AppState>();
         let _admission = state
             .agents
@@ -4119,7 +4121,30 @@ async fn start_terminal(
         agent_updates::ensure_not_installing()?;
         terminal::start(app.clone(), terms, &root, cols, rows)
     })
-    .await
+    .await?;
+    // terminal.list on a phone groups shells by task; the webview adopts the ones it did not
+    // open itself (a phone's terminal.open comes through here too).
+    if let Some(session_id) = &session_id {
+        terminal::tag_output(&terminal_id, session_id);
+    }
+    let _ = app.emit(
+        "terminal-opened",
+        TerminalOpened { terminal_id: &terminal_id, project_id: &project_id, session_id: session_id.as_deref() },
+    );
+    Ok(terminal_id)
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalOpened<'a> {
+    terminal_id: &'a str,
+    project_id: &'a str,
+    session_id: Option<&'a str>,
+}
+/// One page of a terminal's recorded output, for a webview tab attaching to a running shell.
+const TERMINAL_REPLAY_PAGE: usize = 64 * 1024;
+#[tauri::command]
+async fn read_terminal_output(terminal_id: String, after: u64) -> Result<terminal::OutputChunk> {
+    terminal::read_output(&terminal_id, after, TERMINAL_REPLAY_PAGE)
 }
 #[tauri::command]
 async fn write_terminal(
@@ -5046,6 +5071,7 @@ pub fn run() {
                 resize_terminal,
                 close_terminal,
                 get_terminal_activity,
+                read_terminal_output,
                 get_terminal_preferences,
                 get_metrics,
                 list_local_servers,

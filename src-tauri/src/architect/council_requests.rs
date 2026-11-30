@@ -656,9 +656,33 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
          AND EXISTS (SELECT 1 FROM sessions AS s JOIN projects AS p ON p.id=s.project_id
                      WHERE s.id=?1 AND json_array(s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,s.mode,p.path)=?8)";
 
+/// Keep multi-table native authority verification and any receipt/admission
+/// write on one SQLite snapshot. In WAL mode a competing commit after our
+/// first read makes a write upgrade fail rather than persist stale proof.
+/// A caller already inside a transaction owns its commit/rollback boundary.
+/// This is database consistency, not an attestation of filesystem bytes.
+fn native_task_snapshot<T>(store: &Store, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !store.db.is_autocommit() {
+        return operation();
+    }
+    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let result = operation()?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 /// Existing architect_requests provides task-scoped, cascade-deleted storage.
 /// This is a native-only operation; it does not launch or grant reviewers.
 pub(crate) fn admit_native_task(
+    store: &Store, session_id: &str, project_id: &str,
+    assignment_key: &str, artifact_sha256: &str,
+) -> Result<NativeTaskCouncilRequest> {
+    native_task_snapshot(store, || admit_native_task_in_snapshot(
+        store, session_id, project_id, assignment_key, artifact_sha256,
+    ))
+}
+
+fn admit_native_task_in_snapshot(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str,
 ) -> Result<NativeTaskCouncilRequest> {
@@ -755,6 +779,15 @@ pub(crate) fn admit_native_task(
 /// The caller must present its task, project, assignment, artifact and request ID.
 /// A request ID alone is never a capability or an approval token.
 pub(crate) fn inspect_native_task(
+    store: &Store, session_id: &str, project_id: &str,
+    assignment_key: &str, artifact_sha256: &str, request_id: &str,
+) -> Result<NativeTaskCouncilInspection> {
+    native_task_snapshot(store, || inspect_native_task_in_snapshot(
+        store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+    ))
+}
+
+fn inspect_native_task_in_snapshot(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilInspection> {
@@ -1027,6 +1060,15 @@ fn record_native_host_check_report(
     store: &Store, request: &NativeTaskCouncilRequest, report: &serde_json::Value,
     binding: Option<&NativeHostCheckBinding>,
 ) -> Result<NativeTaskHostCheckReceipt> {
+    native_task_snapshot(store, || record_native_host_check_report_in_snapshot(
+        store, request, report, binding,
+    ))
+}
+
+fn record_native_host_check_report_in_snapshot(
+    store: &Store, request: &NativeTaskCouncilRequest, report: &serde_json::Value,
+    binding: Option<&NativeHostCheckBinding>,
+) -> Result<NativeTaskHostCheckReceipt> {
     let project = crate::checks::eligible_turn_check_project(store, &request.session_id)?;
     if project != request.project_id {
         return Err("council_task_stale: check owner changed projects.".into());
@@ -1202,6 +1244,15 @@ pub(crate) fn record_native_terminal(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilReceipt> {
+    native_task_snapshot(store, || record_native_terminal_in_snapshot(
+        store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+    ))
+}
+
+fn record_native_terminal_in_snapshot(
+    store: &Store, session_id: &str, project_id: &str,
+    assignment_key: &str, artifact_sha256: &str, request_id: &str,
+) -> Result<NativeTaskCouncilReceipt> {
     let scope_before = native_task_scope_snapshot(store, session_id)?;
     let team_before = native_receipt_team_snapshot(store, session_id)?;
     let expected = native_terminal_expected(
@@ -1241,6 +1292,15 @@ pub(crate) fn read_native_terminal(
     store: &Store, session_id: &str, project_id: &str,
     assignment_key: &str, artifact_sha256: &str, request_id: &str,
 ) -> Result<NativeTaskCouncilReceipt> {
+    native_task_snapshot(store, || read_native_terminal_in_snapshot(
+        store, session_id, project_id, assignment_key, artifact_sha256, request_id,
+    ))
+}
+
+fn read_native_terminal_in_snapshot(
+    store: &Store, session_id: &str, project_id: &str,
+    assignment_key: &str, artifact_sha256: &str, request_id: &str,
+) -> Result<NativeTaskCouncilReceipt> {
     let (_, record) = native_task_record(store, session_id, assignment_key)?;
     let stored = record.receipt
         .ok_or("council_task_denied: no verified terminal receipt is stored.")?;
@@ -1251,4 +1311,97 @@ pub(crate) fn read_native_terminal(
         return Err("council_task_stale: terminal receipt no longer matches native evidence.".into());
     }
     Ok(stored)
+}
+
+
+#[cfg(test)]
+mod native_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn native_receipt_snapshot_rejects_concurrent_child_evidence_change() {
+        let directory = std::env::temp_dir().join(format!("council-receipt-snapshot-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("state.sqlite");
+        {
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let key = "native-council-task:snapshot-test";
+            let child_key = "native-council-child:1:reviewer";
+            let cycle = format!("{}:1", root.id);
+            let raw = serde_json::json!({"request": {"cycleId": cycle}}).to_string();
+            let team = "{}";
+            let updated = serde_json::json!({"request": {"cycleId": cycle}, "hostChecks": []}).to_string();
+            // Exercise the actual shared write predicate without manufacturing
+            // a Council pass or native host observation.
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                params![root.id, team],
+            ).unwrap();
+            for (record_key, kind, content, owner) in [
+                (key, "council_native_task", raw.as_str(), root.id.as_str()),
+                (child_key, "council_child", "{\"valid\":true}", child.id.as_str()),
+            ] {
+                store.db.execute(
+                    "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![root.id, record_key, kind, content, owner],
+                ).unwrap();
+            }
+            let other = rusqlite::Connection::open(&path).unwrap();
+            let persist = || {
+                let scope = native_task_scope_snapshot(&store, &root.id)?;
+                store.db.execute(
+                    NATIVE_TASK_RECEIPT_SQL,
+                    params![updated, root.id, key, raw, team, cycle, project.id, scope],
+                ).map_err(|e| e.to_string())
+            };
+            let read_child = || -> bool {
+                store.db.query_row(
+                    "SELECT json_extract(content,'$.valid') FROM architect_requests
+                     WHERE parent_session_id=?1 AND key=?2",
+                    params![root.id, child_key], |row| row.get(0),
+                ).unwrap()
+            };
+            let failed = native_task_snapshot(&store, || {
+                assert!(read_child());
+                // Root team, task row and root authority remain unchanged.
+                // Only the independently persisted child evidence changes.
+                other.execute(
+                    "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                    params![root.id, child_key, "{\"valid\":false}"],
+                ).unwrap();
+                assert!(read_child(), "preflight must stay on its original snapshot");
+                persist()
+            });
+            assert!(failed.is_err(), "stale child preflight must not commit a receipt");
+            assert!(store.db.is_autocommit(), "failed write must release its transaction");
+            assert!(!read_child(), "a fresh read must observe the competing writer");
+            let stored: String = other.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                params![root.id, key], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(stored, raw);
+            other.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                params![root.id, child_key, "{\"valid\":true}"],
+            ).unwrap();
+            // A fresh valid preflight may commit; nested callers reuse the
+            // caller's snapshot and cannot open a conflicting transaction.
+            assert_eq!(native_task_snapshot(&store, || {
+                assert!(read_child());
+                native_task_snapshot(&store, persist)
+            }).unwrap(), 1);
+            assert!(store.db.is_autocommit());
+            assert_eq!(native_task_snapshot(&store, persist).unwrap(), 0);
+            let stored: String = other.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                params![root.id, key], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(stored, updated);
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

@@ -165,7 +165,8 @@ impl HostTools {
     pub fn launch(&self, call: Call, jobs: &mut tokio::task::JoinSet<(Value, Value)>) {
         let handler = self.host.handler.clone();
         jobs.spawn(async move {
-            let result = tokio::time::timeout(Duration::from_secs(60), async move {
+            let timeout = crate::cloud::colab_tools::host_timeout(&call.tool, &call.arguments).unwrap_or(Duration::from_secs(60));
+            let result = tokio::time::timeout(timeout, async move {
                 (handler)(call.tool, call.arguments).await
             })
             .await
@@ -257,7 +258,7 @@ impl Protocol {
             ));
         } else if protected
             && (self.config.mode != "full"
-                || crate::cloud::deploy::ALWAYS_ASK.contains(&call.tool.as_str()))
+                || crate::cloud::deploy::always_ask_as(&call.tool, &call.arguments).is_some())
         {
             let label = format!(
                 "Allow {}?\n{}",

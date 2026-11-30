@@ -2255,6 +2255,174 @@ fn handoff_from_provider(content: &str) -> Option<String> {
 #[path = "storage_sidebar_tests.rs"]
 mod sidebar_tests;
 
+/// Detects when SQLite itself rolled back an active transaction (I/O, disk full, or
+/// `RAISE(ROLLBACK)`), so best-effort batch loops stop instead of committing later rows
+/// in autocommit mode.
+pub(crate) struct RollbackGuard<'a> {
+    db: &'a Connection,
+    in_tx: bool,
+}
+
+impl<'a> RollbackGuard<'a> {
+    pub(crate) fn new(db: &'a Connection) -> Self {
+        Self { db, in_tx: !db.is_autocommit() }
+    }
+    pub(crate) fn rolled_back(&self) -> bool {
+        self.in_tx && self.db.is_autocommit()
+    }
+}
+
+/// Runs `work` inside a SQLite savepoint named `name`, rolling back only the savepoint on
+/// error or failed `RELEASE`. If cleanup itself fails, logs it; falls back to a full
+/// `ROLLBACK` only when `standalone` (the savepoint opened the transaction), never silently
+/// putting a caller's outer transaction into autocommit mode.
+pub(crate) fn run_savepoint<T, E: std::fmt::Display>(
+    db: &Connection,
+    name: &str,
+    work: impl FnOnce() -> std::result::Result<T, E>,
+    map_sqlite: impl Fn(rusqlite::Error) -> E,
+) -> std::result::Result<T, E> {
+    let standalone = db.is_autocommit();
+    let identifier = format!("\"{}\"", name.replace('"', "\"\""));
+    db.execute_batch(&format!("SAVEPOINT {identifier}")).map_err(&map_sqlite)?;
+    // Identically named savepoints nest; ROLLBACK TO / RELEASE target the innermost one.
+    let release = format!("RELEASE SAVEPOINT {identifier}");
+    let result = work().and_then(|value| {
+        db.execute_batch(&release).map_err(&map_sqlite)?;
+        Ok(value)
+    });
+    if result.is_err() && !db.is_autocommit() {
+        let cleanup = format!("ROLLBACK TO SAVEPOINT {identifier}; {release}");
+        if let Err(error) = db.execute_batch(&cleanup) {
+            eprintln!("Rolling back savepoint {name}: {error}");
+            if standalone && !db.is_autocommit() {
+                if let Err(error) = db.execute_batch("ROLLBACK") {
+                    eprintln!("Rolling back transaction opened by savepoint {name}: {error}");
+                }
+            }
+        }
+    }
+    result
+}
+
+/// A subagent snapshot as saved in `subagents.content`, after checking its id.
+pub(crate) fn serialize_subagent(activity: &crate::providers::SubagentActivity) -> Result<String> {
+    if activity.id.is_empty() || activity.id.len() > 1024 {
+        return Err("Subagent activity has an invalid ID.".into());
+    }
+    serde_json::to_string(activity).map_err(|error| error.to_string())
+}
+
+/// Error from `Store::try_in_transaction_immediate`: distinguishes failing to acquire the
+/// immediate write lock (before `work` ever ran) from any other error.
+#[derive(Debug)]
+pub(crate) enum ImmediateTxError {
+    Busy(String),
+    Other(String),
+}
+
+fn is_sqlite_lock_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+impl Store {
+    /// Runs `work` in one (deferred) transaction, or in a savepoint inside the caller's when one
+    /// is already open. Either way an error rolls back exactly what `work` wrote: standalone its
+    /// own transaction, nested its savepoint, leaving the caller's earlier and later writes in
+    /// the outer transaction (unless SQLite itself rolled that whole transaction back).
+    pub(crate) fn in_transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.run_in_transaction(rusqlite::TransactionBehavior::Deferred, work)
+    }
+
+    /// `in_transaction`, but a standalone transaction takes the write lock up front (`BEGIN
+    /// IMMEDIATE`). Use it when `work` reads before it writes: under WAL a deferred transaction
+    /// that read a snapshot and then tries to write after another connection committed fails at
+    /// once with `SQLITE_BUSY_SNAPSHOT`, without waiting for the busy timeout.
+    pub(crate) fn in_transaction_immediate<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.run_in_transaction(rusqlite::TransactionBehavior::Immediate, work)
+    }
+
+    /// Like `in_transaction_immediate`, but when starting a standalone transaction fails with
+    /// `SQLITE_BUSY` or `SQLITE_LOCKED` (before `work` runs), returns `ImmediateTxError::Busy`.
+    pub(crate) fn try_in_transaction_immediate<T>(
+        &self,
+        work: impl FnOnce() -> Result<T>,
+    ) -> std::result::Result<T, ImmediateTxError> {
+        if self.db.is_autocommit() {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &self.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| {
+                if is_sqlite_lock_error(&e) {
+                    ImmediateTxError::Busy(e.to_string())
+                } else {
+                    ImmediateTxError::Other(e.to_string())
+                }
+            })?;
+            let value = work().map_err(ImmediateTxError::Other)?;
+            transaction
+                .commit()
+                .map_err(|e| ImmediateTxError::Other(e.to_string()))?;
+            return Ok(value);
+        }
+        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+            .map_err(ImmediateTxError::Other)
+    }
+
+    fn run_in_transaction<T>(&self, behavior: rusqlite::TransactionBehavior, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.db.is_autocommit() {
+            let transaction = rusqlite::Transaction::new_unchecked(&self.db, behavior).map_err(|e| e.to_string())?;
+            let value = work()?;
+            transaction.commit().map_err(|e| e.to_string())?;
+            return Ok(value);
+        }
+        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod transaction_reconciliation_tests {
+    use super::*;
+
+    #[test]
+    fn nested_failure_preserves_outer_writes() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("CREATE TABLE reconciliation_tx (id INTEGER PRIMARY KEY)").unwrap();
+        store.in_transaction_immediate(|| {
+            store.db.execute("INSERT INTO reconciliation_tx VALUES (1)", []).map_err(|e| e.to_string())?;
+            let nested: Result<()> = store.in_transaction(|| {
+                store.db.execute("INSERT INTO reconciliation_tx VALUES (2)", []).map_err(|e| e.to_string())?;
+                Err("nested failure".into())
+            });
+            assert!(nested.is_err());
+            assert!(!store.db.is_autocommit());
+            store.db.execute("INSERT INTO reconciliation_tx VALUES (3)", []).map_err(|e| e.to_string())?;
+            Ok(())
+        }).unwrap();
+        let count: i64 = store.db.query_row("SELECT count(*) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+        let sum: i64 = store.db.query_row("SELECT sum(id) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+        assert_eq!((count, sum), (2, 4));
+    }
+
+    #[test]
+    fn failed_top_level_transaction_rolls_back() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("CREATE TABLE reconciliation_tx (id INTEGER PRIMARY KEY)").unwrap();
+        let result: Result<()> = store.in_transaction_immediate(|| {
+            store.db.execute("INSERT INTO reconciliation_tx VALUES (1)", []).map_err(|e| e.to_string())?;
+            Err("failure".into())
+        });
+        assert!(result.is_err());
+        assert!(store.db.is_autocommit());
+        let count: i64 = store.db.query_row("SELECT count(*) FROM reconciliation_tx", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -796,14 +796,35 @@ async fn remove_project(state: State<'_, AppState>, project_id: String) -> Resul
             return Err("Stop this project's agents first.".into());
         }
     }
-    let active_team:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id WHERE s.project_id=?1 AND json_extract(t.content,'$.status') IN ('running','waiting'))",[&project_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if active_team {
-        return Err("Stop this project's architect teams first.".into());
-    }
-    let removed = store.remove_project(&project_id);
+    let removed = remove_project_with_team_check(&store, &project_id);
     skill_manager::projects_changed();
     removed
 }
+pub(crate) fn remove_project_with_team_check(store: &Store, project_id: &str) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        // Check the saved snapshots before cascading deletion, even if tracker rows are missing.
+        let team_checks = "SELECT EXISTS(
+             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
+             WHERE s.project_id=?1
+               AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting')
+         ), EXISTS(
+             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
+             WHERE s.project_id=?1 AND NOT json_valid(t.content, 2)
+         )";
+        let (active_team, malformed_team): (bool, bool) = store.db
+            .prepare_cached(team_checks)
+            .and_then(|mut query| query.query_row([project_id], |row| Ok((row.get(0)?, row.get(1)?))))
+            .map_err(|error| error.to_string())?;
+        if active_team {
+            return Err("Stop this project's architect teams first.".into());
+        }
+        if malformed_team {
+            return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into());
+        }
+        store.remove_project(project_id)
+    })
+}
+
 #[tauri::command]
 async fn relink_project(state: State<'_, AppState>, project_id: String, path: String) -> Result<Project> {
     let (project, worktrees) = {

@@ -946,6 +946,8 @@ test.describe('shared bot channels', () => {
       await page.keyboard.press('Escape');
     }
     await composer.locator('button[type=submit]').click();
+    await expect(page.locator('#toast')).toHaveText('Confirm the updated Council reviewer roster before sending.');
+    await expect(page.locator('#toast')).toHaveCSS('pointer-events', 'none');
     await expect(panel.getByRole('alert')).toContainText('A selected Council reviewer is no longer available');
     await expect(writer).toBeChecked();
     expect(await page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(0);

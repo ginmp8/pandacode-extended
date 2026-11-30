@@ -8,15 +8,19 @@
  * A Linux copy not started from an AppImage (unpacked, or a distro package) is never
  * installed over in place: it only reports the update. The request carries no personal
  * data. The browser preview never checks. */
-import { call, preview } from './bridge';
-import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
+import { call, nativeDesktop, preview } from './bridge';
+import { CHECK_EVERY, bannerPrompt, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './about-settings';
+import { errorText } from './error-text';
+import { icon } from './dom';
+import { enterView } from './motion';
 export { describeUpdate, type UpdateMode, type UpdateState } from './app-updates-policy';
 
 export interface UpdatesHost {
   /** True while any agent is working; installing waits for it to finish. */
   busy(): boolean;
   notify(text: string): void;
+  notifyError?(text: string): void;
 }
 export interface AppUpdates {
   readonly state: UpdateState;
@@ -29,6 +33,8 @@ export interface AppUpdates {
   check(): Promise<void>;
   /** Installs a downloaded update and restarts; refuses while an agent is working. */
   restart(): Promise<void>;
+  /** Opens the release page for an update this copy can't install itself; a failure is reported through the host. */
+  openReleases(): Promise<void>;
 }
 
 const KEY = 'pandacode.autoUpdate';
@@ -39,17 +45,27 @@ type Pending = { version: string; download(onEvent: (event: { event: string; dat
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
 
+/** Browser preview and specs: ?update=available|downloading|ready seeds the updater, since
+ * the preview never checks on its own and nothing else would ever show. */
+function previewState(): UpdateState {
+  const kind = new URLSearchParams(location.search).get('update');
+  if (kind === 'available') return { kind: 'available', version: '0.4.0' };
+  if (kind === 'downloading') return { kind: 'downloading', version: '0.4.0', percent: 42 };
+  if (kind === 'ready') return { kind: 'ready', version: '0.4.0' };
+  return { kind: 'off' };
+}
+
 export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const listeners = new Set<() => void>();
-  let state: UpdateState = preview ? { kind: 'off' } : { kind: 'idle' };
+  let state: UpdateState = nativeDesktop ? { kind: 'idle' } : preview ? previewState() : { kind: 'off' };
   let mode: UpdateMode = (() => { try { return parseUpdateMode(localStorage.getItem(KEY)); } catch { return 'off' as const; } })();
   // Until the native answer arrives nothing has been checked, so nothing can install.
-  let installable = false, approved = false;
-  const known = preview ? Promise.resolve() : call<boolean>('app_update_install_supported')
+  let installable = preview && state.kind !== 'off', approved = false;
+  const known = !nativeDesktop ? Promise.resolve() : call<boolean>('app_update_install_supported')
     .then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); });
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
   const set = (next: UpdateState) => { state = next; listeners.forEach(listener => listener()); };
-  const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+  const message = (cause: unknown) => errorText(cause, 'An unexpected error occurred.');
 
   async function download(update: Pending): Promise<void> {
     let total = 0, received = 0;
@@ -62,7 +78,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   }
 
   async function run(): Promise<void> {
-    if (preview || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
+    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
     lastCheck = Date.now();
     set({ kind: 'checking' });
     await known;
@@ -78,6 +94,11 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     }
   }
   const check = () => (checking ??= run().finally(() => { checking = null; }));
+
+  async function openReleases(): Promise<void> {
+    try { await call('open_external_url', { url: PROJECT_LINKS.releases }); }
+    catch (cause) { (host.notifyError ?? host.notify)(`Couldn’t open the release page: ${message(cause)}`); }
+  }
 
   /** Re-signs the bundle with the stable local identity (macOS); never blocks an update. */
   async function localSign(): Promise<void> {
@@ -99,11 +120,13 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       await localSign();
       await pending.install();
       await localSign();
-      await (await import('@tauri-apps/plugin-process')).relaunch();
+      // Restart through our own command: Tauri's macOS relaunch opens the bundle with
+      // `open -n`, which leaves the old Dock tile and adds a duplicate on every update.
+      await call('restart_app');
     } catch (cause) { set({ kind: 'error', message: message(cause) }); }
   }
 
-  if (!preview) {
+  if (nativeDesktop) {
     const input = () => { lastInput = Date.now(); };
     for (const name of ['pointerdown', 'keydown', 'wheel']) addEventListener(name, input, { passive: true, capture: true });
     window.setTimeout(() => { if (mode !== 'off') void check(); }, FIRST_CHECK);
@@ -117,7 +140,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     get state() { return state; },
     get mode() { return mode; },
     get installable() { return installable; },
-    supported: !preview,
+    supported: nativeDesktop,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     setMode(next) {
       mode = next;
@@ -128,6 +151,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     },
     check,
     restart,
+    openReleases,
   };
   return instance;
 }
@@ -155,9 +179,51 @@ export function mountUpdatePill(pill: HTMLButtonElement, updates: AppUpdates): v
   };
   updates.subscribe(paint);
   pill.addEventListener('click', () => {
-    if (updates.state.kind === 'available' && !updates.installable) void call('open_external_url', { url: PROJECT_LINKS.releases });
+    if (updates.state.kind === 'available' && !updates.installable) void updates.openReleases();
     else void updates.restart();
   });
   later.addEventListener('click', () => { if (updates.state.kind === 'available') dismissed = updates.state.version; paint(); });
+  paint();
+}
+
+/** The sidebar banner: the pill's prompt where the eye lands first. Pressing it opens
+ * Settings → About and does what the update button there would: install and restart for a
+ * downloadable or downloaded update, GitHub Releases on a copy that cannot install in place.
+ * Its own dismiss (Later) is separate from the pill's. */
+export function mountUpdateBanner(banner: HTMLDivElement, updates: AppUpdates, openAbout: () => void): void {
+  banner.innerHTML = `<button type="button" class="sidebar-update-banner-body"><span class="sidebar-update-banner-icon"></span><span class="sidebar-update-banner-copy"><span class="sidebar-update-banner-title"></span><span class="sidebar-update-banner-detail"></span></span></button><button type="button" class="sidebar-update-banner-dismiss" aria-label="Dismiss update notice">${icon('close')}</button>`;
+  const iconSpan = banner.querySelector<HTMLElement>('.sidebar-update-banner-icon')!;
+  const title = banner.querySelector<HTMLElement>('.sidebar-update-banner-title')!;
+  const detail = banner.querySelector<HTMLElement>('.sidebar-update-banner-detail')!;
+  const body = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-body')!;
+  const dismiss = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-dismiss')!;
+  let dismissed: string | null = null;
+  let renderedIcon: 'download' | 'refresh' | undefined;
+  const paint = () => {
+    const state = updates.state;
+    const prompt = bannerPrompt(state, updates.installable, dismissed);
+    const wasHidden = banner.hidden;
+    if (wasHidden !== !prompt) banner.hidden = !prompt;
+    if (!prompt) return;
+    const glyph = state.kind === 'available' || state.kind === 'downloading' ? 'download' : 'refresh';
+    if (renderedIcon !== glyph) {
+      iconSpan.innerHTML = icon(glyph, 'icon-sm');
+      renderedIcon = glyph;
+    }
+    if (title.textContent !== prompt.title) title.textContent = prompt.title;
+    if (detail.textContent !== prompt.detail) detail.textContent = prompt.detail;
+    if (dismiss.hidden === prompt.dismissible) dismiss.hidden = !prompt.dismissible;
+    const installing = state.kind === 'installing';
+    if (body.disabled !== installing) body.disabled = installing;
+    if (wasHidden) enterView(banner);
+  };
+  updates.subscribe(paint);
+  body.addEventListener('click', () => {
+    const kind = updates.state.kind;
+    openAbout();
+    if (!updates.installable && kind === 'available') void updates.openReleases();
+    else if (kind === 'available' || kind === 'ready') void updates.restart();
+  });
+  dismiss.addEventListener('click', () => { if (updates.state.kind === 'available') { dismissed = updates.state.version; paint(); } });
   paint();
 }

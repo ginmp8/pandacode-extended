@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
-pub(crate) const METHODS: [&str; 33] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 35] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.resolve", "terminal.list", "batch", "pair.redeem"];
 /// Only methods registered in the active native dispatcher are exposed.
 pub(crate) fn is_method(method: &str) -> bool {
     METHODS.contains(&method)
@@ -179,6 +179,8 @@ pub(crate) enum Call {
     WorkspaceImage { session_id: String, path: String, variant: crate::attachments::Variant, offset: u64 },
     Send { session_id: String, text: String, image_ids: Vec<String> },
     PutImage(images::Chunk),
+    SlashResolve { session_id: String, text: String },
+    TerminalList,
     Stop { session_id: String },
     Steer { session_id: String, text: String },
     Configure { session_id: String, model: Option<(String, String)>, effort: Option<Option<String>>, mode: Option<String> },
@@ -216,6 +218,8 @@ impl Call {
             Self::WorkspaceImage { .. } => "task.workspaceImage",
             Self::Send { .. } => "task.send",
             Self::PutImage(_) => "image.put",
+            Self::SlashResolve { .. } => "slash.resolve",
+            Self::TerminalList => "terminal.list",
             Self::Stop { .. } => "task.stop",
             Self::Steer { .. } => "task.steer",
             Self::Configure { .. } => "task.configure",
@@ -258,6 +262,7 @@ pub(crate) fn is_read_only_method(method: &str) -> bool {
             | "task.changes"
             | "task.diff"
             | "bots.list"
+            | "terminal.list"
     )
 }
 
@@ -511,6 +516,14 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         }
         "task.send" => Call::Send { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")?, image_ids: images::ids_param(params)? },
         "image.put" => Call::PutImage(images::parse_chunk(params)?),
+        "slash.resolve" => {
+            let text = text_param(params, "text")?;
+            if crate::slash_commands::split_command(&text).is_none() {
+                return Err("Type a slash command, such as /review.".into());
+            }
+            Call::SlashResolve { session_id: id_param(params, "sessionId")?, text }
+        }
+        "terminal.list" => Call::TerminalList,
         "task.stop" => Call::Stop { session_id: id_param(params, "sessionId")? },
         "task.steer" => Call::Steer { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")? },
         "task.configure" => configure(params)?,
@@ -743,6 +756,98 @@ fn local_session_from(store: &crate::storage::Store, session_id: &str) -> Result
         return Err("That task runs on another computer.".into());
     }
     Ok(task)
+}
+
+/// Why a phone may not reach a bot task's workspace (`~/PandaCode Bots/<slug>`) by `sessionId`;
+/// its conversation (`bot.thread`, `task.messages`) stays readable through [`local_task`].
+pub(crate) const BOT_WORKSPACE_REFUSED: &str = "That task belongs to a bot.";
+
+/// A local task whose checkout may be used for slash-command discovery: not a mirror or bot.
+pub(crate) fn workspace_session_from(store: &crate::storage::Store, session_id: &str) -> Result<crate::storage::Session> {
+    let task = local_session_from(store, session_id)?;
+    if crate::bots::project_ids(store)?.contains(&task.project_id) {
+        return Err(BOT_WORKSPACE_REFUSED.into());
+    }
+    Ok(task)
+}
+
+/// Read command metadata only from a local, non-bot workspace.
+async fn slash_context(state: &AppState, session_id: &str) -> Result<(String, PathBuf, String)> {
+    let store = state.store.clone();
+    let session_id = session_id.to_owned();
+    crate::blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let task = workspace_session_from(&store, &session_id)?;
+        if crate::architect::parent_of(&store, &session_id)?.is_some() {
+            return Err("That task is managed by a team.".into());
+        }
+        let cwd = store.workspace_root(&task.project_id, Some(&session_id))?;
+        Ok((task.provider, cwd, task.mode))
+    }).await
+}
+
+/// `SLASH_INSTRUCTIONS` in src/main.ts: app commands that become a prompt.
+fn slash_instruction(action: &str, arguments: &str) -> Option<String> {
+    let base = match action {
+        "init" => "Inspect this repository and create or update AGENTS.md with concise, accurate project instructions: setup, development commands, tests, architecture, and conventions. Preserve existing useful guidance.",
+        "recap" => "Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.",
+        _ => return None,
+    };
+    Some(if arguments.is_empty() { base.to_owned() } else { format!("{base}\n{arguments}") })
+}
+
+/// What the phone does with a resolved command: send `send` with `task.send`, or act on `action`.
+fn resolution_reply(text: &str, resolution: &crate::slash_commands::Resolution) -> Value {
+    let send = match resolution.action.as_deref() {
+        None => Some(text.to_owned()),
+        Some(action) => slash_instruction(action, &resolution.arguments),
+    };
+    json!({
+        "action": resolution.action,
+        "arguments": resolution.arguments,
+        "acceptsAttachments": resolution.accepts_attachments,
+        "send": send,
+    })
+}
+
+/// What a phone may never see: terminals of mirrored tasks (they run elsewhere) and of
+/// bot workspaces (bot tasks, or a shell started in a bot project's folder).
+#[derive(Debug, Default)]
+struct Refused {
+    /// Task ids that are mirrored, in a bot project, or unknown.
+    sessions: Vec<String>,
+    /// Bot projects' workspace folders.
+    roots: Vec<PathBuf>,
+}
+
+impl Refused {
+    fn hides(&self, session_id: Option<&str>, cwd: &str) -> bool {
+        if session_id.is_some_and(|id| self.sessions.iter().any(|refused| refused == id)) {
+            return true;
+        }
+        let cwd = Path::new(cwd);
+        self.roots.iter().any(|root| cwd.starts_with(root))
+    }
+}
+
+/// The refusals for `infos`: each tagged task is checked, and every bot workspace listed.
+async fn refused(state: &AppState, infos: &[crate::terminal::TerminalInfo]) -> Result<Refused> {
+    let store = state.store.clone();
+    let tagged: Vec<String> = infos.iter().filter_map(|info| info.session_id.clone()).collect();
+    crate::blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let bots = crate::bots::project_ids(&store)?;
+        let roots = bots.iter().filter_map(|project| store.workspace_root(project, None).ok()).collect();
+        let sessions = tagged.into_iter().filter(|id| local_session_from(&store, id).map_or(true, |task| bots.contains(&task.project_id))).collect();
+        Ok(Refused { sessions, roots })
+    })
+    .await
+}
+
+/// The terminals a phone may list, read or touch.
+async fn visible(state: &AppState, infos: Vec<crate::terminal::TerminalInfo>) -> Result<Vec<crate::terminal::TerminalInfo>> {
+    let refused = refused(state, &infos).await?;
+    Ok(infos.into_iter().filter(|info| !refused.hides(info.session_id.as_deref(), &info.cwd)).collect())
 }
 
 async fn task_root(state: &AppState, session_id: &str) -> Result<PathBuf> {
@@ -1468,6 +1573,28 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 fit_list(list, PAGE_BUDGET);
             }
             Ok(models)
+        }
+        Call::SlashResolve { session_id, text } => {
+            let (provider, cwd, mode) = slash_context(&state, &session_id).await?;
+            // Do not launch discovery in a workspace until the caller can drive its mode and team.
+            let resolution = if full_access && super::grants::check(app, from, "task.start").is_ok() {
+                allow_task_mode(&mode, None, full_access)?;
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+                crate::slash_commands::resolve_with_library(app, &provider, &cwd, &text).await?
+            } else {
+                crate::slash_commands::resolve_known(&provider, &cwd, &text).await?
+            };
+            Ok(resolution_reply(&text, &resolution))
+        }
+        Call::TerminalList => {
+            // Terminal metadata can disclose local paths; require Full device grant and host switch.
+            if !full_access {
+                return Err("Turn on Full access for remote tasks on this computer to use the terminal.".into());
+            }
+            let mut terminals: Vec<Value> = visible(&state, crate::terminal::output_list()).await?.into_iter().take(100)
+                .map(serde_json::to_value).collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())?;
+            fit_list(&mut terminals, PAGE_BUDGET.saturating_sub(64));
+            Ok(json!({ "terminals": terminals }))
         }
         Call::Start(request) => start_once(app, from, request).await,
         Call::StartStatus { start_id } => Ok(start_status_of(from, &start_id)),
@@ -4368,6 +4495,24 @@ mod tests {
         for bad in [json!({}), json!({"provider": "../bin/sh"}), json!({"provider": "gemini"}), json!({"provider": 3})] {
             assert!(parse(true, "providers.models", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn restored_remote_methods_are_bounded_and_classified() {
+        assert_eq!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"/review"})), Ok(Call::SlashResolve { session_id: "s".into(), text: "/review".into() }));
+        assert!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"plain text"})).is_err());
+        assert!(parse(true, "slash.resolve", &json!({"text":"/review"})).is_err());
+        assert_eq!(parse(true, "terminal.list", &json!({})), Ok(Call::TerminalList));
+        assert!(!is_read_only_method("slash.resolve"));
+        assert!(is_read_only_method("terminal.list"));
+        assert!(parse(false, "terminal.list", &json!({})).is_err());
+        let excluded = Refused { sessions: vec!["mirror".into()], roots: vec![PathBuf::from("bots/private")] };
+        assert!(excluded.hides(Some("mirror"), "ordinary"));
+        assert!(excluded.hides(None, "bots/private/child"));
+        assert!(!excluded.hides(Some("local"), "ordinary"));
+        let source = include_str!("host.rs");
+        let listing = source.split("Call::TerminalList => {").nth(1).unwrap();
+        assert!(listing.find("if !full_access").unwrap() < listing.find("crate::terminal::output_list()").unwrap());
     }
 
     #[test]

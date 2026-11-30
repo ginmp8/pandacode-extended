@@ -29,11 +29,11 @@ const VIEW: [&str; 18] = [
     "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "projects.icons", "providers.list", "providers.models",
     "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "batch",
 ];
-const CONTROL: [&str; 10] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect"];
+const CONTROL: [&str; 11] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect", "slash.resolve"];
 /// Needs `full`: starting work, merging, and acting as a bot. Anything not listed anywhere
 /// is `full`-only too.
 #[cfg(test)]
-const FULL_ONLY: [&str; 4] = ["task.start", "task.pullMerge", "bot.message", "bot.pause"];
+const FULL_ONLY: [&str; 5] = ["task.start", "task.pullMerge", "bot.message", "bot.pause", "terminal.list"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

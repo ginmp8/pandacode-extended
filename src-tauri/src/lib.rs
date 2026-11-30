@@ -1049,6 +1049,8 @@ async fn configure_window_appearance(
     )
     .await
 }
+// Each argument is a field of the `create_session` IPC call.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn create_session(
     state: State<'_, AppState>,

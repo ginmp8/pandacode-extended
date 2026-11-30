@@ -305,22 +305,42 @@ fn mark_desktop(tx: &Transaction<'_>, request_id: &str) -> Result<()> {
 
 /// Bind content, dependencies, routing and cancellations, but exclude
 /// runtime acceptance and assignment changes from the reviewed plan digest.
+/// The v64 additional dependency sets must be included in the same snapshot.
+/// Plans without extra edges retain their historical digest; old receipts
+/// for joins fail closed and require a fresh explicit confirmation.
 fn plan_digest(db: &rusqlite::Connection, ticket_id: &str) -> Result<String> {
     let mut stmt=db.prepare(
-        "SELECT w.id,w.parent_id,w.summary,r.worker_bot_id,r.routing_reason,c.item_id
+        "SELECT w.id,w.parent_id,w.summary,r.worker_bot_id,r.routing_reason,c.item_id,
+                COALESCE(d.dependencies_json,'[]')
          FROM sa_work_items w LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
+         LEFT JOIN sa_work_item_dependency_sets d ON d.item_id=w.id
          WHERE w.ticket_id=?1 ORDER BY w.id LIMIT 101",
     ).map_err(|e|e.to_string())?;
-    let items=stmt.query_map([ticket_id],|r|Ok((
+    let rows=stmt.query_map([ticket_id],|r|Ok(((
         r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,
         r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,
-    ))).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e|e.to_string())?;
+    ),r.get::<_,String>(6)?))).map_err(|e|e.to_string())?;
+    let mut items=Vec::new();
+    let mut additional=Vec::new();
+    for row in rows {
+        let (item, raw)=row.map_err(|e|e.to_string())?;
+        let mut dependencies:Vec<String>=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+        // A set is independent of its serialization/insertion order.
+        dependencies.sort_unstable();
+        if !dependencies.is_empty() {
+            additional.push((item.0.clone(),dependencies));
+        }
+        items.push(item);
+    }
     if items.is_empty() || items.len()>100 {
         return Err("Plan progression requires a bounded reviewed WorkItem plan.".into());
     }
-    let bytes=serde_json::to_vec(&items).map_err(|e|e.to_string())?;
+    let bytes=if additional.is_empty() {
+        serde_json::to_vec(&items)
+    } else {
+        serde_json::to_vec(&("reviewed-plan-dependencies-v1",&items,&additional))
+    }.map_err(|e|e.to_string())?;
     Ok(format!("{:x}",Sha256::digest(bytes)))
 }
 
@@ -1197,6 +1217,103 @@ mod stale_capacity_tests {
             "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
             [&current], |row| row.get::<_, i64>(0),
         ).unwrap(), 0);
+    }
+
+    #[test]
+    fn reviewed_plan_digest_binds_join_dependencies_and_rejects_legacy_authority() {
+        let path = std::env::temp_dir().join(format!("sa-plan-join-authority-{}.sqlite3", storage::id()));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-plan-join')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Join authority".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_team_attempt_limits(orchestration_id,max_worker_attempts) VALUES(?1,3)
+             ON CONFLICT(orchestration_id) DO UPDATE SET max_worker_attempts=3",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = super::super::admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect joined components", "join-authority", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        // Reproduce the pre-v64 digest exactly, rather than inventing a
+        // malformed receipt. The compatibility check covers a real old plan.
+        let legacy_digest = |store: &Store| {
+            let mut items = super::super::work_items::list(store, &ticket.id, 100).unwrap().0
+                .into_iter().map(|w| (w.id, w.parent_id, w.summary, w.worker_bot_id,
+                    w.routing_reason, None::<String>)).collect::<Vec<_>>();
+            items.sort_by(|a,b| a.0.cmp(&b.0));
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&items).unwrap()))
+        };
+        let roots = super::super::work_items::decode_plan(
+            r#"[{"requestKey":"a","summary":"Inspect A"},{"requestKey":"b","summary":"Inspect B"}]"#,
+        ).unwrap();
+        let roots = super::super::work_items::plan_batch(&store, &ticket.id, ticket.revision, &roots).unwrap();
+        assert_eq!(plan_digest(&store.db, &ticket.id).unwrap(), legacy_digest(&store));
+        let join = super::super::work_items::decode_plan(
+            r#"[{"requestKey":"join","summary":"Join evidence","parentRequestKey":"a","dependencyRequestKeys":["b"]}]"#,
+        ).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let join = super::super::work_items::plan_batch(&store, &ticket.id, revision, &join).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let old_digest = legacy_digest(&store);
+        let current = plan_digest(&store.db, &ticket.id).unwrap();
+        assert_ne!(current, old_digest);
+
+        // An intent created by an older executable omitted the extra edge.
+        // Recreate that valid historical format, with no invented grant.
+        let old = enqueue(&store, &ticket.id, revision, "legacy-join").unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        bind_plan(&tx, &old, &old_digest, None, storage::now()).unwrap();
+        tx.commit().unwrap();
+        assert!(super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, revision, false, Some(&old),
+        ).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, revision);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+            [&ticket.id], |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
+        cancel(&store, &ticket.id, revision, "legacy-join").unwrap();
+
+        // Fresh explicit authorization pins the complete graph. Both root
+        // attempts must settle and be accepted before the join is reserved.
+        let mut request = enqueue_desktop_plan(&store, &ticket.id, revision, "reviewed-join").unwrap();
+        assert_eq!(binding(&store.db, &request.id).unwrap().as_deref(), Some(current.as_str()));
+        for _ in 0..2 {
+            let (_, _, _, packet) = super::super::retry_blocked_with_request(
+                &mut store, &ticket.id, request.expected_revision, false, Some(&request),
+            ).unwrap();
+            assert!(roots.iter().any(|root| packet.contains(root.id.as_str())));
+            let session = super::super::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(super::super::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+            let waiting = get_ticket(&store, &ticket.id).unwrap();
+            super::super::accept(&store, &ticket.id, waiting.revision).unwrap();
+            request = pending_for_ticket(&store, &ticket.id).unwrap().unwrap();
+            assert_eq!(binding(&store.db, &request.id).unwrap().as_deref(), Some(current.as_str()));
+        }
+        let (_, _, _, packet) = super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, request.expected_revision, false, Some(&request),
+        ).unwrap();
+        assert!(packet.contains(join[0].id.as_str()));
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(plan_digest(&reopened.db, &ticket.id).unwrap(), current);
     }
 
     #[test]

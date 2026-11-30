@@ -15824,6 +15824,87 @@ fn nested_s2_root_conflict_claim_triggers_without_an_automatic_source_switch() {
 }
 
 #[test]
+fn opt_in_root_review_requires_exclusive_native_authority_before_launch_and_callbacks() {
+    use council::CouncilExecutionStrategy;
+    for strategy in [CouncilExecutionStrategy::Escalated, CouncilExecutionStrategy::TwoPhase] {
+        let mut config = on(9.0, 3, 2);
+        config.strategy = strategy;
+        let (state, sid) = council_state(config);
+        call(&state, &sid, "pandacode_dispatch_workers", json!({
+            "assignments": [reviewer_assignment("guarded-root", "security")]
+        })).unwrap();
+        let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+        let before;
+        {
+            let store = state.store.lock().unwrap();
+            let scheduled = load(&store, &sid).unwrap().unwrap();
+            before = serde_json::to_value(&scheduled).unwrap();
+            let worker = scheduled.workers.iter().find(|w| w.session_id == action.sid).unwrap();
+            let binding = worker.reviewer_binding.as_ref().unwrap();
+            let original = store.session(&action.sid).unwrap();
+            let assert_denied = || {
+                assert!(validate_admission(&store, &action.sid, Some(&action.admission)).is_err());
+                assert!(reviewer_policy(&store, &action.sid, Some(&action.admission)).is_err());
+                assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
+                assert_eq!(store.session(&action.sid).unwrap().mode, original.mode);
+            };
+            for tamper in [
+                "UPDATE sessions SET provider='foreign-provider' WHERE id=?1",
+                "UPDATE sessions SET model='foreign-model' WHERE id=?1",
+            ] {
+                store.db.execute(tamper, [&action.sid]).unwrap();
+                assert_denied();
+                store.db.execute(
+                    "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+                    rusqlite::params![&action.sid, &original.provider, &original.model],
+                ).unwrap();
+            }
+            store.db.execute(
+                "DELETE FROM architect_requests WHERE parent_session_id=?1 AND worker_id=?2 AND kind='reviewer_authority'",
+                rusqlite::params![&sid, &worker.id],
+            ).unwrap();
+            assert_denied();
+            reviewer_security::record_native_authority(&store, &sid, binding).unwrap();
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('foreign-root-owner','Foreign root owner',?1,'codex','default','plan',?2,?2)",
+                rusqlite::params![&original.project_id, storage::now()],
+            ).unwrap();
+            attach_executor_delivery_without_council(&store, &action.sid, "foreign-root-owner");
+            for status in ["queued", "completed"] {
+                store.db.execute(
+                    "UPDATE bot_shared_channel_deliveries SET status=?1 WHERE id='executor-only-delivery'",
+                    [status],
+                ).unwrap();
+                assert_denied();
+            }
+            store.db.execute("UPDATE sessions SET status='waiting' WHERE id=?1", [&action.sid]).unwrap();
+            assert!(record_activity(&store, &action.sid, &action.admission).is_none(),
+                "a foreign Channel session cannot update native reviewer progress");
+            assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
+            store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+                rusqlite::params![&action.sid, &original.status]).unwrap();
+            store.message(&action.sid, "assistant", "Foreign delivery.\nCouncil score: 10/10").unwrap();
+        }
+        completed_state(&state, &action.sid, Some(&action.admission), true, false, &mut |_| {});
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before,
+                "a foreign delivery cannot settle the native review");
+            store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+            store.db.execute("DELETE FROM messages WHERE session_id=?1 AND role='assistant'", [&action.sid]).unwrap();
+        }
+        // The same genuinely issued native worker can still start and settle
+        // after its exact authority is restored.
+        let (run, _) = claim(&state, action);
+        finish(&state, &run, "Independent native review.\nCouncil score: 9.5/10", true);
+        let team = saved(&state, &sid);
+        assert_eq!(team.workers[0].council.as_ref().unwrap().score, Some(9.5));
+        assert_eq!(team.workers[0].status, "completed");
+    }
+}
+
+#[test]
 fn nested_m5_unforced_s2_low_root_score_admits_only_authenticated_fresh_root_review() {
     let (state, sid) = state_fixture();
     {

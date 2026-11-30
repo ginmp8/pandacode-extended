@@ -762,6 +762,40 @@ fn native_reviewer_has_exclusive_owner(
     linked == 1
 }
 
+/// Newly composed or opt-in Council reviewers must retain their issued
+/// native identity before starting a provider or recording a callback.
+/// Unlike a terminal pass gate, this also permits genuine failed/stopped
+/// provider completions: their scope, not their outcome, is authenticated.
+fn require_composed_root_reviewer_authority(
+    store: &Store, team: &TeamSnapshot, worker: &Worker,
+) -> Result<()> {
+    if worker.council.is_none() || !team.config.council.as_ref()
+        .is_some_and(|config| config.requires_bounded_report())
+    {
+        return Ok(());
+    }
+    if !worker.read_only || worker.abandoned
+        || !native_reviewer_has_exclusive_owner(store, &team.session_id, worker)
+    {
+        return Err("reviewer_session_mismatch: composed reviewer has no exclusive native owner.".into());
+    }
+    let parent = store.session(&team.session_id)?;
+    let session = store.session(&worker.session_id)?;
+    if session.archived || session.project_id != parent.project_id
+        || session.worktree_path != parent.worktree_path
+        || session.worktree_branch != parent.worktree_branch
+        || session.provider != worker.provider || session.model != worker.model
+    {
+        return Err("reviewer_session_mismatch: composed reviewer native session scope or model changed.".into());
+    }
+    let binding = worker.reviewer_binding.as_ref()
+        .ok_or("capability_not_authorized: a composed reviewer has no native binding.")?;
+    binding.validate(team, worker)?;
+    reviewer_security::validate_recorded_authority(store, &team.session_id, binding)?;
+    bot_reviewers::validate_frozen_seat(store, binding, false)?;
+    Ok(())
+}
+
 /**
  * A recorded reviewer grant and a scored message are not sufficient when the
  * native worker-to-session owner link was revoked or the session archived.
@@ -1133,6 +1167,7 @@ pub(crate) fn reviewer_policy(
     if !worker.read_only {
         return Err("read_only_policy_violation: a Council reviewer cannot modify its reviewed checkout.".into());
     }
+    require_composed_root_reviewer_authority(store, &team, worker)?;
     let policy = if let Some(binding) = &worker.reviewer_binding {
         binding.validate(&team, worker)?;
         reviewer_security::validate_issued_authority(store, &team.session_id, binding)?;
@@ -1209,13 +1244,9 @@ pub(crate) fn validate_admission(
         return Err(SETTLED_PARENT.into());
     }
     if sid != team.session_id {
-        if !team
-            .workers
-            .iter()
-            .any(|w| w.session_id == sid && w.status == "running")
-        {
-            return Err("Worker is no longer scheduled.".into());
-        }
+        let scheduled = team.workers.iter()
+            .find(|w| w.session_id == sid && w.status == "running")
+            .ok_or("Worker is no longer scheduled.")?;
         let worker = store.session(sid)?;
         if worker.project_id != parent.project_id || worker.worktree_path != parent.worktree_path {
             return Err("The worker checkout no longer matches its architect.".into());
@@ -1230,6 +1261,9 @@ pub(crate) fn validate_admission(
         {
             return Err("The reviewer checkout branch no longer matches its architect.".into());
         }
+        // Before any session or tool-catalog mutation, authenticate the
+        // actual composed reviewer rather than trusting its scheduled status.
+        require_composed_root_reviewer_authority(store, &team, scheduled)?;
         // Revoking Full access while paused must affect retries and follow-ups too.
         store
             .db
@@ -4239,8 +4273,10 @@ fn record_activity(store: &Store, sid: &str, admission: &Admission) -> Option<Te
     if team.generation != admission.generation || !active(&team.status) {
         return None;
     }
-    let worker = team.workers.iter_mut()
-        .find(|worker| worker.session_id == sid && active(&worker.status))?;
+    let index = team.workers.iter()
+        .position(|worker| worker.session_id == sid && active(&worker.status))?;
+    require_composed_root_reviewer_authority(store, &team, &team.workers[index]).ok()?;
+    let worker = &mut team.workers[index];
     let session = store.session(sid).ok()?;
     if !active(&session.status) || session.status == worker.status {
         return None;
@@ -4327,6 +4363,15 @@ fn completed_with_agents(
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
+                        // A composed root callback cannot settle a seat from
+                        // a revoked grant, changed model or foreign session.
+                        if root_report_boundary.is_none()
+                            && require_composed_root_reviewer_authority(
+                                &store, &team, &team.workers[index],
+                            ).is_err()
+                        {
+                            return;
+                        }
                         let id = team.workers[index].id.clone();
                         // A run that ends cleanly while its sub-workers work releases its process
                         // and waits for them, parked.

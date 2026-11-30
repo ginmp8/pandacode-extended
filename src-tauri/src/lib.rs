@@ -27,6 +27,7 @@ mod child_env;
 mod checks;
 mod code_search;
 mod connections;
+mod crash_guard;
 mod command_operations;
 mod context_recovery;
 mod conversation_fork;
@@ -99,6 +100,8 @@ mod superagent;
 pub use usage_keychain::handle_usage_keychain_helper;
 pub use cloud_agents::handle_cloud_bridge;
 pub use headless::handle as handle_serve;
+pub use headless::handle_version;
+pub use crash_guard::handle as handle_crash_guard;
 // Native-only task API: no webview command or caller-provided authority is exposed.
 pub use architect::native_council_task;
 pub use voice::local::handle_speech_worker;
@@ -4276,6 +4279,10 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Ok(webview_data) = app.path().app_local_data_dir() {
+        crash_guard::narrow_webview_data(&webview_data);
+    }
     secret_store::setup(&dir);
     feature_controls::setup();
     providers::sweep_cline_mcp_settings(&dir);
@@ -4290,6 +4297,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     // Retain the database filename and bundle identifier so upgrades reuse existing data.
     let store = Store::open(&dir.join("kingcode.sqlite3"))?;
+    crash_guard::store_opened(store.restart_interrupted);
     if let Err(error) = store.discard_empty_drafts() {
         eprintln!("Could not clear unsent new tasks: {error}");
     }
@@ -4319,6 +4327,13 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
 /// Run-loop events shared by the desktop and serve: an exit request stops local agents
 /// (cloud runs keep going on their machines) within a deadline, then the process exits.
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::WindowEvent { label, event: window_event, .. } = &event {
+        match window_event {
+            tauri::WindowEvent::Focused(focused) => crash_guard::window_focused(label, *focused),
+            tauri::WindowEvent::Destroyed => crash_guard::window_focused(label, false),
+            _ => {}
+        }
+    }
     // A Dock click: other PandaCode windows can be up while the main one is hidden, so always show it.
     #[cfg(target_os = "macos")]
     if matches!(event, tauri::RunEvent::Reopen { .. }) {
@@ -4339,6 +4354,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         if state.shutdown.swap(1, Ordering::SeqCst) == 1 {
             return;
         }
+        crash_guard::notify_exit();
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -4377,6 +4393,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        crash_guard::notify_exit();
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         app.state::<file_preview::FilePreviews>().shutdown();
         // VMs PandaCode started release their memory when it quits.
@@ -4430,7 +4447,10 @@ pub fn run() {
     if std::env::args().skip(1).any(|arg| arg == "--local-sign") {
         std::process::exit(local_signing::cli());
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate);
+    let app = builder
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show(app)
@@ -4440,16 +4460,22 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            crash_guard::start(crash_guard::Mode::Desktop);
             // Covers DMG installs and earlier failures; only ad hoc bundles change, on disk only.
             std::thread::spawn(|| {
                 if let Err(error) = local_signing::sign_running_app() {
                     eprintln!("Local signing failed: {error}");
                 }
             });
-            let dir = setup_common(app)?;
-            app.manage(voice::Voice::new(dir.clone()));
-            agents_dock::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
-            overlay::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
+            let ready = (|| -> Result<()> {
+                let dir = setup_common(app)?;
+                app.manage(voice::Voice::new(dir.clone()));
+                agents_dock::setup(app.handle(), &dir)?;
+                overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())
+            })();
+            if let Err(error) = ready {
+                crash_guard::desktop_startup_failed(&error);
+            }
             vm::watch_idle(app.handle().clone());
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Menu bar item is unavailable: {error}");
@@ -4544,6 +4570,11 @@ pub fn run() {
                 model_health::model_health_list,
                 model_health::model_health_clear,
                 local_sign_app,
+                crash_guard::commands::crash_recovery_take,
+                crash_guard::commands::crash_recovery_shown,
+                crash_guard::commands::crash_restart_enabled,
+                crash_guard::commands::set_crash_restart_enabled,
+                crash_guard::commands::crash_report_reveal,
                 app_updates::app_update_install_supported,
                 agent_updates::check_agent_updates,
                 agent_updates::update_agent,

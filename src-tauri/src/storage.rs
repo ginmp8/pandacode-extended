@@ -160,6 +160,8 @@ pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
     model_audit_usable: bool,
+    /// Tasks interrupted by recovery of this process only.
+    pub restart_interrupted: usize,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
@@ -243,7 +245,7 @@ impl Store {
     if version != SCHEMA_VERSION {
         return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", SCHEMA_VERSION));
     }
-    Ok(Self { db, path: database_path.into(), model_audit_usable: false })
+    Ok(Self { db, path: database_path.into(), model_audit_usable: false, restart_interrupted: 0 })
     }
 
     /// Launch lookups must never migrate or repair the database behind the live Store.
@@ -262,6 +264,7 @@ impl Store {
             db,
             path: path.into(),
             model_audit_usable: false,
+            restart_interrupted: 0,
         })
     }
 
@@ -782,6 +785,10 @@ impl Store {
             "\n\n[PandaCode was interrupted before this tool reported a result.]",
         )?;
         settle_unfinished_subagents(&recovery, None, "stopped")?;
+        let restart_interrupted: usize = recovery.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
+            [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
         recovery
             .execute(
                 // Marked `restart_interrupted`: the restart, not the user, stopped them, so a
@@ -822,6 +829,7 @@ impl Store {
             db,
             path: path.to_path_buf(),
             model_audit_usable,
+            restart_interrupted,
         };
         crate::architect::profiles::initialize(&store)?;
         store.settle_archived()?;

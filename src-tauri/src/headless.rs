@@ -40,7 +40,7 @@ enum Command {
 /// `pandacode serve …`: true when the argument was handled; the process then serves until
 /// it is stopped (or exits after a settings command). Everything else is the desktop app.
 pub fn handle() -> bool {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).filter(|arg| !crate::crash_guard::is_restart_flag(arg)).collect();
     if args.first().map(String::as_str) != Some("serve") {
         return false;
     }
@@ -61,8 +61,25 @@ pub fn handle() -> bool {
     }
 }
 
+/// `serve --version`/`-V`: the host prints its version and exits instead of starting.
+fn print_version() {
+    println!("pandacode {}", env!("CARGO_PKG_VERSION"));
+}
+
+/// `pandacode --version`/`-V` as the whole command line: true when it was handled, so a
+/// server can be asked what it runs over SSH without starting a GUI or needing a display.
+pub fn handle_version() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).filter(|arg| !crate::crash_guard::is_restart_flag(arg)).collect();
+    if args.len() != 1 || !matches!(args[0].as_str(), "--version" | "-V") {
+        return false;
+    }
+    print_version();
+    true
+}
+
 /// Builds the app with no window and runs it until an explicit exit. Never returns.
 fn serve(command: Command, import: Option<PathBuf>) -> ! {
+    let host = matches!(command, Command::Serve | Command::SignIn { .. });
     let app = tauri::Builder::default()
         .setup(move |app| {
             // One-shot inspection and Ticket decisions precede setup_common:
@@ -139,6 +156,9 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
         })
         .build(crate::app_context())
         .expect("Failed to launch PandaCode");
+    if host {
+        crate::crash_guard::start(crate::crash_guard::Mode::Serve);
+    }
     app.run(crate::on_run_event);
     std::process::exit(0)
 }

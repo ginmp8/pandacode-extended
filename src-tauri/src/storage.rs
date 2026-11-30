@@ -1783,13 +1783,14 @@ impl Store {
         Ok(())
     }
     pub fn status(&self, sid: &str, status: &str) -> Result<()> {
+        self.set_status_count(sid, status).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Update task status through a cached statement and return the number of rows changed.
+    pub(crate) fn set_status_count(&self, id: &str, status: &str) -> rusqlite::Result<usize> {
         self.db
-            .execute(
-                "UPDATE sessions SET status=?2,updated_at=?3 WHERE id=?1",
-                params![sid, status, now()],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .prepare_cached("UPDATE sessions SET status=?2,updated_at=?3 WHERE id=?1")?
+            .execute(params![id, status, now()])
     }
     pub fn resume(&self, sid: &str, resume_id: &str) -> Result<()> {
         self.db

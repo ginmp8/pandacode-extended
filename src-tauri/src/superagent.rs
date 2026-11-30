@@ -5136,8 +5136,9 @@ fn accept_with_pause(
     // native session and project are still attributable. A bot move, session
     // deletion, or replacement of stored result text must not turn an old
     // model reply into a new, human-approved task completion.
-    let worker_evidence_session: Option<String> = tx.query_row(
-        "SELECT assignment.session_id FROM sa_assignments assignment
+    let worker_evidence: Option<(String, String, i64)> = tx.query_row(
+        "SELECT assignment.session_id,assignment.bot_id,assignment.attempt
+         FROM sa_assignments assignment
          JOIN sessions original ON original.id=assignment.session_id
          WHERE assignment.ticket_id=?1
            AND assignment.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=assignment.id)
@@ -5149,15 +5150,22 @@ fn accept_with_pause(
            AND original.project_id=?2 AND assignment.result=?3",
         params![ticket_id,mandate(store, ticket_id)?.project_id,
             ticket.evidence.as_deref().unwrap_or_default()],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).optional().map_err(|e| e.to_string())?;
-    // The worker's result cannot be accepted after its task thread was
-    // detached or remapped, even if the provider session and text still exist.
-    let worker_evidence_current = worker_evidence_session.as_deref()
-        .map(|session_id| assignment_thread_current(store, session_id, ticket_id))
-        .transpose()?.unwrap_or(false);
-    if !worker_evidence_current {
+    let Some((worker_evidence_session, evidence_bot, evidence_attempt)) = worker_evidence else {
         return Err("Original worker evidence session is missing or outside its mandate.".into());
+    };
+    // Settlement and human acceptance are separate native boundaries. The
+    // session may have drifted after a valid provider callback. Recheck the
+    // admitted role and profile rather than relying on the old result text.
+    let evidence_session = store.session(&worker_evidence_session)?;
+    let original_worker = ticket_worker(store, ticket_id)?;
+    if !assignment_thread_current(store, &worker_evidence_session, ticket_id)?
+        || !assignment_role_authorized(store, ticket_id, &evidence_bot, evidence_attempt,
+            &coordinator.id, &original_worker)?
+        || !admitted_session_matches_profile(store, ticket_id, &evidence_bot, "worker", &evidence_session)?
+    {
+        return Err("Original worker evidence session or admitted profile changed; acceptance denied.".into());
     }
     // A human pressing the legacy Council-Off approval button is NOT an
     // attributed Council exception. If a worker has any native Council
@@ -5166,13 +5174,13 @@ fn accept_with_pause(
     // The #126 task-bound request and verified exception workflow must
     // explicitly implement their own authorization and terminal gate.
     if council_adapter::requires_task_review(
-        store, ticket_id, worker_evidence_session.as_deref().unwrap_or_default(),
+        store, ticket_id, &worker_evidence_session,
     )? {
         return Err("Native Council review is required; task-bound verified verdict and attributed exception are not available.".into());
     }
     let now = storage::now();
     let more_items = work_items::accept_current_attempt(
-        store, ticket_id, worker_evidence_session.as_deref().unwrap_or_default(),
+        store, ticket_id, &worker_evidence_session,
         expected_revision, now,
     )?;
     let (next_state, can_continue_plan) = if more_items {
@@ -5221,7 +5229,7 @@ fn accept_with_pause(
               )
          )",
         params![ticket_id,expected_revision,now,next_state,
-            worker_evidence_session.as_deref().unwrap_or_default()],
+            &worker_evidence_session],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return Err("Mandate expired, was revoked or revised; acceptance denied.".into());
@@ -17565,6 +17573,47 @@ mod tests {
             [&original_session],
         ).unwrap();
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn human_acceptance_rechecks_admitted_worker_profile_after_callback() {
+        for (field, changed) in [
+            ("provider", "claude"),
+            ("model", "unauthorized-model"),
+            ("mode", "ask"),
+            ("reasoning_effort", "high"),
+            ("worktree_path", "/tmp/unapproved-superagent-checkout"),
+            ("worktree_branch", "unapproved"),
+        ] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Review settled Worker evidence",
+                &format!("approval-profile-drift-{field}"), false,
+            ).unwrap();
+            assert!(started, "{field}");
+            let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &sid, true, "Current native evidence").unwrap());
+            let waiting = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(waiting.state, "waiting_approval");
+            let original: Option<String> = store.db.query_row(
+                &format!("SELECT {field} FROM sessions WHERE id=?1"),
+                [&sid], |row| row.get(0),
+            ).unwrap();
+            assert_ne!(original.as_deref(), Some(changed), "{field}");
+            let update = format!("UPDATE sessions SET {field}=?2 WHERE id=?1");
+            store.db.execute(&update, params![&sid, changed]).unwrap();
+            assert!(accept(&store, &ticket.id, waiting.revision).is_err(),
+                "{field} drift after callback must not authorize finalization");
+            let unchanged = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(unchanged.state, "waiting_approval");
+            assert_eq!(unchanged.revision, waiting.revision);
+            assert_eq!(unchanged.evidence, waiting.evidence);
+            assert!(!history(&store, &ticket.id, 100).unwrap().iter()
+                .any(|entry| entry.kind == "human_accepted"));
+            store.db.execute(&update, params![&sid, original]).unwrap();
+            assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+        }
     }
 
     #[test]

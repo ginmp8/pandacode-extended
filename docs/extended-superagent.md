@@ -190,6 +190,8 @@ Native provider authority requires exactly one running Assignment for a Ticket, 
 
 The shared native provider approval response also rejects positive approvals for task-owned read-only Assignments, even if an unexpected permission card is pending or the bot thread was detached. Explicit denials and ordinary chat approvals remain available. This is an additional transport boundary, not a new grant mode.
 
+Native human acceptance also rechecks the exact finished Worker attempt, its admitted role, task thread, session profile and checkout. A valid callback does not authorize later acceptance if the session or admitted profile has changed before the operator confirms. A denied acceptance retains the existing evidence, revision and audit without completing the Demand or advancing a reviewed plan. Desktop and headless share this gate; it grants no Worker write permission or Council verdict.
+
 A provider that is still registered as running after a native Assignment settles keeps its original Assignment bot and Ticket project fenced, even if its mutable bot thread has been removed or its session metadata has changed. Manual preflight and the ordinary/native run-admission boundaries consult this durable identity until the provider actually exits. Unrelated ordinary chats remain unaffected by the native fence. This does not issue writable Worker authority.
 
 ### Typed issue intake before Demand staging

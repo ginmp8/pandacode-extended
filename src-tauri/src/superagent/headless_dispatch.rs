@@ -520,12 +520,31 @@ pub(super) fn advance_after_acceptance(
         ).map_err(|e|e.to_string())?;
         return Ok(());
     }
-    let key=format!("plan-next.{}",storage::id());
-    let request=enqueue_in_transaction(store,tx,ticket_id,ticket.revision,&key,now,Some(ticket_id))?;
-    // Only the explicitly requested retry may repeat an item. Every automatic
-    // continuation is bound to a new item and the original plain plan digest.
-    bind_plan(tx,&request,&current_plan,Some(&previous),now)?;
-    if desktop_authorized(tx,&previous)? { mark_desktop(tx,&request.id)?; }
+    // The human accepted the previous WorkItem, not a promise that its next
+    // dispatch can be persisted. Roll back any partial continuation and keep
+    // the accepted evidence only if a durable pause receipt can be written.
+    tx.execute_batch("SAVEPOINT sa_plan_continuation")
+        .map_err(|e|e.to_string())?;
+    let continuation = (|| -> Result<()> {
+        let key=format!("plan-next.{}",storage::id());
+        let request=enqueue_in_transaction(store,tx,ticket_id,ticket.revision,&key,now,Some(ticket_id))?;
+        // Only the explicitly requested retry may repeat an item. Every automatic
+        // continuation is bound to a new item and the original plain plan digest.
+        bind_plan(tx,&request,&current_plan,Some(&previous),now)?;
+        if desktop_authorized(tx,&previous)? { mark_desktop(tx,&request.id)?; }
+        Ok(())
+    })();
+    if continuation.is_err() {
+        tx.execute_batch("ROLLBACK TO sa_plan_continuation; RELEASE sa_plan_continuation")
+            .map_err(|e|e.to_string())?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'headless_plan_progression_paused','Next dispatch could not be persisted; explicit dispatch required',?2)",
+            params![ticket_id,now],
+        ).map_err(|e|e.to_string())?;
+    } else {
+        tx.execute_batch("RELEASE sa_plan_continuation").map_err(|e|e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1009,6 +1028,102 @@ mod stale_capacity_tests {
             "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
             [&current], |row| row.get::<_, i64>(0),
         ).unwrap(), 0);
+    }
+
+    #[test]
+    fn reviewed_plan_acceptance_survives_failed_continuation_binding() {
+        let path = std::env::temp_dir().join(format!("sa-plan-binding-failure-{}.sqlite3", storage::id()));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-plan-isolation')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Plan isolation".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = super::super::admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect two components", "isolated-plan", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let root = super::super::work_items::plan(
+            &store, &ticket.id, ticket.revision, "root", "Inspect root", None,
+        ).unwrap();
+        let child = super::super::work_items::plan(
+            &store, &ticket.id, get_ticket(&store, &ticket.id).unwrap().revision,
+            "child", "Inspect child", Some(&root.id),
+        ).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let request = enqueue_desktop_plan(&store, &ticket.id, revision, "reviewed").unwrap();
+        super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, revision, false, Some(&request),
+        ).unwrap();
+        let session = super::super::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(super::super::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_next_binding BEFORE INSERT ON sa_headless_plan_dispatch
+             WHEN NEW.previous_request_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'test continuation binding failure'); END;
+             CREATE TRIGGER fail_pause_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_plan_progression_paused'
+             BEGIN SELECT RAISE(ABORT,'test continuation pause audit failure'); END;"
+        ).unwrap();
+
+        // Without a durable pause receipt, acceptance must remain atomic.
+        assert!(super::super::accept(&store, &ticket.id, waiting.revision).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+        assert!(pending_for_ticket(&store, &ticket.id).unwrap().is_none());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_work_item_acceptances WHERE item_id=?1",
+            [&root.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+
+        store.db.execute_batch("DROP TRIGGER fail_pause_audit;").unwrap();
+        let accepted = super::super::accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(accepted.state, "blocked");
+        assert_eq!(accepted.revision, waiting.revision + 1);
+        assert!(super::super::accept(&store, &ticket.id, waiting.revision).is_err());
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert!(pending_for_ticket(&reopened, &ticket.id).unwrap().is_none());
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_headless_dispatch_requests WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1
+             AND kind='headless_plan_progression_paused'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        let items = super::super::work_items::list(&reopened, &ticket.id, 100).unwrap().0;
+        assert!(items.iter().any(|item| item.id == root.id && item.state == "accepted"));
+        assert!(items.iter().any(|item| item.id == child.id && item.state == "planned"));
+        drop(reopened);
+
+        // Explicit recovery can enqueue the remaining reviewed item, without
+        // duplicating the already accepted parent or inheriting a new grant.
+        store.db.execute_batch("DROP TRIGGER fail_next_binding;").unwrap();
+        let next = enqueue_desktop_plan(&store, &ticket.id, accepted.revision, "recover").unwrap();
+        assert_ne!(next.id, request.id);
+        let (_, _, _, packet) = super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, accepted.revision, false, Some(&next),
+        ).unwrap();
+        assert!(packet.contains(child.id.as_str()));
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
     }
 
     #[test]

@@ -2245,6 +2245,16 @@ pub(crate) fn fork_mode(store: &Store, source: &storage::Session) -> String {
     }
 }
 
+/// The permission mode a /btw side thread starts in. Given the main thread it asked from, the
+/// side thread takes the mode a fork of it would (`fork_mode`): a worker's full access never
+/// carries into the user's side chat. Without one, the requested mode.
+pub(crate) fn side_thread_mode(store: &Store, main: Option<&str>, requested: Option<String>) -> Result<Option<String>> {
+    match main {
+        Some(main) => Ok(Some(fork_mode(store, &store.session(main)?))),
+        None => Ok(requested),
+    }
+}
+
 pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
     store
         .db

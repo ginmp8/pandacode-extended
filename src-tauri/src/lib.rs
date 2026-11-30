@@ -1057,16 +1057,19 @@ async fn create_session(
     model: String,
     mode: Option<String>,
     draft: Option<bool>,
+    team: Option<bool>,
+    main_session_id: Option<String>,
 ) -> Result<Session> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let task = architect::profiles::create_user_task(
-        &store,
-        &project_id,
-        &provider,
-        &model,
-        mode.as_deref(),
-        None,
-    )?;
+    // A /btw side thread names its main thread, so a team worker's full access stays out of it.
+    let mode = architect::side_thread_mode(&store, main_session_id.as_deref(), mode)?;
+    // `team: false` (a /btw side thread) skips the saved default team.
+    let create = if team.unwrap_or(true) {
+        architect::profiles::create_user_task
+    } else {
+        architect::profiles::create_task_without_team
+    };
+    let task = create(&store, &project_id, &provider, &model, mode.as_deref(), None)?;
     if draft.unwrap_or(false) {
         store.mark_draft(&task.id)
     } else {

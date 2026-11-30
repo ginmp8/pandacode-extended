@@ -11625,3 +11625,18 @@ async fn native_reviewer_host_records_pinned_skills_and_file_evidence_and_reject
     assert!(NativeReviewerAccess::resolve(&state.store.lock().unwrap(), &reviewer.session_id,
         &Admission { generation: 2, ..admission }).is_err());
 }
+
+#[test]
+fn side_threads_inherit_the_fork_mode_without_changing_worker_permissions() {
+    let (state, lead) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.db.execute("UPDATE sessions SET mode='ask' WHERE id=?1", [&lead]).unwrap();
+    let project = store.session(&lead).unwrap().project_id;
+    let worker = store.create_session(&project, "codex", "default", "full").unwrap();
+    store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'side-mode',?2)", params![lead, worker.id]).unwrap();
+    assert_eq!(side_thread_mode(&store, Some(&worker.id), Some("full".into())).unwrap().as_deref(), Some("ask"));
+    assert_eq!(store.session(&worker.id).unwrap().mode, "full");
+    assert_eq!(side_thread_mode(&store, Some(&lead), Some("full".into())).unwrap().as_deref(), Some("ask"));
+    assert_eq!(side_thread_mode(&store, None, Some("full".into())).unwrap().as_deref(), Some("full"));
+    assert!(side_thread_mode(&store, Some("missing"), None).is_err());
+}

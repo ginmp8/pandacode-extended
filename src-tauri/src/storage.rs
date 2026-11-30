@@ -167,6 +167,8 @@ type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
 pub const SCHEMA_VERSION: i64 = 44;
+pub const MAX_MISSING_IDS: usize = 2000;
+pub const MAX_MISSING_ID_CHARS: usize = 128;
 /// The error every lookup of a task that has no row returns.
 pub(crate) const SESSION_NOT_FOUND: &str = "Conversation not found.";
 
@@ -1118,6 +1120,25 @@ impl Store {
         self.attach_links(&mut sessions)?;
         Ok(sessions)
     }
+    /// The ids among `ids` with no session row at all (drafts, archived tasks and architect
+    /// workers all have one), in the order given. One query: the ids go in as one JSON
+    /// parameter. Err when there are more than `MAX_MISSING_IDS` or one is too long.
+    pub fn missing_sessions(&self, ids: &[String]) -> Result<Vec<String>> {
+        if ids.len() > MAX_MISSING_IDS {
+            return Err(format!("At most {MAX_MISSING_IDS} task ids can be checked at once."));
+        }
+        if ids.iter().any(|id| id.chars().count() > MAX_MISSING_ID_CHARS) {
+            return Err(format!("A task id is longer than {MAX_MISSING_ID_CHARS} characters."));
+        }
+        let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT value FROM json_each(?1) WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=json_each.value) ORDER BY key")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([json], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
+    }
+
     pub fn session(&self, sid: &str) -> Result<Session> {
         let mut session = self.db.query_row("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1",[sid],Self::session_row).optional().map_err(|e|e.to_string())?.ok_or_else(||String::from("Conversation not found."))?;
         self.attach_links(std::slice::from_mut(&mut session))?;
@@ -2536,6 +2557,24 @@ mod tests {
             .create_session(&project.id, "claude", "sonnet", "auto")
             .unwrap();
         (store, session)
+    }
+
+    #[test]
+    fn missing_sessions_lists_only_ids_with_no_row_at_all() {
+        let (store, task) = empty_session();
+        let draft = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
+        store.mark_draft(&draft.id).unwrap();
+        let archived = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
+        store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&archived.id]).unwrap();
+        let ids: Vec<String> = ["gone-1", &task.id, &draft.id, "x' OR 1=1 --", &archived.id, "gone-2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(store.missing_sessions(&ids).unwrap(), ["gone-1", "x' OR 1=1 --", "gone-2"]);
+        assert_eq!(store.missing_sessions(&[]).unwrap(), Vec::<String>::new());
+        let many: Vec<String> = (0..MAX_MISSING_IDS).map(|i| format!("id-{i}")).collect();
+        assert_eq!(store.missing_sessions(&many).unwrap().len(), MAX_MISSING_IDS);
+        let too_many: Vec<String> = (0..=MAX_MISSING_IDS).map(|i| format!("id-{i}")).collect();
+        assert!(store.missing_sessions(&too_many).is_err());
+        assert!(store.missing_sessions(&["é".repeat(MAX_MISSING_ID_CHARS)]).is_ok());
+        assert!(store.missing_sessions(&["a".repeat(MAX_MISSING_ID_CHARS + 1)]).is_err());
     }
 
     /// Launch lookups consider only rows whose stored path could name the folder.

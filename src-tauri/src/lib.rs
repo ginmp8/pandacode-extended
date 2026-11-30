@@ -870,6 +870,13 @@ async fn relink_project(state: State<'_, AppState>, project_id: String, path: St
 async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>> {
     listed_sessions(&state)
 }
+/// The ids among `ids` with no task row at all (launch restore drops their saved drafts).
+/// Store lock alone, on the blocking pool.
+#[tauri::command]
+async fn sessions_missing(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<String>> {
+    let store = state.store.clone();
+    blocking(move || store.lock().map_err(|e| e.to_string())?.missing_sessions(&ids)).await
+}
 /// Tasks as the sidebar shows them, with stale running states settled.
 pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
@@ -4359,6 +4366,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             return;
         }
         crash_guard::notify_exit();
+        if let Err(error) = app.emit_to("main", "app-quitting", ()) {
+            eprintln!("Could not tell the window PandaCode is quitting: {error}");
+        }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -4398,6 +4408,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
         crash_guard::notify_exit();
+        if let Err(error) = app.emit_to("main", "app-quitting", ()) {
+            eprintln!("Could not tell the window PandaCode is quitting: {error}");
+        }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         app.state::<file_preview::FilePreviews>().shutdown();
         // VMs PandaCode started release their memory when it quits.
@@ -4579,6 +4592,7 @@ pub fn run() {
                 crash_guard::commands::crash_restart_enabled,
                 crash_guard::commands::set_crash_restart_enabled,
                 crash_guard::commands::crash_report_reveal,
+                sessions_missing,
                 app_updates::app_update_install_supported,
                 agent_updates::check_agent_updates,
                 agent_updates::update_agent,

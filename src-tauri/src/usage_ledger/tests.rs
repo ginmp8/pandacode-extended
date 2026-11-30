@@ -477,4 +477,7 @@ fn council_estimates_keep_frozen_prices_and_do_not_accept_relay_aliases() {
     assert!(council.council_cost(&direct).is_some());
     assert!(council.council_cost(&relay).is_none());
     assert!(PriceBook::bundled().cost(&relay).is_some());
+    let estimate = estimate_council_review_cost("claude-sonnet-4", "Review this frozen prompt").unwrap();
+    assert!(estimate.amount_micros > 0);
+    assert!(estimate_council_review_cost("unverified:claude-sonnet-4", "Review this frozen prompt").is_none());
 }

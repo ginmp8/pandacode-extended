@@ -1,3 +1,4 @@
+import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning } from './launch-restore';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { bindThreadReordering, syncRovingFocus, threadGroupRows } from './thread-order';
@@ -171,12 +172,12 @@ const state = {
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
-  attachments: [] as string[], drafts: new Map<string, string>(), defaultProvider: (localStorage.getItem('pandacode.defaultProvider') ?? localStorage.getItem('pandacode.provider') ?? 'claude') as ProviderId,
+  attachments: [] as string[], drafts: new PersistedDrafts(localStorage, Date.now, browserDraftTimer), defaultProvider: (localStorage.getItem('pandacode.defaultProvider') ?? localStorage.getItem('pandacode.provider') ?? 'claude') as ProviderId,
   browserAttachments: new Map<string, BrowserAttachment[]>(),
   moodboardAttachments: new Map<string, { id: string; projectId: string; name: string }[]>(),
   generation: 0, hasOlder: false,
   sharedChannelId: '', sharedChannelDetail: null as SharedChannelDetail | null, sharedChannelRequest: 0,
-  sharedChannelDrafts: new Map<string, string>(), sharedChannelLimits: new Map<string, number>(), sharedChannelFromBottom: null as number | null, sharedChannelScrollTop: 0, sharedChannelAtBottom: true, sharedChannelPosting: new Set<string>(), sharedChannelPostErrors: new Map<string, string>(),
+  sharedChannelLimits: new Map<string, number>(), sharedChannelFromBottom: null as number | null, sharedChannelScrollTop: 0, sharedChannelAtBottom: true, sharedChannelPosting: new Set<string>(), sharedChannelPostErrors: new Map<string, string>(),
 };
 let renderFrame = 0;
 /** Shows the open thread's scene behind the conversation (set once the sky mounts; `renderTranscript` calls it). */
@@ -661,7 +662,7 @@ const pullView = createPullView({
   merged: saved => { upsertSession(saved); renderNavigation(); renderHeader(); },
   notify,
 });
-function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; }
+function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; state.drafts.reclaim(saved.id); }
 /** Show a task's linked pull request in the inspector. */
 async function openPullRequest(sessionId: string): Promise<void> {
   if (sessionId !== state.sessionId) await selectSession(sessionId);
@@ -767,6 +768,7 @@ const attachments = mountPromptAttachments({
     return true;
   },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
+  changed: taskId => { if (!deletedSessions.has(taskId)) state.drafts.setAttachments(taskId, attachments.list(taskId)); },
   menu: (anchor, items, onSelect) => showChoices(anchor, { title: 'Attach', width: 340, actions: true, items: [...items, { id: 'recipes', label: 'Workflow recipes…', description: 'Queue saved steps', icon: 'play' }, { id: 'wake', label: 'Schedule a wake-up…', description: 'Wake this thread later', icon: 'clock' }], onSelect: id => { closeChoiceMenu(); if (id === 'wake') openWakeComposer(anchor); else run(id === 'recipes' ? openRecipes() : onSelect(id)); } }),
   projectFiles: () => { state.inspector = true; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); },
   sketch: (taskId, existing) => run(openSketch(taskId, existing)),
@@ -2904,7 +2906,7 @@ function renderComposer(): void {
       postStatus.setAttribute('aria-live', failed ? 'assertive' : 'polite');
       postStatus.textContent = posting ? 'Sending message to channel…' : failed ? `Message not sent. ${postError}` : '';
     }
-    if (prompt) { prompt.value = state.sharedChannelDrafts.get(state.sharedChannelId) ?? ''; prompt.disabled = Boolean(channel?.archived) || !channel?.memberIds.length || posting; }
+    if (prompt) { prompt.value = state.drafts.get(channelDraftKey(state.sharedChannelId)) ?? ''; prompt.disabled = Boolean(channel?.archived) || !channel?.memberIds.length || posting; }
     const send = document.querySelector<HTMLButtonElement>('#shared-channel-composer button[type="submit"]');
     if (send) send.disabled = posting;
     return;
@@ -2913,6 +2915,7 @@ function renderComposer(): void {
   if (!s) { voiceDictation.bind(null); $('#composer-area').innerHTML = ''; browserPanel?.refresh(); return; }
   syncOverlayContext({ projectId: s.projectId, provider: s.provider, model: s.model || 'default', mode: s.mode, reasoningEffort: s.reasoningEffort ?? null });
   if (taskStage(s) === 'completed') { voiceDictation.bind(null); $('#composer-area').innerHTML = `<div class="board-completed-note">This task is settled.${state.view === 'conversation' ? '<button type="button" class="secondary-button" data-action="board-reopen">Reopen task</button>' : ' Reopen it above to continue.'}</div>`; browserPanel?.refresh(); return; }
+  hydrateDraftAttachments(s);
   const previous = state.drafts.get(s.id) ?? '';
   const running = isRunning();
   // A bot's next model can be picked mid-turn; it applies from the next turn.
@@ -3462,6 +3465,7 @@ const pageSignature = (messages: Message[]): string => messages.filter(message =
 // The menu bar item lists finished tasks until they are viewed.
 function markTraySeen(sessionId: string): void { void call('tray_seen', { sessionId }).catch(() => undefined); }
 function selectSession(id: string, focusComposer = false): Promise<void> {
+  state.drafts.flush();
   if (id !== state.sessionId) voiceDictation.detach();
   return id === state.sessionId ? openThread(id, focusComposer) : snapDockDuring(() => openThread(id, focusComposer));
 }
@@ -3565,6 +3569,7 @@ async function loadSessions(): Promise<void> {
   const listedIds = new Set(sessions.map(task => task.id));
   const drafts = state.sessions.filter(task => task.draft && !listedIds.has(task.id)).map(task => task.id === selectedId && details ? details : task);
   state.sessions = [...sessions, ...drafts].filter(task => !deletedSessions.has(task.id));
+  state.drafts.reclaimAll();
   scheduleLimitResumes();
   if (details && state.sessionId === selectedId && state.generation === generation && fullTaskDescription === previousDetails) fullTaskDescription = { id: selectedId, value: details.taskDescription ?? '' };
   const selected = session();
@@ -3610,6 +3615,7 @@ function removeDeletedSessions(ids: string[]): void {
 }
 async function removeProject(id: string): Promise<void> {
   await call('remove_project', { projectId: id });
+  state.drafts.delete(NEW_TASK_DRAFT + id);
   removeDeletedSessions(state.sessions.filter(s => s.projectId === id).map(s => s.id));
   state.projects = await call<Project[]>('list_projects');
   if (state.projectFilter === id) setProjectFilter('');
@@ -3829,7 +3835,32 @@ function clearComposerDraft(s: Session): void {
   if (shown) prompt.value = '';
   state.drafts.delete(s.id);
 }
-/** Rejected sends come back before newer draft text, in written order (composer-restore.ts). */
+/** Restore the shown thread’s persisted attachments; mark captures that were pruned. */
+function hydrateDraftAttachments(s: Session): void {
+  if (attachments.list(s.id).length) return;
+  const restored = state.drafts.attachments(s.id);
+  if (!restored.length) return;
+  attachments.hydrate(s.id, restored);
+  const images = restored.filter((item): item is PromptImage => item.kind === 'image');
+  if (!images.length) return;
+  void Promise.all(images.map(item => call<string | null>('prompt_image', { id: item.id })
+    .then(url => ({ id: item.id, present: Boolean(url?.startsWith('data:image/')) }))
+    .catch(() => ({ id: item.id, present: true }))))
+    .then(results => {
+      if (state.sessionId !== s.id) return;
+      attachments.markMissing(s.id, results.filter(item => !item.present).map(item => item.id));
+    });
+}
+
+function clearSavedDrafts(): void {
+  const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+  const shown = new Set<string>();
+  if (prompt?.dataset.sessionId && (prompt.value || attachments.list(prompt.dataset.sessionId).length)) shown.add(prompt.dataset.sessionId);
+  if (state.sharedChannelId && document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')?.value) shown.add(channelDraftKey(state.sharedChannelId));
+  state.drafts.clearStored(id => shown.has(id));
+  notify('Saved drafts cleared.');
+}
+
 const committedDrafts = createCommittedDrafts();
 function noteCommittedDraft(s: Session, text: string): void { committedDrafts.note(s.id, text); }
 /** Restores a rejected message before newer draft text (after earlier rejected ones) without losing its selection. */
@@ -4054,7 +4085,7 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     const btw = btwMainOf(task.id), context = btw ? await btwContext(btw.main, btw.link) : undefined;
     const content = entry.text + files.join('') + attachments.contextFor(promptItems) + (context?.text ?? '');
     const sentAt = Date.now();
-    task.lastPromptAt = sentAt; task.draft = false; pendingPromptActivity.set(task.id, sentAt);
+    task.lastPromptAt = sentAt; task.draft = false; state.drafts.reclaim(task.id); pendingPromptActivity.set(task.id, sentAt);
     stream(task.id).lastPromptAt = sentAt; stream(task.id).startedAt = Math.min(stream(task.id).startedAt, sentAt); stream(task.id).status = 'Starting agent'; task.status = 'running'; task.taskStage = 'in_progress'; task.completedAt = null;
     sent = sentPrompt(task, content, sentAt);
     if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; render(); } else renderNavigation();
@@ -4286,7 +4317,7 @@ async function sendDraft(): Promise<void> {
   const listed = state.sessions.find(task => task.id === s.id) ?? s;
   // The first prompt publishes a New task draft; native storage confirms it when the prompt is saved.
   const wasDraft = Boolean(listed.draft);
-  listed.lastPromptAt = sentAt; listed.draft = false;
+  listed.lastPromptAt = sentAt; listed.draft = false; state.drafts.reclaim(listed.id);
   // Sending by hand is an explicit continue: release a held queue, which then follows this run.
   state.queueHolds.delete(s.id);
   pendingPromptActivity.set(s.id, sentAt); navigationAfterPaint();
@@ -4323,7 +4354,7 @@ async function sendDraft(): Promise<void> {
     pendingPromptActivity.delete(s.id); if (sent) dropMirrorPrompt(s.id, sent);
     state.streams.delete(s.id); s.status = 'idle';
     // A rejected first prompt may not have been saved; follow native storage on whether the task is listed.
-    if (wasDraft) void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; renderNavigation(); }).catch(() => undefined);
+    if (wasDraft) void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; state.drafts.reclaim(listed.id); renderNavigation(); }).catch(() => undefined);
     restoreComposerDraft(s, draft);
     if (promptItemsConsumed) attachments.restore(s.id, promptItems);
     if (moodboardItemsConsumed && moodboardItems.length) {
@@ -6107,6 +6138,8 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: p.name })), activeProject: () => project()?.id ?? '' },
       remote: remoteHost,
       schedules: { intent, openThread: id => { closeSettings(); run(selectSession(id, true)); } },
+      clearDrafts: clearSavedDrafts,
+      keepDrafts: { get: () => state.drafts.keepsDrafts, set: keep => state.drafts.setKeeping(keep) },
       embed: {
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
         wallpapers: async target => {
@@ -6408,10 +6441,14 @@ const botFailoverErrors = new Map<string, string>();
 const botThreadMetaLoaded = new Set<string>();
 const botThreadMetaRequests = new Map<string, number>();
 function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadBotProjects(false); }
+let channelDraftsChecked = false;
 async function reloadBotProjects(withProjects = true): Promise<void> {
   const [nextBots, nextChannels] = await Promise.all([
     call<import('./bots').Bot[]>('bots_list').catch(() => sidebarBots),
-    call<SharedChannelSummary[]>('bot_shared_channels').catch(() => sidebarChannels),
+    call<SharedChannelSummary[]>('bot_shared_channels').then(channels => {
+      if (!channelDraftsChecked && Array.isArray(channels)) { dropRemovedChannelDrafts(state.drafts, channels.map(c => c.id)); channelDraftsChecked = true; }
+      return channels;
+    }).catch(() => sidebarChannels),
   ]);
   sidebarBots = nextBots;
   sidebarChannels = nextChannels;
@@ -6957,7 +6994,7 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     state.sharedChannelAtBottom = history.scrollHeight - history.clientHeight - history.scrollTop < 32;
   }
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  if (prompt && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
   try {
     const detail = await call<SharedChannelDetail>('bot_shared_channel_detail', { channelId, limit: state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE });
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
@@ -6980,7 +7017,8 @@ function activateSharedChannel(channelId: string): void {
 function leaveSharedChannel(): void {
   if (!state.sharedChannelId) return;
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  if (prompt) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
+  state.drafts.flush();
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelRequest++;
   syncChannelWorkingLabel();
@@ -7517,13 +7555,13 @@ document.addEventListener('submit', event => {
       notify('A message executor cannot also be one of its Council reviewers.');
       return;
     }
-    state.sharedChannelDrafts.delete(channelId);
+    state.drafts.delete(channelDraftKey(channelId));
     state.sharedChannelPostErrors.delete(channelId);
     state.sharedChannelPosting.add(channelId); renderComposer();
     // A failed post goes back to its own channel's draft, unless something new was typed there.
     run(call('bot_shared_channel_post', { channelId, text, ...(recipients.length ? { recipients } : {}), ...(council ? { council } : {}) }).then(() => { state.sharedChannelPosting.delete(channelId); return refreshSharedChannel(channelId); }).catch(error => {
       state.sharedChannelPosting.delete(channelId);
-      if (!state.sharedChannelDrafts.get(channelId)?.trim()) state.sharedChannelDrafts.set(channelId, text);
+      if (!state.drafts.get(channelDraftKey(channelId))?.trim()) state.drafts.set(channelDraftKey(channelId), text);
       const message = errorText(error);
       state.sharedChannelPostErrors.set(channelId, message);
       notify(message);
@@ -7557,7 +7595,7 @@ function resizePrompt(): void {
   if (prompt.style.overflowY !== overflow) prompt.style.overflowY = overflow;
 }
 window.addEventListener('pandacode-ui-scale-change', resizePrompt);
-document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') resizePrompt(); if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, input.value); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
+document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') { resizePrompt(); if (input.dataset.sessionId && !deletedSessions.has(input.dataset.sessionId)) state.drafts.set(input.dataset.sessionId, input.value); } if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), input.value); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
 document.addEventListener('scroll', event => {
   if (!state.sharedChannelId) return;
   const history = (event.target as Element | null)?.closest?.('.bc-history') as HTMLElement | null;
@@ -7748,8 +7786,13 @@ async function boot(): Promise<void> {
     }
   })()));
   await connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction);
-  [state.projects, state.sessions, state.providers] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions'), call<Provider[]>('list_providers')]);
+  await Promise.all([
+    (async () => { [state.projects, state.sessions] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions')]); })(),
+    (async () => { state.providers = await call<Provider[]>('list_providers'); })(),
+  ]);
   projectsListed = true;
+  void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
+  if (Array.isArray(state.projects)) dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id));
   run(call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   // Queues from an earlier launch wait for an explicit Resume.
   for (const entry of await call<QueuedMessage[]>('queue_list').catch(() => [])) {
@@ -7777,6 +7820,12 @@ const agentUpdates = initializeAgentUpdates({
   providersChanged: async () => { await discoverSettingsProviders(); refreshModelLabels(); slashPicker?.refresh(true); },
 });
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
+state.drafts.newTaskKey = id => { const task = state.sessions.find(s => s.id === id); return task?.draft ? NEW_TASK_DRAFT + task.projectId : undefined; };
+expireDraftsWhileRunning(state.drafts);
+flushDraftsOnLeave(state.drafts);
+const leave = () => { state.drafts.flush(); };
+window.addEventListener('pagehide', leave);
+void subscribe('app-quitting', leave).catch(() => undefined);
 renderThemeToggle(); render(); renderInspector();
 // A failed boot still ends in a usable empty state (its error is reported by run()).
 bootPending = boot().finally(() => { bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });

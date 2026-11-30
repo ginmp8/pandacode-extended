@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
-pub(crate) const METHODS: [&str; 35] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.resolve", "terminal.list", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 37] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "batch", "pair.redeem"];
 /// Only methods registered in the active native dispatcher are exposed.
 pub(crate) fn is_method(method: &str) -> bool {
     METHODS.contains(&method)
@@ -179,7 +179,9 @@ pub(crate) enum Call {
     WorkspaceImage { session_id: String, path: String, variant: crate::attachments::Variant, offset: u64 },
     Send { session_id: String, text: String, image_ids: Vec<String> },
     PutImage(images::Chunk),
+    SlashList { session_id: String, force: bool },
     SlashResolve { session_id: String, text: String },
+    UsageGet { session_id: Option<String>, refresh: bool },
     TerminalList,
     Stop { session_id: String },
     Steer { session_id: String, text: String },
@@ -218,7 +220,9 @@ impl Call {
             Self::WorkspaceImage { .. } => "task.workspaceImage",
             Self::Send { .. } => "task.send",
             Self::PutImage(_) => "image.put",
+            Self::SlashList { .. } => "slash.list",
             Self::SlashResolve { .. } => "slash.resolve",
+            Self::UsageGet { .. } => "usage.get",
             Self::TerminalList => "terminal.list",
             Self::Stop { .. } => "task.stop",
             Self::Steer { .. } => "task.steer",
@@ -263,6 +267,8 @@ pub(crate) fn is_read_only_method(method: &str) -> bool {
             | "task.diff"
             | "bots.list"
             | "terminal.list"
+            | "slash.list"
+            | "usage.get"
     )
 }
 
@@ -516,6 +522,11 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         }
         "task.send" => Call::Send { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")?, image_ids: images::ids_param(params)? },
         "image.put" => Call::PutImage(images::parse_chunk(params)?),
+        "slash.list" => Call::SlashList { session_id: id_param(params, "sessionId")?, force: force_param(params)? },
+        "usage.get" => Call::UsageGet {
+            session_id: match params.get("sessionId").filter(|v| !v.is_null()) { None => None, Some(_) => Some(id_param(params, "sessionId")?) },
+            refresh: match params.get("refresh").filter(|v| !v.is_null()) { None => false, Some(v) => v.as_bool().ok_or("Invalid refresh.")? },
+        },
         "slash.resolve" => {
             let text = text_param(params, "text")?;
             if crate::slash_commands::split_command(&text).is_none() {
@@ -784,6 +795,64 @@ async fn slash_context(state: &AppState, session_id: &str) -> Result<(String, Pa
         let cwd = store.workspace_root(&task.project_id, Some(&session_id))?;
         Ok((task.provider, cwd, task.mode))
     }).await
+}
+
+/// One command as the phone's menu shows it: `action` names an app control, `available`
+/// is false for commands only the harness's terminal can run.
+fn command_row(command: &crate::slash_commands::SlashCommand) -> Value {
+    let (action, available) = match &command.invocation {
+        crate::slash_commands::Invocation::Action(action) => (Some(action.as_str()), true),
+        crate::slash_commands::Invocation::Unsupported => (None, false),
+        _ => (None, true),
+    };
+    json!({
+        "name": command.name,
+        "description": bounded_text(&command.description, 300),
+        "argumentHint": command.argument_hint,
+        "kind": command.kind,
+        "source": command.source,
+        "reason": command.reason,
+        "action": action,
+        "available": available,
+    })
+}
+
+fn catalog_reply(catalog: &crate::slash_commands::Catalog) -> Value {
+    let mut commands: Vec<Value> = catalog.commands.iter().map(command_row).collect();
+    let budget = PAGE_BUDGET.saturating_sub(serde_json::to_string(&catalog.warnings).map_or(0, |w| w.len()) + 64);
+    let total = commands.len();
+    fit_list(&mut commands, budget);
+    json!({ "commands": commands, "warnings": catalog.warnings, "truncated": commands.len() < total })
+}
+
+/// Token and cost totals per provider over the last `hours` from the ledger's hourly rows
+/// (`[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`).
+fn ledger_totals(ledger: &Value, now_hour: i64, hours: i64) -> Value {
+    let models = ledger["models"].as_array().cloned().unwrap_or_default();
+    let mut totals = serde_json::Map::new();
+    for row in ledger["rows"].as_array().into_iter().flatten() {
+        let Some(row) = row.as_array().filter(|row| row.len() >= 7) else { continue };
+        if row[0].as_i64().is_none_or(|hour| hour <= now_hour - hours) {
+            continue;
+        }
+        let Some(provider) = row[1].as_u64().and_then(|index| models.get(index as usize)).and_then(|model| model["provider"].as_str()) else { continue };
+        let entry = totals.entry(provider.to_owned()).or_insert_with(|| json!({ "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 }));
+        for (key, index) in [("input", 2), ("cacheRead", 3), ("cacheWrite", 4), ("output", 5)] {
+            entry[key] = json!(entry[key].as_u64().unwrap_or(0) + row[index].as_u64().unwrap_or(0));
+        }
+        entry["cost"] = json!(entry["cost"].as_f64().unwrap_or(0.0) + row[6].as_f64().unwrap_or(0.0));
+    }
+    Value::Object(totals)
+}
+
+/// Day and week totals from the desktop's usage ledger; null when it can't be read here
+/// (no main window, as on a headless host).
+async fn ledger_summary(app: &tauri::AppHandle, refresh: bool) -> Value {
+    let Some(window) = app.get_webview_window("main") else { return Value::Null };
+    let Ok(ledger) = crate::usage_ledger::usage_ledger(app.clone(), window.as_ref().clone(), Some(refresh)).await else { return Value::Null };
+    let Ok(ledger) = serde_json::to_value(ledger) else { return Value::Null };
+    let now_hour = crate::storage::now().div_euclid(3_600_000);
+    json!({ "scannedAt": ledger["scannedAt"], "day": ledger_totals(&ledger, now_hour, 24), "week": ledger_totals(&ledger, now_hour, 24 * 7) })
 }
 
 /// `SLASH_INSTRUCTIONS` in src/main.ts: app commands that become a prompt.
@@ -1573,6 +1642,54 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 fit_list(list, PAGE_BUDGET);
             }
             Ok(models)
+        }
+        Call::SlashList { session_id, force } => {
+            let (provider, cwd, mode) = slash_context(&state, &session_id).await?;
+            let may_discover = full_access && super::grants::check(app, from, "task.start").is_ok();
+            if force && !may_discover {
+                return Err("Full access is required to refresh commands remotely.".into());
+            }
+            let catalog = if may_discover {
+                allow_task_mode(&mode, None, full_access)?;
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+                crate::list_slash_commands(app.clone(), state.clone(), session_id, Some(force), Some(false)).await?
+            } else {
+                crate::slash_commands::snapshot(&provider, &cwd).await?
+            };
+            Ok(catalog_reply(&catalog))
+        }
+        Call::UsageGet { session_id, refresh } => {
+            // The ledger can rescan the host's files; only Control may request a refresh.
+            if refresh {
+                super::grants::check(app, from, "slash.resolve")?;
+            }
+            let task = match session_id {
+                None => Value::Null,
+                Some(session_id) => {
+                    let task = local_task(&state, &session_id).await?;
+                    let links = state.store.lock().map_err(|e| e.to_string())?.usage_links(&session_id)?;
+                    let tokens = if links.is_empty() {
+                        Value::Null
+                    } else {
+                        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                        let usage = crate::usage_ledger::task_usage(dir, links, None).await?;
+                        if usage.last_used.is_some() { serde_json::to_value(usage).map_err(|e| e.to_string())? } else { Value::Null }
+                    };
+                    json!({
+                        "sessionId": task.id,
+                        "provider": task.provider,
+                        "limitedAt": task.limited_at,
+                        "limitedUntil": task.limited_until,
+                        "resumeAtReset": task.resume_at_reset,
+                        "contextUsage": task.context_usage,
+                        "tokens": tokens,
+                    })
+                }
+            };
+            let providers: Vec<Value> = tauri::async_runtime::spawn_blocking(crate::providers::discover_installed).await.map_err(|e| e.to_string())?
+                .into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
+            let ledger = ledger_summary(app, refresh).await;
+            Ok(json!({ "providers": providers, "ledger": ledger, "task": task }))
         }
         Call::SlashResolve { session_id, text } => {
             let (provider, cwd, mode) = slash_context(&state, &session_id).await?;
@@ -4498,12 +4615,34 @@ mod tests {
     }
 
     #[test]
+    fn ledger_totals_sum_recent_hours_by_provider() {
+        let ledger = json!({
+            "models": [{"provider": "claude"}, {"provider": "codex"}],
+            "rows": [[100, 0, 10, 1, 2, 5, 0.5, 0.0], [99, 0, 10, 0, 0, 5, 0.5, 0.0], [70, 1, 1, 0, 0, 1, 0.1, 0.0], [76, 1, 5, 0, 0, 5, 0.1, 0.0], [100, 9, 1, 1, 1, 1, 1.0, 0.0]],
+        });
+        let day = ledger_totals(&ledger, 100, 24);
+        assert_eq!(day["claude"]["input"], 20);
+        assert_eq!(day["claude"]["output"], 10);
+        assert!((day["claude"]["cost"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(day.get("codex").is_none());
+        // Hour 76 is exactly 24 hours old: in the week, out of the day.
+        assert_eq!(ledger_totals(&ledger, 100, 168)["codex"]["input"], 6);
+    }
+
+    #[test]
     fn restored_remote_methods_are_bounded_and_classified() {
         assert_eq!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"/review"})), Ok(Call::SlashResolve { session_id: "s".into(), text: "/review".into() }));
         assert!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"plain text"})).is_err());
         assert!(parse(true, "slash.resolve", &json!({"text":"/review"})).is_err());
         assert_eq!(parse(true, "terminal.list", &json!({})), Ok(Call::TerminalList));
         assert!(!is_read_only_method("slash.resolve"));
+        assert!(is_read_only_method("slash.list"));
+        assert_eq!(parse(true, "slash.list", &json!({"sessionId":"s","force":true})), Ok(Call::SlashList { session_id: "s".into(), force: true }));
+        assert!(parse(true, "slash.list", &json!({"sessionId":"s","force":"yes"})).is_err());
+        assert_eq!(parse(true, "usage.get", &json!({})), Ok(Call::UsageGet { session_id: None, refresh: false }));
+        assert!(parse(true, "usage.get", &json!({"sessionId":"invalid id"})).is_err());
+        assert!(parse(true, "usage.get", &json!({"refresh":1})).is_err());
+        assert!(is_read_only_method("usage.get"));
         assert!(is_read_only_method("terminal.list"));
         assert!(parse(false, "terminal.list", &json!({})).is_err());
         let excluded = Refused { sessions: vec!["mirror".into()], roots: vec![PathBuf::from("bots/private")] };

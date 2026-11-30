@@ -43,7 +43,7 @@ interface Mandate {
   expiresAt: number; revoked: boolean; allowedTools: string[]; allowedSideEffects: boolean;
 }
 interface Assignment { id: string; botId: string; sessionId: string; state: string;
-  attempt: number; createdAt?: number; updatedAt?: number }
+  attempt: number; createdAt?: number; updatedAt?: number; workItemId?: string }
 interface EffectReceipt {
   effectKey: string; payloadSha256: string; state: 'pending' | 'uncertain' | 'applied';
   createdAt: number; updatedAt: number;
@@ -683,6 +683,8 @@ let demandArchived = false;
         '<h5>Attempt ' + attempt.attempt + ' · ' + safe(attempt.state) + '</h5>' +
         '<p>Native Ticket/Assignment snapshot; not provider liveness, a review verdict or a grant.</p>' +
         '<dl><dt>Bot</dt><dd>' + safe(botName(attempt.botId)) + '</dd>' +
+        (attempt.workItemId ? '<dt>Native WorkItem</dt><dd><code>' +
+          safe(attempt.workItemId) + '</code></dd>' : '') +
         '<dt>Session</dt><dd><code>' + safe(attempt.sessionId) + '</code>' +
         (openAssignmentChat
           ? ' <button type="button" data-sa-open-assignment-chat="' + safe(attempt.id) +
@@ -853,7 +855,7 @@ let demandArchived = false;
           '<li>No worker assigned.</li>') +
         '</ul>' + attemptDetails +
         '<section class="sa-run-graph" role="region" aria-label="Native run graph">' +
-        '<h5>Execution graph</h5><p>Native Ticket ownership edges only. ' +
+        '<h5>Execution graph</h5><p>Native Ticket ownership, planned dependencies and recorded WorkItem attempt bindings. ' +
         'No inferred collaboration, child delegation or Council approval.</p>' +
         '<button type="button" data-sa-load-run-graph>Inspect graph</button>' +
         (runGraphLoaded && runGraph && runGraph.ticketId === inspected.id &&
@@ -864,11 +866,19 @@ let demandArchived = false;
               (node.botId ? ' · Bot ' + safe(botName(node.botId)) : '') +
               (node.active ? ' · Active native assignment' : '') +
               '<small>' + (node.kind === 'ticket' ? 'Root Ticket' :
-                node.kind === 'work_item' ? 'Operator WorkItem · native attempt recorded in history when admitted' +
-                  runGraph!.edges.filter(edge => edge.to === node.id && edge.from.startsWith('work-item:'))
+                node.kind === 'work_item' ? 'Operator WorkItem' +
+                  runGraph!.edges.filter(edge => edge.relation === 'operator_planned' &&
+                    edge.to === node.id && edge.from.startsWith('work-item:'))
                     .map(edge => ' · Depends on ' + safe(edge.from.slice('work-item:'.length))).join('') :
-                runGraph!.edges.find(edge => edge.to === node.id)?.relation === 'owns_attempt'
-                  ? 'Ticket owns attempt' : 'Ticket awaits decision') +
+                node.kind === 'assignment' ?
+                  (runGraph!.edges.some(edge => edge.to === node.id && edge.from === 'ticket:' + inspected.id &&
+                    edge.relation === 'owns_attempt') ? 'Ticket owns attempt' : 'Native attempt ownership unavailable') +
+                  runGraph!.edges.filter(edge => edge.relation === 'native_work_item_attempt' &&
+                    edge.to === node.id && edge.from.startsWith('work-item:') &&
+                    ticketDetails?.assignments.some(item => node.id === 'assignment:' + item.id &&
+                      !!item.workItemId && edge.from === 'work-item:' + item.workItemId))
+                    .map(edge => ' · WorkItem ' + safe(edge.from.slice('work-item:'.length))).join('') :
+                'Ticket awaits decision') +
               '</small>' +
               (node.kind === 'assignment' && ticketDetails?.assignments.some(item =>
                 node.id === 'assignment:' + item.id &&

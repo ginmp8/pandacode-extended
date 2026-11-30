@@ -836,6 +836,9 @@ pub struct Assignment {
     pub result: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Native immutable WorkItem attempt binding, not inferred from prompt or audit text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
 }
 
 fn assignments(store: &Store, ticket_id: &str, limit: i64) -> Result<Vec<Assignment>> {
@@ -845,13 +848,17 @@ fn assignments(store: &Store, ticket_id: &str, limit: i64) -> Result<Vec<Assignm
     // Reject unknown tickets before enumerating any durable history.
     get_ticket(store, ticket_id)?;
     let mut stmt = store.db.prepare(
-        "SELECT id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at
-         FROM sa_assignments WHERE ticket_id=?1 ORDER BY attempt DESC LIMIT ?2",
+        "SELECT a.id,a.ticket_id,a.bot_id,a.session_id,a.state,a.attempt,a.result,a.created_at,a.updated_at,w.id
+         FROM sa_assignments a
+         LEFT JOIN sa_work_item_attempts b ON b.assignment_id=a.id AND b.ticket_id=a.ticket_id
+         LEFT JOIN sa_work_items w ON w.id=b.item_id AND w.ticket_id=a.ticket_id
+         WHERE a.ticket_id=?1 ORDER BY a.attempt DESC LIMIT ?2",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![ticket_id, limit], |row| Ok(Assignment {
         id: row.get(0)?, ticket_id: row.get(1)?, bot_id: row.get(2)?,
         session_id: row.get(3)?, state: row.get(4)?, attempt: row.get(5)?,
         result: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        work_item_id: row.get(9)?,
     })).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
@@ -1251,7 +1258,8 @@ fn run_graph(store: &Store, ticket_id: &str) -> Result<RunGraph> {
     }
     // A planned WorkItem is an explicit operator-authored node, not an
     // assignment or a delegation to a provider. All parents were validated
-    // and pinned to the same Ticket at insertion.
+    // and pinned to the same Ticket at insertion. Native attempts are linked
+    // separately, including rejected and superseded attempts.
     for item in &snapshot.work_items {
         nodes.push(RunGraphNode {
             id: format!("work-item:{}", item.id), kind: "work_item".into(),
@@ -1268,6 +1276,18 @@ fn run_graph(store: &Store, ticket_id: &str) -> Result<RunGraph> {
             edges.push(RunGraphEdge {
                 from: parent, to: format!("work-item:{}", item.id),
                 relation: "operator_planned".into(),
+            });
+        }
+    }
+    // Use the same bounded snapshot as the assignment nodes. A missing or
+    // truncated WorkItem cannot create an edge to an unrelated or absent node.
+    for assignment in snapshot.assignments.iter().take(50).rev() {
+        let Some(item_id) = assignment.work_item_id.as_deref() else { continue; };
+        if snapshot.work_items.iter().any(|item| item.id == item_id) {
+            edges.push(RunGraphEdge {
+                from: format!("work-item:{item_id}"),
+                to: format!("assignment:{}", assignment.id),
+                relation: "native_work_item_attempt".into(),
             });
         }
     }
@@ -11990,6 +12010,8 @@ mod tests {
         assert_eq!(graph.nodes[1].kind, "assignment");
         assert_eq!(graph.nodes[1].attempt, Some(1));
         assert!(graph.nodes[1].active);
+        assert!(assignments(&store, &ticket.id, 10).unwrap()[0].work_item_id.is_none());
+        assert!(!graph.edges.iter().any(|edge| edge.relation == "native_work_item_attempt"));
         let serialized = serde_json::to_string(&graph).unwrap();
         assert!(!serialized.contains("Private graph objective"));
         assert!(!serialized.contains("authorizationId"));
@@ -19180,7 +19202,22 @@ mod tests {
             assert!(on_run_finished(&store, &session, true, "Child evidence").unwrap());
             let waiting = get_ticket(&store, id).unwrap();
             assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
-            assert_eq!(assignments(&store, id, 10).unwrap().len(), 3);
+            let attempts = assignments(&store, id, 10).unwrap();
+            assert_eq!(attempts.len(), 3);
+            assert_eq!(attempts[0].work_item_id.as_deref(), Some(child.id.as_str()));
+            assert_eq!(attempts[1].work_item_id.as_deref(), Some(root.id.as_str()));
+            assert_eq!(attempts[2].work_item_id.as_deref(), Some(root.id.as_str()));
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            let graph = run_graph(&reopened, id).unwrap();
+            let links: Vec<_> = graph.edges.iter()
+                .filter(|edge| edge.relation == "native_work_item_attempt").collect();
+            assert_eq!(links.len(), 3);
+            for attempt in &attempts {
+                let source = format!("work-item:{}", attempt.work_item_id.as_deref().unwrap());
+                let target = format!("assignment:{}", attempt.id);
+                assert!(links.iter().any(|edge| edge.from == source && edge.to == target));
+            }
+            assert!(!serde_json::to_string(&graph).unwrap().contains("Rejected root evidence"));
             assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }

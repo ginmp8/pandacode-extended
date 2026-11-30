@@ -3701,15 +3701,22 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
           projectId:'project',expiresAt:1800000000000,revoked:false,
           allowedTools:[],allowedSideEffects:false},
         assignments:[{id:'asgn',botId:'worker',sessionId:'session',attempt:1,
-          state:'running'}],activity:[]
+          state:'running',workItemId:'planned-root'}],activity:[],
+        workItems:[{id:'planned-root',ticketId:'ticket',requestKey:'root',parentId:null,
+          summary:'Inspect component',state:'planned',createdAt:1,cancelledAt:null,assignmentId:'asgn'}]
       } as never;
       if(command==='superagent_graph') return {
         ticketId:'ticket',ticketRevision:4,truncatedAttempts:false,
         nodes:[
           {id:'ticket:ticket',kind:'ticket',state:'running',label:'Demand / Ticket',botId:null,attempt:null,active:false},
-          {id:'assignment:asgn',kind:'assignment',state:'running',label:'Attempt 1',botId:'worker',attempt:1,active:true}
+          {id:'assignment:asgn',kind:'assignment',state:'running',label:'Attempt 1',botId:'worker',attempt:1,active:true},
+          {id:'work-item:planned-root',kind:'work_item',state:'planned',label:'Inspect component',botId:null,attempt:null,active:false}
         ],
-        edges:[{from:'ticket:ticket',to:'assignment:asgn',relation:'owns_attempt'}]
+        edges:[
+          {from:'ticket:ticket',to:'assignment:asgn',relation:'owns_attempt'},
+          {from:'ticket:ticket',to:'work-item:planned-root',relation:'operator_planned'},
+          {from:'work-item:planned-root',to:'assignment:asgn',relation:'native_work_item_attempt'}
+        ]
       } as never;
       throw Error('Unexpected command: '+command);
     });
@@ -3723,11 +3730,14 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
   await graph.getByRole('button',{name:'Inspect graph'}).click();
   await expect(graph).toContainText('Ticket owns attempt');
   await expect(graph).toContainText('Active native assignment');
-  await expect(graph.getByRole('listitem')).toHaveCount(2);
+  await expect(graph.getByRole('listitem')).toHaveCount(3);
+  await expect(graph).toContainText('WorkItem planned-root');
   await graph.getByRole('button',{name:'Inspect graph attempt 1'}).click();
   const inspector=host.getByRole('region',{name:'Native assignment inspector'});
   await expect(inspector).toContainText('session');
   await expect(inspector).toContainText('Attempt 1');
+  await expect(inspector).toContainText('Native WorkItem');
+  await expect(inspector).toContainText('planned-root');
   await expect(inspector).toBeFocused();
   await inspector.getByRole('button',{name:'Close attempt'}).click();
   await expect(inspector).toHaveCount(0);

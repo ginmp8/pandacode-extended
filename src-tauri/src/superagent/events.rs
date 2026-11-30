@@ -6397,8 +6397,10 @@ mod tests {
         ).unwrap();
         let blocked = set_mode(&store, &blocked.id, blocked.policy_revision, "observe").unwrap();
         let other = set_mode(&store, &other.id, other.policy_revision, "observe").unwrap();
+        // Replaying a GitHub event preserves its original occurrence time.
+        let occurred_at = chrono::Utc::now().to_rfc3339();
         let item = |id: i64| serde_json::json!({
-            "id":id.to_string(), "created_at":chrono::Utc::now().to_rfc3339(),
+            "id":id.to_string(), "created_at":occurred_at,
             "type":"IssuesEvent", "repo":{"name":"owner/repo"},
             "actor":{"login":"trusted-bot"},
             "payload":{"action":"opened","issue":{"number":42}}
@@ -6455,8 +6457,10 @@ mod tests {
             &store, "orch", "owner/repo", "trusted-bot", "issues.opened",
         ).unwrap();
         let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        // Replaying a GitHub event preserves its original occurrence time.
+        let occurred_at = chrono::Utc::now().to_rfc3339();
         let event = |id: i64| serde_json::json!({
-            "id":id.to_string(), "created_at":chrono::Utc::now().to_rfc3339(),
+            "id":id.to_string(), "created_at":occurred_at,
             "type":"IssuesEvent", "repo":{"name":"owner/repo","id":101},
             "actor":{"login":"trusted-bot","id":202},
             "payload":{"action":"opened","issue":{"number":42}}
@@ -8843,6 +8847,8 @@ mod tests {
                 [&selected.id],
             ).unwrap();
         }
+        // Replaying a GitHub event preserves its original occurrence time.
+        let occurred_at = chrono::Utc::now().to_rfc3339();
         let mut called = Vec::new();
         let mut provider = |selected: &EventSource, _since: i64| {
             called.push(selected.id.clone());
@@ -8854,7 +8860,7 @@ mod tests {
                 _ => panic!("Off and Checks sources must not contact GitHub"),
             };
             Ok(("operator".into(), serde_json::json!([{
-                "id":id, "created_at":chrono::Utc::now().to_rfc3339(),
+                "id":id, "created_at":occurred_at,
                 "type":kind, "repo":{"name":"test/fixture","id":101},
                 "actor":{"login":"trusted-bot","id":202}, "payload":payload
             }]), 1, 101, 999))
@@ -8894,7 +8900,7 @@ mod tests {
                 ("IssueCommentEvent","5000098002",serde_json::json!({"action":"created","issue":{"number":42}}))
             };
             Ok(("operator".into(),serde_json::json!([{
-                "id":id, "created_at":chrono::Utc::now().to_rfc3339(),
+                "id":id, "created_at":occurred_at,
                 "type":kind, "repo":{"name":"test/fixture","id":101},
                 "actor":{"login":"trusted-bot","id":202}, "payload":payload
             }]),1,101,999))
@@ -8997,6 +9003,8 @@ mod tests {
                 params![&selected.id, (index + 1) as i64],
             ).unwrap();
         }
+        // Replaying a GitHub event preserves its original occurrence time.
+        let occurred_at = chrono::Utc::now().to_rfc3339();
         let feed = |selected: &EventSource| {
             let (event_type, action, number, event_id) = match selected.event_kind.as_str() {
                 "issues.opened" => ("IssuesEvent", "opened", 42, "5000099001"),
@@ -9005,7 +9013,7 @@ mod tests {
                 _ => panic!("Unexpected source kind"),
             };
             ("operator".into(), serde_json::json!([{
-                "id":event_id, "created_at":chrono::Utc::now().to_rfc3339(),
+                "id":event_id, "created_at":occurred_at,
                 "type":event_type, "repo":{"name":"test/fixture","id":101},
                 "actor":{"login":"trusted-bot","id":202},
                 "payload":{"action":action,

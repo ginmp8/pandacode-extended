@@ -234,3 +234,7 @@ profiles that leave the Team revision unchanged. This is diagnostic readiness,
 not a live provider capability, permission grant or proof of execution; admission
 and launch still re-resolve and verify their own pinned inputs. Reviewer and
 Coordinator eligibility and actual invocation remain unverified by this view.
+
+### Restart recovery of local dispatch intents
+
+At native host startup, after interrupted Tickets and pending external effects are recovered, expired or revision-stale unadmitted dispatch intents are retired with one durable rejection audit per intent. Current, explicitly authorized pending intents and historical admitted/rejected receipts are preserved. This cleanup never reserves an Assignment or invokes a provider. If its audit cannot be persisted, the optional cleanup is rolled back as a unit and a bounded diagnostic is emitted; the ordinary native admission fences still reject obsolete intents. A new dispatch requires fresh operator confirmation and a new request key, not a replay of a rejected intent.

@@ -140,6 +140,27 @@ fn expire_pending(tx: &Transaction<'_>, ticket_id: Option<&str>, now: i64) -> Re
     Ok(())
 }
 
+/// Retire expired and revision-stale intents at native host startup, after
+/// Ticket recovery has revoked interrupted work. Never launch a provider or
+/// change admitted receipts. A failed optional cleanup is rolled back as a
+/// unit; later native admission still rejects obsolete authorizations.
+pub(crate) fn recover_pending_after_restart(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("SAVEPOINT sa_dispatch_restart_maintenance")
+        .map_err(|e| e.to_string())?;
+    let now = storage::now();
+    let maintenance = expire_pending(tx, None, now)
+        .and_then(|()| retire_stale_pending(tx, None, now));
+    if maintenance.is_err() {
+        tx.execute_batch("ROLLBACK TO sa_dispatch_restart_maintenance; RELEASE sa_dispatch_restart_maintenance")
+            .map_err(|e| e.to_string())?;
+        eprintln!("SuperAgent restart dispatch maintenance failed; obsolete receipts remain fenced by native admission.");
+    } else {
+        tx.execute_batch("RELEASE sa_dispatch_restart_maintenance")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Retire only unconsumed requests whose exact Ticket revision has changed.
 /// The caller owns the transaction: plan edits and their revocation audit
 /// must commit together. Admitted requests are immutable native receipts.
@@ -820,6 +841,90 @@ fn settle_pending(
 #[cfg(test)]
 mod stale_capacity_tests {
     use super::*;
+
+    #[test]
+    fn restart_retires_only_obsolete_unadmitted_dispatch_intents() {
+        let path = std::env::temp_dir().join(format!("sa-dispatch-restart-{}.sqlite3", storage::id()));
+        let store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-dispatch-restart')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Restart recovery".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let stage = |key: &str| {
+            let raw = super::super::headless_queue_demand(&path, &cfg.id, "Inspect source", key).unwrap();
+            let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let id = view["ticketId"].as_str().unwrap();
+            enqueue(&store, id, view["revision"].as_i64().unwrap(), key).unwrap()
+        };
+        let expired = stage("expired");
+        let stale = stage("stale");
+        let current = stage("current");
+        let cancelled = stage("cancelled");
+        cancel(&store, &cancelled.ticket_id, cancelled.expected_revision, "cancelled").unwrap();
+        store.db.execute(
+            "UPDATE sa_headless_dispatch_requests SET created_at=1 WHERE id=?1",
+            [&expired.id],
+        ).unwrap();
+        store.db.execute("UPDATE sa_tickets SET revision=revision+1 WHERE id=?1",
+            [&stale.ticket_id]).unwrap();
+
+        // A failed audit must not prevent the application from starting or
+        // retire only a subset of the obsolete intents.
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_restart_dispatch_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'test restart audit failure'); END;"
+        ).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 3);
+        reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
+        drop(reopened);
+
+        let reopened = Store::open(&path).unwrap();
+        for (request, reason) in [
+            (&expired, "expired or invalid creation time"),
+            (&stale, "Ticket revision changed"),
+            (&cancelled, "cancelled by local operator"),
+        ] {
+            let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
+            assert_eq!(receipt.id, request.id);
+            assert_eq!(receipt.state, "rejected");
+            assert_eq!(receipt.rejection.as_deref(), Some(reason));
+            assert_eq!(reopened.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+                [&request.ticket_id], |row| row.get::<_, i64>(0),
+            ).unwrap(), 1);
+        }
+        let pending = pending_batch(&reopened).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, current.id);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments", [], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        drop(reopened);
+        let again = Store::open(&path).unwrap();
+        assert_eq!(pending_batch(&again).unwrap()[0].id, current.id);
+        assert_eq!(again.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap(), 3);
+    }
 
     #[test]
     fn new_dispatch_denies_drifted_ticket_scope_or_blank_mandate_issuer() {

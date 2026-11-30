@@ -619,7 +619,7 @@ fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, old
             // This projection is only evaluated for columns present in the original snapshot.
             let unknown = if older < 37 { "created_by='user' OR " } else { "" };
             format!("CASE WHEN {unknown}id IN (
-                SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{}' END,'$.remoteSaved') j
+                SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{{}}' END,'$.remoteSaved') j
                 WHERE s.id=1) THEN 1 ELSE saved_remotely END")
         },
         _ => return None,

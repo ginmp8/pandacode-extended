@@ -19436,7 +19436,7 @@ mod tests {
             let initial = enabled(&store);
             let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
             let configured = roster::set_worker_attempt_limit(
-                &store, &disabled.id, disabled.policy_revision, 5,
+                &store, &disabled.id, disabled.policy_revision, 4,
             ).unwrap();
             let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
             let (ticket, launched) = admit_role_with_staging(
@@ -19449,8 +19449,15 @@ mod tests {
                 "root", "Inspect root", None).unwrap();
             let other = work_items::plan(&store, id, get_ticket(&store, id).unwrap().revision,
                 "other", "Inspect independent component", None).unwrap();
-            let child = work_items::plan(&store, id, get_ticket(&store, id).unwrap().revision,
-                "child", "Inspect dependent child", Some(&root.id)).unwrap();
+            // Either independent root may be selected first when timestamps tie.
+            // The child must depend on both, so accepting the other root never
+            // authorizes it while the rejected root still needs correction.
+            let child_plan = work_items::decode_plan(
+                r#"[{"requestKey":"child","summary":"Inspect dependent child","parentRequestKey":"root","dependencyRequestKeys":["other"]}]"#,
+            ).unwrap();
+            let child = work_items::plan_batch(
+                &store, id, get_ticket(&store, id).unwrap().revision, &child_plan,
+            ).unwrap().remove(0);
             let revision = get_ticket(&store, id).unwrap().revision;
             let first = if desktop {
                 headless_dispatch::enqueue_desktop_plan(&store, id, revision, "original").unwrap()
@@ -19511,6 +19518,8 @@ mod tests {
             assert!(on_run_finished(&store, &next, true, "Independent evidence").unwrap());
             let waiting = get_ticket(&store, id).unwrap();
             assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "blocked");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none(),
+                "Neither the rejected root nor its dependent may be automatically retried");
             let items = work_items::list(&store, id, 100).unwrap().0;
             assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
             assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");

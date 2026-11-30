@@ -1260,13 +1260,16 @@ fn run_graph(store: &Store, ticket_id: &str) -> Result<RunGraph> {
         });
     }
     for item in &snapshot.work_items {
-        let parent = item.parent_id.as_ref().map(|id| format!("work-item:{id}"))
+        let parents = item.parent_id.iter().chain(item.dependency_ids.iter())
+            .map(|id| format!("work-item:{id}"))
             .filter(|id| nodes.iter().any(|node| node.id == *id))
-            .unwrap_or_else(|| root_id.clone());
-        edges.push(RunGraphEdge {
-            from: parent, to: format!("work-item:{}", item.id),
-            relation: "operator_planned".into(),
-        });
+            .collect::<Vec<_>>();
+        for parent in if parents.is_empty() { vec![root_id.clone()] } else { parents } {
+            edges.push(RunGraphEdge {
+                from: parent, to: format!("work-item:{}", item.id),
+                relation: "operator_planned".into(),
+            });
+        }
     }
     if ticket.state == "waiting_approval" || ticket.state == "waiting_review" {
         let id = format!("decision:{}", ticket.id);
@@ -6212,7 +6215,7 @@ fn coordinator_capability_packet(store: &Store, ticket: &Ticket) -> Result<Strin
         "workers": candidates,
     });
     let packet = format!(
-        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse this inventory to recommend a dependency-aware plan across admitted Workers. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. Parent keys must precede their children. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
+        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse this inventory to recommend a dependency-aware plan across admitted Workers. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
         initial_manual_packet(ticket, true), context,
     );
     // The native gateway truncates messages at 32 Ki characters. Enforce a
@@ -6462,16 +6465,22 @@ fn accepted_work_item_evidence(
 fn accepted_work_item_dependency(
     store: &Store, ticket_id: &str, item_id: &str,
 ) -> Result<serde_json::Value> {
+    accepted_work_item_dependency_with_limit(store, ticket_id, item_id, 2048)
+}
+
+fn accepted_work_item_dependency_with_limit(
+    store: &Store, ticket_id: &str, item_id: &str, limit: usize,
+) -> Result<serde_json::Value> {
     let (assignment_id, accepted_revision, evidence) =
         accepted_work_item_evidence(store, ticket_id, item_id)?
             .ok_or("Parent WorkItem has no correlated accepted native evidence.")?;
-    let preview = evidence.chars().take(2048).collect::<String>();
+    let preview = evidence.chars().take(limit).collect::<String>();
     Ok(serde_json::json!({
         "workItemId": item_id,
         "assignmentId": assignment_id,
         "acceptedRevision": accepted_revision,
         "evidencePreview": preview,
-        "evidenceTruncated": evidence.chars().nth(2048).is_some(),
+        "evidenceTruncated": evidence.chars().nth(limit).is_some(),
     }))
 }
 
@@ -6514,14 +6523,18 @@ fn next_work_item_with_preference(
     // only an actually absent/non-finished parent result excludes the child.
     let mut ready = Vec::new();
     for item in planned {
-        if let Some(parent_id) = item.parent_id.as_ref() {
+        let mut dependencies_ready = true;
+        for parent_id in item.parent_id.iter().chain(item.dependency_ids.iter()) {
             if !items.iter().any(|parent| &parent.id == parent_id && parent.state == "accepted")
                 || accepted_work_item_evidence(store, ticket_id, parent_id)?.is_none()
             {
-                continue;
+                dependencies_ready = false;
+                break;
             }
         }
-        ready.push(item);
+        if dependencies_ready {
+            ready.push(item);
+        }
     }
     // A reviewed-plan request authorizes new items across the frozen routes.
     // A paused, unsupported or profile-drifted Worker is not permission to
@@ -6579,10 +6592,19 @@ fn selected_work_item_context(store: &Store, ticket_id: &str, selected: Option<&
         roster::require_current_profile(store, ticket_id, "worker", worker)?;
     }
     let ids = vec![selected.id.clone()];
+    let dependency_limit = 2048 / (selected.dependency_ids.len() + selected.parent_id.is_some() as usize).max(1);
     let parent_evidence = selected.parent_id.as_deref()
-        .map(|parent_id| accepted_work_item_dependency(store, ticket_id, parent_id))
-        .transpose()?;
-    let entry = serde_json::json!({
+        .map(|parent_id| {
+            if selected.dependency_ids.is_empty() {
+                accepted_work_item_dependency(store, ticket_id, parent_id)
+            } else {
+                accepted_work_item_dependency_with_limit(store, ticket_id, parent_id, dependency_limit)
+            }
+        }).transpose()?;
+    let dependency_evidence = selected.dependency_ids.iter()
+        .map(|id| accepted_work_item_dependency_with_limit(store, ticket_id, id, dependency_limit))
+        .collect::<Result<Vec<_>>>()?;
+    let mut entry = serde_json::json!({
         "id": &selected.id,
         "parentId": &selected.parent_id,
         "summary": &selected.summary,
@@ -6590,6 +6612,9 @@ fn selected_work_item_context(store: &Store, ticket_id: &str, selected: Option<&
         "routingReason": &selected.routing_reason,
         "parentEvidence": parent_evidence,
     });
+    if !dependency_evidence.is_empty() {
+        entry["dependencyEvidence"] = serde_json::json!(dependency_evidence);
+    }
     let context = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
     if context.len() > 16 * 1024 {
         return Err("Demand WorkItem context exceeds 16 KiB; reduce the active plan before dispatch.".into());
@@ -19564,6 +19589,76 @@ mod tests {
             [&root_session],
         ).unwrap();
         assert_eq!(next_work_item(&store, id).unwrap().unwrap().id, child.id);
+    }
+
+
+    #[test]
+    fn reviewed_join_waits_for_all_accepted_dependencies() {
+        let mut store = fixture();
+        let initial = enabled(&store);
+        let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+        let configured = roster::set_worker_attempt_limit(
+            &store, &disabled.id, disabled.policy_revision, 4,
+        ).unwrap();
+        let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+        let (ticket, launched) = admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect two components and combine evidence",
+            "reviewed-join", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        for invalid in [
+            r#"[{"requestKey":"a","summary":"Inspect","dependencyRequestKeys":["b"]},{"requestKey":"b","summary":"Inspect"}]"#,
+            r#"[{"requestKey":"a","summary":"Inspect"},{"requestKey":"b","summary":"Join","dependencyRequestKeys":["a","a"]}]"#,
+            r#"[{"requestKey":"a","summary":"Inspect","dependencyRequestKeys":["foreign"]}]"#,
+            r#"[{"requestKey":"a","summary":"Inspect","dependencyRequestKeys":["a"]}]"#,
+            r#"[{"requestKey":"a","summary":"Inspect"},{"requestKey":"b","summary":"Join","parentRequestKey":"a","dependencyRequestKeys":["a"]}]"#,
+        ] {
+            let parsed = work_items::decode_plan(invalid).unwrap();
+            assert!(work_items::plan_batch(&store, id, ticket.revision, &parsed).is_err());
+            assert!(work_items::list(&store, id, 100).unwrap().0.is_empty());
+            assert_eq!(get_ticket(&store, id).unwrap().revision, ticket.revision);
+        }
+        let plan = work_items::decode_plan(r#"[{"requestKey":"left","summary":"Inspect left"},{"requestKey":"right","summary":"Inspect right"},{"requestKey":"join","summary":"Combine evidence","parentRequestKey":"left","dependencyRequestKeys":["right"]}]"#).unwrap();
+        let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+        let (left, right, join) = (&items[0], &items[1], &items[2]);
+        assert_eq!(join.dependency_ids, vec![right.id.clone()]);
+        let revision = get_ticket(&store, id).unwrap().revision;
+        assert!(work_items::cancel(&store, id, revision, &right.id, "cancel-required").is_err());
+        let replay = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+        assert_eq!(replay[2].id, join.id);
+        let changed = work_items::decode_plan(r#"[{"requestKey":"join","summary":"Combine evidence","parentRequestKey":"left"}]"#).unwrap();
+        assert!(work_items::plan_batch(&store, id, revision, &changed).is_err());
+        let graph = run_graph(&store, id).unwrap();
+        for root in [left, right] {
+            assert!(graph.edges.iter().any(|edge| edge.from == format!("work-item:{}", root.id)
+                && edge.to == format!("work-item:{}", join.id)));
+        }
+        for _ in 0..2 {
+            let selected = next_work_item(&store, id).unwrap().unwrap();
+            assert_ne!(selected.id, join.id);
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let (_, _, _, packet) = retry_blocked_at_revision(&mut store, id, revision, false).unwrap();
+            assert!(packet.contains(selected.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            let evidence = if selected.id == left.id { "Accepted left evidence" } else { "Accepted right evidence" };
+            assert!(on_run_finished(&store, &session, true, evidence).unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            accept(&store, id, waiting.revision).unwrap();
+        }
+        let reopened = Store::open_read_only(&store.path).unwrap();
+        assert_eq!(next_work_item(&reopened, id).unwrap().unwrap().id, join.id);
+        drop(reopened);
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let (_, _, _, packet) = retry_blocked_at_revision(&mut store, id, revision, false).unwrap();
+        assert!(packet.contains(join.id.as_str()));
+        assert!(packet.contains("Accepted left evidence"));
+        assert!(packet.contains("Accepted right evidence"));
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        let session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &session, true, "Combined evidence").unwrap());
+        let waiting = get_ticket(&store, id).unwrap();
+        assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
     }
 
     #[test]

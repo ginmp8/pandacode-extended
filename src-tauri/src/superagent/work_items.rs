@@ -221,6 +221,54 @@ CREATE TRIGGER IF NOT EXISTS sa_work_item_acceptance_guard
  BEGIN SELECT RAISE(ABORT,'WorkItem acceptance requires current native Worker evidence'); END;
 "#;
 
+
+/// Immutable additional dependency sets extend the legacy single parent
+/// without rewriting any historical plan. Only already sealed same-Demand
+/// predecessors may be referenced; this keeps native plan insertion acyclic.
+pub(crate) const DEPENDENCY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sa_work_item_dependency_sets (
+ item_id TEXT PRIMARY KEY REFERENCES sa_work_items(id) ON DELETE RESTRICT,
+ dependencies_json TEXT NOT NULL CHECK(json_valid(dependencies_json)
+   AND json_type(dependencies_json)='array' AND json_array_length(dependencies_json)<=15)
+);
+INSERT INTO sa_work_item_dependency_sets(item_id,dependencies_json)
+ SELECT w.id,'[]' FROM sa_work_items w
+ WHERE NOT EXISTS(SELECT 1 FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id);
+CREATE TRIGGER IF NOT EXISTS sa_work_item_dependencies_guard
+ BEFORE INSERT ON sa_work_item_dependency_sets
+ WHEN EXISTS(
+   SELECT 1 FROM json_each(NEW.dependencies_json) j
+   WHERE j.type<>'text' OR NOT EXISTS(
+     SELECT 1 FROM sa_work_items w
+     JOIN sa_work_items p ON p.id=j.value AND p.ticket_id=w.ticket_id
+     JOIN sa_work_item_dependency_sets d ON d.item_id=p.id
+     WHERE w.id=NEW.item_id AND p.id<>w.id AND p.id IS NOT w.parent_id
+       AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=p.id)
+   )
+ ) OR (SELECT COUNT(DISTINCT value) FROM json_each(NEW.dependencies_json))
+       <>json_array_length(NEW.dependencies_json)
+ BEGIN SELECT RAISE(ABORT,'WorkItem dependency must be unique, sealed and Demand-scoped'); END;
+CREATE TRIGGER IF NOT EXISTS sa_work_item_dependencies_immutable_update
+ BEFORE UPDATE ON sa_work_item_dependency_sets
+ BEGIN SELECT RAISE(ABORT,'WorkItem dependencies are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_work_item_dependencies_immutable_delete
+ BEFORE DELETE ON sa_work_item_dependency_sets
+ BEGIN SELECT RAISE(ABORT,'WorkItem dependencies are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_work_item_additional_dependency_attempt_guard
+ BEFORE INSERT ON sa_work_item_attempts
+ WHEN EXISTS(
+   SELECT 1 FROM sa_work_item_dependency_sets d, json_each(d.dependencies_json) j
+   WHERE d.item_id=NEW.item_id AND NOT EXISTS(
+     SELECT 1 FROM sa_work_item_acceptances v
+     JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id AND b.item_id=v.item_id
+     JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+     WHERE v.item_id=j.value AND b.ticket_id=NEW.ticket_id
+       AND a.state='finished' AND length(trim(a.result))>0
+   )
+ )
+ BEGIN SELECT RAISE(ABORT,'WorkItem attempt requires all accepted native dependency evidence'); END;
+"#;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct WorkItem {
@@ -228,6 +276,8 @@ pub struct WorkItem {
     pub ticket_id: String,
     pub request_key: String,
     pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_ids: Vec<String>,
     pub summary: String,
     pub state: String,
     pub created_at: i64,
@@ -245,6 +295,8 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
         parent_id:row.get(3)?,summary:row.get(4)?,state:row.get(5)?,
         created_at:row.get(6)?,cancelled_at:row.get(7)?,assignment_id:row.get(8)?,
         worker_bot_id:row.get(9)?,routing_reason:row.get(10)?,
+        dependency_ids:serde_json::from_str(&row.get::<_, String>(11)?)
+            .map_err(|e|rusqlite::Error::FromSqlConversionFailure(11,rusqlite::types::Type::Text,Box::new(e)))?,
     })
 }
 
@@ -260,7 +312,8 @@ pub(super) fn list(store:&Store,ticket_id:&str,limit:i64)->Result<(Vec<WorkItem>
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
                  JOIN sa_assignments a ON a.id=b.assignment_id
                  WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
-                r.worker_bot_id,r.routing_reason
+                r.worker_bot_id,r.routing_reason,
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.ticket_id=?1 ORDER BY w.created_at,w.id LIMIT ?2",
@@ -293,7 +346,7 @@ fn plan_with_revision(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e|e.to_string())?;
     let item = plan_in_transaction(store, &tx, ticket_id, expected_revision,
-        request_key, summary, PlanMetadata { parent_id, route: None })?;
+        request_key, summary, PlanMetadata { parent_id, route: None, dependencies: &[] })?;
     let revision = super::get_ticket(store,ticket_id)?.revision;
     tx.commit().map_err(|e|e.to_string())?;
     Ok((item,revision))
@@ -302,13 +355,14 @@ fn plan_with_revision(
 struct PlanMetadata<'a> {
     parent_id: Option<&'a str>,
     route: Option<(&'a str, &'a str)>,
+    dependencies: &'a [String],
 }
 
 fn plan_in_transaction(
     store: &Store, tx: &rusqlite::Transaction<'_>, ticket_id: &str,
     expected_revision: i64, request_key: &str, summary: &str, metadata: PlanMetadata<'_>,
 ) -> Result<WorkItem> {
-    let PlanMetadata { parent_id, route } = metadata;
+    let PlanMetadata { parent_id, route, dependencies } = metadata;
     let summary=summary.trim();
     if request_key.is_empty() || request_key.len()>128
         || !request_key.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'|b'.'))
@@ -321,6 +375,13 @@ fn plan_in_transaction(
     if parent_id.is_some_and(|id|id.is_empty() || id.len()>128
         || !id.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'))) {
         return Err("Invalid parent WorkItem identity.".into());
+    }
+    if dependencies.len() > 15 {
+        return Err("WorkItem supports at most 15 additional dependency keys.".into());
+    }
+    let mut unique_dependencies = std::collections::BTreeSet::new();
+    if dependencies.iter().any(|id| Some(id.as_str()) == parent_id || !unique_dependencies.insert(id)) {
+        return Err("WorkItem dependencies must be unique.".into());
     }
     let route = route.map(|(worker, reason)| (worker, reason.trim()));
     if route.is_some_and(|(worker, reason)| worker.is_empty() || worker.len() > 128
@@ -336,7 +397,8 @@ fn plan_in_transaction(
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
                  JOIN sa_assignments a ON a.id=b.assignment_id
                  WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
-                r.worker_bot_id,r.routing_reason
+                r.worker_bot_id,r.routing_reason,
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.ticket_id=?1 AND w.request_key=?2",
@@ -344,6 +406,7 @@ fn plan_in_transaction(
     ).optional().map_err(|e|e.to_string())?;
     if let Some(item)=previous {
         if item.summary!=summary || item.parent_id.as_deref()!=parent_id
+            || item.dependency_ids.as_slice()!=dependencies
             || item.worker_bot_id.as_deref()!=route.map(|(worker, _)| worker)
             || item.routing_reason.as_deref()!=route.map(|(_, reason)| reason) {
             return Err("WorkItem request key is already bound to another plan.".into());
@@ -469,6 +532,10 @@ fn plan_in_transaction(
          VALUES(?1,?2,?3,?4,?5,'planned','local-user',?6)",
         params![id,ticket_id,request_key,parent_id,summary,now],
     ).map_err(|e|e.to_string())?;
+    tx.execute(
+        "INSERT INTO sa_work_item_dependency_sets(item_id,dependencies_json) VALUES(?1,?2)",
+        params![id,serde_json::to_string(dependencies).map_err(|e|e.to_string())?],
+    ).map_err(|e|e.to_string())?;
     if let Some((worker, reason)) = route {
         tx.execute(
             "INSERT INTO sa_work_item_routes(item_id,worker_bot_id,routing_reason) VALUES(?1,?2,?3)",
@@ -488,7 +555,8 @@ fn plan_in_transaction(
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
                  JOIN sa_assignments a ON a.id=b.assignment_id
                  WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
-                r.worker_bot_id,r.routing_reason
+                r.worker_bot_id,r.routing_reason,
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.id=?1",
@@ -505,6 +573,8 @@ pub(crate) struct PlannedWorkItemInput {
     request_key: String,
     summary: String,
     parent_request_key: Option<String>,
+    #[serde(default)]
+    dependency_request_keys: Vec<String>,
     worker_bot_id: Option<String>,
     routing_reason: Option<String>,
 }
@@ -516,7 +586,7 @@ pub(crate) fn decode_plan(text: &str) -> Result<Vec<PlannedWorkItemInput>> {
         return Err("WorkItem plan exceeds the native 16 KiB limit.".into());
     }
     serde_json::from_str(text)
-        .map_err(|_| "WorkItem plan must be a JSON array of requestKey, summary and optional parentRequestKey and paired workerBotId/routingReason.".into())
+        .map_err(|_| "WorkItem plan must be a JSON array of requestKey, summary and optional parentRequestKey, dependencyRequestKeys and paired workerBotId/routingReason.".into())
 }
 
 /// Check the shape and admitted routing of an advisory Coordinator response.
@@ -533,10 +603,16 @@ pub(super) fn validate_coordinator_proposal(
     for input in inputs {
         let key = input.request_key.as_str();
         let summary = input.summary.trim();
+        let mut dependencies = std::collections::BTreeSet::new();
         if key.is_empty() || key.len() > 128
             || !key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
             || summary.is_empty() || summary.len() > 1000 || summary.chars().any(char::is_control)
             || input.parent_request_key.as_deref().is_some_and(|parent| !keys.contains(parent))
+            || input.dependency_request_keys.len() > 15
+            || input.dependency_request_keys.iter().any(|dependency| {
+                !keys.contains(dependency.as_str()) || input.parent_request_key.as_deref()==Some(dependency.as_str())
+                    || !dependencies.insert(dependency.as_str())
+            })
             || !keys.insert(key)
         {
             return Err("Invalid or unordered Coordinator WorkItem proposal.".into());
@@ -600,22 +676,25 @@ fn plan_batch_with_revision(
         // An extension may reference an already persisted same-Demand
         // parent without replaying its entire original plan. A parent
         // included in this batch must still precede its child.
-        let parent = match input.parent_request_key.as_deref() {
-            None => None,
-            Some(key) => {
-                if let Some(id) = keys.get(key) {
-                    Some(id.clone())
-                } else if batch_keys.contains(key) {
-                    return Err("WorkItem parent key must precede its child in the same plan.".into());
-                } else {
-                    Some(tx.query_row(
-                        "SELECT id FROM sa_work_items WHERE ticket_id=?1 AND request_key=?2",
-                        params![ticket_id, key], |row| row.get::<_, String>(0),
-                    ).optional().map_err(|e| e.to_string())?
-                        .ok_or("WorkItem parent key must precede its child or identify an existing WorkItem in this Demand.")?)
-                }
+        let resolve_key = |key: &str| -> Result<String> {
+            if let Some(id) = keys.get(key) {
+                Ok(id.clone())
+            } else if batch_keys.contains(key) {
+                Err("WorkItem dependency key must precede its child in the same plan.".into())
+            } else {
+                tx.query_row(
+                    "SELECT id FROM sa_work_items WHERE ticket_id=?1 AND request_key=?2",
+                    params![ticket_id, key], |row| row.get::<_, String>(0),
+                ).optional().map_err(|e| e.to_string())?
+                    .ok_or_else(|| "WorkItem dependency must identify an existing WorkItem in this Demand.".into())
             }
         };
+        if input.dependency_request_keys.len() > 15 {
+            return Err("WorkItem supports at most 15 additional dependency keys.".into());
+        }
+        let parent = input.parent_request_key.as_deref().map(&resolve_key).transpose()?;
+        let dependencies = input.dependency_request_keys.iter()
+            .map(|key| resolve_key(key)).collect::<Result<Vec<_>>>()?;
         let route = match (input.worker_bot_id.as_deref(), input.routing_reason.as_deref()) {
             (None, None) => None,
             (Some(worker), Some(reason)) => Some((worker, reason)),
@@ -623,7 +702,7 @@ fn plan_batch_with_revision(
         };
         let before = super::get_ticket(store, ticket_id)?.revision;
         let item = plan_in_transaction(store, &tx, ticket_id, revision,
-            &input.request_key, &input.summary, PlanMetadata { parent_id: parent.as_deref(), route })?;
+            &input.request_key, &input.summary, PlanMetadata { parent_id: parent.as_deref(), route, dependencies: &dependencies })?;
         let after = super::get_ticket(store, ticket_id)?.revision;
         // An idempotent receipt cannot refresh a stale caller's authority
         // for the next, genuinely new item.
@@ -648,7 +727,7 @@ pub(crate) fn headless_plan_batch(
         "ticketId": ticket_id, "revision": revision,
         "items": items.iter().map(|item| serde_json::json!({
             "workItemId": item.id, "requestKey": item.request_key,
-            "parentId": item.parent_id, "state": item.state,
+            "parentId": item.parent_id, "dependencyIds": item.dependency_ids, "state": item.state,
             "workerBotId": item.worker_bot_id, "routingReason": item.routing_reason,
         })).collect::<Vec<_>>(),
         "providerDispatched": false, "grantIssued": false, "externalEffectReplayed": false,
@@ -684,12 +763,13 @@ fn cancel_with_revision(
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
                  JOIN sa_assignments a ON a.id=b.assignment_id
                  WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
-                r.worker_bot_id,r.routing_reason,c.request_key
+                r.worker_bot_id,r.routing_reason,
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),c.request_key
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.id=?1 AND w.ticket_id=?2",
         params![item_id,ticket_id],
-        |row|Ok((from_row(row)?,row.get(11)?)),
+        |row|Ok((from_row(row)?,row.get(12)?)),
     ).optional().map_err(|e|e.to_string())?;
     let (item,prior_key)=previous.ok_or("WorkItem does not belong to this Demand.")?;
     if item.state=="cancelled" {
@@ -722,7 +802,9 @@ fn cancel_with_revision(
            AND NOT EXISTS(
                SELECT 1 FROM sa_work_items child
                LEFT JOIN sa_work_item_cancellations canceled ON canceled.item_id=child.id
-               WHERE child.ticket_id=sa_tickets.id AND child.parent_id=?4
+               WHERE child.ticket_id=sa_tickets.id AND (child.parent_id=?4 OR EXISTS(
+                 SELECT 1 FROM sa_work_item_dependency_sets d, json_each(d.dependencies_json) j
+                 WHERE d.item_id=child.id AND j.value=?4))
                  AND canceled.item_id IS NULL)",
         params![ticket_id,expected_revision,now,item_id],
     ).map_err(|e|e.to_string())?;
@@ -1154,6 +1236,7 @@ mod headless_tests {
         let input = |key: &str, parent: Option<&str>| PlannedWorkItemInput {
             request_key: key.into(), summary: format!("Inspect {key}"),
             parent_request_key: parent.map(str::to_owned),
+            dependency_request_keys: Vec::new(),
             worker_bot_id: None, routing_reason: None,
         };
         let invalid = [input("root", None), input("child", Some("foreign"))];
@@ -1224,6 +1307,7 @@ mod headless_tests {
         let input = |key: &str, parent: Option<&str>| PlannedWorkItemInput {
             request_key: key.into(), summary: format!("Inspect {key}"),
             parent_request_key: parent.map(str::to_owned),
+            dependency_request_keys: Vec::new(),
             worker_bot_id: None, routing_reason: None,
         };
         let root = plan_batch(&store, &ticket.id, ticket.revision, &[input("root", None)])

@@ -125,6 +125,7 @@ interface TaskTimelineEntry {
 }
 interface PlannedWorkItem {
   id:string; ticketId:string; requestKey:string; parentId:string|null;
+  dependencyIds?:string[];
   summary:string; state:'planned'|'cancelled'|'accepted'; createdAt:number; cancelledAt:number|null;
   assignmentId?:string|null;
   workerBotId?:string|null; routingReason?:string|null;
@@ -607,7 +608,11 @@ let demandArchived = false;
         (item.state !== 'cancelled' ? item.cancelledAt === null :
           Number.isSafeInteger(item.cancelledAt) && (item.cancelledAt ?? 0) > 0) &&
         (item.parentId === null || plannedWorkItems.some(parent =>
-          parent.id === item.parentId && parent.ticketId === item.ticketId)));
+          parent.id === item.parentId && parent.ticketId === item.ticketId)) &&
+        (item.dependencyIds == null || (Array.isArray(item.dependencyIds) &&
+          item.dependencyIds.length <= 15 && new Set(item.dependencyIds).size === item.dependencyIds.length &&
+          item.dependencyIds.every(id => id !== item.id && id !== item.parentId &&
+            plannedWorkItems.some(parent => parent.id === id && parent.ticketId === item.ticketId)))));
     const plannedWorkItemIds = new Set(validWorkItems ? plannedWorkItems.map(item=>item.id) : []);
     const knownAssignmentIds = new Set(ticketDetails?.assignments.map(item => item.id) ?? []);
     // A timeline key and its optional navigation identity must describe the
@@ -795,16 +800,17 @@ let demandArchived = false;
           safe(item.summary) + '</strong> · ' + safe(item.state) +
           (item.state==='cancelled' ? ' · Cancelled ' + safe(activityTime(item.cancelledAt ?? undefined)) : '') +
           ' · Plan key ' + safe(item.requestKey ?? '') +
-          (item.parentId ? ' · Parent ' + safe(item.parentId) : ' · Demand root') +
+          (item.parentId ? ' · Parent ' + safe(item.parentId) : item.dependencyIds?.length ? '' : ' · Demand root') +
+          (item.dependencyIds?.length ? ' · Additional dependencies ' + safe(item.dependencyIds.join(', ')) : '') +
           (item.workerBotId ? ' · Reviewed route ' + safe(item.workerBotId) + ': ' + safe(item.routingReason ?? '') : '') +
           (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) : '') +
           (item.state==='planned' && !item.assignmentId && ['blocked','queued'].includes(ticketDetails?.ticket.state ?? '')
             && !ticketDetails?.truncatedWorkItems &&
-            !plannedWorkItems.some(child=>child.parentId===item.id && child.state==='planned')
+            !plannedWorkItems.some(child=>(child.parentId===item.id || child.dependencyIds?.includes(item.id)) && child.state==='planned')
               ? ' <button type="button" data-sa-cancel-work-item="' + safe(item.id) +
                 '">Cancel planned WorkItem</button>'
               : item.state==='planned' &&
-                plannedWorkItems.some(child=>child.parentId===item.id && child.state==='planned')
+                plannedWorkItems.some(child=>(child.parentId===item.id || child.dependencyIds?.includes(item.id)) && child.state==='planned')
                   ? ' · Cancel child plans first' : '') +
           '</li>').join('') || '<li>No operator-planned WorkItems.</li>') + '</ol>' :
           '<p>WorkItem snapshot inconsistent; reload before planning.</p>') +
@@ -831,7 +837,7 @@ let demandArchived = false;
                 safe(ticketDetails.coordinatorPlanProposal.assignmentId) +
                 '. Review or edit every item before saving; no plan has been accepted.</p>' : '') +
             '<p>Up to 16 items. Each needs a stable requestKey and summary; ' +
-            'optional parentRequestKey must refer to a preceding item or an existing WorkItem in this Demand. ' +
+            'Optional parentRequestKey and dependencyRequestKeys (up to 15 additional keys) must refer to unique preceding or existing WorkItems in this Demand. ' +
             (ticketDetails.coordinatorPlanReviewRequired === true
               ? 'Every item requires workerBotId and routingReason matching an admitted same-project Worker. '
               : 'Optional workerBotId and routingReason must be supplied together and match an admitted same-project Worker. ') +
@@ -858,7 +864,9 @@ let demandArchived = false;
               (node.botId ? ' · Bot ' + safe(botName(node.botId)) : '') +
               (node.active ? ' · Active native assignment' : '') +
               '<small>' + (node.kind === 'ticket' ? 'Root Ticket' :
-                node.kind === 'work_item' ? 'Operator WorkItem · native attempt recorded in history when admitted' :
+                node.kind === 'work_item' ? 'Operator WorkItem · native attempt recorded in history when admitted' +
+                  runGraph!.edges.filter(edge => edge.to === node.id && edge.from.startsWith('work-item:'))
+                    .map(edge => ' · Depends on ' + safe(edge.from.slice('work-item:'.length))).join('') :
                 runGraph!.edges.find(edge => edge.to === node.id)?.relation === 'owns_attempt'
                   ? 'Ticket owns attempt' : 'Ticket awaits decision') +
               '</small>' +
@@ -3635,7 +3643,7 @@ let demandArchived = false;
           detail.ticket.orchestrationId!==selected ||
           !['blocked','queued'].includes(detail.ticket.state) ||
           detail.truncatedWorkItems || item?.state!=='planned' || item.assignmentId ||
-          detail.workItems?.some(child=>child.parentId===itemId && child.state==='planned')) return;
+          detail.workItems?.some(child=>(child.parentId===itemId || child.dependencyIds?.includes(itemId)) && child.state==='planned')) return;
       if (!pendingCancelWorkItem || pendingCancelWorkItem.ticketId!==ticketId ||
           pendingCancelWorkItem.itemId!==itemId) {
         pendingCancelWorkItem={ticketId,itemId,key:crypto.randomUUID()};
@@ -3965,6 +3973,8 @@ let demandArchived = false;
             parsed.some(item=>!item || typeof item.requestKey!=='string' ||
               typeof item.summary!=='string' || (item.parentRequestKey!=null &&
                 typeof item.parentRequestKey!=='string') ||
+              (item.dependencyRequestKeys!=null && (!Array.isArray(item.dependencyRequestKeys) ||
+                item.dependencyRequestKeys.length>15 || item.dependencyRequestKeys.some((key:unknown)=>typeof key!=='string'))) ||
               ((item.workerBotId!=null || item.routingReason!=null) &&
                 (typeof item.workerBotId!=='string' || typeof item.routingReason!=='string')))) {
           throw Error('Provide 1 to 16 WorkItems with stable requestKey and summary.');
@@ -3992,8 +4002,12 @@ let demandArchived = false;
               const parent=input.parentRequestKey==null ? null :
                 ids.get(input.parentRequestKey) ?? (parsed.some(candidate=>
                   candidate.requestKey===input.parentRequestKey) ? undefined : existing.get(input.parentRequestKey));
+              const dependencies=(input.dependencyRequestKeys ?? []).map((key:string)=>
+                ids.get(key) ?? (parsed.some(candidate=>candidate.requestKey===key) ? undefined : existing.get(key)));
               if (!item || item.ticketId!==ticketId || item.requestKey!==input.requestKey ||
                   item.summary!==input.summary.trim() || item.parentId!==parent ||
+                  dependencies.some((id:unknown)=>typeof id!=='string') ||
+                  JSON.stringify(item.dependencyIds ?? [])!==JSON.stringify(dependencies) ||
                   (item.workerBotId ?? null)!==(input.workerBotId ?? null) ||
                   (item.routingReason ?? null)!==(input.routingReason?.trim() ?? null) ||
                   typeof item.id!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.id) ||

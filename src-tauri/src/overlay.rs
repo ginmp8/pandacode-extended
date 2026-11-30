@@ -155,6 +155,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "antigravity",
         "grok",
         "mimo",
+        "alibaba",
         "pi",
         "deepseek",
         "commandcode",
@@ -166,6 +167,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "devin",
         "zcode",
         "hermes",
+        "cursor",
     ]
     .contains(&selection.provider.as_str())
         || selection.model.trim().is_empty()
@@ -1754,6 +1756,7 @@ mod tests {
             "antigravity",
             "grok",
             "mimo",
+            "alibaba",
             "pi",
             "deepseek",
             "commandcode",
@@ -1765,6 +1768,7 @@ mod tests {
             "devin",
             "zcode",
             "hermes",
+            "cursor",
         ] {
             for mode in [None, Some("ask"), Some("auto"), Some("plan"), Some("full")] {
                 let mut saved = serde_json::json!({"provider":provider,"model":"default"});

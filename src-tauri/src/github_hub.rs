@@ -7,12 +7,10 @@
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
 use crate::github::{json, names, run_gh, state_of, text, TIMEOUT};
-use crate::workspace::{checked, run_process};
 
 const LIST_LIMIT: &str = "50";
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -401,11 +399,119 @@ pub fn run_details(repo: &str, id: i64) -> Result<RunDetails, String> {
 }
 
 /// The GitHub repository behind a local project, from its `origin` remote.
+///
+/// Round 17: read straight from the repository's config file, never by running `git`, so a
+/// phone's call (`projects.list`, `github.*`, starts) cannot reach anything the checkout's
+/// config could make Git do, and needs no `Trust` (docs/remote-access.md, Round 17).
 pub fn project_repo(root: &Path) -> Option<String> {
-    let mut command = Command::new("git");
-    command.current_dir(root).args(["config", "--get", "remote.origin.url"]);
-    let output = checked(run_process(command, "Git", 4 * 1024, Duration::from_secs(5)).ok()?).ok()?;
-    repo_from_remote(&String::from_utf8_lossy(&output.bytes))
+    let path = git_common_dir(root)?.join("config");
+    repo_from_remote(&origin_url(&read_bounded(&path)?)?)
+}
+
+/// Largest Git config or `.git` file [`project_repo`] reads.
+const CONFIG_LIMIT: u64 = 256 * 1024;
+
+/// A small text file, read without following a symlink at its last component; `None` when
+/// missing, a symlink, not a file or over [`CONFIG_LIMIT`].
+fn read_bounded(path: &Path) -> Option<String> {
+    String::from_utf8(crate::workspace::read_regular(path, CONFIG_LIMIT).ok()?).ok()
+}
+
+/// The Git directory holding the shared config for the checkout at (or above) `root`, as Git
+/// finds it: a `.git` folder, or a `.git` file's `gitdir:` (a linked worktree's own folder,
+/// whose `commondir` names the main one).
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.ancestors().map(|dir| dir.join(".git")).find(|dot_git| std::fs::symlink_metadata(dot_git).is_ok())?;
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = read_bounded(&dot_git)?;
+    let target = pointer.lines().find_map(|line| line.strip_prefix("gitdir:")).map(str::trim).filter(|t| !t.is_empty())?;
+    let git_dir = dot_git.parent()?.join(target);
+    match read_bounded(&git_dir.join("commondir")) {
+        Some(common) if !common.trim().is_empty() => Some(git_dir.join(common.trim())),
+        _ => Some(git_dir),
+    }
+}
+
+/// `remote.origin.url` from a Git config file's text, the last value winning as with
+/// `git config --get`: section names and keys match case-insensitively, the subsection exactly
+/// (`[remote "origin"]`), or lowercased in the old `[remote.origin]` form. Round 20: `[include]`
+/// and `[includeIf]` files are never read, so the checkout's config cannot point the phone's
+/// lookup at another file on this computer.
+fn origin_url(config: &str) -> Option<String> {
+    let mut url = None;
+    let mut origin = false;
+    let mut lines = config.lines();
+    while let Some(raw) = lines.next() {
+        let mut line = raw.trim_start();
+        if let Some(header) = line.strip_prefix('[') {
+            let Some((header, rest)) = header.split_once(']') else { continue };
+            origin = section_is_origin(header.trim());
+            line = rest.trim_start();
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+        }
+        if !origin {
+            continue;
+        }
+        if let Some(value) = key_value(line, "url", &mut lines) {
+            url = Some(value);
+        }
+    }
+    url
+}
+
+fn section_is_origin(header: &str) -> bool {
+    if let Some((name, sub)) = header.split_once(char::is_whitespace) {
+        let sub = sub.trim();
+        return name.eq_ignore_ascii_case("remote") && sub.len() >= 2 && sub.starts_with('"') && sub.ends_with('"') && unescape_sub(&sub[1..sub.len() - 1]) == "origin";
+    }
+    header.eq_ignore_ascii_case("remote.origin")
+}
+
+fn unescape_sub(sub: &str) -> String {
+    let mut out = String::new();
+    let mut chars = sub.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+    }
+    out
+}
+
+/// The value of a `<key> = ...` line (continuations joined), `None` for any other key.
+fn key_value<'a>(line: &str, key: &str, rest: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+    let (name, value) = line.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let mut value = value.to_string();
+    while value.ends_with('\\') && !value.ends_with("\\\\") {
+        value.pop();
+        value.push_str(rest.next().unwrap_or_default());
+    }
+    Some(config_value(&value))
+}
+
+/// A config value as Git reads it: quotes removed, `\\`, `\"`, `\n`, `\t` escapes, a comment
+/// (`#`/`;` outside quotes) dropped, outer whitespace trimmed.
+fn config_value(raw: &str) -> String {
+    let (mut out, mut quoted, mut chars) = (String::new(), false, raw.trim().chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Where a clone of `repo` lands inside `parent`, refusing anything that already exists.
@@ -557,4 +663,67 @@ mod tests {
         assert!(clone_destination(Path::new("relative"), "orbit-labs/meadow").is_err());
         std::fs::remove_dir_all(parent).unwrap();
     }
+
+    #[test]
+    fn origin_url_reads_git_config_syntax_like_git() {
+        let config = "[core]\n\turl = https://github.com/no/core\n[remote \"upstream\"]\n\turl = https://github.com/no/upstream\n[Remote \"origin\"]\n\tURL = \"git@github.com:orbit-labs/meadow.git\" ; comment\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\turl = https://github.com/no/branch\n";
+        assert_eq!(origin_url(config).as_deref(), Some("git@github.com:orbit-labs/meadow.git"));
+        assert_eq!(origin_url("[remote \"origin\"]\n url = https://github.com/a/one\n url = https://github.com/a/two\n").as_deref(), Some("https://github.com/a/two"));
+        assert_eq!(origin_url("[remote.origin]\nurl=https://github.com/a/old # c\n").as_deref(), Some("https://github.com/a/old"));
+        assert_eq!(origin_url("[remote \"Origin\"]\nurl = https://github.com/a/b\n"), None, "subsections are case-sensitive");
+        assert_eq!(origin_url("[remote \"origin\"] url = https://github.com/a/inline\n").as_deref(), Some("https://github.com/a/inline"));
+        assert_eq!(origin_url("[remote \"origin\"]\nurl = https://github.com/a/\\\nsplit\n").as_deref(), Some("https://github.com/a/split"));
+        assert_eq!(origin_url("[remote \"origin\"]\nfetch = x\n"), None);
+    }
+
+    #[test]
+    fn project_repo_reads_checkouts_and_linked_worktrees_without_git() {
+        let base = std::env::temp_dir().join(format!("pandacode-hub-repo-{}", uuid::Uuid::new_v4().simple()));
+        let main = base.join("main");
+        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(main.join("packages/app")).unwrap();
+        std::fs::write(main.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/orbit-labs/meadow.git\n").unwrap();
+        assert_eq!(project_repo(&main).as_deref(), Some("orbit-labs/meadow"));
+        assert_eq!(project_repo(&main.join("packages/app")).as_deref(), Some("orbit-labs/meadow"), "a project inside the checkout");
+        let linked = base.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/feature").display())).unwrap();
+        std::fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        assert_eq!(project_repo(&linked).as_deref(), Some("orbit-labs/meadow"));
+        // Round 20: `[include]` / `[includeIf]` files are never read.
+        let included = base.join("included");
+        std::fs::create_dir_all(included.join(".git")).unwrap();
+        std::fs::write(included.join("more.conf"), "[remote \"origin\"]\n\turl = git@github.com:orbit-labs/included.git\n").unwrap();
+        std::fs::write(included.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/orbit-labs/before\n[include]\n\tpath = ../more.conf\n[includeIf \"gitdir:/\"]\n\tpath = ../more.conf\n").unwrap();
+        assert_eq!(project_repo(&included).as_deref(), Some("orbit-labs/before"), "includes are not followed");
+        std::fs::write(included.join(".git/config"), "[include]\n\tpath = ../more.conf\n").unwrap();
+        assert_eq!(project_repo(&included), None, "an origin only in an included file is not found");
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("elsewhere-config");
+            std::fs::write(&elsewhere, "[remote \"origin\"]\n\turl = https://github.com/someone/else\n").unwrap();
+            std::fs::remove_file(main.join(".git/config")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, main.join(".git/config")).unwrap();
+            assert_eq!(project_repo(&main), None, "a symlinked config is not followed");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Round 17: `project_repo` is called from PandaConnect (`remote/`) without a `Trust`, so
+    /// it must never run Git (or anything): this module spawns only `gh`.
+    #[test]
+    fn project_repo_never_runs_a_program() {
+        let source = include_str!("github_hub.rs");
+        let code = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        for forbidden in ["Command::new", "run_process(", "workspace::run_git", "git_inspect("] {
+            assert!(!code.contains(forbidden), "github_hub.rs calls {forbidden}");
+        }
+        for function in ["pub fn project_repo(", "fn git_common_dir(", "fn read_bounded("] {
+            let body = &code[code.find(function).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(!body.contains("run_gh"), "{function} runs nothing");
+        }
+        assert!(!code.contains("include_path") && !code.contains("INCLUDE_DEPTH"), "Round 20: includes are not followed");
+    }
+
 }

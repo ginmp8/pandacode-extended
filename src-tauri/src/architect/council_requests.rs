@@ -1026,33 +1026,66 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 
 /// Capture the exact persisted native review state before executing the host
 /// process. The raw snapshot stays in-process and is never returned to clients.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NativeHostCheckBinding {
     pub(crate) request_id: String,
     pub(crate) team_revision: u64,
     pub(crate) review_round: usize,
     team_snapshot: String,
+    workspace: std::path::PathBuf,
+}
+
+impl NativeHostCheckBinding {
+    pub(crate) fn workspace(&self) -> &std::path::Path {
+        &self.workspace
+    }
 }
 
 pub(crate) fn prepare_native_host_check(
     store: &Store, request: &NativeTaskCouncilRequest,
 ) -> Result<NativeHostCheckBinding> {
-    let team_snapshot = native_receipt_team_snapshot(store, &request.session_id)?;
-    let current = inspect_native_task(
-        store, &request.session_id, &request.project_id, &request.assignment_key,
-        &request.artifact_sha256, &request.request_id,
-    )?;
-    if current.request != *request
-        || native_receipt_team_snapshot(store, &request.session_id)? != team_snapshot
-    {
-        return Err("council_task_stale: native review state changed before host check.".into());
-    }
-    Ok(NativeHostCheckBinding {
-        request_id: request.request_id.clone(),
-        team_revision: current.native.team_revision,
-        review_round: current.native.status.round,
-        team_snapshot,
+    native_task_snapshot(store, || {
+        let team = super::load(store, &request.session_id)?
+            .ok_or("council_task_stale: native root team disappeared.")?;
+        if !super::root_session_allows_council_proof(store, &team) {
+            return Err("council_task_stale: native host check authority was revoked.".into());
+        }
+        let team_snapshot = native_receipt_team_snapshot(store, &request.session_id)?;
+        let workspace = store.workspace_root(&request.project_id, Some(&request.session_id))?;
+        let current = inspect_native_task(
+            store, &request.session_id, &request.project_id, &request.assignment_key,
+            &request.artifact_sha256, &request.request_id,
+        )?;
+        crate::checks::validate_native_check_workspace(
+            store, &request.session_id, &request.project_id, &workspace,
+        )?;
+        if current.request != *request
+            || native_receipt_team_snapshot(store, &request.session_id)? != team_snapshot
+        {
+            return Err("council_task_stale: native review state changed before host check.".into());
+        }
+        Ok(NativeHostCheckBinding {
+            request_id: request.request_id.clone(),
+            team_revision: current.native.team_revision,
+            review_round: current.native.status.round,
+            team_snapshot,
+            workspace,
+        })
     })
+}
+
+/// Recheck the queued task on the blocking worker immediately before launch.
+/// The post-execution receipt fence still applies; this is not filesystem
+/// immutability or a guarantee against changes during the process.
+pub(crate) fn validate_native_host_check_launch(
+    store: &Store, request: &NativeTaskCouncilRequest, binding: &NativeHostCheckBinding,
+    root: &std::path::Path,
+) -> Result<()> {
+    let current = prepare_native_host_check(store, request)?;
+    if &current != binding || root != binding.workspace() {
+        return Err("council_task_stale: native review state or workspace changed before host check launch.".into());
+    }
+    Ok(())
 }
 
 /// Persist one *observed* host check using the pre-execution task binding.

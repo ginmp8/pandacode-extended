@@ -3809,7 +3809,7 @@ async fn get_run_script(
 /// The task checkout's own fast check, run once at the user's request after a
 /// clean turn. Bounded; no plan is a result, not an error.
 #[tauri::command]
-async fn run_turn_checks(state: State<'_, AppState>, session_id: String) -> Result<serde_json::Value> {
+async fn run_turn_checks(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<serde_json::Value> {
     let (task_request, binding, root) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let project_id = checks::eligible_turn_check_project(&store, &session_id)?;
@@ -3820,7 +3820,15 @@ async fn run_turn_checks(state: State<'_, AppState>, session_id: String) -> Resu
         let root = store.workspace_root(&project_id, Some(&session_id))?;
         (task_request, binding, root)
     };
+    let launch_request = task_request.clone();
     let (mut report, native_report) = blocking(move || Ok(if let Some(binding) = binding {
+        let request = launch_request.as_ref()
+            .ok_or("council_task_stale: native host check request is unavailable.")?;
+        {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            architect::council_requests::validate_native_host_check_launch(&store, request, &binding, &root)?;
+        }
         let observed = checks::turn_report_for_native_task(&root, binding);
         (observed.as_json().clone(), Some(observed))
     } else {

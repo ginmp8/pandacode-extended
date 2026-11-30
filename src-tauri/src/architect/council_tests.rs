@@ -10391,12 +10391,35 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     // must not be accepted merely because its manifest and source hashes match.
     let binding = council_requests::prepare_native_host_check(&store, &request).unwrap();
     let foreign_root = foreign.canonicalize().unwrap();
+    assert!(council_requests::validate_native_host_check_launch(
+        &store, &request, &binding, &foreign_root,
+    ).is_err());
     let foreign_report = crate::checks::turn_report_for_native_task(&foreign_root, binding.clone());
-    assert_eq!(foreign_report.as_json()["checked"], true);
-    assert_eq!(foreign_report.as_json()["ok"], true);
-    assert!(foreign_report.as_json().get("hostObservation").is_some());
+    assert_eq!(foreign_report.as_json()["checked"], false);
+    assert!(foreign_report.as_json()["reason"].as_str().unwrap().contains("workspace changed"));
+    assert!(foreign_report.as_json().get("hostObservation").is_none());
+    assert!(!foreign.join("target").exists(), "foreign checkout must not execute Cargo");
     assert!(council_requests::record_native_host_check(&store, &request, &foreign_report)
         .unwrap_err().contains("workspace changed"));
+
+    // The blocking worker must revalidate queued work before launching it,
+    // not merely reject a receipt after a command has already run.
+    store.relink_project(&project, &foreign).unwrap();
+    assert!(council_requests::validate_native_host_check_launch(
+        &store, &request, &binding, &root,
+    ).is_err());
+    store.relink_project(&project, &checkout).unwrap();
+    let original_status = store.session(&sid).unwrap().status;
+    for revoked in ["paused", "stopped", "interrupted", "error"] {
+        store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+            rusqlite::params![&sid, revoked]).unwrap();
+        assert!(council_requests::validate_native_host_check_launch(
+            &store, &request, &binding, &root,
+        ).is_err(), "{revoked} must revoke queued host-check authority");
+    }
+    store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+        rusqlite::params![&sid, original_status]).unwrap();
+    council_requests::validate_native_host_check_launch(&store, &request, &binding, &root).unwrap();
 
     let passed = crate::checks::turn_report_for_native_task(&root, binding.clone());
     assert_eq!(passed.as_json()["checked"], true);
@@ -10435,9 +10458,12 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
 
     // A completed process must not be attached to a newer team checkpoint,
     // even if the cycle, policy, task digest and checkout remain identical.
-    let in_flight = crate::checks::turn_report_for_native_task(&root, binding);
+    let in_flight = crate::checks::turn_report_for_native_task(&root, binding.clone());
     let mut advanced = load(&store, &sid).unwrap().unwrap();
     save(&store, &mut advanced).unwrap();
+    assert!(council_requests::validate_native_host_check_launch(
+        &store, &request, &binding, &root,
+    ).is_err(), "a queued check must not launch for a superseded review state");
     assert!(council_requests::record_native_host_check(&store, &request, &in_flight)
         .unwrap_err().contains("review state changed"));
     let unchanged = council_requests::inspect_native_task(

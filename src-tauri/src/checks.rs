@@ -296,9 +296,15 @@ impl NativeTaskCheckReport {
 pub(crate) fn turn_report_for_native_task(
     root: &Path, binding: crate::architect::council_requests::NativeHostCheckBinding,
 ) -> NativeTaskCheckReport {
-    let mut report = match plan(root) {
-        Some(plan) => report_for_plan_inner(root, &plan, true),
-        None => json!({"checked": false, "reason": NO_PLAN}),
+    let mut report = if root != binding.workspace()
+        || root.canonicalize().ok().as_deref() != Some(binding.workspace())
+    {
+        json!({"checked": false, "reason": "council_task_stale: host check workspace changed before execution."})
+    } else {
+        match plan(root) {
+            Some(plan) => report_for_plan_inner(root, &plan, true),
+            None => json!({"checked": false, "reason": NO_PLAN}),
+        }
     };
     if let Some(observation) = report.get_mut("hostObservation") {
         observation["nativeRequestId"] = json!(binding.request_id);

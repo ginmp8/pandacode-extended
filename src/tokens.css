@@ -47,15 +47,12 @@ html[data-reading-width="wide"]{--reading-width:1040px;--composer-width:1160px}
 dialog>*:not(.pp-lb-plate,.tool-image-viewer-plate,.floating-menu,.tip-bubble),dialog>:is(.pp-lb-plate,.tool-image-viewer-plate)>*:not(.floating-menu,.tip-bubble){--ds-card-radius:var(--radius-inner);--ds-inner-radius:var(--radius-control);--ds-control-radius:var(--radius-chip)}
 html[data-theme="dark"]{--info:#15a0ec;--warning:#e3b24f;--select-chevron:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23fff' stroke-opacity='.55' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
 
-/* Extended legacy consumers: retain existing roles during the staged token migration.
- * Remove these compatibility tokens only after all Extended consumers migrate. */
+/* Extended spacing, switch and surface tokens retained alongside the canonical typography and radius roles. */
 :root {
-  --text-2xs:.7143rem;--text-xs:.7857rem;--text-sm:.8571rem;--text-md:.9286rem;--text-lg:1.0714rem;--text-xl:1.4286rem;
-  --leading-tight:1.25;--leading-ui:1.4;--leading-body:1.6;
+
   --space-4:1.1429rem;--space-8:2.2857rem;
-  --radius-xs:2px;--radius-sm:4px;--radius-md:6px;--radius-lg:10px;
+
   --switch-w:30px;--switch-h:18px;--line:var(--border);--line-soft:color-mix(in srgb,var(--text) 8%,transparent);
-  --ds-row-tracking:.02em;--ds-radius-card:16px;--ds-radius-inner:10px;--ds-radius-control:8px;--ds-radius-chip:6px;
-  --ds-text-title:1.3571rem;--ds-text-lead:1.2143rem;--ds-text-row-lg:1.1929rem;--ds-text-body:1.1429rem;--ds-text-head:1.1071rem;--ds-text-check:1.0929rem;--ds-text-sub:var(--text-lg);--ds-text-ui:1rem;--ds-text-meta:var(--text-md);--ds-text-chip:.8929rem;
+
   --sheet-radius:16px;--glass-radius:12px;
 }

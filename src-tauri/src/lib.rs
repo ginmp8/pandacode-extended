@@ -73,6 +73,7 @@ mod overlay;
 mod panda_router;
 mod provider_settings;
 mod remote;
+mod registry_locks;
 mod providers;
 mod session_titles;
 mod slash_commands;

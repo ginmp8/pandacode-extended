@@ -621,6 +621,56 @@ pub(crate) fn tracker_or_snapshot<T>(store: &Store, tracker: &str, snapshot: &st
     }
 }
 
+/// Every working team, found through the `architect_team_meta_status` index on the tracker
+/// instead of parsing every snapshot. Its query plan is checked in `architect::watchdog::query_tests`.
+pub(super) const ACTIVE_TEAMS: &str = "SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')";
+/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker.
+const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content, 2) AND json_extract(content,'$.status') IN ('running','waiting')";
+/// The leads of every working team, read once per task listing (`crate::reconcile_listed`) so it
+/// never asks `is_active` for each task.
+pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections::HashSet<String>> {
+    let read = |sql: &str| -> Result<std::collections::HashSet<String>> {
+        let mut query = store.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+    };
+    tracker_or_snapshot(store, ACTIVE_TEAMS, ACTIVE_TEAMS_FALLBACK, read)
+}
+/// The teams the watchdog may run: see [`runnable_team_rows`]. Its query plan is checked in
+/// `architect::watchdog::query_tests`.
+pub(super) const RUNNABLE_TEAMS_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting') UNION SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) AND typeof(content)='text' AND json_valid(content, 2) ORDER BY json_extract(content,'$.updatedAt'),session_id";
+/// `RUNNABLE_TEAMS_SQL` from the snapshots, for a newer schema without a usable tracker.
+const RUNNABLE_TEAMS_FALLBACK_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE CASE WHEN typeof(content)='text' AND json_valid(content, 2) THEN json_extract(content,'$.status') IN ('running','waiting') OR session_id IN (SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) END ORDER BY json_extract(content,'$.updatedAt'),session_id";
+
+/// `(session_id, content)` of every team the scheduler looks at, oldest update first: a working
+/// team, or one with a worker whose session still runs. Both candidate sets come from indexes
+/// (`architect_team_meta_status`, `sessions_active_status`) and only those rows are read by key, so a
+/// pass on the current schema avoids parsing every snapshot. A row that is not JSON is never returned.
+pub(crate) fn runnable_team_rows_in(store: &Store) -> Result<Vec<(String, String)>> {
+    let read = |sql: &str| -> Result<Vec<(String, String)>> { team_rows(&store.db, sql) };
+    tracker_or_snapshot(store, RUNNABLE_TEAMS_SQL, RUNNABLE_TEAMS_FALLBACK_SQL, read)
+}
+
+/// The tracker query for the v38 benchmark and query-plan fixtures.
+#[cfg(test)]
+pub(crate) fn runnable_team_rows(db: &rusqlite::Connection) -> Result<Vec<(String, String)>> {
+    team_rows(db, RUNNABLE_TEAMS_SQL)
+}
+fn team_rows(db: &rusqlite::Connection, sql: &str) -> Result<Vec<(String, String)>> {
+    let mut query = db.prepare_cached(sql).map_err(|e| e.to_string())?;
+    let mut rows = query.query([]).map_err(|e| e.to_string())?;
+    let mut teams = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let decoded = (|| -> rusqlite::Result<_> {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })();
+        match decoded {
+            Ok(team) => teams.push(team),
+            Err(error) => eprintln!("Architect scheduler skipped an unreadable team row: {error}"),
+        }
+    }
+    Ok(teams)
+}
 /// The reset of the lead's usage limit, while it is still ahead.
 fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
     let until = store
@@ -8857,16 +8907,9 @@ fn next_action_state(
         return Ok(None);
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let mut query=store.db.prepare("SELECT content FROM architect_teams WHERE json_valid(content) AND (json_extract(content,'$.status') IN ('running','waiting') OR EXISTS(SELECT 1 FROM architect_workers aw JOIN sessions s ON s.id=aw.session_id WHERE aw.parent_session_id=architect_teams.session_id AND s.status IN ('running','waiting'))) ORDER BY json_extract(content,'$.updatedAt')").map_err(|e|e.to_string())?;
-    let teams = query
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(query);
-    let teams = teams
+    let teams = runnable_team_rows_in(&store)?
         .into_iter()
-        .filter_map(|s| match serde_json::from_str::<TeamSnapshot>(&s) {
+        .filter_map(|(_, s)| match serde_json::from_str::<TeamSnapshot>(&s) {
             Ok(team) => Some(team),
             Err(error) => {
                 eprintln!("Architect scheduler skipped an unreadable team: {error}");
@@ -10637,6 +10680,25 @@ mod team_meta_heal_tests {
         drop(reopened);
         drop(original);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn json5_active_team_status_matches_across_tracker_and_fallback() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        let content = "{status:'running',updatedAt:1,workers:[]}";
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![sid, content]).unwrap();
+
+        let assert_active = || {
+            assert!(is_active(&store, &sid));
+            assert!(active_team_session_ids(&store).unwrap().contains(&sid));
+            assert_eq!(runnable_team_rows_in(&store).unwrap(), vec![(sid.clone(), content.to_owned())]);
+        };
+        assert!(store.team_meta_usable());
+        assert_active();
+        store.disable_team_trackers();
+        assert_active();
     }
 
     #[test]

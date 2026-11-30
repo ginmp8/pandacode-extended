@@ -300,6 +300,7 @@ mod query_tests {
     use super::*;
 
     /// The queries these helpers replaced, kept to prove the rewrites list the same rows.
+    const OLD_RUNNABLE: &str = "SELECT session_id,content FROM architect_teams WHERE json_valid(content) AND (json_extract(content,'$.status') IN ('running','waiting') OR EXISTS(SELECT 1 FROM architect_workers aw JOIN sessions s ON s.id=aw.session_id WHERE aw.parent_session_id=architect_teams.session_id AND s.status IN ('running','waiting'))) ORDER BY json_extract(content,'$.updatedAt'),session_id";
     const OLD_STALE: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END";
     const OLD_ACTIVE: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content) AND json_extract(content,'$.status') IN ('running','waiting')";
     /// A real store, so the tests run against the migrated schema and its indexes, with the
@@ -361,6 +362,15 @@ mod query_tests {
         for indexed in [false, true] {
             let store = store(indexed);
             let db = &store.db;
+            let old: Vec<(String, String)> = {
+                let mut query = db.prepare(OLD_RUNNABLE).unwrap();
+                let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                rows.collect::<rusqlite::Result<_>>().unwrap()
+            };
+            let runnable = crate::architect::runnable_team_rows(db).unwrap();
+            assert_eq!(runnable, old, "indexed: {indexed}");
+            assert_eq!(crate::architect::team_rows(db, crate::architect::RUNNABLE_TEAMS_FALLBACK_SQL).unwrap(), old);
+            assert_eq!(runnable.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["m", "b", "c", "a"]);
             assert_eq!(stale_candidates(db).unwrap(), column::<String>(db, OLD_STALE), "indexed: {indexed}");
             assert_eq!(stale_candidates(db).unwrap(), ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
             assert_eq!(reconcile_candidates(db).unwrap(), column::<String>(db, OLD_ACTIVE), "indexed: {indexed}");
@@ -397,7 +407,10 @@ mod query_tests {
     fn watchdog_queries_read_the_status_index_instead_of_every_snapshot() {
         let store = store(true);
         let db = &store.db;
-        for sql in [STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL] {
+        let runnable_plan = plan(db, crate::architect::RUNNABLE_TEAMS_SQL);
+        assert!(!runnable_plan.contains("SCAN architect_teams"), "{runnable_plan}");
+        assert!(runnable_plan.contains("architect_team_meta_status") && runnable_plan.contains("sessions_active_status"), "{runnable_plan}");
+        for sql in [crate::architect::ACTIVE_TEAMS, STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL] {
             let plan = plan(db, sql);
             assert!(!plan.contains("SCAN architect_teams") && plan.contains("architect_team_meta_status"), "{plan}");
         }
@@ -410,5 +423,23 @@ mod query_tests {
         assert_eq!(reconcile_candidates_in(&store).unwrap(), ["a", "b"]);
         assert_eq!(stale_candidates_in(&store).unwrap(), ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
         assert!(!store.team_meta_usable());
+    }
+    #[test]
+    fn active_team_session_ids_lists_working_teams() {
+        let path = std::env::temp_dir().join(format!("pandacode-active-teams-{}.db", storage::id()));
+        {
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            let mut expected = std::collections::HashSet::new();
+            for status in ["running", "waiting", "paused", "completed"] {
+                let sid = store.create_session(&project.id, "codex", "default", "full").unwrap().id;
+                store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![sid, json!({ "status": status }).to_string()]).unwrap();
+                if active(status) {
+                    expected.insert(sid);
+                }
+            }
+            assert_eq!(crate::architect::active_team_session_ids(&store).unwrap(), expected);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1321,6 +1321,49 @@ test.describe('shared bot channels', () => {
     await expect(prompt).toHaveValue('Keep this Channel draft.');
   });
 
+  test('Channel creation submits once and cannot close a newer draft after native completion', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_create' && window.__holdCreateWrite) {" +
+          " window.__createWriteCount = (window.__createWriteCount ?? 0) + 1;" +
+          " await new Promise(resolve => { window.__releaseCreateWrite ??= resolve; });" +
+          " window.__holdCreateWrite = false; return invoke(command, args); } " + match,
+      );
+      if (body === source) throw new Error('Channel creation delay interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    const openCreate = async () => {
+      await sidebar(page).getByRole('button', { name: 'Bot actions', exact: true }).click();
+      await sidebar(page).getByRole('menu', { name: 'Bot actions', exact: true }).getByRole('menuitem', { name: 'New channel' }).click();
+    };
+    await openCreate();
+    const create = page.getByRole('dialog', { name: 'New channel' });
+    await create.getByRole('textbox', { name: 'Channel name' }).fill('created-once');
+    await create.getByRole('checkbox', { name: 'Scout' }).check();
+    await page.evaluate(() => { (window as any).__holdCreateWrite = true; });
+    await create.getByRole('button', { name: 'Create channel' }).click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseCreateWrite)).toBe('function');
+    await expect(create.getByRole('button', { name: 'Create channel' })).toBeDisabled();
+    await create.locator('form').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    expect(await page.evaluate(() => (window as any).__createWriteCount)).toBe(1);
+    await create.getByRole('button', { name: 'Cancel' }).click();
+
+    await openCreate();
+    const draft = create.getByRole('textbox', { name: 'Channel name' });
+    await draft.fill('new unsaved draft');
+    await page.evaluate(() => (window as any).__releaseCreateWrite());
+    await expect(sidebar(page).getByRole('button', { name: '#created-once' })).toBeVisible();
+    await expect(create).toBeVisible();
+    await expect(draft).toHaveValue('new unsaved draft');
+    await expect(page.locator('#breadcrumb')).not.toContainText('#created-once');
+    await create.getByRole('button', { name: 'Cancel' }).click();
+  });
+
   test('Channel settings ignores departed reads and a completed save cannot close a newer dialog', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview.ts*', async route => {
@@ -1336,8 +1379,9 @@ test.describe('shared bot channels', () => {
           return detail;
         }
         if (command === 'bot_shared_channel_update' && window.__holdSettingsWrite) {
+          window.__settingsWriteCount = (window.__settingsWriteCount ?? 0) + 1;
+          await new Promise(resolve => { window.__releaseSettingsWrite ??= resolve; });
           window.__holdSettingsWrite = false;
-          await new Promise(resolve => { window.__releaseSettingsWrite = resolve; });
           const result = await invoke(command, args);
           window.__settingsWriteReturned = true;
           return result;
@@ -1370,6 +1414,9 @@ test.describe('shared bot channels', () => {
     await settings.getByRole('textbox', { name: 'Name', exact: true }).fill('launch-renamed');
     await settings.getByRole('button', { name: 'Save' }).click();
     await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseSettingsWrite)).toBe('function');
+    await expect(settings.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await settings.locator('form').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    expect(await page.evaluate(() => (window as any).__settingsWriteCount)).toBe(1);
     await settings.getByRole('button', { name: 'Cancel' }).click();
     await settingsButton.click();
     const name = settings.getByRole('textbox', { name: 'Name', exact: true });

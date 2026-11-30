@@ -91,16 +91,29 @@ export function createChannelBody(bots: Bot[]): string {
 export function openCreateChannel(options: SharedChannelUiOptions): void {
   const dialog = options.modal('New channel', createChannelBody(options.bots), 'bot-shared-dialog');
   const form = dialog.querySelector<HTMLFormElement>('.bc-create-form')!;
+  const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  let created = false;
   form.addEventListener('submit', event => {
     event.preventDefault();
+    event.stopPropagation();
+    if (!dialog.open || !form.isConnected || submit.disabled) return;
     const data = new FormData(form), name = String(data.get('name') ?? '').trim().replace(/^#+/, '');
     if (!name) return;
     const memberIds = [...form.querySelectorAll<HTMLInputElement>('input[name=member]:checked')].map(input => input.value);
+    submit.disabled = true;
     void options.call<SharedChannelSummary>('bot_shared_channel_create', { name, memberIds }).then(async channel => {
+      // A successful native create must not be retried just because the sidebar refresh fails.
+      created = true;
       await options.changed();
-      options.closeModal();
-      options.openChannel(channel.id);
-    }).catch(error => options.notify(error instanceof Error ? error.message : String(error)));
+      // A departed create dialog cannot close or navigate away from newer user intent.
+      if (dialog.open && form.isConnected) {
+        options.closeModal();
+        options.openChannel(channel.id);
+      }
+    }).catch(error => options.notify(created
+      ? 'Channel was created, but the channel list could not be refreshed. Close this dialog to continue.'
+      : error instanceof Error ? error.message : String(error)))
+      .finally(() => { if (!created && submit.isConnected) submit.disabled = false; });
   });
   dialog.querySelector('[data-shared-action="cancel"]')?.addEventListener('click', options.closeModal);
 }
@@ -601,12 +614,15 @@ async function editChannel(options: SharedChannelUiOptions, channel: SharedChann
     <fieldset class="bc-member-list"><legend>Members</legend>${fields || '<p>No bots are available.</p>'}</fieldset><label class="field-label" for="bc-lead">Lead</label><select id="bc-lead" name="lead">${channel.memberIds.map(id => options.bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot)).map((bot, index) => `<option value="${escape(bot.id)}" ${bot.id === channel.leadBotId || (!channel.leadBotId && index === 0) ? 'selected' : ''}>${escape(bot.name)}</option>`).join('')}</select>
     <div class="dialog-footer"><button type="button" class="secondary-button" data-shared-action="settings-cancel">Cancel</button><button type="submit" class="primary-button">Save</button></div></form>`, 'bot-shared-dialog');
   const form = dialog.querySelector<HTMLFormElement>('.bc-settings-form')!;
+  const save = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
   form.addEventListener('submit', event => {
     event.preventDefault();
+    event.stopPropagation();
+    if (!dialog.open || !form.isConnected || save.disabled) return;
     const data = new FormData(form), memberIds = [...form.querySelectorAll<HTMLInputElement>('input[name=member]:checked')].map(input => input.value);
     const requestedLead = String(data.get('lead') ?? '');
     const leadBotId = memberIds.includes(requestedLead) ? requestedLead : memberIds[0] ?? null;
-    const save = form.querySelector<HTMLButtonElement>('button[type="submit"]'); if (save) save.disabled = true;
+    save.disabled = true;
     void options.call('bot_shared_channel_update', { channelId: channel.id, name: String(data.get('name') ?? ''), memberIds, leadBotId }).then(async () => {
       // The native update still refreshes the sidebar, but must not close a newer dialog.
       if (dialog.open && form.isConnected) options.closeModal();

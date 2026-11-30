@@ -849,10 +849,35 @@ pub(crate) fn is_worker_run(session_id: &str) -> bool {
     worker_runs().iter().any(|(session, _)| session == session_id)
 }
 
+fn ask_lead_reason(tool: &str) -> String {
+    format!("Declined: team workers cannot run {tool}; ask your lead to run it or decide, then continue with the rest of your work.")
+}
+
+// The same name predicate is used for provider labels and native tool names.
+fn always_ask_tool_name(name: &str) -> Option<&'static str> {
+    crate::cloud::deploy::ALWAYS_ASK.iter()
+        .find(|tool| name == **tool || name.strip_suffix(**tool).is_some_and(|prefix| prefix.ends_with("__")))
+        .copied()
+}
+
+#[cfg(test)]
+fn always_ask_tool(event: &AgentEvent) -> Option<&'static str> {
+    let line = event.text.lines().next().unwrap_or_default().trim();
+    let names = [
+        line.strip_prefix("Allow ").and_then(|rest| rest.strip_suffix('?')),
+        Some(line),
+        line.split_once(':').map(|(name, _)| name),
+        event.tool.as_ref().map(|tool| tool.name.as_str()),
+    ];
+    names.into_iter().flatten().find_map(|name| {
+        always_ask_tool_name(name)
+    })
+}
+
 /// The refusal a tool host returns when a team worker calls an always-ask tool.
 pub(crate) fn worker_tool_refusal(session_id: &str, tool: &str) -> Option<String> {
-    let tool = crate::cloud::deploy::ALWAYS_ASK.iter().find(|name| **name == tool)?;
-    is_worker_run(session_id).then(|| crate::worker_approvals::ask_lead_reason(tool))
+    let tool = always_ask_tool_name(tool)?;
+    is_worker_run(session_id).then(|| ask_lead_reason(tool))
 }
 
 /// The text a declined approval returns: PandaCode's own reason, else the user's decline.
@@ -6690,10 +6715,10 @@ mod tests {
         // The real label is the bare tool name; the data keeps only scalar keys.
         assert_eq!(event.text, "mcp__pandacode__pandacode_cloud_cli");
         assert_eq!(event.data.as_ref().unwrap()["type"], "control_request");
-        assert_eq!(crate::worker_approvals::always_ask_tool(event), Some("pandacode_cloud_cli"));
+        assert_eq!(always_ask_tool(event), Some("pandacode_cloud_cli"));
         let mut other = event.clone();
         other.text = "mcp__pandacode__pandacode_status".into();
-        assert_eq!(crate::worker_approvals::always_ask_tool(&other), None);
+        assert_eq!(always_ask_tool(&other), None);
     }
 
     #[test]

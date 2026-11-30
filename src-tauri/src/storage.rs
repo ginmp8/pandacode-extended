@@ -231,6 +231,21 @@ fn launch_path_patterns(cwd: &Path, resolved: &Path) -> [String; 6] {
 }
 
 impl Store {
+    /// Opens the live database for explicit ticket mutations without migration or restart recovery.
+    pub(crate) fn open_live_transition(database_path: &Path) -> Result<Self> {
+    let db = rusqlite::Connection::open_with_flags(
+        database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    ).map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.pragma_update(None, "foreign_keys", "ON").map_err(|e| e.to_string())?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != SCHEMA_VERSION {
+        return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", SCHEMA_VERSION));
+    }
+    Ok(Self { db, path: database_path.into(), model_audit_usable: false })
+    }
+
     /// Launch lookups must never migrate or repair the database behind the live Store.
     pub(crate) fn open_read_only(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

@@ -18,7 +18,7 @@ use tauri::{Emitter, Listener, Manager};
 pub(crate) const METHODS: [&str; 37] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "batch", "pair.redeem"];
 /// Only methods registered in the active native dispatcher are exposed.
 pub(crate) fn is_method(method: &str) -> bool {
-    METHODS.contains(&method)
+    method == "host.hello" || METHODS.contains(&method)
 }
 
 fn merges_running() -> &'static StdMutex<HashSet<String>> {
@@ -160,6 +160,7 @@ pub(crate) fn valid_id(id: &str) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Call {
+    Hello,
     /// `replay`: the JSON the replayed events may fill ([`REPLAY_BUDGET`], more for a packing viewer).
     Subscribe { session_ids: Vec<String>, after: HashMap<String, u64>, epoch: Option<String>, replay: usize },
     TasksList { limit: usize },
@@ -204,6 +205,7 @@ pub(crate) enum Call {
 impl Call {
     fn method_name(&self) -> &'static str {
         match self {
+            Self::Hello => "host.hello",
             Self::Subscribe { .. } => "subscribe",
             Self::TasksList { .. } => "tasks.list",
             Self::ProjectIcons { .. } => "projects.icons",
@@ -249,7 +251,8 @@ impl Call {
 pub(crate) fn is_read_only_method(method: &str) -> bool {
     matches!(
         method,
-        "subscribe"
+        "host.hello"
+            | "subscribe"
             | "tasks.list"
             | "projects.icons"
             | "providers.list"
@@ -465,6 +468,7 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         return Err(OFF.into());
     }
     Ok(match method {
+        "host.hello" => Call::Hello,
         "subscribe" => {
             let ids = params["sessionIds"].as_array().ok_or("Missing sessionIds.")?;
             if ids.len() > MAX_IDS {
@@ -717,6 +721,26 @@ async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &
 fn declines_input(response: &Value) -> bool {
     matches!(response["action"].as_str(), Some("cancel" | "decline"))
         || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
+}
+
+/// Advertise only the active typed dispatcher, never the dormant feature registry.
+fn hello_reply(app_version: &str, full_access: bool, access: &str) -> Value {
+    let methods: Vec<&str> = METHODS.into_iter().chain(["host.hello"]).collect();
+    let method_access: serde_json::Map<String, Value> = methods.iter().map(|name| (name.to_string(), json!(super::grants::method_access(name)))).collect();
+    let mut features = vec!["packedFrames", "replayAfterSeq", "pagedMessages", "imageUpload", "teams", "startId"];
+    if full_access {
+        features.push("remoteFullAccess");
+    }
+    json!({
+        "protocol": 2,
+        "appVersion": app_version,
+        "methods": methods,
+        "limits": { "maxText": MAX_TEXT, "pageBudget": PAGE_BUDGET, "packedPageMax": PACKED_PAGE_MAX, "maxBatch": MAX_BATCH_CALLS, "maxIds": MAX_IDS },
+        "features": features,
+        "access": access,
+        "methodAccess": method_access,
+        "fullAccessSwitch": ["terminal.list"]
+    })
 }
 
 /// The response to one request frame, or None when it has no usable id.
@@ -1560,6 +1584,10 @@ fn watch_team_events(app: &tauri::AppHandle) {
 async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bool) -> Result<Value> {
     let state = app.state::<AppState>();
     match call {
+        Call::Hello => {
+            let access = super::grants::scope_name(app, from).ok_or("This device is not approved.")?;
+            Ok(hello_reply(&app.package_info().version.to_string(), full_access, access))
+        }
         Call::Subscribe { session_ids, after, epoch, replay: budget } => {
             watch_team_events(app);
             let handle = app.clone();
@@ -4292,6 +4320,31 @@ mod tests {
         assert_eq!(rows.last().unwrap()["id"], "w2999", "the running worker stays");
         assert_eq!(rows[rows.len() - 2]["id"], "w2998", "the newest settled workers stay");
         assert!(rows[0]["id"] != "w0", "the oldest settled worker goes first");
+    }
+
+    #[test]
+    fn hello_advertises_only_active_methods_and_their_real_grants() {
+        let reply = hello_reply("9.9.9", false, "view");
+        assert_eq!(reply["protocol"], 2);
+        assert_eq!(reply["access"], "view");
+        assert_eq!(reply["limits"]["maxBatch"], MAX_BATCH_CALLS);
+        let methods: Vec<&str> = reply["methods"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(methods.len(), METHODS.len() + 1);
+        assert_eq!(methods.iter().collect::<std::collections::HashSet<_>>().len(), methods.len());
+        for method in METHODS.into_iter().chain(["host.hello"]) {
+            assert!(methods.contains(&method), "{method}");
+            assert_eq!(reply["methodAccess"][method], crate::remote::grants::method_access(method));
+        }
+        assert_eq!(reply["methodAccess"]["host.hello"], "view");
+        assert_eq!(reply["methodAccess"]["slash.resolve"], "control");
+        assert_eq!(reply["methodAccess"]["terminal.list"], "full");
+        assert_eq!(reply["fullAccessSwitch"], json!(["terminal.list"]));
+        assert!(!methods.contains(&"terminal.open"));
+        assert!(!reply["features"].as_array().unwrap().contains(&json!("remoteFullAccess")));
+        assert!(hello_reply("9.9.9", true, "full")["features"].as_array().unwrap().contains(&json!("remoteFullAccess")));
+        assert!(is_method("host.hello") && is_read_only_method("host.hello"));
+        assert_eq!(parse(true, "host.hello", &json!({})), Ok(Call::Hello));
+        assert_eq!(parse(false, "host.hello", &json!({})), Err(OFF.into()));
     }
 
     #[test]

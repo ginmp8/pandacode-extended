@@ -25,9 +25,9 @@ const MAX_TRIES: u8 = 5;
 pub(crate) const REDEEM: &str = "pair.redeem";
 const INVALID_CODE: &str = "That pairing code is not valid or has expired.";
 
-const VIEW: [&str; 20] = [
+const VIEW: [&str; 21] = [
     "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "projects.icons", "providers.list", "providers.models",
-    "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "slash.list", "usage.get", "batch",
+    "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "slash.list", "usage.get", "batch", "host.hello",
 ];
 const CONTROL: [&str; 11] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect", "slash.resolve"];
 /// Needs `full`: starting work, merging, and acting as a bot. Anything not listed anywhere
@@ -341,6 +341,30 @@ pub(crate) fn check(app: &tauri::AppHandle, device: &str, method: &str) -> Resul
     }
 }
 
+/// The approved scope `device` holds here as `host.hello` reports it (`view`, `control` or
+/// `full`); `None` for a pending, blocked or unknown device. Never announces a pending one.
+pub(crate) fn scope_name(app: &tauri::AppHandle, device: &str) -> Option<&'static str> {
+    let snap = snapshot(app);
+    let peer = snap.peers.iter().find(|peer| peer.id == device)?;
+    approved_name(with(&snap.dir, |grants| grants.scope_of(peer)))
+}
+
+fn approved_name(scope: Scope) -> Option<&'static str> {
+    matches!(scope, Scope::View | Scope::Control | Scope::Full).then(|| scope.name())
+}
+
+/// The narrowest scope that may call `method` (`view`, `control` or `full`), as `host.hello`
+/// lists it: anything unlisted is `full`-only, as in [`Scope::allows`].
+pub(crate) fn method_access(method: &str) -> &'static str {
+    if Scope::View.allows(method) {
+        "view"
+    } else if Scope::Control.allows(method) {
+        "control"
+    } else {
+        "full"
+    }
+}
+
 /// Host side of `pair.redeem`: the device sent the code shown here. Returns `{scope}`.
 pub(crate) fn redeem(app: &tauri::AppHandle, device: &str, params: &Value) -> Result<Value> {
     let snap = snapshot(app);
@@ -428,7 +452,7 @@ mod tests {
 
     #[test]
     fn scope_matrix_covers_every_host_method() {
-        for method in super::super::host::METHODS {
+        for method in super::super::host::METHODS.into_iter().chain(["host.hello"]) {
             let listed = VIEW.contains(&method) || CONTROL.contains(&method) || FULL_ONLY.contains(&method) || method == REDEEM;
             assert!(listed, "{method} is not classified in grants.rs");
         }
@@ -437,7 +461,7 @@ mod tests {
             assert!(seen.insert(*method), "{method} is listed twice");
         }
         for method in VIEW.iter().chain(&CONTROL) {
-            assert!(super::super::host::METHODS.contains(method), "{method} is not a host method");
+            assert!(super::super::host::is_method(method), "{method} is not a host method");
         }
     }
 

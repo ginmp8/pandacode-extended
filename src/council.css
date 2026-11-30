@@ -147,7 +147,7 @@ html[data-theme] .council-panel.floating-menu{background:color-mix(in srgb,var(-
 .council-composition-bot small,.council-composition-active{color:var(--muted);font-size:var(--type-meta)}
 .council-composition-reviewer-mode{display:grid;grid-template-columns:minmax(90px,1fr) minmax(0,1.25fr);align-items:center;gap:7px;color:var(--muted);font-size:var(--type-meta)}
 .council-composition-reviewer-mode select{min-width:0;min-height:28px;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);padding-block:3px;padding-inline-start:6px;background-color:var(--ds-raised);color:var(--text);font:inherit;font-weight:var(--type-body-weight)}
-.council-nested-fields,.council-criterion,.council-composition-limits{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0;margin:0;padding-block:8px;padding-inline-start:8px;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);padding-right:8px}
+fieldset.council-nested-fields,fieldset.council-criterion,fieldset.council-composition-limits{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0;margin:0;padding-block:8px;padding-inline-start:8px;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);padding-inline-end:8px}
 .council-nested-fields legend,.council-criterion legend,.council-composition-limits legend{grid-column:1/-1;padding:0 4px;color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
 .council-nested-fields>label,.council-composition-limits>label{min-width:0}
 .council-criterion{grid-template-columns:repeat(2,minmax(0,1fr))}

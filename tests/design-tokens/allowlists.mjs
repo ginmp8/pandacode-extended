@@ -357,7 +357,6 @@ export const MARKDOWN_OUTSIDE = [
   ...outside('src/command-center.css', HEADING, ['.command-center-heading h2']),
   ...outside('src/command-center.css', LABEL, ['.goal-overview strong', '.goal-banner-copy strong', '.command-row strong', '.command-row-copy strong']),
   ...outside('src/conversation-import.css', LABEL, ['.import-copy strong']),
-  ...outside('src/council.css', COPY, ['.council-panel p']),
   ...outside('src/design-system.css', HEADING, ['.dialog-heading h2']),
   ...outside('src/file-mentions.css', LABEL, ['.file-mention-option strong,.file-mention-option small', '.file-mention-option strong', '.file-mention-folder strong']),
   ...outside('src/github-hub.css', COPY, ['.gh-empty p']),

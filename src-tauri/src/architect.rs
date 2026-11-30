@@ -1309,7 +1309,8 @@ pub(crate) fn prompt(
     let Some(admission) = admission else {
         return Ok(original.into());
     };
-    if parent_of(store, &admission.parent)?.is_some() {
+    let child_leaf = parent_of(store, &admission.parent)?.is_some();
+    if child_leaf {
         child_council::authorize_leaf(store, sid, admission)?;
     } else {
         reject_task_owned_child_lead(store, &admission.parent)?;
@@ -1324,9 +1325,18 @@ pub(crate) fn prompt(
         .is_some_and(|id| !id.trim().is_empty());
     let previous = team.briefings.get(sid).cloned();
     let fingerprint = briefing::fingerprint(&rules);
-    let full = briefing::needs_full(previous.as_ref(), fingerprint, resumed);
+    let full = child_leaf || briefing::needs_full(previous.as_ref(), fingerprint, resumed);
     let seen = previous.as_ref().map_or(0, |b| b.message_id);
-    let (coordination, seen) = coordination::context(store, &team, &actor, seen, full)?;
+    // A native child leaf receives its issued task assignment, not the
+    // mutable coordination mailbox, shared notes or worker checkpoint.
+    // Its independently issued S3 handoff is already bound to that assignment.
+    // Do not implicitly expose information or mark it read through a host
+    // whose native read-only policy does not authorize those team tools.
+    let (coordination, seen) = if child_leaf {
+        (String::new(), 0)
+    } else {
+        coordination::context(store, &team, &actor, seen, full)?
+    };
     let head = if full { rules } else { reminder };
     let original = if full { original.to_string() } else { objective_excerpt(&team, sid, original) };
     let text = [head, coordination, original]

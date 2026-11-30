@@ -11754,6 +11754,48 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
         assert!(reviewer_policy(&store, &launch.sid, Some(&launch.admission)).unwrap().is_some());
         assert!(validate_admission(&store, &launch.admission.parent, Some(&launch.admission)).is_err(),
             "the child coordinator is never an independently scored reviewer");
+
+        // The provider-facing prompt must not import mutable coordination
+        // data into an otherwise authenticated, isolated child reviewer.
+        let child = load(&store, &launch.admission.parent).unwrap().unwrap();
+        let leaf = child.workers.iter().find(|w| w.session_id == launch.sid).unwrap();
+        coordination::notes::ensure(&store).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_notes(parent_session_id,key,value,author,updated_at,rev)
+             VALUES(?1,'foreign-review-note','unissued note marker','architect',?2,1)",
+            rusqlite::params![&child.session_id, storage::now()],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_messages(parent_session_id,sender,recipient,request_key,content,created_at)
+             VALUES(?1,'architect',?2,'foreign-review-mail','unissued mailbox marker',?3)",
+            rusqlite::params![&child.session_id, &leaf.id, storage::now()],
+        ).unwrap();
+        // The generic coordination path really would include both inputs.
+        // This control also ensures the fixture is not vacuously passing.
+        let actor = coordination::Actor::resolve(&child, &launch.sid).unwrap();
+        let (generic, _) = coordination::context(&store, &child, &actor, 0, true).unwrap();
+        assert!(generic.contains("unissued note marker"));
+        assert!(generic.contains("unissued mailbox marker"));
+        store.db.execute(
+            "DELETE FROM architect_mailbox_cursors WHERE parent_session_id=?1 AND actor=?2",
+            rusqlite::params![&child.session_id, &leaf.id],
+        ).unwrap();
+        for _ in 0..2 {
+            let prepared = prompt(&store, &launch.sid, &launch.prompt, Some(&launch.admission)).unwrap();
+            assert!(prepared.contains(&launch.prompt), "the immutable issued review remains present");
+            assert!(!prepared.contains("unissued note marker"));
+            assert!(!prepared.contains("unissued mailbox marker"));
+            assert!(!prepared.contains("Team coordination:"));
+            let cursors: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM architect_mailbox_cursors WHERE parent_session_id=?1 AND actor=?2",
+                rusqlite::params![&child.session_id, &leaf.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(cursors, 0, "a native child review must not consume unrelated mailbox state");
+        }
+        store.db.execute("DELETE FROM architect_notes WHERE parent_session_id=?1 AND key='foreign-review-note'",
+            [&child.session_id]).unwrap();
+        store.db.execute("DELETE FROM architect_messages WHERE parent_session_id=?1 AND request_key='foreign-review-mail'",
+            [&child.session_id]).unwrap();
     }
     {
         let store = state.store.lock().unwrap();

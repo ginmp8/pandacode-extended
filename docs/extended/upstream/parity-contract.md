@@ -1,5 +1,28 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-11-30 — Connect source continuity and native test evidence
+
+Source `b83127129b9bd1da7380d6694352c45b0fbbf285` and Extended `684e247a7427ca40fa0f1b41a047454f56b6f585` remain at app 0.3.165. Fresh non-truncated trees confirm 2,234 upstream paths, 2,135 exact (blob/type/mode), 99 shared differences, zero missing and 58 Extended-only. All 210 note hashes and the release-date blob match, as do the seven application version fields. No new upstream delta or application version change. Extended 0.12.0 remains DRAFT.
+
+The following ten shared files were reviewed against their complete pinned source contents. The listed changes account for the observed line differences; the first two columns are source and Extended blob prefixes. This is a static continuity checkpoint, not proof of all native or external paths.
+
+| Path | Source | Extended | Adaptation |
+| --- | --- | --- | --- |
+| src-tauri/src/remote.rs | 1e07a2b6ac46 | 80005deadd47 | Opt-in gates startup, callable targets and sign-in; pause clears pending/presence state and invalidates generation; headless registration enables Connect; tests extend the enabled path. |
+| src-tauri/src/remote/config.rs | 7a76fbc81bcc | b9cdeaf054ec | Default-off serialized connection field and persistence assertions; other settings retained. |
+| src-tauri/src/remote/host.rs | f25bed4544eb | 19121d44b94d | Production lines unchanged; admission fixture covers disabled/enabled and added subscribed-row batching test. Admission still calls Inner::callable. |
+| src-tauri/src/remote/methods/rooms.rs | 176938719508 | 8e8903129543 | Reuses the existing per-recipient bot-mode check before the existing team check; mixed recipients fail without Full access; original room routing retained. |
+| src-tauri/src/remote/socket.rs | aef1894fccf0 | 2a1cb52bcf2c | Start/current/refresh require the opt-in; refresh discards results while disabled; existing socket and dispatch paths retained. |
+| src-tauri/src/remote/routes.rs | fb8c8e46db8f | b6accb0c919f | Persist direct-route preference; existing listener requires Connect and host enabled; reconnect gate; route preference round-trip assertions. |
+| src-tauri/src/remote/catalog.rs | 7d5a14162dd2 | 7b7218e73aab | Only an enabled-Connect fixture line added. |
+| src/remote-types.ts | 9e0faa961c36 | 2fbf0a23ae5f | Adds connectionEnabled to status contract. |
+| src/preview-remote.ts | eaf4aff9b130 | 36cdf722960c | Preview opt-in, cancellation, presence and targets follow the control. |
+| src/remote-settings.ts | 1461ea1dc594 | b27bfecb1d98 | UI switch, paused state and gated device/grant/orchestration loading; enabled view retains sign-in and host settings. |
+
+Native command registration for the Connect and direct-route controls was checked in Extended lib.rs (blob 3bdc065b2fc4). The [Linux Rust job](https://github.com/ginmp8/pandacode-extended/actions/runs/46424568121/job/141868102229) on `684e247a7427ca40fa0f1b41a047454f56b6f585` reports 4,220 passed, zero failed, 110 ignored, plus one passing real-audio test. Its log explicitly includes settings persistence, host admission, subscribed-row batching, room fanout mode checks, route settings, listed hosts, headless registration and target tests. At inspection [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46424556205) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46424568121) each had ten successful jobs and darwin-x86_64 Clippy running. The [installer build](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311) remains an earlier SHA, with six unexpired platform artifacts and SBOM 0.3.165.
+
+No missing upstream operation was established in this group. Remaining runtime evidence includes live pairing, relay/direct-link teardown and reconnect, in-flight sign-in/refresh transitions, real browser/desktop On/Off scenarios and external services. Of the 99 shared differences, 23 now have explicit pinned static-review entries (13 root tests below plus ten above); the other 76 are not a defect count. Next source-review group: shared storage, migration/rollback/recovery and scheduler contracts, then bot/context, MCP/cloud/VM, update/UI and dependency/build adaptations. Local Git DNS failed (exit 128); Cargo and GH CLI unavailable. No local native or Playwright test was executed. Reuse these entries only against unchanged blobs. No code change or release approval claimed.
+
 ## 2026-11-30 — Pinned CI and test-source continuity evidence
 
 Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and registered source baseline match at application 0.3.165. Reviewed Extended code/test snapshot `f1366911ba42742b2a28734e0871e523499fc030` (tree `2d46402529fa4fa62df7e3b85b4aa9be963f842c`). Complete, non-truncated inventories: 2,234 upstream paths, 2,135 exact by blob/type/mode, 99 shared differences, zero missing, 58 Extended-only. All 210 original release-note pins and seven app/version fields (including packages/npx) agree. No upstream delta or version change. Extended 0.12.0 remains DRAFT.

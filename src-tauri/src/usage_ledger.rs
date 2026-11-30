@@ -1,5 +1,5 @@
 //! Estimated API cost from the agents' own local session logs (Claude Code
-//! project logs and Codex rollouts). Files are read only when Agent usage is
+//! project logs, Codex rollouts and Pi session logs). Files are read only when Agent usage is
 //! opened; token counts are cached per file so later opens only read what was
 //! appended. Nothing leaves the machine except the public price-list request.
 //!
@@ -34,7 +34,7 @@ const IDLE_DROP_MS: i64 = 600_000;
 const COUNCIL_ESTIMATE_CHARS_PER_TOKEN: u64 = 4;
 const COUNCIL_REVIEW_PROMPT_OVERHEAD_TOKENS: u64 = 256;
 pub(crate) const COUNCIL_REVIEW_OUTPUT_TOKEN_CAP: u64 = 2_048;
-const COUNCIL_BUNDLED_PRICE_CARDS: &str = include_str!("usage_ledger/prices.json");
+const COUNCIL_BUNDLED_PRICE_CARDS: &str = include_str!("usage_ledger/council_prices.json");
 
 /// A local-only, reproducible estimate for one frozen Council review prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub(crate) fn estimate_council_review_cost(
 ) -> Option<CouncilPriceEstimate> {
     let input_tokens = council_prompt_token_budget(frozen_prompt)?;
     let output_tokens = COUNCIL_REVIEW_OUTPUT_TOKEN_CAP;
-    let book = pricing::PriceBook::bundled();
+    let book = pricing::PriceBook::council_bundled();
     let record = parse::Record {
         model: parse::Model::from(model),
         class: parse::size_class(input_tokens),
@@ -78,7 +78,7 @@ pub(crate) fn estimate_council_review_cost(
         output: output_tokens,
         ..Default::default()
     };
-    let (usd, _) = book.cost(&record)?;
+    let (usd, _) = book.council_cost(&record)?;
     let micros = usd * 1_000_000.0;
     if !micros.is_finite() || micros < 0.0 || micros.ceil() > u64::MAX as f64 {
         return None;
@@ -102,6 +102,7 @@ pub(crate) fn estimate_council_review_cost(
 pub(crate) enum Agent {
     Claude,
     Codex,
+    Pi,
 }
 
 /// Parsed token counts for one log file, with where to resume once it grows.
@@ -180,7 +181,7 @@ pub(crate) fn claude_roots() -> Vec<PathBuf> {
 type Roots = Vec<(Agent, Vec<PathBuf>)>;
 
 fn agent_roots() -> Roots {
-    [Agent::Claude, Agent::Codex].into_iter().map(|agent| (agent, roots(agent))).collect()
+    [Agent::Claude, Agent::Codex, Agent::Pi].into_iter().map(|agent| (agent, roots(agent))).collect()
 }
 
 fn roots(agent: Agent) -> Vec<PathBuf> {
@@ -198,9 +199,26 @@ fn roots(agent: Agent) -> Vec<PathBuf> {
                 .or_else(|| home.map(|home| home.join(".codex")));
             base.into_iter().flat_map(|base| [base.join("sessions"), base.join("archived_sessions")]).collect()
         }
+        Agent::Pi => {
+            pi_root(home.as_deref(), |name| std::env::var_os(name)).into_iter().collect()
+        }
     };
     roots.dedup();
     roots
+}
+
+fn pi_root(home: Option<&Path>, read: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        let path = PathBuf::from(read(name)?);
+        let path = match path.strip_prefix("~") {
+            Ok(suffix) => home?.join(suffix),
+            Err(_) => path,
+        };
+        path.is_absolute().then_some(path)
+    };
+    absolute("PI_CODING_AGENT_SESSION_DIR")
+        .or_else(|| absolute("PI_CODING_AGENT_DIR").map(|dir| dir.join("sessions")))
+        .or_else(|| home.map(|home| home.join(".pi").join("agent").join("sessions")))
 }
 
 fn modified_ms(metadata: &std::fs::Metadata) -> i64 {
@@ -255,6 +273,7 @@ fn read_file(path: &Path, agent: Agent, entry: &mut FileEntry) -> std::io::Resul
                     parse::merge_hourly(&mut entry.records, record);
                 }
             }
+            Agent::Pi => entry.records.extend(parse::pi_line(text)),
         }
     }
     Ok(())
@@ -271,7 +290,8 @@ fn refresh_entry(cache: &mut Cache, key: String, path: &Path, metadata: &std::fs
     if entry.agent != Some(agent) || length < entry.offset {
         *entry = FileEntry {
             agent: Some(agent),
-            session: agent == Agent::Codex || !path.components().any(|part| part.as_os_str() == "subagents"),
+            session: !matches!(agent, Agent::Claude)
+                || !path.components().any(|part| part.as_os_str() == "subagents"),
             ..FileEntry::default()
         };
     }
@@ -540,12 +560,14 @@ pub(crate) struct TaskUsage {
 }
 
 /// Whether one cached log file belongs to the harness session: Claude names the file
-/// after the session, Codex ends the rollout file name with the session id.
+/// after the session, Codex ends the rollout file name with the session id, and Pi
+/// names it `<timestamp>_<session-id>` (including for custom session ids).
 fn file_belongs_to(link: &str, agent: Agent, path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { return false };
     match agent {
         Agent::Claude => stem == link,
         Agent::Codex => stem.len() > link.len() && stem.ends_with(link),
+        Agent::Pi => stem.split_once('_').is_some_and(|(_, id)| id == link),
     }
 }
 

@@ -1339,38 +1339,45 @@ fn create_source(
     store: &Store, orchestration_id: &str, repository: &str,
     actor_filter: &str, event_kind: &str,
 ) -> Result<EventSource> {
-    super::configuration(store, orchestration_id)?;
     if !repo_ok(repository) || !token_ok(actor_filter, 80)
         || !EVENT_KINDS.contains(&event_kind)
     {
         return Err("Source requires an exact canonical repository, actor and supported event class.".into());
     }
-    // GitHub logins and App slugs are case-insensitive. A case-only edit
-    // must reuse the same source, not create a second cursor and receipt stream.
-    // Preserve legacy rows as-is and deny ambiguous legacy case collisions.
-    let actor_key = actor_filter.to_ascii_lowercase();
-    let mut statement = store.db.prepare(
-        "SELECT id FROM sa_event_sources
-         WHERE orchestration_id=?1 AND repository=?2 COLLATE NOCASE
-           AND actor_filter=?3 COLLATE NOCASE AND event_kind=?4
-         ORDER BY id LIMIT 2",
+    // Serialize Team validation, alias lookup, capacity, insertion and
+    // receipt decoding across desktop and detached SQLite connections.
+    // An unreadable receipt must roll back creation, not consume a slot.
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e| e.to_string())?;
-    let matches = statement.query_map(
-        params![orchestration_id,repository,&actor_key,event_kind],
-        |row| row.get::<_,String>(0),
-    ).map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    super::configuration(store, orchestration_id)?;
+    // GitHub logins and App slugs are case-insensitive. Preserve legacy rows
+    // as-is and deny ambiguous legacy case collisions.
+    let actor_key = actor_filter.to_ascii_lowercase();
+    let matches = {
+        let mut statement = tx.prepare(
+            "SELECT id FROM sa_event_sources
+             WHERE orchestration_id=?1 AND repository=?2 COLLATE NOCASE
+               AND actor_filter=?3 COLLATE NOCASE AND event_kind=?4
+             ORDER BY id LIMIT 2",
+        ).map_err(|e| e.to_string())?;
+        let rows = statement.query_map(
+            params![orchestration_id,repository,&actor_key,event_kind],
+            |row| row.get::<_,String>(0),
+        ).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+    };
     if matches.len() > 1 {
         return Err("Multiple legacy source actors differ only by case; reconcile before creating a source.".into());
     }
-    if let Some(id) = matches.first() { return source(store, id); }
+    if let Some(id) = matches.first() {
+        let existing = source(store, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(existing);
+    }
     let id = storage::id();
     let now = storage::now();
-    // A separate desktop/headless connection can pass the same preliminary
-    // lookup concurrently. Both the case-insensitive uniqueness fence and
-    // Team capacity limit must be checked in the INSERT's write statement,
-    // not by a preceding SELECT that can become stale across connections.
-    let inserted = store.db.execute(
+    let inserted = tx.execute(
         "INSERT INTO sa_event_sources(id,orchestration_id,repository,actor_filter,event_kind,
             mode,created_at,updated_at)
          SELECT ?1,?2,?3,?4,?5,'off',?6,?6
@@ -1382,25 +1389,12 @@ fn create_source(
                  WHERE orchestration_id=?2) < ?7",
         params![id,orchestration_id,repository,&actor_key,event_kind,now,MAX_SOURCES],
     ).map_err(|e| e.to_string())?;
-    if inserted == 0 {
-        // An independent connection may have created this exact logical
-        // source while ours waited for SQLite's write lock. Preserve its
-        // policy, cursor, repository pin and receipts rather than adding a
-        // case-variant source or reporting a false capacity failure.
-        let matches = statement.query_map(
-            params![orchestration_id,repository,&actor_key,event_kind],
-            |row| row.get::<_,String>(0),
-        ).map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
-        if matches.len() > 1 {
-            return Err("Multiple legacy source actors differ only by case; reconcile before creating a source.".into());
-        }
-        return matches.first().map_or_else(
-            || Err("SuperAgent source limit reached.".into()),
-            |existing| source(store, existing),
-        );
+    if inserted != 1 {
+        return Err("SuperAgent source limit reached or creation was rejected.".into());
     }
-    source(store, &id)
+    let receipt = source(store, &id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(receipt)
 }
 
 /// Policy revision is native authority. Auto is deliberately unsupported until
@@ -8553,6 +8547,42 @@ mod tests {
             event_kind:"issues.opened".into(),subject_key:"issue:42".into(),
             sequence:seq,
         }
+    }
+
+    #[test]
+    fn source_creation_rolls_back_when_native_receipt_is_unreadable() {
+        let (store, path) = fixture();
+        // A failure to decode a newly inserted source must not leave a
+        // corrupt configuration or consume one of the Team's source slots.
+        store.db.execute_batch(
+            "CREATE TRIGGER unreadable_source_create AFTER INSERT ON sa_event_sources
+             BEGIN UPDATE sa_event_sources SET actor_filter=X'FF' WHERE id=NEW.id; END;",
+        ).unwrap();
+        assert!(create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").is_err());
+        let peer = Store::open_read_only(&path).unwrap();
+        assert_eq!(peer.db.query_row(
+            "SELECT COUNT(*) FROM sa_event_sources WHERE orchestration_id='orch'",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        assert!(headless_create_source(&path, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").is_err());
+        assert!(list_sources(&peer, "orch").unwrap().is_empty());
+        assert!(store.db.is_autocommit());
+        drop(peer);
+        store.db.execute_batch("DROP TRIGGER unreadable_source_create;").unwrap();
+
+        let receipt: serde_json::Value = serde_json::from_str(
+            &headless_create_source(&path, "orch", "test/fixture", "trusted-bot",
+                "issues.opened").unwrap(),
+        ).unwrap();
+        let alias = create_source(&store, "orch", "test/fixture", "TRUSTED-BOT",
+            "issues.opened").unwrap();
+        assert_eq!(receipt["id"].as_str(), Some(alias.id.as_str()));
+        assert_eq!(alias.mode, "off");
+        assert_eq!(alias.last_sequence, 0);
+        assert_eq!(list_sources(&store, "orch").unwrap().len(), 1);
+        assert!(list_decisions(&store, &alias.id, 10).unwrap().is_empty());
     }
 
     #[test]

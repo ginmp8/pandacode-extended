@@ -151,14 +151,14 @@ fn skill_manager_switches_for_removed_skills_are_listed_and_can_be_cleared() {
 fn skill_manager_ask_only_reminder_skips_slash_command_turns() {
     let disabled = BTreeSet::from(["review".into()]);
     let config = |provider: &str, prompt: &str| crate::providers::RunConfig {
-            reviewer_boundary: false,
-            reviewer_policy: None,
-            native_reviewer_host: None,
         session_id: "slash".into(),
         provider: provider.into(),
         model: "default".into(),
         reasoning_effort: None,
         mode: "ask".into(),
+        reviewer_boundary: false,
+        reviewer_policy: None,
+        native_reviewer_host: None,
         cwd: PathBuf::from("/tmp"),
         resume_id: None,
         prompt: prompt.into(),
@@ -167,6 +167,7 @@ fn skill_manager_ask_only_reminder_skips_slash_command_turns() {
         goal: None,
         codex_settings: None,
         images: Vec::new(),
+        no_fresh_resume_fallback: false,
     };
     for prompt in ["/compact", "  /review src"] {
         let mut slash = config("kimi", prompt);

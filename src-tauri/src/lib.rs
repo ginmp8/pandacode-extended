@@ -5,8 +5,17 @@ mod account_sign_in;
 mod agent_tools;
 mod agents_dock;
 mod agent_usage;
+mod agent_usage_claude;
+mod agent_usage_claude_env;
+mod agent_usage_claude_limits;
+mod agent_usage_claude_remote;
+mod agent_usage_claude_store;
 mod agent_updates;
 mod agent_usage_providers;
+
+pub(crate) fn is_main_webview(label: &str) -> bool {
+    label == "main"
+}
 mod memory;
 mod app_updates;
 mod appearance;
@@ -4583,6 +4592,7 @@ pub fn run() {
                 account_sign_in::account_sign_in_code,
                 account_sign_in::account_sign_in_cancel,
                 agent_usage::agent_usage,
+                agent_usage::agent_usage_asking_claude,
                 tray::tray_seen,
                 usage_ledger::usage_ledger,
                 capabilities::capabilities_inventory,

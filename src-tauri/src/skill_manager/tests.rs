@@ -263,6 +263,7 @@ fn soft_instructions_are_idempotent_on_resumes_and_claude_uses_only_tools() {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            no_fresh_resume_fallback: false,
         };
         config.resume_id = Some("existing".into());
         config.prompt = "User prompt".into();
@@ -566,7 +567,7 @@ fn inventory_honours_injected_claude_home_for_skills_and_plugins() {
     };
     let items = inventory(&f.0.join("home"), None, None, &Prefs::default(), &homes);
     let custom = items.iter().find(|s| s.name == "custom").unwrap();
-    for harness in ["claude", "glm", "mimo"] {
+    for harness in ["claude", "glm", "mimo", "alibaba"] {
         assert!(custom.agents.iter().any(|a| a.harness == harness
             && a.scope == "user"
             && a.path == "$CLAUDE_CONFIG_DIR/skills/custom"));

@@ -113,7 +113,7 @@ pub(crate) fn local(provider: &str, env: &[(String, String)]) -> Identity {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         _ => return Identity::default(),
     };
-    if crate::agent_usage::claude_override(true, |name| crate::account_config::var(env, name), &settings) {
+    if crate::agent_usage_claude::override_source(true, |name| crate::account_config::var(env, name), &settings).is_some() {
         return Identity::default();
     }
     claude_json(env).map(|file| claude(&file)).unwrap_or_default()

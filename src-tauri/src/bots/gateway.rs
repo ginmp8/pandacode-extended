@@ -547,7 +547,7 @@ async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, appr
     Ok(())
 }
 
-pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str) {
+pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
     let state = app.state::<AppState>();
     let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
     let Some((bot, thread)) = found else { return };
@@ -558,8 +558,7 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
         }
         return;
     }
-    // Allow rules answer without asking; deny rules refuse.
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok());
+    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
     match decision {
         Some(guard::Decision::Allow) => {
             let _ = answer(app, session_id, request_id, true).await;
@@ -583,13 +582,30 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     if let Ok(store) = state.store.lock() {
         let _ = super::log(&store, &bot.id, "approval", &format!("Asked: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
     }
-    let message = format!("Approval needed: {}\nReply yes, no, or always (allow this kind of action from now on).", text.chars().take(600).collect::<String>());
+    let choices = if crate::providers::is_plan_exit_approval(request_id) {
+        "Reply yes or no."
+    } else {
+        "Reply yes, no, or always (allow this kind of action from now on)."
+    };
+    let message = format!("Approval needed: {}\n{choices}", text.chars().take(600).collect::<String>());
     match thread.channel_id.as_str() {
         super::DESKTOP => {}
         "schedule" => notify(app, &bot, &message).await,
         channel => reply(app, &bot, channel, &thread.external_id, &message).await,
     }
     let _ = app.emit("bots-changed", ());
+}
+
+/// Plan exits always require a human decision. An Allow rule also asks when
+/// the harness only offers lasting permission.
+fn rule_decision(decision: guard::Decision, lasting_only: bool, request_id: &str) -> guard::Decision {
+    if crate::providers::is_plan_exit_approval(request_id) {
+        return guard::Decision::Ask;
+    }
+    match decision {
+        guard::Decision::Allow if lasting_only => guard::Decision::Ask,
+        decision => decision,
+    }
 }
 
 async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, approved: bool, always: bool) -> Result<()> {
@@ -600,6 +616,7 @@ async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, ap
         if answer(app, session_id, &request_id, approved).await.is_err() {
             continue;
         }
+        let always = always && !crate::providers::is_plan_exit_approval(&request_id);
         if always && approved {
             let state = app.state::<AppState>();
             let added = state.store.lock().map_err(|e| e.to_string()).and_then(|store| guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow"));
@@ -658,6 +675,18 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_rules_never_grant_a_lasting_permission() {
+        use guard::Decision::{Allow, Ask, Deny};
+        assert!(matches!(rule_decision(Allow, false, "ordinary"), Allow));
+        assert!(matches!(rule_decision(Allow, true, "ordinary"), Ask));
+        assert!(matches!(rule_decision(Deny, true, "ordinary"), Deny));
+        assert!(matches!(rule_decision(Ask, true, "ordinary"), Ask));
+        let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
+        assert!(matches!(rule_decision(Allow, false, &plan_exit), Ask));
+        assert!(matches!(rule_decision(Deny, false, &plan_exit), Ask));
+    }
 
     #[test]
     fn native_superagent_gateway_rejects_bot_wide_commands_and_approval_escalation() {

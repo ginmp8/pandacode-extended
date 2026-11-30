@@ -2473,7 +2473,8 @@ async fn launch_operation_admitted(
                     let saved = save_approval_with_pending(&store_sink, &pending_approvals, Some(&pending_requests_sink), &run_id, &mut e);
                     if saved.is_ok() && e.kind == "approval" {
                         if let Some(request_id) = &e.request_id {
-                            bots::approval_requested(&app_sink, &e.session_id, request_id, &e.text);
+                            let lasting_only = e.data.as_ref().is_some_and(|data| data[providers::LASTING_ONLY] == true);
+                            bots::approval_requested(&app_sink, &e.session_id, request_id, &e.text, lasting_only);
                         }
                         tray::refresh(&app_sink);
                     }

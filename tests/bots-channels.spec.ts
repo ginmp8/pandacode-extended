@@ -5,16 +5,25 @@ const sidebar = (page: Page) => page.getByRole('region', { name: 'Bots', exact: 
 // Wait for a real detail refresh, not just the notification. With unchanged
 // controls the form must retain its identity, including its live event targets.
 async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<void> {
-  const history = await page.locator('.bc-history').elementHandle();
   const form = await page.locator('#shared-channel-composer').elementHandle();
-  expect(history).not.toBeNull();
   expect(form).not.toBeNull();
-  await page.evaluate(id => (window as any).__previewEmit('bot-shared-channel-changed', id ? { channelId: id } : {}), channelId);
-  await expect.poll(() => page.evaluate(old => {
-    const current = document.querySelector('.bc-history');
-    return current !== null && current !== old;
-  }, history)).toBe(true);
-  expect(await page.evaluate(old => document.querySelector('#shared-channel-composer') === old, form)).toBe(true);
+  // The history container may now survive a native refresh. A transient
+  // non-delivery marker is removed only when the history is reconciled.
+  const activeChannelId = await page.evaluate(id => {
+    const history = document.querySelector('.bc-history');
+    const active = history?.closest<HTMLElement>('.bc-channel')?.dataset.channelId;
+    if (!history || !active || (id && id !== active)) throw new Error('Expected the active Channel history.');
+    const marker = document.createElement('span');
+    marker.hidden = true;
+    marker.dataset.channelRefreshMarker = 'true';
+    history.append(marker);
+    (window as any).__previewEmit('bot-shared-channel-changed', id ? { channelId: id } : {});
+    return active;
+  }, channelId);
+  await expect(page.locator('[data-channel-refresh-marker]')).toHaveCount(0);
+  await expect(page.locator('.bc-channel')).toHaveAttribute('data-channel-id', activeChannelId);
+  await expect(page.locator('.bc-history')).toBeVisible();
+  expect(await page.evaluate(old => document.querySelector('#shared-channel-composer') === old && old?.isConnected, form)).toBe(true);
 }
 
 async function showBots(page: Page): Promise<void> {
@@ -154,6 +163,14 @@ test.describe('shared bot channels', () => {
         const revision = first.isConnected && !other.isConnected
           && wrapper.querySelector<HTMLButtonElement>('[data-delivery-id="delivery-two"]' + selector)?.dataset.acceptanceRevision === 'revision-two';
         [first, other] = reset();
+        render({ ...detail, messages: [delivery, { ...second, council: { ...second.council, artifactRevision: 'artifact-two' } }] });
+        const artifact = first.isConnected && !other.isConnected
+          && wrapper.querySelector<HTMLElement>('.bc-assigned[data-message-id="delivery-two"]')?.dataset.councilArtifactRevision === 'artifact-two';
+        [first, other] = reset();
+        render({ ...detail, messages: [delivery, { ...second, council: { ...second.council, cycleId: 'cycle-two' } }] });
+        const cycle = first.isConnected && !other.isConnected
+          && wrapper.querySelector<HTMLElement>('.bc-assigned[data-message-id="delivery-two"]')?.dataset.councilCycleId === 'cycle-two';
+        [first, other] = reset();
         render({ ...detail, messages: [second] });
         const removed = !first.isConnected && other.isConnected;
         [first, other] = reset();
@@ -166,13 +183,13 @@ test.describe('shared bot channels', () => {
         render({ ...detail, messages: [second, delivery] });
         const reordered = first.isConnected && other.isConnected
           && [...wrapper.querySelectorAll<HTMLButtonElement>(selector)].map(button => button.dataset.deliveryId).join(',') === 'delivery-two,delivery-one';
-        return { unfocused, focused, revision, removed, duplicate, switched, reordered };
+        return { unfocused, focused, revision, artifact, cycle, removed, duplicate, switched, reordered };
       } finally {
         wrapper.remove();
         outside.remove();
       }
     });
-    expect(result).toEqual({ unfocused: true, focused: true, revision: true, removed: true, duplicate: true, switched: true, reordered: true });
+    expect(result).toEqual({ unfocused: true, focused: true, revision: true, artifact: true, cycle: true, removed: true, duplicate: true, switched: true, reordered: true });
   });
 
   test('replaces focused Council actions when the native delivery identity or acceptance revision changes', async ({ page }) => {

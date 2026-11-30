@@ -42,7 +42,11 @@ An operator can plan individual WorkItems on a blocked or queued manual Demand w
 The **Reviewed dependency plan (JSON)** form also applies an operator-reviewed
 array of up to 16 items atomically, using the same native transition as
 `--plan-work-items`. Supply stable `requestKey` and `summary` fields and an
-optional `parentRequestKey` referring to a preceding item in the same plan.
+optional `parentRequestKey` referring to a preceding item in the same plan or a
+persisted WorkItem in the same Demand. The inspector displays each stable plan
+key. A later revision-bound batch can add a dependent item without replaying
+its parent; a cancelled parent cannot authorize a new child. Initial Coordinator
+proposals still require ordered, explicitly routed items within the proposal.
 Optional paired `workerBotId` and `routingReason` record the reviewed routing
 rationale (maximum 512 UTF-8 bytes) for an admitted same-project native Worker.
 An outsider, Coordinator, Reviewer, paused or drifted Worker is rejected;

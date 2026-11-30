@@ -790,6 +790,7 @@ let demandArchived = false;
         (validWorkItems ? '<ol>' + (plannedWorkItems.map(item => '<li><strong>' +
           safe(item.summary) + '</strong> · ' + safe(item.state) +
           (item.state==='cancelled' ? ' · Cancelled ' + safe(activityTime(item.cancelledAt ?? undefined)) : '') +
+          ' · Plan key ' + safe(item.requestKey ?? '') +
           (item.parentId ? ' · Parent ' + safe(item.parentId) : ' · Demand root') +
           (item.workerBotId ? ' · Reviewed route ' + safe(item.workerBotId) + ': ' + safe(item.routingReason ?? '') : '') +
           (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) : '') +
@@ -826,7 +827,7 @@ let demandArchived = false;
                 safe(ticketDetails.coordinatorPlanProposal.assignmentId) +
                 '. Review or edit every item before saving; no plan has been accepted.</p>' : '') +
             '<p>Up to 16 items. Each needs a stable requestKey and summary; ' +
-            'optional parentRequestKey must refer to a preceding item in the same plan. ' +
+            'optional parentRequestKey must refer to a preceding item or an existing WorkItem in this Demand. ' +
             (ticketDetails.coordinatorPlanReviewRequired === true
               ? 'Every item requires workerBotId and routingReason matching an admitted same-project Worker. '
               : 'Optional workerBotId and routingReason must be supplied together and match an admitted same-project Worker. ') +
@@ -3969,6 +3970,14 @@ let demandArchived = false;
             typeof item.routingReason!=='string' || !item.routingReason.trim())) {
           throw Error('Review each Coordinator WorkItem with an explicit Worker ID and routing rationale.');
         }
+        const existing=new Map<string,string>();
+        for (const item of detail.workItems ?? []) {
+          if (item.ticketId!==ticketId || typeof item.requestKey!=='string' ||
+              !/^[A-Za-z0-9_.-]{1,128}$/.test(item.requestKey) ||
+              typeof item.id!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.id) ||
+              existing.has(item.requestKey)) throw Error('Native WorkItem snapshot is inconsistent; reload before planning.');
+          existing.set(item.requestKey,item.id);
+        }
         const items=await call<PlannedWorkItem[]>('superagent_plan_work_items',{
           ticketId,expectedRevision:detail.ticket.revision,planJson,
         });
@@ -3976,14 +3985,17 @@ let demandArchived = false;
         if (!Array.isArray(items) || items.length!==parsed.length ||
             items.some((item,index)=>{
               const input=parsed[index];
-              const parent=input.parentRequestKey==null ? null : ids.get(input.parentRequestKey);
+              const parent=input.parentRequestKey==null ? null :
+                ids.get(input.parentRequestKey) ?? (parsed.some(candidate=>
+                  candidate.requestKey===input.parentRequestKey) ? undefined : existing.get(input.parentRequestKey));
               if (!item || item.ticketId!==ticketId || item.requestKey!==input.requestKey ||
                   item.summary!==input.summary.trim() || item.parentId!==parent ||
                   (item.workerBotId ?? null)!==(input.workerBotId ?? null) ||
                   (item.routingReason ?? null)!==(input.routingReason?.trim() ?? null) ||
                   typeof item.id!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.id) ||
                   !['planned','cancelled','accepted'].includes(item.state) ||
-                  ids.has(item.requestKey)) return true;
+                  ids.has(item.requestKey) ||
+                  (existing.has(item.requestKey) && existing.get(item.requestKey)!==item.id)) return true;
               ids.set(item.requestKey,item.id);
               return false;
             })) throw Error('Native dependency plan acknowledgement is inconsistent.');

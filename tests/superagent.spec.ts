@@ -3236,14 +3236,16 @@ test('reviewed dependency plan sends one revision-bound native batch', async ({p
           throw Error('Stale native plan revision');
         const input=JSON.parse(String(request.planJson)) as Array<{requestKey:string;summary:string;parentRequestKey?:string;workerBotId?:string;routingReason?:string}>;
         if(input.some((item,index)=>item.parentRequestKey &&
-          !input.slice(0,index).some(parent=>parent.requestKey===item.parentRequestKey)))
-          throw Error('WorkItem parent key must precede its child in the same plan.');
-        items=input.map(item=>({id:'item-'+item.requestKey,ticketId:'ticket',
+          !input.slice(0,index).some(parent=>parent.requestKey===item.parentRequestKey) &&
+          !items.some(parent=>parent.requestKey===item.parentRequestKey)))
+          throw Error('WorkItem parent key must precede its child or identify an existing WorkItem in this Demand.');
+        const added=input.map(item=>({id:'item-'+item.requestKey,ticketId:'ticket',
           requestKey:item.requestKey,summary:item.summary,parentId:item.parentRequestKey?'item-'+item.parentRequestKey:null,
           workerBotId:item.workerBotId ?? null,routingReason:item.routingReason ?? null,
           state:'planned',createdAt:1800000000100,cancelledAt:null,assignmentId:null}));
-        revision+=items.length;
-        return items as never;
+        items.push(...added);
+        revision+=added.length;
+        return added as never;
       }
       throw Error('Unexpected native command: '+command);
     });
@@ -3294,6 +3296,20 @@ test('reviewed dependency plan sends one revision-bound native batch', async ({p
   expect(result.items[1].workerBotId).toBe('worker');
   expect(result.items[1].routingReason).toBe('Verify backend evidence');
   expect(result.revision).toBe(5);
+  await expect(plans).toContainText('Plan key child');
+  const extension=JSON.stringify([{requestKey:'followup',summary:'Inspect follow-up',
+    parentRequestKey:'child',workerBotId:'worker',routingReason:'Follow-up evidence'}]);
+  await input.fill(extension);
+  await plans.getByRole('button',{name:'Save dependency plan without dispatch'}).click();
+  await expect(plans).toContainText('Inspect follow-up');
+  const extended=await page.evaluate(()=>(window as unknown as {batchPlanEvidence:()=> {
+    calls:Array<Record<string,unknown>>;revision:number;items:Array<Record<string,unknown>>;
+  }}).batchPlanEvidence());
+  expect(extended.calls).toHaveLength(3);
+  expect(extended.calls[2].expectedRevision).toBe(5);
+  expect(extended.calls[2].planJson).toBe(extension);
+  expect(extended.items[2].parentId).toBe(extended.items[1].id);
+  expect(extended.revision).toBe(6);
 });
 
 for (const loseAcknowledgement of [false, true]) {

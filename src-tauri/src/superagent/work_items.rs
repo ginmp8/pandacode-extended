@@ -588,17 +588,34 @@ fn plan_batch_with_revision(
     {
         return Err("Review each Coordinator WorkItem with an explicit Worker ID and routing rationale.".into());
     }
+    let batch_keys: std::collections::BTreeSet<_> =
+        inputs.iter().map(|input| input.request_key.as_str()).collect();
+    if batch_keys.len() != inputs.len() {
+        return Err("Duplicate WorkItem key in dependency plan.".into());
+    }
     let mut revision = expected_revision;
     let mut keys = std::collections::BTreeMap::<String, String>::new();
     let mut items = Vec::with_capacity(inputs.len());
     for input in inputs {
-        if keys.contains_key(&input.request_key) {
-            return Err("Duplicate WorkItem key in dependency plan.".into());
-        }
-        let parent = input.parent_request_key.as_ref().map(|key| {
-            keys.get(key).map(String::as_str)
-                .ok_or("WorkItem parent key must precede its child in the same plan.")
-        }).transpose()?;
+        // An extension may reference an already persisted same-Demand
+        // parent without replaying its entire original plan. A parent
+        // included in this batch must still precede its child.
+        let parent = match input.parent_request_key.as_deref() {
+            None => None,
+            Some(key) => {
+                if let Some(id) = keys.get(key) {
+                    Some(id.clone())
+                } else if batch_keys.contains(key) {
+                    return Err("WorkItem parent key must precede its child in the same plan.".into());
+                } else {
+                    Some(tx.query_row(
+                        "SELECT id FROM sa_work_items WHERE ticket_id=?1 AND request_key=?2",
+                        params![ticket_id, key], |row| row.get::<_, String>(0),
+                    ).optional().map_err(|e| e.to_string())?
+                        .ok_or("WorkItem parent key must precede its child or identify an existing WorkItem in this Demand.")?)
+                }
+            }
+        };
         let route = match (input.worker_bot_id.as_deref(), input.routing_reason.as_deref()) {
             (None, None) => None,
             (Some(worker), Some(reason)) => Some((worker, reason)),
@@ -606,7 +623,7 @@ fn plan_batch_with_revision(
         };
         let before = super::get_ticket(store, ticket_id)?.revision;
         let item = plan_in_transaction(store, &tx, ticket_id, revision,
-            &input.request_key, &input.summary, PlanMetadata { parent_id: parent, route })?;
+            &input.request_key, &input.summary, PlanMetadata { parent_id: parent.as_deref(), route })?;
         let after = super::get_ticket(store, ticket_id)?.revision;
         // An idempotent receipt cannot refresh a stale caller's authority
         // for the next, genuinely new item.
@@ -1174,5 +1191,73 @@ mod headless_tests {
         let items = list(&reopened, &ticket.id, 100).unwrap().0;
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.state == "planned"));
+    }
+
+    #[test]
+    fn reviewed_batch_can_extend_persisted_dependencies_without_replaying_parent() {
+        let path = std::env::temp_dir().join(format!(
+            "pandacode-headless-plan-extension-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/headless-plan-batch')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Batch plans".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Plan dependency work", "extension-plan", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let input = |key: &str, parent: Option<&str>| PlannedWorkItemInput {
+            request_key: key.into(), summary: format!("Inspect {key}"),
+            parent_request_key: parent.map(str::to_owned),
+            worker_bot_id: None, routing_reason: None,
+        };
+        let root = plan_batch(&store, &ticket.id, ticket.revision, &[input("root", None)])
+            .unwrap().remove(0);
+        let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+        let extension = [input("child", Some("root"))];
+        assert!(headless_plan_batch(&path, &ticket.id, ticket.revision, &extension).is_err());
+        let forward = [input("child", Some("root")), input("root", None)];
+        assert!(headless_plan_batch(&path, &ticket.id, revision, &forward).is_err());
+        let foreign = [input("child", Some("foreign"))];
+        assert!(headless_plan_batch(&path, &ticket.id, revision, &foreign).is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, revision);
+        assert_eq!(list(&store, &ticket.id, 100).unwrap().0.len(), 1);
+        let receipt: serde_json::Value = serde_json::from_str(
+            &headless_plan_batch(&path, &ticket.id, revision, &extension).unwrap(),
+        ).unwrap();
+        assert_eq!(receipt["items"][0]["parentId"], root.id);
+        assert_eq!(receipt["providerDispatched"], false);
+        let current = receipt["revision"].as_i64().unwrap();
+        assert_eq!(current, revision + 1);
+        let child = plan_batch(&store, &ticket.id, revision, &extension).unwrap().remove(0);
+        assert_eq!(child.id, receipt["items"][0]["workItemId"]);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, current);
+        cancel(&store, &ticket.id, current, &child.id, "cancel-child").unwrap();
+        cancel(&store, &ticket.id, current + 1, &root.id, "cancel-root").unwrap();
+        let rejected = [input("another-child", Some("root"))];
+        assert!(headless_plan_batch(&path, &ticket.id, current + 2, &rejected).is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, current + 2);
+        assert!(superagent::assignments(&store, &ticket.id, 100).unwrap().is_empty());
+        assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        let persisted = list(&reopened, &ticket.id, 100).unwrap().0;
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted.iter().all(|item| item.state == "cancelled"));
     }
 }

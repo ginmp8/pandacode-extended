@@ -11440,6 +11440,48 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
     };
     assert_eq!(inspected.len(), 2);
     assert!(inspected.iter().all(|view| view.status == "reviewing"));
+    // A pending first child must not conceal a revoked sibling or an
+    // unexpected reservation from the root scheduler's parking decision.
+    {
+        let store = state.store.lock().unwrap();
+        let current = load(&store, &sid).unwrap().unwrap();
+        assert!(child_council::has_pending_leaves(&store, &current).unwrap());
+        let sibling_key = format!("native-council-child:{}:architecture-child",
+            current.council_since);
+        let foreign_key = format!("native-council-child:{}:unselected-child",
+            current.council_since);
+        let snapshot = || -> Vec<String> {
+            inspected.iter().map(|child| store.db.query_row(
+                "SELECT content FROM architect_teams WHERE session_id=?1",
+                [&child.child_session_id], |row| row.get(0),
+            ).unwrap()).collect()
+        };
+        let before = snapshot();
+        assert_eq!(store.db.execute(
+            "UPDATE architect_requests SET kind='foreign_kind'
+             WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, sibling_key],
+        ).unwrap(), 1);
+        assert!(child_council::has_pending_leaves(&store, &current)
+            .unwrap_err().contains("conflicting native kind"));
+        assert_eq!(snapshot(), before);
+        assert_eq!(store.db.execute(
+            "UPDATE architect_requests SET kind='council_child'
+             WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, sibling_key],
+        ).unwrap(), 1);
+        record_request(&store, &sid, &foreign_key, "foreign_kind",
+            "{}", "foreign-native-owner").unwrap();
+        assert!(child_council::has_pending_leaves(&store, &current)
+            .unwrap_err().contains("reservation roster changed"));
+        assert_eq!(snapshot(), before);
+        assert_eq!(store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, foreign_key],
+        ).unwrap(), 1);
+        assert!(child_council::has_pending_leaves(&store, &current).unwrap());
+        assert_eq!(snapshot(), before);
+    }
     assert!(inspected.iter().all(|view| view.observed_leaf_usage.as_ref().is_some_and(|usage|
         usage.unique_attempts == 2 && usage.token_count.is_none() && usage.cost_amount.is_none())));
     let mut distinct = std::collections::HashSet::new();

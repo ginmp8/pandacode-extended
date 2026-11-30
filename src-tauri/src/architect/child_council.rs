@@ -3062,18 +3062,21 @@ fn admit_triggered_s2_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool>
 /// revoke an otherwise valid child callback before review completes.
 pub(super) fn has_pending_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool> {
     let Some(config) = root.config.council.as_ref() else { return Ok(false) };
+    if config.nested_bot_reviewers.is_empty() { return Ok(false) }
+    require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;
+    // A valid pending child must not hide a revoked or conflicting sibling.
+    // Validate the entire frozen roster before parking the root scheduler.
+    let mut pending = false;
     for choice in &config.nested_bot_reviewers {
         let Some(record) = read(store, root, choice)? else {
             return Err("child_council_stale: expected reservation is missing.".into());
         };
         let child = super::load(store, &record.child_session_id)?
             .ok_or("child_council_stale: task-owned child team is missing.")?;
-        if child.status == "running" && child.workers.iter().any(|leaf|
-            super::unsettled(&leaf.status)) {
-            return Ok(true);
-        }
+        pending |= child.status == "running" && child.workers.iter().any(|leaf|
+            super::unsettled(&leaf.status));
     }
-    Ok(false)
+    Ok(pending)
 }
 
 /// Authorize only a native leaf session, never the child coordinator, through

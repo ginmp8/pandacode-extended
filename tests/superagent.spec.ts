@@ -1118,7 +1118,7 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
       }
       if(command==='superagent_source_decisions') return [
         {sourceId:'source',deliveryId:'5',eventKind,subjectKey:prefix+':42',
-          decision:'observed_permitted',sequence:5,policyRevision:2,at:1794444000000},
+          decision:'observed_permitted',sequence:5,policyRevision:2,at:1794444000000,occurredAt:1794443940000},
         {sourceId:'source',deliveryId:'4',eventKind,subjectKey:prefix+':43',
           decision:'observed_permitted',sequence:4,policyRevision:1,at:1794444000000},
         {sourceId:'source',deliveryId:'3',eventKind,subjectKey:prefix+':44',
@@ -1144,6 +1144,10 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   await host.getByRole('button',{name:'Sources',exact:true}).click();
   await host.getByRole('button',{name:'Load sources'}).click();
   await host.getByRole('button',{name:'View decisions'}).click();
+  const timeline = host.getByRole('region',{name:'Source decisions'});
+  await expect(timeline.locator('li').filter({hasText:'Delivery 5'})).toContainText('Received');
+  await expect(timeline.locator('li').filter({hasText:'Delivery 5'})).not.toContainText('Occurred Unavailable');
+  await expect(timeline.locator('li').filter({hasText:'Delivery 4'})).toContainText('Occurred Unavailable');
   const pull = eventKind.startsWith('pull_request.');
   const label = pull ? 'pull request' : 'issue';
   const titleLabel = pull ? 'Pull request' : 'Issue';
@@ -1349,7 +1353,7 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
         links.some(link=>link.ticketId===args?.ticketId && link.subjectKey==='issue:42')
           ? [{sourceId:'source-one',deliveryId:'verified-501',eventKind:'issues.opened',
               subjectKey:'issue:42',decision:'observed_permitted',sequence:501,
-              policyRevision:1,at:Date.now()}] : []) as never;
+              policyRevision:1,at:Date.now(),occurredAt:1794443940000}] : []) as never;
       if(command==='superagent_source_link_thread'){
         if(args?.sourceId!=='source-one'||args.ticketId!=='ticket-one')throw Error('Wrong scope');
         if(links.some(link=>link.sourceId===args.sourceId&&link.subjectKey===args.subjectKey))
@@ -1403,6 +1407,9 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   const activity=host.getByRole('region',{name:'Observed linked GitHub activity'});
   await expect(activity).toContainText('verified-501');
   await expect(activity).toContainText('observed_permitted');
+  await expect(activity).toContainText('Received');
+  await expect(activity).toContainText('Occurred');
+  await expect(activity).not.toContainText('Occurred Unavailable');
   await host.getByRole('textbox',{name:'Exact PR thread key'}).fill('pull:77');
   await host.getByRole('button',{name:'Associate PR with linked issue (context only)'}).click();
   await expect(host.locator('.sa-linked-threads')).toContainText('pull:77');

@@ -171,7 +171,7 @@ interface RunGraph {
 interface SourceDecision {
   sourceId: string; deliveryId: string; eventKind: string; subjectKey: string;
   decision: string; sequence: number; policyRevision: number; at: number;
-  checkConclusion?: string; checkHeadSha?: string; checkCompletedAt?: number;
+  occurredAt?: number; checkConclusion?: string; checkHeadSha?: string; checkCompletedAt?: number;
 }
 interface LinkedActivityCursor { at: number; sourceId: string; deliveryId: string }
 interface LinkedActivityPage { decisions: SourceDecision[]; nextCursor?: LinkedActivityCursor | null }
@@ -421,6 +421,10 @@ let demandArchived = false;
   const activityTime = (timestamp?: number): string => typeof timestamp === 'number' &&
     Number.isFinite(timestamp) && timestamp > 0
     ? new Date(timestamp).toLocaleString() : 'Unavailable';
+  const observedEventTime = (entry: SourceDecision): string =>
+    'Received ' + safe(activityTime(entry.at)) +
+    (entry.eventKind === 'check_run.completed' ? '' :
+      ' · Occurred ' + safe(activityTime(entry.occurredAt)));
   const observedCheck = (entry: SourceDecision): string =>
     entry.eventKind !== 'check_run.completed' ? '' :
     entry.checkConclusion && entry.checkHeadSha && entry.checkCompletedAt
@@ -921,7 +925,7 @@ let demandArchived = false;
         'Event text is not loaded and no additional work is inferred.</p>' +
         '<button type="button" data-sa-load-linked-activity>Load linked source decisions</button>' +
         (linkedDecisionsLoaded ? '<ol>' +
-          (linkedDecisions.map(entry => '<li>' + safe(activityTime(entry.at)) + ' · ' +
+          (linkedDecisions.map(entry => '<li>' + observedEventTime(entry) + ' · ' +
             safe(entry.eventKind) + ' · ' + safe(entry.subjectKey) + ' · ' +
             safe(entry.decision) + observedCheck(entry) +
             ' · Delivery ' + safe(entry.deliveryId) + '</li>').join('') || '<li>No authenticated Observe decisions match linked threads.</li>') +
@@ -1069,7 +1073,7 @@ let demandArchived = false;
             '</section>' : '') +
           (decisionSourceId ? '<div role="region" aria-label="Source decisions">' +
             '<h5>Recorded decisions</h5><ol>' +
-            (decisions.map(d => '<li>' + safe(activityTime(d.at)) + ' · ' +
+            (decisions.map(d => '<li>' + observedEventTime(d) + ' · ' +
               safe(d.decision) + ' · ' + safe(d.eventKind) + ' · ' +
               safe(d.subjectKey) + observedCheck(d) +
               ' · Delivery ' + safe(d.deliveryId) +

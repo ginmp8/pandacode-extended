@@ -42,6 +42,19 @@ CREATE INDEX IF NOT EXISTS sa_event_decisions_source_cursor
 "#;
 
 
+/// Additive v63 provenance for Events API receipts. Legacy receipt times
+/// remain local observation times; replay cannot invent an occurrence time.
+pub(crate) const EVENT_OCCURRENCE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sa_event_occurrences (
+  source_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  occurred_at INTEGER NOT NULL CHECK(occurred_at>0),
+  PRIMARY KEY(source_id,delivery_id),
+  FOREIGN KEY(source_id,delivery_id)
+    REFERENCES sa_event_decisions(source_id,delivery_id) ON DELETE RESTRICT
+);
+"#;
+
 /// A separate additive v42 migration, leaving v41 receipt histories untouched.
 /// Links are local-user references to source threads, never event authority.
 pub(crate) const THREAD_LINK_SCHEMA: &str = r#"
@@ -211,7 +224,10 @@ pub struct EventDecisionRecord {
     pub sequence: i64,
     pub decision: String,
     pub policy_revision: i64,
+    /// Local receipt time; never substitute it for provider occurrence time.
     pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_conclusion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1805,6 +1821,9 @@ fn verified_github_event_timestamp(stamp: &str) -> Result<i64> {
     let at = chrono::DateTime::parse_from_rfc3339(stamp)
         .map_err(|_| "Authenticated GitHub Event timestamp is invalid.")?
         .timestamp_millis();
+    if at <= 0 {
+        return Err("Authenticated GitHub Event timestamp must be positive; cursor unchanged.".into());
+    }
     if at > storage::now().saturating_add(5 * 60 * 1000) {
         return Err("Authenticated GitHub Event timestamp is in the future; cursor unchanged.".into());
     }
@@ -2228,6 +2247,32 @@ fn poll_authenticated_events_with_repository_id(
     )
 }
 
+/// Preserve provider occurrence time in the same transaction as receipt,
+/// audit and cursor. Historical name-only receipts cannot be retroactively
+/// attested by a replay, even if today's provider response is authenticated.
+fn record_authenticated_event_occurrence(
+    tx: &rusqlite::Transaction<'_>, event: &EventEnvelope,
+    occurred_at: i64, duplicate: bool,
+) -> Result<()> {
+    if duplicate {
+        let previous: Option<i64> = tx.query_row(
+            "SELECT occurred_at FROM sa_event_occurrences
+             WHERE source_id=?1 AND delivery_id=?2",
+            params![&event.source_id, &event.delivery_id], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        if previous.is_some_and(|old| old != occurred_at) {
+            return Err("Authenticated GitHub Event replay conflicts with its immutable occurrence time.".into());
+        }
+    } else {
+        tx.execute(
+            "INSERT INTO sa_event_occurrences(source_id,delivery_id,occurred_at)
+             VALUES(?1,?2,?3)",
+            params![&event.source_id, &event.delivery_id, occurred_at],
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Background selection captures the Team's policy revision. A change of
 /// enabled state, even Off followed quickly by On, revokes the in-flight poll.
 /// Explicit local-operator Observe remains independent of Team activation.
@@ -2273,11 +2318,11 @@ fn poll_authenticated_events_with_repository_id_scoped(
             if at < since {
                 skipped_before_activation += 1;
             } else {
-                parsed.push(event);
+                parsed.push((event, at));
             }
         }
     }
-    parsed.sort_by_key(|event| event.sequence);
+    parsed.sort_by_key(|(event, _)| event.sequence);
     // A multi-page poll is one authoritative observation batch: either every
     // eligible receipt and the cursor survive, or none do. A later conflicting
     // delivery or storage failure must not strand earlier partial decisions.
@@ -2335,10 +2380,11 @@ fn poll_authenticated_events_with_repository_id_scoped(
     let mut recorded = 0;
     let mut duplicates = 0;
     let mut self_ignored = 0;
-    for event in &parsed {
+    for (event, occurred_at) in &parsed {
         let result = observe_authenticated_in_tx(
             &tx, &current_policy, event, signed_in, verified_self_actor,
         )?;
+        record_authenticated_event_occurrence(&tx, event, *occurred_at, result.duplicate)?;
         if result.duplicate { duplicates += 1; }
         else {
             recorded += 1;
@@ -2819,9 +2865,12 @@ fn list_decisions_page(
     let mut stmt = store.db.prepare(
         "SELECT d.source_id,d.delivery_id,d.actor,d.event_kind,d.subject_key,d.sequence,
                 d.decision,d.policy_revision,d.at,
-                checks.conclusion,checks.head_sha,checks.completed_at
+                checks.conclusion,checks.head_sha,checks.completed_at,
+                COALESCE(occurrences.occurred_at,checks.completed_at)
          FROM sa_event_decisions d LEFT JOIN sa_check_run_results checks
            ON checks.source_id=d.source_id AND checks.delivery_id=d.delivery_id
+         LEFT JOIN sa_event_occurrences occurrences
+           ON occurrences.source_id=d.source_id AND occurrences.delivery_id=d.delivery_id
          WHERE d.source_id=?1
            AND (?3 IS NULL OR d.sequence<?3
              OR (d.sequence=?3 AND d.delivery_id<?4))
@@ -2836,6 +2885,7 @@ fn list_decisions_page(
             at:row.get(8)?,
             check_conclusion:row.get(9)?, check_head_sha:row.get(10)?,
             check_completed_at:row.get(11)?,
+            occurred_at:row.get(12)?,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -3733,11 +3783,14 @@ fn linked_decisions_page_in_tx(
     let mut stmt = tx.prepare(
         "SELECT d.source_id,d.delivery_id,d.actor,d.event_kind,d.subject_key,
                 d.sequence,d.decision,d.policy_revision,d.at,
-                checks.conclusion,checks.head_sha,checks.completed_at
+                checks.conclusion,checks.head_sha,checks.completed_at,
+                COALESCE(occurrences.occurred_at,checks.completed_at)
          FROM sa_event_decisions d
          JOIN sa_event_sources observed ON observed.id=d.source_id
          LEFT JOIN sa_check_run_results checks
            ON checks.source_id=d.source_id AND checks.delivery_id=d.delivery_id
+         LEFT JOIN sa_event_occurrences occurrences
+           ON occurrences.source_id=d.source_id AND occurrences.delivery_id=d.delivery_id
          WHERE observed.orchestration_id=?2
            AND d.decision='observed_permitted'
            AND (?4 IS NULL OR d.at<?4
@@ -3772,6 +3825,7 @@ fn linked_decisions_page_in_tx(
             decision:row.get(6)?, policy_revision:row.get(7)?, at:row.get(8)?,
             check_conclusion:row.get(9)?, check_head_sha:row.get(10)?,
             check_completed_at:row.get(11)?,
+            occurred_at:row.get(12)?,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -6463,6 +6517,79 @@ mod tests {
             "id": (start - index as i64).to_string(), "created_at": "2026-11-12T08:59:00Z",
             "type": "WatchEvent", "repo": {"name": "owner/repo"},
         })).collect())
+    }
+
+    #[test]
+    fn authenticated_event_occurrence_time_is_immutable_and_legacy_unknown() {
+        let (store, path) = fixture();
+        let off = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        // A v62 receipt has only a local observation time. Replaying it
+        // after migration must not pretend its original timestamp was known.
+        store.db.execute_batch("DROP TABLE sa_event_occurrences; PRAGMA user_version=62;").unwrap();
+        let legacy_id = 5_000_099_400_i64;
+        observe_authenticated(&store, &event(&legacy_id.to_string(), &on, legacy_id),
+            "operator").unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(list_decisions(&store, &on.id, 10).unwrap()[0].occurred_at.is_none());
+        let raw_event = |id: i64, stamp: &str| serde_json::json!({
+            "id":id.to_string(), "type":"IssuesEvent", "created_at":stamp,
+            "actor":{"login":"trusted-bot","id":123}, "repo":{"name":"test/fixture","id":456},
+            "payload":{"action":"opened","issue":{"number":42,"body":"Untrusted content"}}
+        });
+        let old = raw_event(legacy_id, "2026-11-12T08:58:00Z");
+        let recent = raw_event(legacy_id+1, "2026-11-12T08:59:00Z");
+        let batch = serde_json::json!([recent.clone(),old.clone()]);
+        let poll = |store: &Store, raw: &serde_json::Value| {
+            let selected = source(store, &on.id).unwrap();
+            poll_authenticated_events_with_repository_id_scoped(
+                store, &selected, 0, raw, "operator", 1,
+                ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None },
+            )
+        };
+        let first = poll(&store, &batch).unwrap();
+        assert_eq!((first.recorded,first.duplicates), (1,1));
+        let rows = list_decisions(&store, &on.id, 10).unwrap();
+        let occurred_at = verified_github_event_timestamp("2026-11-12T08:59:00Z").unwrap();
+        assert_eq!(rows[0].occurred_at, Some(occurred_at));
+        assert_ne!(rows[0].at, occurred_at);
+        assert!(rows[1].occurred_at.is_none());
+        assert_eq!(poll(&store, &batch).unwrap().duplicates, 2);
+        let changed = raw_event(legacy_id+1, "2026-11-12T08:57:00Z");
+        let next = raw_event(legacy_id+2, "2026-11-12T09:00:00Z");
+        let conflict = serde_json::json!([next.clone(),changed,old.clone()]);
+        assert!(poll(&store, &conflict).unwrap_err().contains("immutable occurrence time"));
+        assert_eq!(source(&store,&on.id).unwrap().last_sequence,legacy_id+1);
+        assert_eq!(list_decisions(&store,&on.id,10).unwrap().len(),2);
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_occurrence BEFORE INSERT ON sa_event_occurrences
+             BEGIN SELECT RAISE(ABORT,'simulated occurrence storage failure'); END;"
+        ).unwrap();
+        let extended = serde_json::json!([next,recent,old]);
+        assert!(poll(&store,&extended).is_err());
+        assert_eq!(source(&store,&on.id).unwrap().last_sequence,legacy_id+1);
+        assert_eq!(list_decisions(&store,&on.id,10).unwrap().len(),2);
+        store.db.execute_batch("DROP TRIGGER fail_occurrence").unwrap();
+        insert_manual_ticket(&store,"time-ticket","orch");
+        link_thread(&store,&on.id,"time-ticket","issue:42").unwrap();
+        assert_eq!(poll(&store,&extended).unwrap().recorded,1);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        let rows = list_decisions(&reopened,&on.id,10).unwrap();
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[1].occurred_at,Some(occurred_at));
+        assert!(rows[2].occurred_at.is_none());
+        let linked = linked_decisions(&reopened,"time-ticket",10).unwrap();
+        assert_eq!(linked.len(),3);
+        assert!(linked.iter().any(|row| row.occurred_at==Some(occurred_at)));
+        let json: serde_json::Value = serde_json::from_str(
+            &headless_source_decisions(&path,&on.id,10).unwrap()).unwrap();
+        assert_eq!(json[1]["occurredAt"],occurred_at);
+        assert!(json[2].get("occurredAt").is_none());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments",[],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]

@@ -785,10 +785,12 @@ impl Store {
             "\n\n[PandaCode was interrupted before this tool reported a result.]",
         )?;
         settle_unfinished_subagents(&recovery, None, "stopped")?;
-        let restart_interrupted: usize = recovery.query_row(
+        let restart_interrupted: i64 = recovery.query_row(
             "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
             [], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
+        let restart_interrupted = usize::try_from(restart_interrupted)
+            .map_err(|_| "Invalid startup interrupted session count.".to_string())?;
         recovery
             .execute(
                 // Marked `restart_interrupted`: the restart, not the user, stopped them, so a

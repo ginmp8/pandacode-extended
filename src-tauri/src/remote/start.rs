@@ -127,66 +127,18 @@ pub(crate) fn find_project(projects: Vec<(Project, Option<String>)>, repo: &str)
     projects.into_iter().find(|(_, origin)| origin.as_deref().is_some_and(|origin| origin.eq_ignore_ascii_case(repo))).map(|(project, _)| project)
 }
 
-/// The repository's own config file, where `remote.origin.url` lives: `.git/config`, or the
-/// common directory's for a linked worktree.
-fn config_path(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.join("config"));
-    }
-    let gitdir = root.join(std::fs::read_to_string(&dot_git).ok()?.trim().strip_prefix("gitdir:")?.trim());
-    Some(match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(common) => gitdir.join(common.trim()).join("config"),
-        Err(_) => gitdir.join("config"),
-    })
-}
-
-/// `remote.origin.url` from the text of a git config, as the GitHub repository it names.
-/// The outer None means this file can't answer the way `git config --get` would (an include,
-/// a quoted or escaped value, an unusual header), so ask git.
-fn config_repo(config: &str) -> Option<Option<String>> {
-    let (mut inside, mut url) = (false, None);
-    for line in config.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix('[') {
-            let (name, rest) = header.split_once(']')?;
-            if !(rest.trim().is_empty() || rest.trim().starts_with(['#', ';'])) {
-                return None;
-            }
-            let name = name.trim();
-            let lowered = name.to_ascii_lowercase();
-            if lowered.starts_with("include") || lowered.starts_with("remote.") {
-                return None;
-            }
-            inside = name.split_once(char::is_whitespace).is_some_and(|(section, subsection)| section.eq_ignore_ascii_case("remote") && subsection.trim() == "\"origin\"");
-        } else if inside {
-            if let Some((_, value)) = line.split_once('=').filter(|(key, _)| key.trim().eq_ignore_ascii_case("url")) {
-                let value = value.trim();
-                if value.contains(['"', '\\', '#', ';']) {
-                    return None;
-                }
-                url = Some(value.to_owned());
-            }
-        }
-    }
-    Some(url.and_then(|url| github_hub::repo_from_remote(&url)))
-}
-
-/// Each project's GitHub repository. The origin comes from the config file, which takes
-/// microseconds; only a project whose config is out of the ordinary costs a git process, and
-/// those run side by side.
+/// Each project's GitHub repository, using the bounded no-program origin lookup.
 pub(crate) fn origins(projects: Vec<Project>) -> Vec<(Project, Option<String>)> {
-    let direct: Vec<_> = projects.iter().map(|project| config_path(Path::new(&project.path)).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|config| config_repo(&config))).collect();
-    let found: Vec<Option<String>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = projects.iter().zip(&direct).map(|(project, direct)| direct.is_none().then(|| scope.spawn(|| github_hub::project_repo(Path::new(&project.path))))).collect();
-        direct.iter().zip(asked).map(|(direct, asked)| direct.clone().unwrap_or_else(|| asked.and_then(|handle| handle.join().ok()).flatten())).collect()
-    });
-    projects.into_iter().zip(found).collect()
+    projects.into_iter().map(|project| {
+        let origin = origin_repo(Path::new(&project.path));
+        (project, origin)
+    }).collect()
 }
 
-/// The GitHub repository `root`'s origin names, from its config file when that can answer.
+/// The GitHub repository named by the local origin, without following config includes
+/// or reading an unbounded or symlinked config file.
 pub(crate) fn origin_repo(root: &Path) -> Option<String> {
-    let direct = config_path(root).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|config| config_repo(&config));
-    direct.unwrap_or_else(|| github_hub::project_repo(root))
+    github_hub::project_repo(root)
 }
 
 fn find_project_id(projects: Vec<Project>, id: &str) -> Option<Project> {
@@ -847,7 +799,13 @@ mod tests {
 
     #[test]
     fn the_origin_is_read_from_the_config_file_like_git_reads_it() {
-        let repo = |config: &str| config_repo(config).unwrap();
+        let base = temp_base("config");
+        let config_path = base.join(".git/config");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        let repo = |config: &str| {
+            std::fs::write(&config_path, config).unwrap();
+            origin_repo(&base)
+        };
         assert_eq!(repo("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/Orbit-Labs/Orbit.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"), Some("Orbit-Labs/Orbit".into()));
         assert_eq!(repo("[remote \"origin\"]\n\turl = git@github.com:orbit-labs/orbit.git\n"), Some("orbit-labs/orbit".into()));
         assert_eq!(repo("[REMOTE \"origin\"]\n\tURL=https://github.com/a/b\n"), Some("a/b".into()));
@@ -855,10 +813,25 @@ mod tests {
         assert_eq!(repo("[remote \"origin\"]\n\turl = https://github.com/a/first\n\turl = https://github.com/a/last\n"), Some("a/last".into()), "the last value wins");
         assert_eq!(repo("[remote \"origin\"]\n\turl = https://gitlab.com/a/b\n"), None, "not GitHub");
         assert_eq!(repo(""), None);
-        // What the file alone can't answer is left to git.
-        for hard in ["[include]\n\tpath = ../more\n[remote \"origin\"]\n\turl = https://github.com/a/b\n", "[includeIf \"gitdir:~/\"]\n\tpath = x\n", "[remote.origin]\n\turl = https://github.com/a/b\n", "[remote \"origin\"] url = https://github.com/a/b\n", "[remote \"origin\"]\n\turl = \"https://github.com/a/b\"\n", "[remote \"origin\"]\n\turl = https://github.com/a/b # mine\n", "[remote \"origin\"\n"] {
-            assert_eq!(config_repo(hard), None, "{hard}");
+        // The bounded parser handles ordinary Git syntax without consulting include files.
+        std::fs::write(base.join("more"), "[remote \"origin\"]\nurl = https://github.com/private/repo\n").unwrap();
+        for config in ["[include]\n\tpath = ../more\n[remote \"origin\"]\n\turl = https://github.com/a/b\n", "[remote.origin]\n\turl = https://github.com/a/b\n", "[remote \"origin\"] url = https://github.com/a/b\n", "[remote \"origin\"]\n\turl = \"https://github.com/a/b\"\n", "[remote \"origin\"]\n\turl = https://github.com/a/b # mine\n"] {
+            assert_eq!(repo(config).as_deref(), Some("a/b"), "{config}");
         }
+        for config in ["[include]\n\tpath = ../more\n", "[includeIf \"gitdir:/\"]\n\tpath = ../more\n", "[remote \"origin\"\n"] {
+            assert_eq!(repo(config), None, "{config}");
+        }
+        let large = format!("[remote \"origin\"]\nurl = https://github.com/a/b\n#{}", "x".repeat(256 * 1024));
+        assert_eq!(repo(&large), None, "oversized config is refused");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&config_path).unwrap();
+            std::os::unix::fs::symlink(base.join("more"), &config_path).unwrap();
+            assert_eq!(origin_repo(&base), None, "symlinked config is refused");
+            let project = Project { id: "linked".into(), name: "linked".into(), path: base.to_string_lossy().into_owned(), added_order: 0 };
+            assert_eq!(origins(vec![project])[0].1, None, "bulk lookup also refuses the symlink");
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -884,15 +857,15 @@ mod tests {
         let missing = base.join("missing");
         let folders = [&main, &linked, &included, &bare, &sub, &missing];
         let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
-        assert_eq!(config_path(&main).as_deref(), Some(main.join(".git/config")).as_deref());
-        assert!(config_path(&linked).is_some_and(|path| path == main.join(".git").join("config") || path.canonicalize().ok() == main.join(".git/config").canonicalize().ok()));
-        assert_eq!(config_path(&sub), None);
+        assert_eq!(origin_repo(&main).as_deref(), Some("Orbit-Labs/Orbit"));
+        assert_eq!(origin_repo(&linked), origin_repo(&main));
+        assert_eq!(origin_repo(&sub), origin_repo(&main));
         let found: Vec<Option<String>> = origins(projects).into_iter().map(|(_, origin)| origin).collect();
-        let by_git: Vec<Option<String>> = folders.iter().map(|path| github_hub::project_repo(path)).collect();
-        assert_eq!(found, by_git);
+        let by_config: Vec<Option<String>> = folders.iter().map(|path| github_hub::project_repo(path)).collect();
+        assert_eq!(found, by_config);
         assert_eq!(found[0].as_deref(), Some("Orbit-Labs/Orbit"));
         assert_eq!(found[1], found[0], "a linked worktree shares its main checkout's config");
-        assert_eq!(found[2].as_deref(), Some("orbit-labs/included"), "an include goes through git");
+        assert_eq!(found[2], None, "Round 20: an origin only in an [include] file is not followed");
         assert_eq!((found[3].clone(), found[4].as_deref(), found[5].clone()), (None, Some("Orbit-Labs/Orbit"), None));
         let _ = std::fs::remove_dir_all(&base);
     }

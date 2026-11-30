@@ -2637,6 +2637,47 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
             rusqlite::params![report_id, reports[0]]).unwrap();
     }
     assert_eq!(council::reported_findings(&store, &team)[0].id, original_id);
+    // The original owner row is insufficient if this session also belongs
+    // to an ordinary bot delivery, or no longer assesses the task checkout.
+    let saved_team = serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap();
+    let original_session = store.session(&sessions[0]).unwrap();
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('foreign-handoff-owner','Foreign handoff owner',?1,'codex','default','plan',?2,?2)",
+        rusqlite::params![&parent.project_id, storage::now()],
+    ).unwrap();
+    attach_executor_delivery_without_council(&store, &sessions[0], "foreign-handoff-owner");
+    for status in ["queued", "completed"] {
+        store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status=?1 WHERE id='executor-only-delivery'",
+            [status],
+        ).unwrap();
+        assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+            .unwrap_err().contains("unlinked native reviewer session"),
+            "a {status} Channel delivery cannot also seed a native challenge");
+    }
+    store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+    for tamper in [
+        "UPDATE sessions SET worktree_path='foreign-checkout' WHERE id=?1",
+        "UPDATE sessions SET worktree_branch='foreign-branch' WHERE id=?1",
+        "UPDATE sessions SET status='paused' WHERE id=?1",
+        "UPDATE sessions SET status='interrupted' WHERE id=?1",
+        "UPDATE sessions SET status='stopped' WHERE id=?1",
+        "UPDATE sessions SET status='error' WHERE id=?1",
+    ] {
+        store.db.execute(tamper, [&sessions[0]]).unwrap();
+        assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+            .unwrap_err().contains("unlinked native reviewer session"), "{tamper}");
+        store.db.execute(
+            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,status=?4 WHERE id=?1",
+            rusqlite::params![&sessions[0], &original_session.worktree_path,
+                &original_session.worktree_branch, &original_session.status],
+        ).unwrap();
+        assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+            .unwrap().unwrap(), payload, "restoring native authority must restore the same handoff");
+    }
+    assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), saved_team,
+        "denied handoffs must not mutate the persisted root team");
     // A recorded reviewer grant cannot be redirected to a different same-project
     // session, even when the foreign session reports the identical score.
     let foreign = store.create_session(&parent.project_id, "codex", "test-model", "plan").unwrap();
@@ -3137,6 +3178,25 @@ Council score: 9.4/10"#),
     let quality = council::phase_one_challenge_handoff(&store, &team, 2, Some("quality")).unwrap().unwrap();
     assert!(quality.contains("SECURITY-ONLY"));
     assert!(!quality.contains("QUALITY-ONLY"));
+    // Validate even a report excluded from this challenger's payload: a
+    // revoked first-wave author cannot silently disappear behind filtering.
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('foreign-selected-handoff-owner','Foreign selected handoff owner',?1,'codex','default','plan',?2,?2)",
+        rusqlite::params![&parent.project_id, storage::now()],
+    ).unwrap();
+    attach_executor_delivery_without_council(&store, &team.workers[0].session_id,
+        "foreign-selected-handoff-owner");
+    for challenger in ["security", "quality"] {
+        assert!(council::phase_one_challenge_handoff(&store, &team, 2, Some(challenger))
+            .unwrap_err().contains("unlinked native reviewer session"),
+            "a Channel-owned first-phase report cannot authorize {challenger}");
+    }
+    store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='executor-only-delivery'", []).unwrap();
+    assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, Some("security"))
+        .unwrap().unwrap(), security);
+    assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, Some("quality"))
+        .unwrap().unwrap(), quality);
     assert!(council::phase_one_challenge_handoff(&store, &team, 2, Some("unselected")).unwrap_err().contains("not enabled"));
     assert!(council::phase_one_challenge_handoff(&store, &team, 2, None).unwrap_err().contains("not enabled"));
 }

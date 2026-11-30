@@ -19,6 +19,16 @@ test.beforeEach(async ({ page }) => {
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
+      if (command === 'queue_take' && window.__loseQueueTake) {
+        window.__loseQueueTake = false;
+        await invoke('queue_remove', { id: args.id });
+        throw new Error('This queued message was already sent or removed.');
+      }
+      if (command === 'get_task' && args.sessionId === window.__holdDetails) {
+        window.__holdDetails = undefined;
+        const snapshot = structuredClone(session(args.sessionId));
+        return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
+      }
       switch (command) {`);
     await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\n' });
   });
@@ -141,6 +151,25 @@ test('a follow-up queued by an agent for an idle task is sent right away', async
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued by the architect']]);
 });
 
+test('a queued message waiting on a thread load that a switch left still goes once its details land', async ({ page }) => {
+  // session-2's details are held, so its first load is still waiting for them when a follow-up is queued for it.
+  await page.evaluate(() => { (window as any).__holdDetails = 'session-2'; });
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseDetails)).toBe('function');
+  await page.evaluate(async () => {
+    await (window as any).__queueInvoke('queue_add', { sessionId: 'session-2', text: 'Queued while loading', attachments: [] });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-2' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Queued while loading']);
+  // Nothing goes while the load that knows the team is pending; then the reader moves on before it lands.
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.evaluate(() => (window as any).__releaseDetails());
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
+});
+
 test('Send now delivers a held entry right away and keeps the rest held', async ({ page }) => {
   await startRun(page);
   for (const text of ['Later', 'Urgent']) { await prompt(page).fill(text); await prompt(page).press('Enter'); }
@@ -258,3 +287,17 @@ for (const [name, ime] of [['keyCode 229', { keyCode: 229 }], ['isComposing', { 
     await expect(find.locator('.thread-find-count')).toHaveText('2 of 2');
   });
 }
+
+
+test('a queue entry claimed by another client does not hold remaining messages', async ({ page }) => {
+  await startRun(page);
+  for (const text of ['Claimed elsewhere', 'Still queued']) { await prompt(page).fill(text); await prompt(page).press('Enter'); }
+  await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(() => { (window as any).__loseQueueTake = true; });
+  await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Still queued']);
+  await expect(panel(page)).not.toContainText('Paused after the run failed');
+  expect((await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Still queued']);
+});

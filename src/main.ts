@@ -56,7 +56,7 @@ import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
 import { mountTileWindows } from './transcript-view';
 import { markupCache, turnIds, windowShort } from './transcript-rows';
-import { lastHandoff, markupShared, turnMessages } from './transcript-host';
+import { dispatchHeld, lastHandoff, markupShared, turnMessages, type HeldQueueHost } from './transcript-host';
 import { parseSkyTime } from './sky-math';
 import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
 import type { BrowserPanel } from './browser';
@@ -3502,6 +3502,22 @@ function selectSession(id: string, focusComposer = false): Promise<void> {
   if (id !== state.sessionId) voiceDictation.detach();
   return id === state.sessionId ? openThread(id, focusComposer) : snapDockDuring(() => openThread(id, focusComposer));
 }
+// A queue cannot choose the plain or team delivery path until its latest thread load has settled.
+const queueThreadLoads = new Map<string, number>();
+const heldQueue: HeldQueueHost = {
+  queued: id => !deletedSessions.has(id) && queueOf(id).length > 0,
+  hasTeam: id => teams.has(id),
+  loadTeam,
+  dispatch: id => dispatchQueue(id),
+  run,
+};
+function finishQueueThreadLoad(id: string, generation: number, taskLoad: Promise<unknown>): void {
+  run(taskLoad.catch(() => undefined).then(() => {
+    if (queueThreadLoads.get(id) !== generation) return;
+    queueThreadLoads.delete(id);
+    dispatchHeld(heldQueue, id);
+  }));
+}
 async function openThread(id: string, focusComposer: boolean): Promise<void> {
   if (deletedSessions.has(id)) return;
   const s = state.sessions.find(s => s.id === id); if (!s) return;
@@ -3528,6 +3544,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   const remembered = changingTask ? threadPages.get(id) : undefined;
   state.messages = withMirrorPrompt(id, remembered ? [...remembered.messages] : []); state.messagesLoading = !remembered; state.messagesError = ''; state.hasOlder = remembered?.hasOlder ?? false;
   const generation = ++state.generation;
+  queueThreadLoads.set(id, generation);
   renderInspector();
   if (changingTask) run(restoreSelectedFile());
   const requestedMessages = state.messages;
@@ -3539,9 +3556,11 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   const settle = changingTask && Boolean(previousTask);
   if (settle && remembered) settleIn($('#transcript'));
   if (focusComposer) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+  const taskLoad = Promise.all([call<Session>('get_task', { sessionId: id }), loadTeam(id)]);
   let page: MessagePage, details: Session;
-  try { [page, details] = await Promise.all([latestMessagePage(id), call<Session>('get_task', { sessionId: id }), loadTeam(id)]); }
+  try { [page, [details]] = await Promise.all([latestMessagePage(id), taskLoad]); }
   catch (error) {
+    finishQueueThreadLoad(id, generation, taskLoad);
     if (generation !== state.generation) return;
     // A failed thread load still owns the inspector cleared during the switch.
     run(refreshInspector());
@@ -3549,7 +3568,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
     if (state.messages !== requestedMessages) return;
     state.messagesError = errorText(error); renderTranscript(); renderComposer(); throw error;
   }
-  if (generation !== state.generation) return;
+  if (generation !== state.generation) { finishQueueThreadLoad(id, generation, taskLoad); return; }
   fullTaskDescription = { id, value: details.taskDescription ?? '' };
   const loaded = state.sessions.find(task => task.id === id);
   // A send or completed turn can replace the transcript while this earlier
@@ -3562,6 +3581,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
     setMessagePage(page);
   }
   state.messagesLoading = false;
+  finishQueueThreadLoad(id, generation, taskLoad);
   if (!state.streams.has(id) && finishingStreams.get(id) === requestedFinishing) finishingStreams.delete(id);
   // A remembered page that is still current is already on screen; leave it untouched.
   const changed = !remembered || pageSignature(state.messages) !== shown;
@@ -3626,7 +3646,7 @@ function removeDeletedSessions(ids: string[]): void {
   terminalPanel.forget(ids);
   const removed = new Set(ids);
   for (const id of removed) {
-    deletedSessions.add(id); writeLink(localStorage, id, null);
+    deletedSessions.add(id); queueThreadLoads.delete(id); writeLink(localStorage, id, null);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); finishingStreams.delete(id); teams.delete(id);
     state.drafts.delete(id); state.browserAttachments.delete(id); state.moodboardAttachments.delete(id);
@@ -4089,8 +4109,10 @@ async function maybeTurnChecks(id: string): Promise<void> {
 }
 /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
 async function dispatchQueue(id: string): Promise<void> {
-  if (!queueOf(id).length) return;
+  if (deletedSessions.has(id) || queueThreadLoads.has(id) || !queueOf(id).length) return;
   await ensureBotProjects();
+  // A thread load can begin while bot projects are being resolved.
+  if (deletedSessions.has(id) || queueThreadLoads.has(id)) return;
   const task = state.sessions.find(item => item.id === id);
   const first = sendFirst.get(id), next = queueOf(id).find(item => item.id === first?.id) ?? queueOf(id)[0];
   if (first && next?.id !== first.id) sendFirst.delete(id);
@@ -4098,14 +4120,31 @@ async function dispatchQueue(id: string): Promise<void> {
   if (limitActive(task)) { state.queueHolds.set(id, 'limited'); if (id === state.sessionId) renderComposer(); return; }
   state.queueBusy.add(id);
   if (id === state.sessionId) renderComposer();
+  let claimed = false;
   try {
     if (next.id === first?.id) sendFirst.delete(id);
     const entry = await call<QueuedMessage>('queue_take', { id: next.id });
+    claimed = true;
     setQueue(id, queueOf(id).filter(item => item.id !== entry.id));
     await deliverQueued(task, entry);
   } catch (error) {
+    // A different client may have taken this entry. A failure after our own take still uses the normal restore/hold path.
+    if (!claimed && await queueEntryClaimed(id, next.id, error)) return;
     state.queueHolds.set(id, 'failed'); if (!remoteRefusal(task, error)) notify(error instanceof Error ? error.message : String(error));
   } finally { state.queueBusy.delete(id); if (id === state.sessionId) renderComposer(); renderNavigation(); }
+}
+/** Whether a failed `queue_take` lost the entry to another client; refreshes the queue when it did. */
+async function queueEntryClaimed(id: string, entryId: string, error: unknown): Promise<boolean> {
+  if (!/not found|already|missing/i.test(errorText(error))) return false;
+  try {
+    const fresh = await call<QueuedMessage[]>('queue_list', { sessionId: id });
+    if (fresh.some(item => item.id === entryId)) return false;
+    setQueue(id, fresh);
+    return true;
+  } catch (cause) {
+    console.warn('Could not refresh the queue after a claimed entry:', cause);
+    return false;
+  }
 }
 /** Starts a turn with a queued message, for the open task or one in the background. */
 async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void> {

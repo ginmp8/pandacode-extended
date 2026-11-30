@@ -53,6 +53,8 @@ import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReply
 import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
+import { mountTileWindows } from './transcript-view';
+import { turnIds, windowShort } from './transcript-rows';
 import { parseSkyTime } from './sky-math';
 import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
 import type { BrowserPanel } from './browser';
@@ -1089,15 +1091,46 @@ const tilePages = new Map<string, MessagePage>();
 const WAKE_LOAD_HOLD_MS = 300;
 /** Open threads whose new run is holding its live card back, by the timer that ends the hold. */
 const wakeHolds = new Map<string, number>();
+function fillTileToolBody(tool: HTMLDetailsElement): void {
+  const body = tool.querySelector<HTMLElement>(':scope > [data-tool-body]');
+  const tile = tool.closest<HTMLElement>('.thread-tile[data-tile]');
+  const page = tile?.dataset.tile ? tilePages.get(tile.dataset.tile) ?? threadPages.get(tile.dataset.tile) : undefined;
+  const message = body && page?.messages.find(item => String(item.id) === body.dataset.toolBody && item.role === 'tool');
+  if (!body || !message) return;
+  const template = document.createElement('template');
+  template.innerHTML = renderToolActivity(message.content, savedToolKey(message));
+  const filled = template.content.querySelector<HTMLElement>('.tool-activity-body');
+  if (filled) body.replaceWith(filled);
+}
+const tileWindows = mountTileWindows<TranscriptTurn>({
+  redraw: (id, rows, scroller) => drawTile(id, rows, scroller),
+  turnIds,
+  messagesOf: turns => turns.flatMap(turn => [turn.handoff, turn.user, turn.coordination, ...turn.activity, turn.final, ...turn.errors, ...turn.notes]),
+  fillToolBody: fillTileToolBody,
+  report,
+});
 const tiles = mountThreadTiles({
   area: $('.work-area'), pane: $('.conversation-pane'), workspace: $('.workspace'),
   title: id => state.sessions.find(s => s.id === id)?.title || 'New task',
   signal: id => { const s = state.sessions.find(item => item.id === id); if (!s) return { status: '', label: '', word: '' }; const { status, statusLabel, word } = taskSignal(s, Date.now()); return { status, label: statusLabel, word }; },
   exists: id => state.sessions.some(s => s.id === id) && !deletedSessions.has(id),
   running: id => isRunning(id),
-  open: async (id, scrollTop) => { await selectSession(id); if (scrollTop !== undefined) { transcriptScroller.scrollTop = scrollTop; releaseTranscript(); } },
+  open: async (id, scrollTop) => {
+    const mirror = document.querySelector<HTMLElement>(`.thread-tile[data-tile="${CSS.escape(id)}"] .thread-mirror-rows`);
+    const top = mirror?.getBoundingClientRect().top;
+    const anchor = scrollTop === undefined || !mirror || top === undefined ? undefined : Array.from(mirror.querySelectorAll<HTMLElement>('[data-message-id], [data-turn-card]')).find(node => node.getBoundingClientRect().bottom > top);
+    const offset = anchor && top !== undefined ? anchor.getBoundingClientRect().top - top : undefined;
+    const selector = anchor?.dataset.messageId ? `[data-message-id="${CSS.escape(anchor.dataset.messageId)}"]` : anchor?.dataset.turnCard ? `[data-turn-card="${CSS.escape(anchor.dataset.turnCard)}"]` : undefined;
+    await selectSession(id);
+    if (scrollTop !== undefined && state.sessionId === id) {
+      const target = selector ? transcriptScroller.querySelector<HTMLElement>(selector) : undefined;
+      transcriptScroller.scrollTop = target && offset !== undefined ? transcriptScroller.scrollTop + target.getBoundingClientRect().top - transcriptScroller.getBoundingClientRect().top - offset : scrollTop;
+      releaseTranscript();
+    }
+  },
   focusPrompt: () => document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(),
   draw: (id, rows, scroller) => drawTile(id, rows, scroller),
+  more: (id, rows, scroller) => tileWindows.showMore(id, rows, scroller),
   scene: (tile, id) => { const scene = mountSky(tile, $('.workspace'), { wanted: () => !wallpapers.preferences.enabled, fixedMinutes: skyTime, tileRoot: $('.work-area') }); scene.setThread(id); return scene; },
   notify,
 });
@@ -1322,10 +1355,12 @@ function formatTime(timestamp: number): string { return new Date(timestamp < 1e1
 /** The toast's Undo, while it shows; ⌘Z runs it too. */
 let toastUndo: (() => void) | undefined, toastGeneration = 0;
 /** A short notice; a function adds Undo, `{ label, run }` one other button that stays a little longer. */
-function notify(text: string, undo?: (() => void) | { label: string; run: () => void }): void {
+function notify(text: string, undo?: (() => void) | { label: string; run: () => void }, danger = false): void {
   const toast = $('#toast'), generation = ++toastGeneration;
   const action = typeof undo === 'function' ? undefined : undo;
   toast.textContent = text; toastUndo = typeof undo === 'function' ? undo : undefined;
+  toast.toggleAttribute('data-danger', danger);
+  if (danger) { const mark = document.createElement('span'); mark.className = 'toast-icon'; mark.dataset.stateTone = 'danger'; mark.setAttribute('aria-hidden', 'true'); mark.innerHTML = icon('alert'); toast.prepend(mark); }
   if (typeof undo === 'function') {
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'toast-undo'; button.textContent = 'Undo'; button.setAttribute('aria-keyshortcuts', 'Meta+Z Control+Z');
@@ -1353,7 +1388,8 @@ function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   try { return JSON.stringify(error) ?? String(error); } catch { return String(error); }
 }
-function report(error: unknown): void { console.error(error); notify(typeof error === 'string' ? error : error instanceof Error ? error.message : 'Something went wrong. Please try again.'); }
+function notifyError(text: string): void { notify(text, undefined, true); }
+function report(error: unknown): void { console.error(error); notifyError(typeof error === 'string' ? error : error instanceof Error ? error.message : 'Something went wrong. Please try again.'); }
 function run(work: Promise<unknown>): void { void work.catch(report); }
 async function openSupport(): Promise<void> {
   if (openingSupport) return;
@@ -1814,12 +1850,12 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     const thread = { messages: page.messages, provider: state.sessions.find(task => task.id === id)?.provider ?? state.defaultProvider };
     const turns = mergeLeadTurns(groupTurns(messages));
     const { saved, earlier } = live ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
-    rows.innerHTML = `${saved.map(turn => turnHtml(turn, id, false, thread)).join('')}${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`;
-    restoreAccountSwitches(rows, switches);
+    const { from, added } = tileWindows.draw(rows, saved, turn => turnHtml(turn, id, false, thread), `${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`, () => restoreAccountSwitches(rows, switches));
     rows.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
     const byId = new Map(messages.map(message => [String(message.id), message]));
-    rows.querySelectorAll<HTMLElement>('[data-markdown]').forEach(node => { const message = byId.get(node.dataset.markdown!); if (message) void markdown(node, message.content, scroller).catch(report); });
-    watchReplies(rows);
+    for (const node of added) if (node instanceof Element) node.querySelectorAll<HTMLElement>('[data-markdown]').forEach(target => { const message = byId.get(target.dataset.markdown!); if (message) void markdown(target, message.content, scroller).catch(report); });
+    watchReplies(added);
+    if (from > 0 && windowShort(scroller.scrollHeight, scroller.clientHeight)) tileWindows.showMore(id, rows, scroller);
   }
   const slot = rows.querySelector<HTMLElement>('.thread-mirror-live');
   if (!slot) return;
@@ -2347,15 +2383,18 @@ function takeAccountSwitch(views: AccountSwitchView[], key: string, sessionId: s
   }
   return index < 0 ? undefined : views.splice(index, 1)[0];
 }
-function restoreAccountSwitches(root: ParentNode, views: AccountSwitchView[], departing?: Element): void {
+function restoreAccountSwitches(root: ParentNode, views: AccountSwitchView[], departing?: Element): Map<ChildNode, ChildNode> {
+  const swaps = new Map<ChildNode, ChildNode>();
   const notes = [...root.querySelectorAll<HTMLDetailsElement>('details[data-account-switch]')].filter(note => !departing?.contains(note)), keys = new Set(notes.map(note => note.dataset.accountSwitch!));
   for (const fresh of notes.reverse()) {
     const view = takeAccountSwitch(views, fresh.dataset.accountSwitch!, fresh.dataset.accountSwitchSession!, fresh.querySelector('p')!.textContent!, keys);
     if (!view || view.node === fresh) continue;
     view.node.dataset.accountSwitch = fresh.dataset.accountSwitch;
     fresh.replaceWith(view.node);
+    swaps.set(fresh, view.node);
     if (view.focused) view.node.querySelector('summary')!.focus({ preventScroll: true });
   }
+  return swaps;
 }
 function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]): void {
   const views = captureAccountSwitches(host), keys = new Set(messages.map(message => `${message.sessionId}:${message.id}`));

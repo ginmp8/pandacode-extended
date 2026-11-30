@@ -21,7 +21,7 @@ export type ColabConfig = {
   nativeTools: boolean; colabMcp: boolean; colabCliInstalled: boolean; uvxInstalled: boolean; gcloudInstalled: boolean;
   ccuBalance?: number | null; ccuRate?: number | null;
 };
-type CloudEvents = { 'cloud-setup': { provider: string; label: string }; 'colab-sign-in': ColabSignInUpdate };
+export type CloudEvents = { 'cloud-setup': { provider: string; label: string }; 'colab-sign-in': ColabSignInUpdate };
 export type CloudSettingsHost = {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   listen<K extends keyof CloudEvents>(name: K, callback: (event: CloudEvents[K]) => void): Promise<() => void>;

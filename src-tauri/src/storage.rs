@@ -197,7 +197,7 @@ use sql::{BASE_SCHEMA, LEGACY_PROMPT_CUTOFF_SCAN_SQL, LEGACY_PROMPT_CUTOFF_SQL, 
 // `storage_bench` (test-only) reads these.
 #[cfg(test)]
 pub(crate) use schema_v38::{
-    V38_BOT_INDEXES, V38_SCHEMA_INDEXES, V38_TRACKER_INDEXES, V38_TRACKER_TABLES,
+    V38_BOT_INDEXES, V38_SCHEMA_INDEXES, V38_TRACKER_TABLES,
     V38_TRACKER_TRIGGERS,
 };
 /// Version 45 reconciles the upstream v38 schedule provenance/index layout and

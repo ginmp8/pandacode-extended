@@ -8504,6 +8504,15 @@ fn request_duplicate(
         None => Ok(None),
     }
 }
+pub(crate) const REQUESTED_EFFORT_SQL: &str = "SELECT json_extract(content,'$.reasoningEffort') FROM architect_requests WHERE worker_id=?1 AND json_valid(content) AND json_type(content,'$.reasoningEffort')='text' ORDER BY rowid DESC LIMIT 1";
+/// Read the lead's last explicit effort from its recorded assignment.
+fn requested_effort(store: &Store, worker: &str) -> Result<Option<String>> {
+    let effort = store.db.prepare_cached(REQUESTED_EFFORT_SQL)
+        .and_then(|mut query| query.query_row([worker], |r| r.get::<_, String>(0)).optional())
+        .map_err(|e| e.to_string())?;
+    Ok(effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()))
+}
+
 fn record_request(
     store: &Store,
     sid: &str,
@@ -9726,7 +9735,17 @@ fn fail_over(store: &Store, team: &mut TeamSnapshot, index: usize, reason: &str)
         .workers
         .iter()
         .find(|p| p.provider == next.provider && p.model == next.model);
-    let reasoning_effort = routing::effort(&next.provider, worker.reasoning_effort.as_ref())
+    // Keep Council reviewer effort bound to its existing policy. Ordinary workers
+    // can recover the lead's original request instead of reusing a lowered level.
+    let requested = if worker.council.is_none() {
+        requested_effort(store, &worker.id).unwrap_or_else(|error| {
+            eprintln!("Worker failover: could not read requested effort: {error}");
+            None
+        })
+    } else {
+        None
+    };
+    let reasoning_effort = routing::effort(&next.provider, requested.as_ref().or(worker.reasoning_effort.as_ref()))
         .or_else(|| roster.and_then(|p| p.reasoning_effort.clone()));
     let profile_id = roster.map_or_else(|| routing::AUTO.to_string(), |p| p.id.clone());
     store.db.execute("UPDATE sessions SET provider=?2,model=?3,reasoning_effort=?4,resume_id=NULL,goal_state=NULL,codex_settings=NULL,context_used_tokens=NULL,context_window=NULL WHERE id=?1", params![worker.session_id, next.provider, next.model, reasoning_effort]).map_err(|e| e.to_string())?;

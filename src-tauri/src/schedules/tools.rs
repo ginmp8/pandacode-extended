@@ -90,11 +90,11 @@ pub(crate) fn with_schedules(base: Option<ToolHost>, app: tauri::AppHandle, sess
                 }
                 check_args(&name, &args)?;
                 let state = app.state::<AppState>();
-                let running: HashSet<String> = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
+                let running: HashSet<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
                 // Read before the store lock: the remote state is never locked while the store is.
                 let hosting = crate::remote::hosting(&app);
                 let (result, changed) = {
-                    let store = crate::run_requests::lock_store(&state.store)?;
+                    let store = crate::registry_locks::lock_store(&state.store)?;
                     dispatch(&store, &session_id, &name, &args, &running, hosting, crate::storage::now())?
                 };
                 if let Some(changed) = changed {

@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tauri::{Emitter, Manager, State};
 
-pub(crate) const SCHEMA: &str = "
+macro_rules! bots_table {
+    () => { "
 CREATE TABLE IF NOT EXISTS bots(
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -53,14 +54,28 @@ CREATE TABLE IF NOT EXISTS bots(
   while_working TEXT NOT NULL DEFAULT 'queue',
   show_plan INTEGER NOT NULL DEFAULT 0 CHECK(show_plan IN (0,1)),
   skills TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(skills)),
-  mcp TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mcp)));
+  mcp TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mcp)));"
+    };
+}
+
+macro_rules! bot_tasks_table {
+    () => { "
+CREATE TABLE IF NOT EXISTS bot_tasks(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  brief_version INTEGER NOT NULL DEFAULT -1);"
+    };
+}
+
+macro_rules! schema_tables {
+    () => {
+        concat!(bots_table!(), "
 CREATE TABLE IF NOT EXISTS bot_memories(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   content TEXT NOT NULL,
   source TEXT NOT NULL CHECK(source IN ('user','bot')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories(bot_id,created_at);
 CREATE TABLE IF NOT EXISTS bot_threads(
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   channel_id TEXT NOT NULL,
@@ -76,7 +91,6 @@ CREATE TABLE IF NOT EXISTS bot_activity(
   summary TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail)),
   at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_activity_bot ON bot_activity(bot_id,id);
 CREATE TABLE IF NOT EXISTS bot_schedules(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -90,7 +104,6 @@ CREATE TABLE IF NOT EXISTS bot_schedules(
   enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
   created_by TEXT NOT NULL CHECK(created_by IN ('user','bot')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled,next_run_at);
 CREATE TABLE IF NOT EXISTS bot_channels(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -109,11 +122,7 @@ CREATE TABLE IF NOT EXISTS bot_pairings(
   status TEXT NOT NULL CHECK(status IN ('pending','approved','blocked')),
   code TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  PRIMARY KEY(channel_id,sender_id));
-CREATE TABLE IF NOT EXISTS bot_tasks(
-  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  brief_version INTEGER NOT NULL DEFAULT -1);
+  PRIMARY KEY(channel_id,sender_id));", bot_tasks_table!(), "
 CREATE TABLE IF NOT EXISTS bot_rules(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -141,7 +150,6 @@ CREATE TABLE IF NOT EXISTS bot_shared_channel_messages(
   text TEXT NOT NULL,
   status TEXT CHECK(status IN ('queued','in_progress','completed','failed','stopped')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_shared_channel_messages_channel ON bot_shared_channel_messages(channel_id,created_at,id);
 CREATE TABLE IF NOT EXISTS bot_shared_channel_deliveries(
   id TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL REFERENCES bot_shared_channels(id) ON DELETE CASCADE,
@@ -152,7 +160,6 @@ CREATE TABLE IF NOT EXISTS bot_shared_channel_deliveries(
   depth INTEGER NOT NULL DEFAULT 0 CHECK(depth BETWEEN 0 AND 3),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_session ON bot_shared_channel_deliveries(session_id,status,created_at,id);
 CREATE TABLE IF NOT EXISTS bot_messages(
   id TEXT PRIMARY KEY,
   source_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -168,9 +175,26 @@ CREATE TABLE IF NOT EXISTS bot_messages(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   CHECK(source_bot_id<>target_bot_id));
+")
+    };
+}
+
+macro_rules! schema_indexes {
+    () => { "
+CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories(bot_id,created_at);
+CREATE INDEX IF NOT EXISTS bot_activity_bot ON bot_activity(bot_id,id);
+CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled,next_run_at);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_messages_channel ON bot_shared_channel_messages(channel_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_session ON bot_shared_channel_deliveries(session_id,status,created_at,id);
 CREATE INDEX IF NOT EXISTS bot_messages_target ON bot_messages(target_session_id,status,created_at,id);
 CREATE INDEX IF NOT EXISTS bot_messages_source ON bot_messages(source_session_id,created_at,id);
-";
+"
+    };
+}
+
+const SCHEMA_TABLES: &str = schema_tables!();
+const SCHEMA_INDEXES: &str = schema_indexes!();
+pub(crate) const SCHEMA: &str = concat!(schema_tables!(), schema_indexes!());
 
 /// Profile columns added after the bots table first shipped (schema 25). Fresh databases get
 /// them from `SCHEMA`; `upgrade` adds whichever are missing, so it is safe to run every start.
@@ -184,16 +208,39 @@ const ADDED_COLUMNS: [(&str, &str); 7] = [
     ("show_plan", "INTEGER NOT NULL DEFAULT 0 CHECK(show_plan IN (0,1))"),
 ];
 
-pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
+/// Indexes for the bot queries that read past a handful of rows (shared-channel deliveries,
+/// model-switch history, a project's bots). Run by `upgrade` once every bot table and column
+/// exists. Storage setup and bot startup install them. The small per-bot
+/// tables (channels, tasks, rules, schedules, members, bot messages) stay unindexed by `bot_id`:
+/// each holds a few rows per bot, and an index would only add writes.
+/// `bots_project` is `PROJECT_INDEX`, created only when `bots.project_id` exists.
+pub(crate) const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_message ON bot_shared_channel_deliveries(message_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_channel ON bot_shared_channel_deliveries(channel_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_bot_status ON bot_shared_channel_deliveries(bot_id,status);
+CREATE INDEX IF NOT EXISTS bot_activity_model_switch ON bot_activity(id DESC) WHERE kind='model-switch';";
+/// A project's bots (its foreign-key check when a project is deleted, and lookups by project).
+/// `bots.project_id` is in the original table, but `upgrade` never adds it, so a table lacking
+/// it is left unindexed rather than failing.
+pub(crate) const PROJECT_INDEX: &str = "CREATE INDEX IF NOT EXISTS bots_project ON bots(project_id);";
+
+fn has_bot_column(db: &rusqlite::Connection, name: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1 COLLATE NOCASE)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
     // Bot databases at schema 27 already exist in the wild. Keep these tables idempotent
     // here instead of bumping the app-wide schema version for this bot-only feature.
-    db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    db.execute_batch(SCHEMA_TABLES).map_err(|e| e.to_string())?;
     for (name, definition) in ADDED_COLUMNS {
-        let exists: bool = db
-            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1)", [name], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if !exists {
-            db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {name} {definition};")).map_err(|e| e.to_string())?;
+        if !has_bot_column(db, name)? {
+            db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {name} {definition};"))
+                .map_err(|e| e.to_string())?;
         }
     }
     extended::upgrade(db)?;
@@ -237,6 +284,37 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
             updated_at INTEGER NOT NULL);",
     ).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn create_optional_indexes(db: &rusqlite::Connection) -> Result<()> {
+    let guard = crate::storage::RollbackGuard::new(db);
+    let statements = SCHEMA_INDEXES
+        .split(';')
+        .chain(INDEXES.split(';'))
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty());
+    let project_index = match has_bot_column(db, "project_id") {
+        Ok(has_column) => has_column.then_some(PROJECT_INDEX),
+        Err(error) if guard.rolled_back() => return Err(error),
+        Err(error) => {
+            eprintln!("Could not check for bots.project_id: {error}");
+            None
+        }
+    };
+    for sql in statements.chain(project_index) {
+        if let Err(error) = db.execute_batch(sql) {
+            eprintln!("Could not create optional bot index ({sql}): {error}");
+            if guard.rolled_back() {
+                return Err(error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
+    upgrade_schema(db)?;
+    create_optional_indexes(db)
 }
 
 const MAX_TEXT: usize = 16 * 1024;
@@ -490,8 +568,9 @@ mod avatar_tests {
 
 /// Adds the `soul` column to a bots table created before it existed (schema 28). Idempotent.
 pub(crate) fn migrate_soul(db: &rusqlite::Connection) -> Result<()> {
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='soul')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if !exists {
+    // A partial legacy bot schema can block indexes on unrelated tables.
+    db.execute_batch(bots_table!()).map_err(|e| e.to_string())?;
+    if !has_bot_column(db, "soul")? {
         db.execute_batch("ALTER TABLE bots ADD COLUMN soul TEXT NOT NULL DEFAULT '';").map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -499,13 +578,13 @@ pub(crate) fn migrate_soul(db: &rusqlite::Connection) -> Result<()> {
 
 /// Adds bot skill and MCP references and the task-to-bot links (schema 29). Idempotent.
 pub(crate) fn migrate_capabilities(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(concat!(bots_table!(), bot_tasks_table!())).map_err(|e| e.to_string())?;
     for column in ["skills", "mcp"] {
-        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1)", [column], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !exists {
+        if !has_bot_column(db, column)? {
             db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]' CHECK(json_valid({column}));")).map_err(|e| e.to_string())?;
         }
     }
-    db.execute_batch(SCHEMA).map_err(|e| e.to_string())
+    Ok(())
 }
 
 const MAX_REFERENCES: usize = 50;

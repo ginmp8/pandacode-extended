@@ -1,6 +1,6 @@
 //! Agents registry lock tracking, extracted from the upstream run-request module.
 //! Keep worker approval behavior independent until its authorization contracts are reconciled.
-use super::RunningAgent;
+use super::{storage::Store, Result, RunningAgent};
 use std::{collections::HashMap, sync::Mutex};
 
 /// The agents registry's guard. Debug builds count it per thread so `record_request_event` can
@@ -61,6 +61,53 @@ pub(crate) fn lock_agents(agents: &Mutex<HashMap<String, RunningAgent>>) -> std:
     };
     #[cfg(not(debug_assertions))]
     agents.lock()
+}
+
+/// The store's guard from `lock_store`. Debug builds count it per thread so the remote state's
+/// lock can assert it is never taken while the store is (remote code locks remote, then store).
+#[cfg(not(debug_assertions))]
+pub(crate) type StoreGuard<'a> = std::sync::MutexGuard<'a, Store>;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static STORE_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+pub(crate) struct StoreGuard<'a>(std::sync::MutexGuard<'a, Store>);
+
+#[cfg(debug_assertions)]
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        STORE_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(debug_assertions)]
+impl std::ops::Deref for StoreGuard<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.0
+    }
+}
+
+/// Whether this thread holds the store through `lock_store` (debug builds).
+#[cfg(debug_assertions)]
+pub(crate) fn store_held() -> bool {
+    STORE_HELD.with(|held| held.get() > 0)
+}
+
+/// Locks the store; in debug builds the guard marks this thread as its holder. Used where the
+/// remote state is read nearby (ponytail: only those paths are tracked, not every store lock).
+pub(crate) fn lock_store(store: &Mutex<Store>) -> Result<StoreGuard<'_>> {
+    let guard = store.lock().map_err(|e| e.to_string())?;
+    #[cfg(debug_assertions)]
+    {
+        STORE_HELD.with(|held| held.set(held.get() + 1));
+        Ok(StoreGuard(guard))
+    }
+    #[cfg(not(debug_assertions))]
+    Ok(guard)
 }
 
 #[cfg(all(test, debug_assertions))]

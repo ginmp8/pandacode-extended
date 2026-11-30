@@ -178,6 +178,8 @@ pub(crate) struct Remote {
 
 impl Remote {
     fn lock(&self) -> MutexGuard<'_, Inner> {
+        #[cfg(debug_assertions)]
+        debug_assert!(!crate::registry_locks::store_held(), "the remote state was locked while the store is held");
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 

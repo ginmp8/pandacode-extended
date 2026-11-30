@@ -4924,6 +4924,7 @@ fn failover_state(model: &str, providers: &[&str]) -> (AppState, String, crate::
     call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[auto_assignment("fo", json!({"provider":providers[0],"model":model,"reasoningEffort":"high"}))]})).unwrap();
     let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let worker = &load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0];
+    assert_eq!(requested_effort(&state.store.lock().unwrap(), &worker.id).unwrap().as_deref(), Some("high"));
     state.store.lock().unwrap().db.execute("UPDATE sessions SET resume_id='native-1' WHERE id=?1", [&worker.session_id]).unwrap();
     (state, sid, run)
 }

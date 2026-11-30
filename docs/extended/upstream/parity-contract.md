@@ -1,5 +1,54 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-11-30 — Remaining shared-path static review and exact-parent test evidence
+
+Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and Extended parent `19e758c3ceda21849e0fb61108ec6304ef063fef` (tree `bd46ed6855cc2859819a969c1b6632cf3d062a9e`) are pinned to application 0.3.165. Authenticated non-truncated tree inventory: 2,234 upstream paths; 2,135 exact by blob/type/mode; 99 shared differences; zero missing; 58 Extended-only. All 210 inherited release-note blobs match. The registered source baseline and application version fields remain aligned. No new upstream delta, code change, or application version change; Extended 0.12.0 remains DRAFT.
+
+The remaining 36 shared paths were inspected by ordered line comparison, named-function comparison for bot tests, and package-entry comparison for lockfiles. These are static explanations of differences, not proof of equivalent runtime behavior or of every transitive dependency's compatibility.
+
+| Path | Source blob | Parent blob | Static review |
+| --- | --- | --- | --- |
+| .gitattributes | 295e2931d5d3 | 21ef18d9ae23 | LF for byte-verified inherited history. |
+| .github/workflows/ci.yml | d29dfe6a6fe0 | b102f2c96d8c | Base branch CI, pinned actions, locked Rust diagnostics, mobile/audit jobs and bounded APT retries; upstream target matrix and audio checks retained. |
+| .github/workflows/prices.yml | 25cff3b516e3 | 9df10c2d8b29 | Read-only price refresh with artifact instead of autonomous branch/PR creation. |
+| .github/workflows/release.yml | e304faa44cc6 | 87004bf913eb | Manual-only distribution; separate app/release identities, no npm publish; existing platform build matrix. |
+| .gitignore | ff085e4f84d4 | 4fa133d98ca6 | Additional local Vite cache exclusion. |
+| AGENTS.md | 855923cb08b5 | 0880544d7505 | Extended manual distribution and schema 38 compatibility; harness instructions retained. |
+| CONTRIBUTING.md | eaf5694b01d9 | cbb169f647b3 | Extended CI audits and credential storage policy documented. |
+| docs/agent-reference.md | 6ac43abcf105 | cf0d1b701876 | Extended schema 38 compatibility and recovery documentation, additional Extended section. |
+| docs/agent-updates.md | bd292b3df72f | d51f76e5e6af | Explicit opt-in for background checks; manual provider update retained. |
+| docs/bots.md | 33b1f5232771 | 16fe464d8b8c | Extended fresh-context, optional channel history and room recipient gate explanation. |
+| docs/headless.md | b683be6b8ae2 | 311088ab83a3 | Explicit serve invocation Connect opt-in documented. |
+| docs/parity-plan.md | 66d1d9831920 | 52deeefea02c | Extended bot context ownership and reconciliation policy. |
+| docs/remote-access.md | 051d58c64e64 | 77432940bbfe | Connect master switch and per-recipient bot/team gating documented. |
+| docs/settings.md | 22ac9c8fdce3 | 9d97af60e1dd | Added Feature controls section and documented existing opt-in switches. |
+| mobile/package-lock.json | 827b7edb5637 | 135660f858bd | 11 shared package entries changed, two added, none removed; includes deepmerge vendor and minimatch/glob/zod overrides. |
+| mobile/package.json | 4e712e07a3d3 | bedfcf2f5bf1 | Extended override and vendor constraints retained. |
+| package-lock.json | 2b8cb61bb258 | 0ce447a212c8 | Five changed package entries including root; no package paths removed or added. |
+| package.json | 37798541e286 | 0ea0ed85b3ca | DOMPurify, KaTeX and Vite version constraints retained. |
+| scripts/release/common.mjs | 077732764752 | 07b7a4ee76e7 | Independent validated distribution tag; default upstream tag retained. |
+| scripts/release/updater-manifest.mjs | 5e4730637374 | 40eec74f8cb3 | Optional distribution-tag argument passed through. |
+| scripts/release/verify-publish.mjs | 1331a5f9c534 | 4d39e8ffb3e5 | Validate signature asset URLs against distribution tag; preserve default app tag. |
+| scripts/release/verify-publish.test.mjs | 1f086c46b749 | ef9ae18b1743 | Existing test fixture extended with independent tag and wrong-URL regression. |
+| src-tauri/Cargo.lock | 719dd1455396 | 844ac53359f8 | 18 package-version identities removed, 14 added, 10 shared entries changed in parsed comparison; locked compilation and audit passed, platform updater compatibility remains to be verified. |
+| src-tauri/Cargo.toml | 4f91e992d484 | 41aa24b39b04 | Existing tokio/rusqlite/rustls/zip/X25519 remediations, updater feature configuration, notification dependency retained. |
+| src-tauri/src/bots/tests.rs | 101fcb59e6be | ebdee7f8647a | All 53 source synchronous function names retained; six added; changed ignored live-test fixture constructs equivalent synthetic tokens; native external tests still pending. |
+| src-tauri/src/lib.rs | 208716a93d54 | 3bdc065b2fc4 | Feature-control registrations, bot-only fresh-turn hook, additional JSON5 recovery assertion. |
+| src-tauri/src/remote/crypto.rs | c940e440d857 | 8ba80afb95fd | X25519 dependency API adaptation and legacy wire-compatibility regression. |
+| src/bots-settings.css | 1309b3312f33 | 4154f223f873 | Additive help-row styling. |
+| src/bots.ts | 52cdca6dd115 | d13bc644af8d | Additive help controls and per-bot preference persistence; original rows retained. |
+| src/bridge.ts | 30a28738725b | a771e7ba3961 | Feature-control event and native queue delivery metadata. |
+| src/main.ts | 1441700f6967 | 4138aa4b9a28 | Originating BTW thread protection, bot-wide permission confirmation, native queue event reconciliation; side-panel classic team setup avoids targeting the wrong task. |
+| src/preview-bots.ts | c591f63d24f1 | 64b37a3c1db7 | Preview state and commands for fresh context, channel history, bot-wide mode; existing default steering retained. |
+| src/settings-sections.ts | 0a9cbed2d479 | 43595ae45ec9 | Additive Feature controls page. |
+| src/settings.ts | 6b26aa71afa8 | d8cb587c1d52 | Mount and dispose Extended controls in existing Settings. |
+| website/package-lock.json | 5667236d293c | 3cf4b4586f53 | Astro 7.4.7 and transitive package resolution changes (108 shared entries changed); website build passed, not full platform equivalence. |
+| website/package.json | 20ddef6ac30c | 7ccd498548bc | Astro constraint upgraded to 7.4.7. |
+
+All 99 shared differences now have individual static review entries across the pinned-source checkpoints; no missing upstream path or new concrete regression was established in this inspection. This does not close native acceptance. Remaining behavioral verification: live Connect pairing/reconnect and direct routes; real MCP launch/reuse and Settings transitions; authorized cloud/VM and credential-transfer fixtures; bot queue/context/pause and remote-room workflows; native installer and signed updater behavior on supported platforms (including the retained updater feature configuration); stock/Extended database migration and recovery. No assertion, permission or release gate changed.
+
+Exact parent [CI 46469258654](https://github.com/ginmp8/pandacode-extended/actions/runs/46469258654) had nine successful jobs and two macOS Clippy jobs running, no failures. [CI 46469242405](https://github.com/ginmp8/pandacode-extended/actions/runs/46469242405) had four successful jobs and seven pending, no failures at inspection. [Linux Rust](https://github.com/ginmp8/pandacode-extended/actions/runs/46469258654/job/142026690363): 4,221 passed, zero failed, 110 ignored, plus one passing release audio smoke; the schedule provenance and legacy pairing regressions explicitly passed. [Node and release](https://github.com/ginmp8/pandacode-extended/actions/runs/46469258654/job/142026690554): 1,549 and 126 passed. [Mobile](https://github.com/ginmp8/pandacode-extended/actions/runs/46469258654/job/142026690431): 658 passed. Dependency audits passed. Earlier installer [run 46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311), SHA `a2d1b0a08c56565aad3643457b12708d8ea92fee`, succeeded with six platform artifacts named 0.3.165 and an SBOM, not proof of the current SHA. Local Git DNS failed (exit 128); Cargo and GH CLI unavailable; no local suite or native browser/service test executed. Next: verify native acceptance against these exact blobs and investigate demonstrated failures, prioritizing new upstream deltas. No full functional parity or distribution approval claimed.
+
 ## 2026-11-30 — Automatic agent update in-flight control and provider/cloud parity
 
 Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (0.3.165; tree `4fe5d15e55f8552c97143fe4e29e9a182a363a16`) and parent `90d76b4e4d93d0b91f1fe89774e07b2bf040b2fc` were re-read via authenticated GitHub. Full non-truncated tree inventories: 2,234 source paths, 2,135 exact by blob/type/mode, 99 shared differences, zero missing, 58 Extended-only. Registered baseline and six application-version fields (root package, both npm lock entries, Cargo manifest and application lock entry, Tauri config) match 0.3.165. No new source delta or version change. Extended 0.12.0 remains DRAFT.

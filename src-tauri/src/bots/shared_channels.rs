@@ -492,6 +492,13 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
     Ok(Some(ChannelCouncilView { cycle_id, session_id: session_id.to_owned(), state, round, target, lowest, artifact_revision: revision, notice, reviewers, followup_status, followup_url, followup_error, acceptance_reason, accepted_by }))
 }
 
+/// A channel's latest assignments, newest first (index `bot_shared_channel_deliveries_channel`).
+pub(crate) const CHANNEL_DELIVERIES_SQL: &str = "SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2";
+/// A post's deliveries, oldest first (index `bot_shared_channel_deliveries_message`).
+pub(crate) const MESSAGE_DELIVERIES_SQL: &str = "SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id";
+/// Posts with unfinished work for a bot (index `bot_shared_channel_deliveries_bot_status`).
+pub(crate) const OPEN_POSTS_SQL: &str = "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')";
+
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
 pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
     let limit = limit.clamp(1, 10_000);
@@ -503,7 +510,7 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
     {
-        let mut statement = store.db.prepare("SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows = statement.query_map(params![id,limit as i64+1], |r| {
             let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
             let delivery_id: String = r.get(0)?;
@@ -554,7 +561,7 @@ fn status_label(status: String) -> String {
 /// stopped, so it can be continued.
 pub(crate) fn message_status(store: &Store, message_id: &str) -> Result<String> {
     let rows: Vec<(String, i64, i64)> = {
-        let mut statement = store.db.prepare("SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(MESSAGE_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows=statement.query_map([message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
     };
@@ -578,7 +585,7 @@ pub(crate) fn update_message_status(store: &Store, message_id: &str) -> Result<(
 
 /// Posts with unfinished work for `bot_id`, read before a reset or delete cascades its deliveries away.
 pub(crate) fn open_posts(store: &Store, bot_id: &str) -> Result<Vec<String>> {
-    let mut statement = store.db.prepare("SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(OPEN_POSTS_SQL).map_err(|e| e.to_string())?;
     let rows = statement.query_map([bot_id], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }

@@ -897,6 +897,11 @@ fn valid_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Compatibility for callers using the original Fast tier command.
+pub async fn fast_service_tier(cwd: &Path, model: &str) -> Result<String, String> {
+    service_tier(cwd, model, "fast").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,10 +1294,4 @@ mod tests {
         assert_eq!(codex_path(Path::new("/project")), PathBuf::from("/project"));
     }
 
-}
-
-
-/// Compatibility for callers using the original Fast tier command.
-pub async fn fast_service_tier(cwd: &Path, model: &str) -> Result<String, String> {
-    service_tier(cwd, model, "fast").await
 }

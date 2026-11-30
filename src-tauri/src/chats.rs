@@ -87,6 +87,11 @@ pub async fn chat_cleanup(state: State<'_, AppState>, project_id: String) -> Res
     cleanup(&*state.store.lock().map_err(|e| e.to_string())?, &root(), &project_id)
 }
 
+/// Desktop/default-team compatibility entry point; restricted callers can use create_with_team.
+pub(crate) fn create(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>) -> Result<Session> {
+    create_with_team(store, root, provider, model, mode, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,10 +151,4 @@ mod tests {
         assert!(store.project(&project.id).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-
-/// Desktop/default-team compatibility entry point; restricted callers can use create_with_team.
-pub(crate) fn create(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>) -> Result<Session> {
-    create_with_team(store, root, provider, model, mode, true)
 }

@@ -362,6 +362,10 @@ impl Library {
         serde_json::from_slice(&bytes).map_err(|e| format!("The library entry for {id} is damaged: {e}"))
     }
     fn save(&self, meta: &Meta) -> Result<(), String> {
+        #[cfg(test)]
+        if tests::FAIL_SAVE.with(std::cell::Cell::get) {
+            return Err("Could not save the library: test failure".into());
+        }
         let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
         let temp = self.dir.join(format!(".{}.json.tmp", meta.id));
         fs::write(&temp, json).and_then(|_| fs::rename(&temp, self.meta_path(&meta.id))).map_err(|e| format!("Could not save the library: {e}"))

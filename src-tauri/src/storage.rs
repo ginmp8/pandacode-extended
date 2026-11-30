@@ -772,6 +772,21 @@ impl Store {
         }
         let recovery = db.transaction().map_err(|e| e.to_string())?;
         let recovery_version: i64 = recovery.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
+        // Restore upstream query indexes on existing Extended databases without changing
+        // their schema version. A damaged optional index must not block restart recovery.
+        if recovery_version == SCHEMA_VERSION {
+            for statement in [
+                "CREATE INDEX IF NOT EXISTS messages_remote_cut ON messages(session_id,id) WHERE remote_cut IS NOT NULL;",
+                "CREATE INDEX IF NOT EXISTS bot_activity_model_switch ON bot_activity(id DESC) WHERE kind='model-switch';",
+            ] {
+                if let Err(error) = recovery.execute_batch(statement) {
+                    eprintln!("Could not restore optional storage index: {error}");
+                }
+                if recovery.is_autocommit() {
+                    return Err("Optional index repair rolled back database recovery.".into());
+                }
+            }
+        }
         let model_audit_usable = recovery_version <= SCHEMA_VERSION && model_audit::initialize(&recovery);
         if recovery.is_autocommit() {
             return Err("Model audit initialization rolled back database recovery.".into());
@@ -786,7 +801,7 @@ impl Store {
         )?;
         settle_unfinished_subagents(&recovery, None, "stopped")?;
         let restart_interrupted: i64 = recovery.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
+            "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
             [], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
         let restart_interrupted = usize::try_from(restart_interrupted)
@@ -1471,6 +1486,7 @@ impl Store {
             "antigravity",
             "grok",
             "mimo",
+            "alibaba",
             "pi",
             "deepseek",
             "commandcode",
@@ -1482,6 +1498,7 @@ impl Store {
             "devin",
             "zcode",
             "hermes",
+            "cursor",
         ]
         .contains(&provider)
         {
@@ -1657,6 +1674,7 @@ impl Store {
             "antigravity",
             "grok",
             "mimo",
+            "alibaba",
             "pi",
             "deepseek",
             "commandcode",
@@ -1668,6 +1686,7 @@ impl Store {
             "devin",
             "zcode",
             "hermes",
+            "cursor",
         ]
         .contains(&provider)
         {

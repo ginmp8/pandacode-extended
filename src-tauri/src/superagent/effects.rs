@@ -53,11 +53,14 @@ pub fn reserve(store: &Store, ticket_id: &str, key: &str, payload: &[u8]) -> Res
     // Global pause is a native revocation, not a UI-only switch. This
     // reservation guard is defense-in-depth; an eventual dispatcher must
     // revalidate the same authority immediately before the remote call.
-    if crate::feature_controls::get().bots_paused {
+    if super::headless_dispatch::globally_paused(store)? {
         return Err("SuperAgent effects are disabled while bots are paused.".into());
     }
     let now = storage::now();
     let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    if super::headless_dispatch::globally_paused(store)? {
+        return Err("SuperAgent effects are disabled while bots are paused.".into());
+    }
     // A receipt is not a grant. Require the live worker assignment and every
     // immutable scope field to still agree before allowing a caller to attempt
     // an effect. Current production mandates are read-only.

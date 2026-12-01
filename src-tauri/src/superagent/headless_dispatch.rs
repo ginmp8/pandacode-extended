@@ -62,6 +62,65 @@ CREATE TRIGGER IF NOT EXISTS sa_desktop_plan_dispatch_immutable_delete
  BEGIN SELECT RAISE(ABORT,'Desktop plan authorization is immutable'); END;
 ";
 
+/// Database-local pause authority shared by Desktop and detached hosts.
+/// NULL is the legacy state: use the existing local feature control until
+/// the first explicit pause/resume operation records a durable decision.
+pub(crate) const PAUSE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sa_global_pause (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ paused INTEGER CHECK(paused IN (0,1))
+);
+INSERT OR IGNORE INTO sa_global_pause(singleton,paused) VALUES(1,NULL);
+";
+
+fn pause_state(db: &rusqlite::Connection) -> Result<Option<bool>> {
+    db.query_row("SELECT paused FROM sa_global_pause WHERE singleton=1", [],
+        |row| row.get(0)).map_err(|e| e.to_string())
+}
+
+fn global_pause_on(db: &rusqlite::Connection) -> Result<bool> {
+    Ok(pause_state(db)?.unwrap_or_else(|| crate::feature_controls::get().bots_paused))
+}
+
+pub(super) fn globally_paused(store: &Store) -> Result<bool> {
+    global_pause_on(&store.db)
+}
+
+fn set_pause_state(db: &rusqlite::Connection, paused: bool) -> Result<()> {
+    let changed = db.execute("UPDATE sa_global_pause SET paused=?1 WHERE singleton=1",
+        [paused]).map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err("SuperAgent global pause authority is missing.".into());
+    }
+    Ok(())
+}
+
+/// Persist the native fence even when the ordinary settings write fails.
+/// The local settings callback is serialized with peer resume operations.
+pub(crate) fn persist_global_pause<T>(store: &Store, persist: impl FnOnce() -> Result<T>) -> Result<T> {
+    let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    set_pause_state(&tx, true)?;
+    let result = persist();
+    tx.commit().map_err(|e| e.to_string())?;
+    result
+}
+
+/// A fast resume cannot resurrect a running pre-pause assignment. Complete
+/// the audited retirement before clearing the shared fence; failures leave
+/// the original pause visible to every connection.
+pub(crate) fn resume_global_pause<T>(store: &Store, resume: impl FnOnce() -> Result<T>) -> Result<T> {
+    let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if global_pause_on(&tx)? {
+        retire_pause_authority(&tx)?;
+    }
+    let result = resume()?;
+    set_pause_state(&tx, false)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DispatchRequest {
@@ -272,13 +331,21 @@ pub(super) fn reject_team_pending(
     Ok(())
 }
 
-/// A global pause revokes queued execution intents without changing the
-/// original Demand, Mandate, or already admitted receipts. Retire every
-/// unconsumed authorization atomically with its audit, even CLI-only intents
-/// that the Desktop host would otherwise never consume.
+/// Retire every unconsumed intent and revoke live Mandates, retaining
+/// Assignment/lease ownership until the native watchdog or callback settles it.
 pub(crate) fn reject_all_pending_for_global_pause(store: &Store) -> Result<()> {
     let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    // A peer may have already explicitly resumed after the pause was saved.
+    // Do not revoke post-resume work in that case.
+    if pause_state(&tx)? != Some(false) {
+        retire_pause_authority(&tx)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn retire_pause_authority(tx: &Transaction<'_>) -> Result<()> {
     let now = storage::now();
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
@@ -293,7 +360,23 @@ pub(crate) fn reject_all_pending_for_global_pause(store: &Store) -> Result<()> {
          WHERE state='pending'",
         [now],
     ).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
+    // Persist revocation for every unsettled native assignment, not just
+    // the current process's live sessions. Do not release a checkout lease
+    // or infer provider termination from this operator decision.
+    let live_scope = "revoked=0 AND EXISTS(
+        SELECT 1 FROM sa_tickets t WHERE t.id=sa_mandates.ticket_id
+          AND (t.state='running' OR t.active_assignment_id IS NOT NULL
+               OR EXISTS(SELECT 1 FROM sa_assignments a
+                         WHERE a.ticket_id=t.id AND a.state='running')))";
+    tx.execute(
+        &format!("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'global_pause_authority_revoked',
+         'Global pause revoked live native assignment authority; provider settlement remains required',?1
+         FROM sa_mandates WHERE {live_scope}"),
+        [now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(&format!("UPDATE sa_mandates SET revoked=1 WHERE {live_scope}"), [])
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -437,10 +520,6 @@ fn enqueue_mode(
     }
     let now=storage::now();
     let existed=by_key(store,ticket_id,key)?.is_some();
-    // A replay returns the original receipt, not fresh execution authority.
-    if !existed && crate::feature_controls::get().bots_paused {
-        return Err("Bots are globally paused; new SuperAgent dispatch denied.".into());
-    }
     let request=enqueue_in_transaction(store,&tx,ticket_id,revision,key,now,None)?;
     if existed {
         if binding(&tx,&request.id)?.is_some()!=plan || desktop_authorized(&tx,&request.id)?!=desktop {
@@ -480,6 +559,11 @@ fn enqueue_in_transaction(
         maintain_pending(tx,Some(ticket_id),now)?;
         return by_key(store,ticket_id,key)?
             .ok_or_else(||"Dispatch request was not persisted.".into());
+    }
+    // This also guards internally generated reviewed-plan continuations.
+    // Existing idempotent keys above are still inspectable while paused.
+    if global_pause_on(tx)? {
+        return Err("Bots are globally paused; new SuperAgent dispatch denied.".into());
     }
     // Global cleanup is opportunistic; a different Ticket's failed audit
     // must not prevent a safe independent request when raw capacity remains.
@@ -617,7 +701,7 @@ pub(super) fn advance_after_rejection(
            AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
         params![ticket_id,assignment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).optional().map_err(|e|e.to_string())?;
-    if prior.is_none() || crate::feature_controls::get().bots_paused {
+    if prior.is_none() || global_pause_on(tx)? {
         return Err("No eligible reviewed plan continuation or bots globally paused.".into());
     }
     advance_reviewed_plan(store,tx,ticket_id,rejected_revision,now,prior)
@@ -784,6 +868,7 @@ pub(super) fn pending_batch(store: &Store) -> Result<Vec<DispatchRequest>> {
 /// retains its existing serve-only semantics. A later serve host may continue
 /// an explicitly authorized Desktop plan through the same native CAS.
 pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<DispatchRequest>> {
+    if globally_paused(store)? { return Ok(Vec::new()); }
     if !desktop_only { return pending_batch(store); }
     let mut stmt = store.db.prepare(&format!(
         "{SELECT} WHERE state='pending' AND EXISTS(
@@ -812,6 +897,9 @@ pub(super) fn consume(
     tx: &Transaction<'_>, request: &DispatchRequest, ticket: &Ticket,
     assignment_id: &str, now: i64,
 ) -> Result<()> {
+    if global_pause_on(tx)? {
+        return Err("Bots are globally paused; dispatch admission denied.".into());
+    }
     let expected_kind = match ticket.state.as_str() {
         "blocked" => "retry",
         "queued" => "coordinated",
@@ -956,6 +1044,103 @@ fn settle_pending(
 #[cfg(test)]
 mod stale_capacity_tests {
     use super::*;
+
+    #[test]
+    fn durable_global_pause_fences_peer_dispatch_and_revokes_live_authority_before_resume() {
+        let path = std::env::temp_dir().join(format!("sa-peer-pause-{}.sqlite3", storage::id()));
+        let store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-peer-pause')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Peer pause".into(), coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let stage = |key: &str| {
+            let raw = super::super::headless_queue_demand(&path, &cfg.id, "Inspect source", key).unwrap();
+            let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            enqueue(&store, view["ticketId"].as_str().unwrap(), view["revision"].as_i64().unwrap(), key).unwrap()
+        };
+        let live = stage("live");
+        let pending = stage("pending");
+        let mut peer = open_headless_transition_store(&path).unwrap();
+        super::super::retry_blocked_with_request(
+            &mut peer, &live.ticket_id, live.expected_revision, false, Some(&live),
+        ).unwrap();
+        let session = super::super::assignment_session(&peer, &live.ticket_id).unwrap().unwrap();
+        assert!(super::super::read_only_policy(&peer, &session).unwrap().is_some());
+
+        // A failed retirement audit must not reopen admission in a peer.
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_peer_pause_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'test pause audit failure'); END;"
+        ).unwrap();
+        persist_global_pause(&store, || Ok(())).unwrap();
+        assert!(reject_all_pending_for_global_pause(&store).is_err());
+        assert!(globally_paused(&peer).unwrap());
+        assert!(pending_for_host(&peer, false).unwrap().is_empty());
+        assert!(enqueue(&peer, &pending.ticket_id, pending.expected_revision, "fresh-while-paused")
+            .unwrap_err().contains("globally paused"));
+        assert!(super::super::read_only_policy(&peer, &session).is_err());
+        assert!(super::super::headless_queue_demand(&path, &cfg.id, "New work", "paused-intake").is_err());
+        let mut resumed = false;
+        assert!(resume_global_pause(&store, || { resumed = true; Ok(()) }).is_err());
+        assert!(!resumed);
+        assert!(globally_paused(&peer).unwrap());
+        assert_eq!(by_key(&peer, &pending.ticket_id, "pending").unwrap().unwrap().state, "pending");
+
+        // A different connection must see the same latch even without host recovery.
+        drop(peer);
+        let peer = open_headless_transition_store(&path).unwrap();
+        assert!(globally_paused(&peer).unwrap());
+        store.db.execute_batch("DROP TRIGGER fail_peer_pause_audit").unwrap();
+        resume_global_pause(&store, || Ok(())).unwrap();
+        assert!(!globally_paused(&peer).unwrap());
+        assert!(mandate(&peer, &live.ticket_id).unwrap().revoked);
+        assert!(super::super::read_only_policy(&peer, &session).is_err());
+        assert!(super::super::on_run_finished(&peer, &session, true, "late result").unwrap());
+        let late = get_ticket(&peer, &live.ticket_id).unwrap();
+        assert_eq!(late.state, "blocked");
+        assert!(late.evidence.is_none());
+        assert_eq!(by_key(&peer, &pending.ticket_id, "pending").unwrap().unwrap().state, "rejected");
+        let fresh = enqueue(&peer, &pending.ticket_id, pending.expected_revision, "fresh-after-resume").unwrap();
+        assert_eq!(fresh.state, "pending");
+        assert_ne!(fresh.id, pending.id);
+        assert_eq!(peer.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='global_pause_authority_revoked'",
+            [&live.ticket_id], |row| row.get::<_,i64>(0),
+        ).unwrap(), 1);
+    }
+
+    #[test]
+    fn pause_fence_migration_preserves_explicit_pause_across_repeated_upgrade() {
+        let path = std::env::temp_dir().join(format!("sa-pause-migration-{}.sqlite3", storage::id()));
+        let store = Store::open(&path).unwrap();
+        store.db.execute_batch("DROP TABLE sa_global_pause; PRAGMA user_version=64;").unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(pause_state(&store.db).unwrap(), None);
+        persist_global_pause(&store, || Ok(())).unwrap();
+        store.db.pragma_update(None, "user_version", 64).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(pause_state(&store.db).unwrap(), Some(true));
+        assert_eq!(store.db.pragma_query_value(None, "user_version", |row| row.get::<_,i64>(0)).unwrap(),
+            storage::SCHEMA_VERSION);
+    }
 
     #[test]
     fn global_pause_rejects_unconsumed_dispatch_authority_without_replaying_on_resume() {

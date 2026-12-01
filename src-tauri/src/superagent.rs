@@ -1081,7 +1081,7 @@ fn coordinator_plan_proposal(
         return Ok(None);
     }
     let config = configuration(store, &ticket.orchestration_id)?;
-    if !execution_permitted(config.enabled, crate::feature_controls::get().bots_paused)
+    if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?)
         || grant.policy_revision != config.policy_revision
         || grant.project_id != config.project_id
     {
@@ -3240,7 +3240,7 @@ pub(crate) fn headless_cancelled_assignments(
     store: &Store, active_sessions: &[String],
 ) -> Result<Vec<String>> {
     headless_cancelled_assignments_with_pause(
-        store, active_sessions, crate::feature_controls::get().bots_paused,
+        store, active_sessions, headless_dispatch::globally_paused(store)?,
     )
 }
 
@@ -3408,7 +3408,7 @@ fn collect_watchdog_settlements(
              ORDER BY a.created_at,a.id",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(
-            params![now,MAX_ASSIGNMENT_RUN_MS,i64::from(crate::feature_controls::get().bots_paused)],
+            params![now,MAX_ASSIGNMENT_RUN_MS,i64::from(headless_dispatch::globally_paused(store)?)],
             |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?, r.get::<_, i64>(3)?,
@@ -3872,7 +3872,7 @@ fn manual_preflight(
     let worker = bots::get(store, &cfg.worker_bot_id)?;
     let candidate = if coordinate { &coordinator } else { &worker };
     let (reason, can_stage_blocked) =
-        if !execution_permitted(cfg.enabled, crate::feature_controls::get().bots_paused) {
+        if !execution_permitted(cfg.enabled, headless_dispatch::globally_paused(store)?) {
             (Some("Team is disabled or bots are globally paused.".to_owned()), false)
         } else if coordinator.paused || worker.paused || worker.project_id != cfg.project_id {
             (Some("Selected bot is paused or outside the Team project.".to_owned()), false)
@@ -3927,7 +3927,7 @@ fn manual_preflight_worker(
     }
     let config=configuration(store,config_id)?;
     let worker=direct_team_member(store,&config,worker_id)?;
-    let reason=if !execution_permitted(config.enabled,crate::feature_controls::get().bots_paused) {
+    let reason=if !execution_permitted(config.enabled,headless_dispatch::globally_paused(store)?) {
         Some("Team is disabled or bots are globally paused.".to_owned())
     } else if let Some(reason)=manual_enable_blocker(store,&config)? {
         Some(reason)
@@ -4090,7 +4090,7 @@ fn admit_role_with_observed_issue(
         return Ok((ticket, false));
     }
     let config = configuration(store, config_id)?;
-    if !execution_permitted(config.enabled, crate::feature_controls::get().bots_paused) {
+    if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         return Err("Orchestration is disabled or bots are globally paused.".into());
     }
     // No legacy caller may silently select the first Worker of a multi-member Team.
@@ -4539,7 +4539,7 @@ pub(crate) fn read_only_policy(
             || scope.mandate_project != scope.project_id
             || scope.mandate_actor != scope.ticket_actor
             || scope.authorization_id.trim().is_empty()
-            || !execution_permitted(scope.enabled, crate::feature_controls::get().bots_paused)
+            || !execution_permitted(scope.enabled, headless_dispatch::globally_paused(store)?)
         {
             return Err("policy_unsupported: SuperAgent mandate is inactive or stale.".into());
         }
@@ -5027,7 +5027,7 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     let authorized = execution_permitted(
         authorized && role_current && provenance_ok && within_budget && thread_current
             && session_profile_current,
-        crate::feature_controls::get().bots_paused,
+        headless_dispatch::globally_paused(store)?,
     );
     let now = storage::now();
     // The active pointer alone cannot prove exclusive execution. An inconsistent
@@ -5101,7 +5101,7 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
 }
 
 fn accept(store: &Store, ticket_id: &str, expected_revision: i64) -> Result<Ticket> {
-    accept_with_pause(store, ticket_id, expected_revision, crate::feature_controls::get().bots_paused)
+    accept_with_pause(store, ticket_id, expected_revision, headless_dispatch::globally_paused(store)?)
 }
 
 fn accept_with_pause(
@@ -5116,6 +5116,9 @@ fn accept_with_pause(
     // Acceptance and its attributed audit entry are one durable decision.
     // No terminal state may be visible without matching acceptance evidence.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if headless_dispatch::globally_paused(store)? {
+        return Err("Bots are globally paused; SuperAgent acceptance is denied.".into());
+    }
     let ticket = get_ticket(store,ticket_id)?;
     if ticket.state != "waiting_approval" || ticket.revision != expected_revision
         || ticket.evidence.as_deref().is_none_or(str::is_empty)
@@ -5715,7 +5718,7 @@ fn manual_enable_blocker(store: &Store, current: &Orchestration) -> Result<Optio
     };
     if coordinator.paused || worker.paused
         || worker.project_id != current.project_id
-        || crate::feature_controls::get().bots_paused
+        || headless_dispatch::globally_paused(store)?
     {
         return Ok(Some("Selected bots are paused or their worker scope has changed.".into()));
     }
@@ -6344,7 +6347,7 @@ fn manual_preflight_selected_coordination(
     }
     let _worker = direct_team_member(store, config, worker_id)?;
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
-    let reason = if !execution_permitted(config.enabled, crate::feature_controls::get().bots_paused) {
+    let reason = if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         Some("Team is disabled or bots are globally paused.".into())
     } else if let Some(reason) = manual_enable_blocker(store, config)? {
         Some(reason)
@@ -6371,9 +6374,10 @@ fn admit_desktop_manual_request(
     let options = ManualAdmissionOptions {
         coordinate, headless_staging: false, selected_worker_id,
     };
+    let paused = headless_dispatch::globally_paused(store)?;
     admit_desktop_manual_request_with_pause(
         store, active, config_id, objective, request_key,
-        options, crate::feature_controls::get().bots_paused,
+        options, paused,
     )
 }
 
@@ -6906,7 +6910,7 @@ fn retry_blocked_with_active(
         return Err("SuperAgent has unresolved external effects; reconcile before retry.".into());
     }
     let config = configuration(store,&ticket.orchestration_id)?;
-    if !config.enabled || crate::feature_controls::get().bots_paused {
+    if !config.enabled || headless_dispatch::globally_paused(store)? {
         return Err("SuperAgent remains disabled or globally paused.".into());
     }
     let members = roster::read(store, &config.id)?;
@@ -7081,7 +7085,7 @@ fn prepare_coordinated_worker_with_active(
         return Err("SuperAgent has unresolved external effects; reconcile before coordinated dispatch.".into());
     }
     let config = configuration(store, &ticket.orchestration_id)?;
-    if !config.enabled || crate::feature_controls::get().bots_paused {
+    if !config.enabled || headless_dispatch::globally_paused(store)? {
         return Err("Orchestration or bots are paused; coordinated dispatch denied.".into());
     }
     let members = roster::read(store, &config.id)
@@ -7331,7 +7335,7 @@ fn prepare_initial_coordinator_at_revision(
           AND NOT EXISTS(SELECT 1 FROM sa_work_items WHERE ticket_id=?1)",
         params![id,config.project_id,config.policy_revision], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
-    if !current_scope || !execution_permitted(config.enabled, crate::feature_controls::get().bots_paused)
+    if !current_scope || !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?)
         || grant.revoked || grant.expires_at <= now || grant.actor != ticket.actor
         || grant.authorization_id.trim().is_empty() || grant.policy_revision != config.policy_revision
         || grant.project_id != config.project_id || grant.allowed_side_effects

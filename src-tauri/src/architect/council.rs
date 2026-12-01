@@ -1381,6 +1381,9 @@ pub(super) fn accept_at_revision(
         return Err("Council is off for this team.".into());
     }
     if let Some(expected_revision) = expected_revision {
+        if !super::root_session_allows_council_proof(&store, &team) {
+            return Err("Native root Council session is unavailable or revoked.".into());
+        }
         if team.revision != expected_revision {
             return Err("Council review changed; inspect the current result before accepting.".into());
         }

@@ -582,7 +582,7 @@ fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
 /// A persisted Council score is not live approval after the owning native
 /// session is interrupted, failed, paused, stopped, or archived. This applies to root-only
 /// M1/M2/M3 as well as hierarchical Councils.
-fn root_session_allows_council_proof(store: &Store, team: &TeamSnapshot) -> bool {
+pub(crate) fn root_session_allows_council_proof(store: &Store, team: &TeamSnapshot) -> bool {
     store.session(&team.session_id).is_ok_and(|session|
         !session.archived && !matches!(session.status.as_str(),
             "interrupted" | "error" | "paused" | "stopped"))

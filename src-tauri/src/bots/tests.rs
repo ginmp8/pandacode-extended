@@ -1117,6 +1117,40 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         params![delivery_id,cycle,crate::storage::now()],
     ).unwrap();
     assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved);
+    // Revocation of native root authority must invalidate even an attributed
+    // exception. The persisted TeamSnapshot intentionally remains completed.
+    let root_status = f.store.session(&sid).unwrap().status;
+    for status in ["interrupted", "error", "paused", "stopped"] {
+        f.store.db.execute(
+            "UPDATE sessions SET status=?2 WHERE id=?1", params![sid,status],
+        ).unwrap();
+        assert!(matches!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Denied(_)),
+            "revoked root {status} must deny live exceptional completion");
+        f.store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='completed' WHERE id=?1",
+            [&delivery_id],
+        ).unwrap();
+        assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap(),
+            "revoked root {status} must deny replay of a user exception");
+        f.store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+            [&delivery_id],
+        ).unwrap();
+    }
+    f.store.db.execute(
+        "UPDATE sessions SET status=?2,archived=1 WHERE id=?1", params![sid,root_status],
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Denied(_)),
+        "archiving the root revokes live exceptional completion");
+    let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
+    let visible = detail.messages.iter().find(|entry| entry.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_ne!(visible.state,"Accepted by user");
+    assert!(visible.acceptance_revision.is_none());
+    assert!(visible.accepted_by.is_none());
+    f.store.db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&sid]).unwrap();
+    assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved,
+        "restored native authority retains the original valid user exception");
     // A new native file-change record can arrive after the team's saved
     // acceptance snapshot. It must revoke both live and replay admission.
     let change_id = crate::storage::id();
@@ -1197,6 +1231,16 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         [&delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).unwrap();
     assert_eq!(pending,("owner/repo".into(),"pending".into(),"explicit-user-action".into()));
+    f.store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&sid]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none(),
+        "archived native root cannot authorize an external write from a saved exception");
+    let pending_state: String = f.store.db.query_row(
+        "SELECT state FROM extended_channel_council_followups WHERE delivery_id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(pending_state,"pending", "denial must not consume the one-shot external claim");
+    f.store.db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&sid]).unwrap();
     // The durable pending flag alone must never authorize an external write.
     f.store.db.execute(
         "UPDATE extended_channel_council_followups SET repository='outside/scope' WHERE delivery_id=?1",

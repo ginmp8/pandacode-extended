@@ -1398,6 +1398,8 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
         return Ok(ChannelCouncilOutcome::Waiting);
     }
     match team.status.as_str() {
+        "completed" if !crate::architect::root_session_allows_council_proof(store, &team) =>
+            Ok(ChannelCouncilOutcome::Denied("Native root Council session is unavailable or revoked.")),
         "completed" if !crate::architect::council_evidence_is_current(store, &team) =>
             Ok(ChannelCouncilOutcome::Denied("Council evidence changed after the last native review.")),
         "completed" => match team.council_status.as_ref() {
@@ -1410,7 +1412,8 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
                      FROM extended_channel_council_acceptances a
                      JOIN extended_channel_council_deliveries c ON c.delivery_id=a.delivery_id
                      JOIN bot_shared_channel_deliveries d ON d.id=a.delivery_id
-                     WHERE d.session_id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id",
+                     WHERE d.session_id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id
+                       AND a.actor='local_user'",
                     [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
                 ).optional().map_err(|error| error.to_string())?;
                 if proof.is_some_and(|(_, since, revision, changed)| {

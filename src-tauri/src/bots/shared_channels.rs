@@ -434,7 +434,10 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
             && status.is_none_or(|state| state.round == 0 && state.lowest.is_none()
                 && matches!(state.state.as_str(), "waiting" | "blocked"))
             && matches!(delivery_status, "queued" | "in_progress");
-        let authorized_exception = original_matches && proof.as_ref().is_some_and(|(since,dispatch,changed,_)| {
+        let root_authority = crate::architect::root_session_allows_council_proof(store, &team);
+        let authorized_exception = original_matches && root_authority
+            && crate::architect::council_evidence_is_current(store, &team)
+            && proof.as_ref().is_some_and(|(since,dispatch,changed,_)| {
             team.council_accepted == Some(*since) && team.council_since == *since
                 && team.dispatch_revision as i64 == *dispatch && team.changed_at == *changed
                 && status.is_some_and(|s| s.state == "accepted" && !s.stale)
@@ -465,7 +468,7 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
             },
             }
         };
-        if original_matches && delivery_status == "in_progress"
+        if original_matches && root_authority && delivery_status == "in_progress"
             && matches!(state, "Limit reached" | "Needs correction" | "Inconclusive")
             && matches!(team.status.as_str(), "running" | "waiting" | "ready" | "completed")
             && status.is_some_and(|s| s.round > 0 && s.lowest.is_some() && !s.stale)
@@ -529,6 +532,8 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
             .or_else(|| (status.is_some_and(|s| s.state == "passed") && !native_pass)
                 .then(|| "Stored Council scores lack verified native reviewer evidence; this delivery remains inconclusive.".to_string()))
             .or_else(|| status.and_then(|s| s.notice.as_ref()).map(|s| s.chars().take(300).collect()))
+            .or_else(|| (!root_authority && status.is_some_and(|s| s.state == "accepted"))
+                .then(|| "Native root Council session is unavailable or revoked; acceptance is not current approval.".into()))
             .or_else(|| (status.is_some_and(|s| s.state == "accepted") && !authorized_exception)
                 .then(|| "Council acceptance requires a reasoned user action in this channel.".into()));
         // Do not present an unverified cached score as a verified result.
@@ -1061,7 +1066,9 @@ pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Resu
     if requested.is_none_or(|original| team.config.council.as_ref() != Some(&original.council)) {
         return Ok(false);
     }
-    if !crate::architect::council_evidence_is_current(store, &team) { return Ok(false); }
+    if !crate::architect::root_session_allows_council_proof(store, &team)
+        || !crate::architect::council_evidence_is_current(store, &team)
+    { return Ok(false); }
     let Some(verdict) = team.council_status.as_ref() else { return Ok(false) };
     if verdict.stale { return Ok(false); }
     if verdict.state == "passed" { return Ok(crate::architect::verified_council_pass(store, &team)); }
@@ -1399,6 +1406,7 @@ pub async fn bot_shared_channel_council_accept(
         let persisted = crate::architect::load(&store, &session_id)?
             .ok_or("Council delivery has no native team.")?;
         if persisted.revision != team.revision
+            || !crate::architect::root_session_allows_council_proof(&store, &persisted)
             || !crate::architect::council_evidence_is_current(&store, &team)
             || current_cycle != cycle_id || team.council_accepted != Some(team.council_since)
             || team.council_since != expected_since || team.dispatch_revision != expected_dispatch

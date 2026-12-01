@@ -272,6 +272,31 @@ pub(super) fn reject_team_pending(
     Ok(())
 }
 
+/// A global pause revokes queued execution intents without changing the
+/// original Demand, Mandate, or already admitted receipts. Retire every
+/// unconsumed authorization atomically with its audit, even CLI-only intents
+/// that the Desktop host would otherwise never consume.
+pub(crate) fn reject_all_pending_for_global_pause(store: &Store) -> Result<()> {
+    let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let now = storage::now();
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'headless_dispatch_rejected',
+         'Dispatch request ' || id || ' rejected: Bots globally paused',?1
+         FROM sa_headless_dispatch_requests WHERE state='pending'",
+        [now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sa_headless_dispatch_requests
+         SET state='rejected',rejection='Bots globally paused',updated_at=?1
+         WHERE state='pending'",
+        [now],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(super) fn enqueue(
     store: &Store, ticket_id: &str, revision: i64, key: &str,
 ) -> Result<DispatchRequest> {
@@ -931,6 +956,76 @@ fn settle_pending(
 #[cfg(test)]
 mod stale_capacity_tests {
     use super::*;
+
+    #[test]
+    fn global_pause_rejects_unconsumed_dispatch_authority_without_replaying_on_resume() {
+        let path = std::env::temp_dir().join(format!("sa-dispatch-pause-{}.sqlite3", storage::id()));
+        let store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-dispatch-pause')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Global pause".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let stage = |key: &str| {
+            let raw = super::super::headless_queue_demand(&path, &cfg.id, "Inspect source", key).unwrap();
+            let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            enqueue(&store, view["ticketId"].as_str().unwrap(), view["revision"].as_i64().unwrap(), key).unwrap()
+        };
+        let first = stage("pause-first");
+        let second = stage("pause-second");
+        let cancelled = stage("pause-already-cancelled");
+        cancel(&store, &cancelled.ticket_id, cancelled.expected_revision, &cancelled.request_key).unwrap();
+
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_global_pause_dispatch_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'test pause audit failure'); END;"
+        ).unwrap();
+        assert!(reject_all_pending_for_global_pause(&store).is_err());
+        assert_eq!(pending_batch(&store).unwrap().len(), 2);
+        store.db.execute_batch("DROP TRIGGER fail_global_pause_dispatch_audit").unwrap();
+
+        reject_all_pending_for_global_pause(&store).unwrap();
+        reject_all_pending_for_global_pause(&store).unwrap();
+        assert!(pending_batch(&store).unwrap().is_empty());
+        for request in [&first, &second] {
+            let replay = enqueue(&store, &request.ticket_id, request.expected_revision, &request.request_key).unwrap();
+            assert_eq!(replay.id, request.id);
+            assert_eq!(replay.state, "rejected");
+            assert_eq!(replay.rejection.as_deref(), Some("Bots globally paused"));
+            assert_eq!(get_ticket(&store, &request.ticket_id).unwrap().revision, request.expected_revision);
+            assert!(!mandate(&store, &request.ticket_id).unwrap().revoked);
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+                [&request.ticket_id], |row| row.get::<_, i64>(0),
+            ).unwrap(), 1);
+        }
+        assert_eq!(by_key(&store, &cancelled.ticket_id, &cancelled.request_key).unwrap().unwrap().rejection.as_deref(),
+            Some("cancelled by local operator"));
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert!(pending_batch(&reopened).unwrap().is_empty());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        // An explicit new key after resume can queue the unchanged read-only
+        // Demand; the earlier operator intent cannot be implicitly revived.
+        let fresh = enqueue(&reopened, &first.ticket_id, first.expected_revision, "pause-fresh").unwrap();
+        assert_eq!(fresh.state, "pending");
+        assert_ne!(fresh.id, first.id);
+    }
 
     #[test]
     fn restart_retires_only_obsolete_unadmitted_dispatch_intents() {

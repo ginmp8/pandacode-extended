@@ -253,6 +253,10 @@ not a live provider capability, permission grant or proof of execution; admissio
 and launch still re-resolve and verify their own pinned inputs. Reviewer and
 Coordinator eligibility and actual invocation remain unverified by this view.
 
+### Global pause and queued dispatch authority
+
+Global bot pause durably rejects every unconsumed SuperAgent dispatch intent, including CLI-only requests, with an atomic rejection audit. Resume retries this retirement before reopening local admission, including after a failed audit or interrupted pause. Previously admitted and rejected receipts, Demand revisions and original Mandates are preserved. A rejected request key remains a history lookup; dispatch requires fresh explicit confirmation and a new key after resume. This does not establish cross-process pause propagation, provider stop evidence, Worker write grants or external-effect reconciliation.
+
 ### Restart recovery of local dispatch intents
 
 At native host startup, after interrupted Tickets and pending external effects are recovered, expired or revision-stale unadmitted dispatch intents are retired with one durable rejection audit per intent. Current, explicitly authorized pending intents and historical admitted/rejected receipts are preserved. This cleanup never reserves an Assignment or invokes a provider. If its audit cannot be persisted, the optional cleanup is rolled back as a unit and a bounded diagnostic is emitted; the ordinary native admission fences still reject obsolete intents. A new dispatch requires fresh operator confirmation and a new request key, not a replay of a rejected intent.

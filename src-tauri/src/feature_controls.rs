@@ -1,7 +1,7 @@
 //! Persisted opt-in switches for actions initiated by PandaCode itself.
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 const SERVICE: &str = "app.pandacode.feature-controls";
 const KEY: &str = "settings";
@@ -72,7 +72,30 @@ pub async fn feature_controls_set(
     // Serialize runtime transitions too: a quick pause/resume cannot restart
     // channels before the preceding pause has finished stopping them.
     let _turn = OPERATIONS.get_or_init(Default::default).lock().await;
-    let (settings, changed) = update(&key, enabled)?;
+    let (settings, changed) = if key == "botsPaused" && !enabled && get().bots_paused {
+        // Do not reopen admission until every pre-pause dispatch intent is
+        // durably retired. Retry here also covers a crash or audit failure
+        // during the original pause. Keep the native store locked across
+        // retirement and the local settings transition.
+        let state = app.state::<crate::AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        crate::superagent::headless_dispatch::reject_all_pending_for_global_pause(&store)?;
+        update(&key, enabled)?
+    } else {
+        update(&key, enabled)?
+    };
+    let pending_retirement = if key == "botsPaused" && enabled {
+        // The persisted pause is already active. Even if the retirement
+        // audit fails, still stop ordinary bot work below and keep pause
+        // active; a later resume must retry retirement before enabling.
+        (|| -> crate::Result<()> {
+            let state = app.state::<crate::AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            crate::superagent::headless_dispatch::reject_all_pending_for_global_pause(&store)
+        })()
+    } else {
+        Ok(())
+    };
     if changed && key == "botsPaused" {
         if enabled {
             crate::bots::pause_all(&app).await;
@@ -83,6 +106,7 @@ pub async fn feature_controls_set(
     if changed {
         let _ = app.emit("feature-controls-changed", settings);
     }
+    pending_retirement?;
     Ok(settings)
 }
 

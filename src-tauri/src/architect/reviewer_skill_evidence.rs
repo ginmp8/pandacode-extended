@@ -259,6 +259,10 @@ pub(super) fn dispatch_state(
         || reviewer_session.worktree_path != root_session.worktree_path
         || reviewer_session.worktree_branch != root_session.worktree_branch
         || reviewer_session.mode != root_session.mode
+        || reviewer_session.provider != team.workers[index].provider
+        || reviewer_session.model != team.workers[index].model
+        || !team.workers[index].read_only
+        || team.workers[index].wrote_at != 0 || !team.workers[index].files.is_empty()
         || reviewer_session.archived || reviewer_session.task_stage == "completed"
         || matches!(reviewer_session.status.as_str(),
             "interrupted" | "error" | "completed" | "paused" | "stopped")

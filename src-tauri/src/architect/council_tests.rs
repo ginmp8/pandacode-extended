@@ -1181,7 +1181,7 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
     let native_reviewer_session = {
         let store = state.store.lock().unwrap();
         let root = store.session(&sid).unwrap();
-        let session = store.create_session(&root.project_id, "codex", "", &root.mode).unwrap();
+        let session = store.create_session(&root.project_id, &reviewer.provider, &reviewer.model, &root.mode).unwrap();
         store.db.execute(
             "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",
             rusqlite::params![&sid, "native-seat", &session.id],
@@ -1255,6 +1255,40 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
         .unwrap_err().contains("invalid arguments"));
     assert!(reviewer_skill_evidence::dispatch_state(&state, &sid, generation,
         &coordination::Actor::Architect, "pandacode_reviewer_skill_open", args()).is_err());
+    // Provider/model drift must deny both tools before any frozen skill
+    // content is returned or a first retrieval/check receipt can be minted.
+    let before_first_read = serde_json::to_value(
+        load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+    ).unwrap();
+    for (provider, model) in [
+        ("claude", native_reviewer_session.model.as_str()),
+        (native_reviewer_session.provider.as_str(), "unissued-model"),
+    ] {
+        {
+            let store = state.store.lock().unwrap();
+            store.db.execute(
+                "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+                rusqlite::params![&native_reviewer_session.id, provider, model],
+            ).unwrap();
+        }
+        for tool in ["pandacode_reviewer_skill_open", "pandacode_reviewer_skill_verify"] {
+            let denied = reviewer_skill_evidence::dispatch_state(
+                &state, &sid, generation, &actor, tool, args(),
+            ).unwrap_err();
+            assert!(denied.contains("native reviewer session is no longer authorized"), "{denied}");
+            assert_eq!(serde_json::to_value(
+                load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+            ).unwrap(), before_first_read);
+        }
+    }
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute(
+            "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+            rusqlite::params![&native_reviewer_session.id, &native_reviewer_session.provider,
+                &native_reviewer_session.model],
+        ).unwrap();
+    }
     let (opened, _) = reviewer_skill_evidence::dispatch_state(&state, &sid, generation,
         &actor, "pandacode_reviewer_skill_open", args()).unwrap();
     assert!(opened["lowerTrustInstructions"].as_str().unwrap().contains("Frozen reviewer"));
@@ -1418,6 +1452,41 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
                     &native_reviewer_session.mode, &native_reviewer_session.worktree_path,
                     &native_reviewer_session.worktree_branch],
             ).unwrap();
+        }
+    }
+    // A still-linked native seat that has become writable or recorded a
+    // file effect cannot retrieve skills or issue further evidence.
+    for violation in ["writable", "write_timestamp", "files"] {
+        {
+            let store = state.store.lock().unwrap();
+            let mut changed = load(&store, &sid).unwrap().unwrap();
+            match violation {
+                "writable" => changed.workers[0].read_only = false,
+                "write_timestamp" => changed.workers[0].wrote_at = SINCE + 10,
+                "files" => changed.workers[0].files.push("unexpected.txt".into()),
+                _ => unreachable!(),
+            }
+            save(&store, &mut changed).unwrap();
+        }
+        let snapshot = serde_json::to_value(
+            load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+        ).unwrap();
+        for tool in ["pandacode_reviewer_skill_open", "pandacode_reviewer_skill_verify"] {
+            let denied = reviewer_skill_evidence::dispatch_state(
+                &state, &sid, generation, &actor, tool, args(),
+            ).unwrap_err();
+            assert!(denied.contains("native reviewer session is no longer authorized"), "{denied}");
+            assert_eq!(serde_json::to_value(
+                load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+            ).unwrap(), snapshot);
+        }
+        {
+            let store = state.store.lock().unwrap();
+            let mut restored = load(&store, &sid).unwrap().unwrap();
+            restored.workers[0].read_only = true;
+            restored.workers[0].wrote_at = 0;
+            restored.workers[0].files.clear();
+            save(&store, &mut restored).unwrap();
         }
     }
     let (_, after_restore) = reviewer_skill_evidence::dispatch_state(

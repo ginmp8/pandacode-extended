@@ -446,3 +446,10 @@ Parent `f2392e8f1b7f714585048d29f63a0bb8a8de271a`; frozen source `fe7ba20bf34d74
   - `src/file-tabs.ts`: `fe6867320e9cfe2cb182f34869ad2af11707e6aa` -> `1c141948d2670eff78ccd6158c219d8f7fba67f9`
   - `tests/file-editor.spec.ts`: `ca5659f5a3370db719cf0683881582f7d85edece` -> `3b2800d60d71846f1a0707cd4158c8cdd59c1855`
   - `.github/workflows/ci.yml`: `a17a39b2fc103d58357695370c636f5d923fa1fe` -> `17cf8113ab2ad36d647ec9eadabd9fa70de28347`
+
+
+### Import 0.3.168 cloud execution and normal versioned build names — 2026-12-01
+
+- Reviewed parent `7a208c9e4c06ac04d1eca729cd6978aa6401b338`; source `7f52d249a1793aaa6658fb77ea7a29aefb331ea0` (0.3.168); prior source `fe7ba20bf34d744d128eed874fe1e961610ad5c6` (0.3.167). Remove the artifact name suffix while retaining explicit unverified source status, publication refusal, and production updater signing guard. Keep a build provenance note under a neutral filename.
+- Import the 0.3.168 Colab/VM deadline, guarded subprocess and ADC reuse changes as one dependency group. The process runner section was byte-identical to the prior source; replace only that section and its Capture/Stopped types and add upstream guarded-process tests, preserving Extended Git trust logic. MCP differed from the prior source only by its Extended reviewer grant test; preserve that exact test alongside the new upstream ingress deadline behavior. Update the OAuth settings explanation and integrate upstream removal of the duplicate sidebar update banner, retaining the update pill.
+- Preserve the last verified source baseline and existing historical notes; update build metadata and history to the exact 0.3.168 upstream source. Native and browser tests remain pending. No parity, release, merge, or approval claim.

@@ -32,7 +32,6 @@ jobs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       release_title: ${{ steps.version.outputs.release_title }}
       reconciliation_candidate: ${{ steps.version.outputs.reconciliation_candidate }}
-      artifact_label: ${{ steps.version.outputs.artifact_label || steps.version.outputs.version }}
     steps:
       - name: Require a green CI run for this commit
         # Tag pushes and publishing manual runs ship this commit, so its CI must have
@@ -210,15 +209,15 @@ jobs:
         if: runner.os != 'macOS'
         timeout-minutes: 4
         run: node scripts/release/ci-startup-smoke.mjs
-      - name: Label unverified reconciliation artifacts
+      - name: Record reconciliation build provenance
         if: needs.prepare.outputs.reconciliation_candidate == 'true'
         shell: bash
         run: |
-          cp docs/extended/reconciliation-candidate.md 'release/${{ needs.prepare.outputs.version }}/RECONCILIATION-CANDIDATE.md'
-          printf '\nBuild commit: `%s`\n' "$GITHUB_SHA" >> 'release/${{ needs.prepare.outputs.version }}/RECONCILIATION-CANDIDATE.md'
+          cp docs/extended/reconciliation-candidate.md 'release/${{ needs.prepare.outputs.version }}/BUILD-PROVENANCE.md'
+          printf '\nBuild commit: `%s`\n' "$GITHUB_SHA" >> 'release/${{ needs.prepare.outputs.version }}/BUILD-PROVENANCE.md'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pandacode-${{ needs.prepare.outputs.artifact_label }}-${{ matrix.target }}
+          name: pandacode-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
           path: release/${{ needs.prepare.outputs.version }}/
           if-no-files-found: error
           retention-days: 14
@@ -312,7 +311,7 @@ jobs:
               echo "::error::Reconciliation candidates must not contain production updater assets."
               exit 1
             fi
-            test -s assets/RECONCILIATION-CANDIDATE.md
+            test -s assets/BUILD-PROVENANCE.md
           fi
           if compgen -G 'assets/*.sig' >/dev/null; then
             node scripts/release/updater-manifest.mjs assets "$VERSION" "$RELEASE_NOTES" "$RELEASE_TAG"

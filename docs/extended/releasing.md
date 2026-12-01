@@ -11,7 +11,7 @@ Extended releases and upstream PandaCode application versions are **different id
 
 An integration branch may temporarily carry an explicit `reconciliation_candidate` record in the pinned source baseline. This preserves the last verified upstream baseline separately from the actual build version. All six application version fields must match the candidate's frozen source release, and the original release-history hashes remain mandatory.
 
-Only a branch named `reconcile/*` with publication unchecked can produce these test artifacts. They include a reconciliation-candidate label and provenance note, and never receive production updater signing keys. Tags, publication, or moving an unverified candidate onto another branch fail closed. Existing normal release identity, main-push CI, signing, checksum and publication gates remain in force. On completion, advance the verified baseline only with reviewed functional evidence, remove the candidate record, and run normal release validation. A successful candidate build is not parity or release acceptance.
+Only a branch named `reconcile/*` with publication unchecked can produce these test artifacts. They use the ordinary versioned installer/artifact names and include a separate build provenance note; they never receive production updater signing keys. Tags, publication, or moving an unverified candidate onto another branch fail closed. Existing normal release identity, main-push CI, signing, checksum and publication gates remain in force. On completion, advance the verified baseline only with reviewed functional evidence, remove the candidate record, and run normal release validation. A successful candidate build is not parity or release acceptance.
 
 ## Publishing behavior
 

@@ -9,13 +9,13 @@ const request = { source, appVersion: release.version, sourceHistoryVersion: rel
   refType: 'branch', refName: 'reconcile/pr-119-into-pr-155', publishRequested: false,
   hasNotes: path => path === 'docs/extended/reconciliation-candidate.md' };
 
-test('matching reconciliation candidate builds with a distinct artifact identity', () => {
+test('matching reconciliation build uses the ordinary application version and retains the publication guard', () => {
   const result = resolveReleaseIdentity(request);
   assert.equal(result.version, '0.3.167');
   assert.equal(result.reconciliation_candidate, 'true');
-  assert.equal(result.artifact_label, '0.3.167-reconciliation-candidate');
+  assert.equal(result.artifact_label, undefined, 'artifact naming must use the application version');
   assert.equal(result.release_notes, 'docs/extended/reconciliation-candidate.md');
-  assert.match(result.release_title, /unverified/);
+  assert.equal(result.release_title, 'PandaCode 0.3.167');
   assert.equal(source.version, '0.3.108', 'verified baseline remains unchanged');
 });
 

@@ -75,7 +75,13 @@ test('reconciliation builds are artifact-only and cannot use the production upda
   assert.match(workflow, /RELEASE_PUBLISH_REQUESTED: \$\{\{ inputs\.publish \}\}/);
   assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ needs\.prepare\.outputs\.reconciliation_candidate != 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY \|\| '' \}\}/);
   assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY_PASSWORD: \$\{\{ needs\.prepare\.outputs\.reconciliation_candidate != 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD \|\| '' \}\}/);
-  assert.match(workflow, /RECONCILIATION-CANDIDATE\.md/);
+  assert.match(workflow, /BUILD-PROVENANCE\.md/);
   assert.match(workflow, /Reconciliation candidates must not contain production updater assets/);
   assert.match(workflow, /node scripts\/release\/verify-publish\.mjs "\$\{flags\[@\]\}" assets/);
+});
+
+
+test('reconciliation build artifacts retain the normal versioned distribution name', () => {
+  assert.match(workflow, /name: pandacode-\$\{\{ needs\.prepare\.outputs\.version \}\}-\$\{\{ matrix\.target \}\}/);
+  assert.doesNotMatch(workflow, /outputs\.artifact_label/);
 });

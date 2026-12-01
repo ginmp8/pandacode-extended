@@ -41,9 +41,8 @@ export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes,
       release_version: app,
       release_notes: notes,
       release_tag: `v${app}`,
-      release_title: `PandaCode ${app} (unverified reconciliation candidate)`,
+      release_title: `PandaCode ${app}`,
       reconciliation_candidate: 'true',
-      artifact_label: `${app}-reconciliation-candidate`,
     };
   }
   if (isReconciliationBranch(refType, refName)) {

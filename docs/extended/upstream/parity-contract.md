@@ -4,7 +4,7 @@
 
 Frozen source `3573aa763b9227365979adc3149d153b64cc1a45` (tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`), app 0.3.169; complete source baseline remains `20e428f5151bd0617fa07d1fcf0fca0097ad8fb3`, app 0.3.168. Destination parent `7f52d249a1793aaa6658fb77ea7a29aefb331ea0`. Full nontruncated inventory: 2352 source paths, 190 changed upstream paths, 28 concurrent adaptations at intake. The 49 standalone relay paths (package manifests/lock, protocol changes, server, admin approval, backpressure, pairing and all upstream relay tests) are copied byte-exact, with the source's independent relay CI job added without modifying existing audit or publishing gates. This is an internally scoped relay checkpoint, not desktop PandaOS Connect completion. Local Git DNS failed; Cargo/GH CLI unavailable; no runtime test or candidate CI claim. Parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622956956) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622970268) passed. The release notes, app version and baseline remain unchanged until full integration. Planned Extended 0.12.0 remains DRAFT.
 
-Remaining 11 upstream paths after the CI checkpoint. Frozen target unchanged; latest observed source HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate follow-up. Next: release workflow and documentation reconciliation followed by atomic application identity/history closure.
+Remaining 7 upstream paths after the release workflow and documentation checkpoint. Frozen target unchanged; latest observed source HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate follow-up. Next: atomic application identity/history closure, with source-pinned review of prior adaptations.
 
 ### 2026-12-01 — PandaOS CI and platform regression repair
 
@@ -15,8 +15,10 @@ Parent `414f19f409a9efd579655cae23d5ae434a0fbb8a`: reintroduced upstream PandaOS
 
 Parent CI [46722413286](https://github.com/ginmp8/pandacode-extended/actions/runs/46722413286/job/142928027962) reported [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) in mobile minimatch 11.0.5. Pin 11.0.7 using [registry metadata](https://registry.npmjs.org/minimatch/11.0.7), preserving the brace-expansion and matcher overrides, dependencies, engines, and all other lock records. Six lock entries and both existing regression expectations are aligned; static JSON comparison passed. This is not a claim of exploitation or a successful audit of the new SHA; npm install, runtime tests and audit remain unverified locally. No audit gate or application identity change.
 
-- **Release workflow (1):** `.github/workflows/release.yml`.
-- **Documentation (3):** `docs/headless.md`, `docs/remote-access.md`, `docs/settings.md`.
+### 2026-12-01 — Release workflow and documentation reconciliation
+
+The source standalone relay build/test/checksum job is integrated with the Extended action pins; both artifact preflight and explicit manual publish consume and verify its versioned bundle. Existing release authorization, signing, SBOM and identity gates are unchanged. Three documentation files are reconciled by nonoverlapping base-to-source and base-to-destination hunks, preserving headless opt-in, Connect master/direct routing, room authorization and Feature controls. Static reconstruction passed; workflow execution remains unverified. No release or tag was dispatched.
+
 - **App identity, locks and release history (7):** `package-lock.json`, `package.json`, `releases/0.3.169.md`, `src-tauri/Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `website/src/data/release-dates.json`.
 
 ### 2026-12-01 — Frontend and Settings reconciliation

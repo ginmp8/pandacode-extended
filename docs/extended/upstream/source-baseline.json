@@ -247,5 +247,12 @@
       "0.3.99": "7a073a0eb48fafd1df869ff62415c982cb975f07"
     },
     "release_dates_sha": "da107d8d2585049954b045651a8e4198cda0be15"
+  },
+  "reconciliation_candidate": {
+    "status": "unverified",
+    "version": "0.3.167",
+    "release_sha": "ff89bb77cf4feda5259ccc3cbdee24aed1b826e2",
+    "tree_sha": "ddf6f51313a2c4b308a7ac15fd29a7de9adf4e9a",
+    "source_commit": "fe7ba20bf34d744d128eed874fe1e961610ad5c6"
   }
 }

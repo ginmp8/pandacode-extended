@@ -7,6 +7,12 @@ Extended releases and upstream PandaCode application versions are **different id
 - **Upstream tag:** `v<app-version>` selects original `releases/<app-version>.md` when no same-version Extended note exists. If both notes exist for the same numeric tag, the Extended release takes precedence; one Git tag cannot represent two distinct releases. Manual branch runs continue to select original source notes. New upstream changes must still be imported from the fork's current full HEAD, with no fixed version ceiling.
 - **Manual branch run:** absent a tag ref, the workflow uses the source application version and original source release notes. Do not assume a branch-based manual run selects the planned Extended documentation version.
 
+## Reconciliation candidate builds
+
+An integration branch may temporarily carry an explicit `reconciliation_candidate` record in the pinned source baseline. This preserves the last verified upstream baseline separately from the actual build version. All six application version fields must match the candidate's frozen source release, and the original release-history hashes remain mandatory.
+
+Only a branch named `reconcile/*` with publication unchecked can produce these test artifacts. They include a reconciliation-candidate label and provenance note, and never receive production updater signing keys. Tags, publication, or moving an unverified candidate onto another branch fail closed. Existing normal release identity, main-push CI, signing, checksum and publication gates remain in force. On completion, advance the verified baseline only with reviewed functional evidence, remove the candidate record, and run normal release validation. A successful candidate build is not parity or release acceptance.
+
 ## Publishing behavior
 
 Pushing a valid Extended or source tag runs the six-platform build and uploads workflow artifacts. **It does not automatically create a GitHub Release and cannot publish a package to npm.** `.github/workflows/release.yml` has no `npm` publishing job, even for manually approved runs.

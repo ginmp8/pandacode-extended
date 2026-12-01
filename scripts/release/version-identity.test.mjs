@@ -4,6 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reconciliationCandidate } from './resolve-release-identity.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = path => readFile(resolve(root, path), 'utf8');
@@ -39,7 +40,10 @@ test('application identity matches pinned upstream source release', async () => 
     'src-tauri/Cargo.lock pandacode': cargoVersion(cargoLock, 'pandacode'),
     'src-tauri/tauri.conf.json': tauri.version,
   };
-  for (const [path, actual] of Object.entries(values)) assert.equal(actual, source.version, `${path} must match upstream ${source.version}`);
+  const candidate = reconciliationCandidate(source);
+  const expected = candidate?.version ?? source.version;
+  if (candidate) assert.ok(cmp(candidate.version, source.version) > 0, 'candidate must advance the verified baseline');
+  for (const [path, actual] of Object.entries(values)) assert.equal(actual, expected, `${path} must match pinned application identity ${expected}`);
 });
 
 test('historical release notes and dates retain original upstream Git blobs', async () => {

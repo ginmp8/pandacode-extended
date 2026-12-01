@@ -31,6 +31,8 @@ jobs:
       release_notes: ${{ steps.version.outputs.release_notes }}
       release_tag: ${{ steps.version.outputs.release_tag }}
       release_title: ${{ steps.version.outputs.release_title }}
+      reconciliation_candidate: ${{ steps.version.outputs.reconciliation_candidate }}
+      artifact_label: ${{ steps.version.outputs.artifact_label || steps.version.outputs.version }}
     steps:
       - name: Require a green CI run for this commit
         # Tag pushes and publishing manual runs ship this commit, so its CI must have
@@ -119,6 +121,8 @@ jobs:
         run: node --test scripts/release/version-identity.test.mjs
       - name: Resolve application and release identities
         id: version
+        env:
+          RELEASE_PUBLISH_REQUESTED: ${{ inputs.publish }}
         run: node scripts/release/resolve-release-identity.mjs >> "$GITHUB_OUTPUT"
 
   build:
@@ -191,8 +195,9 @@ jobs:
         env:
           # Signs the in-app update file. Without these secrets the installers still
           # build, but the release offers no automatic update.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Never sign an unverified integration candidate for the production updater.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.prepare.outputs.reconciliation_candidate != 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.prepare.outputs.reconciliation_candidate != 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           # Remote access (docs/remote-access.md). Public values, kept as repository variables;
           # without them the build shows remote access as not configured.
           PANDACODE_RELAY_URL: ${{ vars.PANDACODE_RELAY_URL }}
@@ -205,9 +210,15 @@ jobs:
         if: runner.os != 'macOS'
         timeout-minutes: 4
         run: node scripts/release/ci-startup-smoke.mjs
+      - name: Label unverified reconciliation artifacts
+        if: needs.prepare.outputs.reconciliation_candidate == 'true'
+        shell: bash
+        run: |
+          cp docs/extended/reconciliation-candidate.md 'release/${{ needs.prepare.outputs.version }}/RECONCILIATION-CANDIDATE.md'
+          printf '\nBuild commit: `%s`\n' "$GITHUB_SHA" >> 'release/${{ needs.prepare.outputs.version }}/RECONCILIATION-CANDIDATE.md'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pandacode-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          name: pandacode-${{ needs.prepare.outputs.artifact_label }}-${{ matrix.target }}
           path: release/${{ needs.prepare.outputs.version }}/
           if-no-files-found: error
           retention-days: 14
@@ -293,8 +304,16 @@ jobs:
           name: pandacode-sbom-${{ needs.prepare.outputs.version }}
       - name: Verify preflight assets
         env:
-          REQUIRE_SIGNED: ${{ github.repository == 'aicodeking/pandacode' || secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          REQUIRE_SIGNED: ${{ needs.prepare.outputs.reconciliation_candidate != 'true' && (github.repository == 'aicodeking/pandacode' || secrets.TAURI_SIGNING_PRIVATE_KEY != '') }}
+          RECONCILIATION_CANDIDATE: ${{ needs.prepare.outputs.reconciliation_candidate }}
         run: |
+          if [ "$RECONCILIATION_CANDIDATE" = true ]; then
+            if compgen -G 'assets/*.sig' >/dev/null || compgen -G 'assets/*.app.tar.gz' >/dev/null || [ -e assets/latest.json ]; then
+              echo "::error::Reconciliation candidates must not contain production updater assets."
+              exit 1
+            fi
+            test -s assets/RECONCILIATION-CANDIDATE.md
+          fi
           if compgen -G 'assets/*.sig' >/dev/null; then
             node scripts/release/updater-manifest.mjs assets "$VERSION" "$RELEASE_NOTES" "$RELEASE_TAG"
           fi
@@ -306,8 +325,8 @@ jobs:
 
   publish:
     needs: [prepare, build, sbom]
-    # Publishing is an explicit manual action; tag pushes only build artifacts.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    # Publishing is an explicit manual action; candidates and tag pushes cannot publish.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && needs.prepare.outputs.reconciliation_candidate != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

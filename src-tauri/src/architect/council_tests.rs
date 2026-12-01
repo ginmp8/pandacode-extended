@@ -2591,6 +2591,8 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
         let worker_session = store.create_session(&parent.project_id, "codex", "test-model", "plan").unwrap();
         let mut reviewer = seat(&format!("real-review-{index}"), 1, Some(9.4 + index as f64 * 0.1), team.council_since + index as i64 + 1);
         reviewer.session_id = worker_session.id.clone();
+        // Pin the issued worker to the actual native session model before recording authority.
+        reviewer.model = "test-model".into();
         let binding = reviewer_security::ReviewerBinding::native(
             &team, &reviewer.id, reviewer.created_at, &reviewer.provider,
             &reviewer.model, reviewer.council.as_ref().unwrap(),
@@ -2664,14 +2666,17 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
         "UPDATE sessions SET status='interrupted' WHERE id=?1",
         "UPDATE sessions SET status='stopped' WHERE id=?1",
         "UPDATE sessions SET status='error' WHERE id=?1",
+        "UPDATE sessions SET provider='foreign-provider' WHERE id=?1",
+        "UPDATE sessions SET model='foreign-model' WHERE id=?1",
     ] {
         store.db.execute(tamper, [&sessions[0]]).unwrap();
         assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
             .unwrap_err().contains("unlinked native reviewer session"), "{tamper}");
         store.db.execute(
-            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,status=?4 WHERE id=?1",
+            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,status=?4,provider=?5,model=?6 WHERE id=?1",
             rusqlite::params![&sessions[0], &original_session.worktree_path,
-                &original_session.worktree_branch, &original_session.status],
+                &original_session.worktree_branch, &original_session.status,
+                &original_session.provider, &original_session.model],
         ).unwrap();
         assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, None)
             .unwrap().unwrap(), payload, "restoring native authority must restore the same handoff");
@@ -3147,6 +3152,7 @@ Council score: 9.4/10"#),
         let session = store.create_session(&parent.project_id, "codex", "test-model", "plan").unwrap();
         let mut reviewer = seat(&format!("first-{bot_id}"), 1, Some(9.4), team.council_since + index as i64 + 1);
         reviewer.session_id = session.id.clone();
+        reviewer.model = "test-model".into();
         reviewer.council.as_mut().unwrap().lens = (*lens).into();
         let mut binding = reviewer_security::ReviewerBinding::native(
             &team, &reviewer.id, reviewer.created_at, &reviewer.provider,
@@ -3178,6 +3184,27 @@ Council score: 9.4/10"#),
     let quality = council::phase_one_challenge_handoff(&store, &team, 2, Some("quality")).unwrap().unwrap();
     assert!(quality.contains("SECURITY-ONLY"));
     assert!(!quality.contains("QUALITY-ONLY"));
+    // Model/provider drift must block every challenger, including the author
+    // whose own report would otherwise be filtered from the handoff.
+    let original = store.session(&team.workers[0].session_id).unwrap();
+    for tamper in [
+        "UPDATE sessions SET provider='foreign-provider' WHERE id=?1",
+        "UPDATE sessions SET model='foreign-model' WHERE id=?1",
+    ] {
+        store.db.execute(tamper, [&team.workers[0].session_id]).unwrap();
+        for challenger in ["security", "quality"] {
+            assert!(council::phase_one_challenge_handoff(&store, &team, 2, Some(challenger))
+                .unwrap_err().contains("unlinked native reviewer session"));
+        }
+        store.db.execute(
+            "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+            rusqlite::params![&team.workers[0].session_id, &original.provider, &original.model],
+        ).unwrap();
+        assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, Some("security"))
+            .unwrap().unwrap(), security);
+        assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, Some("quality"))
+            .unwrap().unwrap(), quality);
+    }
     // Validate even a report excluded from this challenger's payload: a
     // revoked first-wave author cannot silently disappear behind filtering.
     store.db.execute(

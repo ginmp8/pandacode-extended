@@ -1069,7 +1069,9 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 /// same read transaction as the root binding. Historical cycles and unrelated
 /// root tasks must not invalidate the check. Older v4 observations made with
 /// a narrower child projection remain readable but cannot match the expanded
-/// projection for nested reviews.
+/// projection for nested reviews. Pin only the presence of an unexpected
+/// coordinator resume context, never its opaque provider token. Ordinary bot
+/// ownership and forbidden leaf coordinator state are authority boundaries.
 fn native_host_child_snapshot(
     store: &Store, session_id: &str, cycle_id: &str,
 ) -> Result<Vec<String>> {
@@ -1084,12 +1086,22 @@ fn native_host_child_snapshot(
         "SELECT json_array(r.key,r.kind,r.worker_id,r.content,t.content,
              json_array(s.id,s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,
                         s.reasoning_effort,s.mode,s.remote_device,s.archived,s.task_stage,s.status,
-                        s.restart_interrupted,s.stop_requested,s.task_description),
+                        s.restart_interrupted,s.stop_requested,s.task_description,
+                        s.resume_id IS NOT NULL,
+                        EXISTS(SELECT 1 FROM bot_threads WHERE session_id=s.id),
+                        EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=s.id),
+                        EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=s.id)),
              json_array(owner.parent_session_id,owner.worker_id),
              (SELECT json_group_array(entry) FROM (
                  SELECT json_array(w.worker_id,w.session_id,l.id,l.project_id,l.worktree_path,l.worktree_branch,
                                    l.provider,l.model,l.reasoning_effort,l.mode,l.remote_device,l.archived,
                                    l.task_stage,l.status,l.restart_interrupted,l.stop_requested,l.task_description,
+                                   EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
+                                   EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
+                                   EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
+                                   EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id=w.session_id),
+                                   EXISTS(SELECT 1 FROM architect_teams WHERE session_id=w.session_id),
+                                   EXISTS(SELECT 1 FROM architect_requests WHERE parent_session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM architect_requests AS revoked
                                           WHERE revoked.parent_session_id=w.session_id
                                             AND revoked.key='native-council-revoked-leaf')) AS entry
@@ -1511,6 +1523,21 @@ mod native_snapshot_tests {
             store.db.execute("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
                 VALUES(?1,'leaf-authority','reviewer_authority','{}','leaf-seat')",
                 [&child.id]).unwrap();
+            // Disposable ownership fixtures, unattached to the child and leaf
+            // until each independent drift mutation below.
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('snapshot-bot','Snapshot bot',?1,'codex','default','plan',1,1)",
+                [&project.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+                 VALUES('snapshot-channel','Snapshot channel',1,1)", [],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES('snapshot-message','snapshot-channel','user','Review','in_progress',1)", [],
+            ).unwrap();
             let current = snapshot();
             let current_digest = native_host_review_digest("root unchanged", &current).unwrap();
             let mut observation = NativeTaskHostCheckReceipt {
@@ -1533,6 +1560,24 @@ mod native_snapshot_tests {
             for (sql, sid) in [
                 ("UPDATE sessions SET archived=1 WHERE id=?1", child.id.as_str()),
                 ("UPDATE sessions SET stop_requested=1 WHERE id=?1", child.id.as_str()),
+                ("UPDATE sessions SET resume_id='unexpected-context' WHERE id=?1", child.id.as_str()),
+                ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+                  VALUES('snapshot-bot','direct','snapshot-thread',?1,1)", child.id.as_str()),
+                ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+                  VALUES('snapshot-bot','direct','snapshot-thread',?1,1)", leaf.id.as_str()),
+                ("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'snapshot-bot')", child.id.as_str()),
+                ("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'snapshot-bot')", leaf.id.as_str()),
+                ("INSERT INTO bot_shared_channel_deliveries
+                  (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+                  VALUES('snapshot-delivery','snapshot-channel','snapshot-message','snapshot-bot',?1,'queued',0,1,1)",
+                  child.id.as_str()),
+                ("INSERT INTO bot_shared_channel_deliveries
+                  (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+                  VALUES('snapshot-delivery','snapshot-channel','snapshot-message','snapshot-bot',?1,'queued',0,1,1)",
+                  leaf.id.as_str()),
+                ("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", leaf.id.as_str()),
+                ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                  VALUES(?1,'foreign-coordinator','task','{}',?1)", leaf.id.as_str()),
                 ("UPDATE architect_workers SET worker_id='other-seat' WHERE session_id=?1", child.id.as_str()),
                 ("UPDATE sessions SET mode='full' WHERE id=?1", leaf.id.as_str()),
                 ("DELETE FROM architect_workers WHERE session_id=?1", leaf.id.as_str()),
@@ -1547,6 +1592,23 @@ mod native_snapshot_tests {
                 store.db.execute_batch("ROLLBACK TO authority_drift; RELEASE authority_drift").unwrap();
                 assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             }
+            store.db.execute_batch("SAVEPOINT descendant_drift").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
+                 VALUES(?1,'grandchild-seat',?2)", params![leaf.id, foreign.id],
+            ).unwrap();
+            assert_eq!(matches(&observation), ReviewState::ReviewStateChanged);
+            store.db.execute_batch("ROLLBACK TO descendant_drift; RELEASE descendant_drift").unwrap();
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+            // Unrelated ordinary ownership and coordinator state must not
+            // invalidate the current root's host check.
+            store.db.execute(
+                "INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'snapshot-bot')", [&foreign.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&foreign.id],
+            ).unwrap();
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             store.db.execute_batch("SAVEPOINT composite_drift").unwrap();
             insert(&root.id, "native-council-parent-seat:42:a", "council_parent_seat", "{}");
             assert_eq!(matches(&observation), ReviewState::ReviewStateChanged);

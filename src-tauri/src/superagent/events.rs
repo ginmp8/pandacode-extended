@@ -498,6 +498,9 @@ pub(super) fn validate_observed_issue(
     };
     // A damaged receipt watermark cannot authorize a new Demand. Replay
     // of an already admitted request remains read-only via its original key.
+    // Numeric source pins alone do not attest historical decisions. Require
+    // the immutable provider occurrence written atomically with the original
+    // authenticated Events receipt; legacy replay deliberately never backfills it.
     require_source_cursor_integrity(tx, &src)?;
     let unresolved_history: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_source_history_gaps
@@ -511,7 +514,10 @@ pub(super) fn validate_observed_issue(
         "SELECT d.subject_key,repo.repository_id FROM sa_event_decisions d
          JOIN sa_source_repository_identity repo ON repo.source_id=d.source_id
          JOIN sa_source_actor_identity actor ON actor.source_id=d.source_id
+         JOIN sa_event_occurrences occurrence ON occurrence.source_id=d.source_id
+           AND occurrence.delivery_id=d.delivery_id
          WHERE d.source_id=?1 AND d.delivery_id=?2 AND d.policy_revision=?3
+           AND occurrence.occurred_at>0
            AND d.decision='observed_permitted' AND d.event_kind=?6
            AND d.repository=?4 COLLATE NOCASE AND d.actor=?5 COLLATE NOCASE
            AND d.at>=repo.attested_at AND d.at>=actor.attested_at",
@@ -4241,6 +4247,34 @@ mod tests {
         };
         let invalid = ObservedIssueSelection { delivery_id:"unknown".into(), ..selected.clone() };
         assert!(stage("missing", &invalid).is_err());
+        // Model a migrated legacy decision with source pins but no immutable
+        // provider occurrence. An authenticated duplicate must not upgrade it
+        // into new admission authority, including across a separate CLI connection.
+        let occurred_at: i64 = store.db.query_row(
+            "SELECT occurred_at FROM sa_event_occurrences WHERE source_id=?1 AND delivery_id=?2",
+            params![&on.id, &selected.delivery_id], |row| row.get(0),
+        ).unwrap();
+        store.db.execute(
+            "DELETE FROM sa_event_occurrences WHERE source_id=?1 AND delivery_id=?2",
+            params![&on.id, &selected.delivery_id],
+        ).unwrap();
+        assert!(stage("legacy-no-occurrence", &selected).is_err());
+        let anchored = source(&store, &on.id).unwrap();
+        let duplicate = poll_authenticated_events_with_repository_id_scoped(
+            &store, &anchored, 0, &raw, "operator", 1,
+            ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None },
+        ).unwrap();
+        assert_eq!(duplicate.duplicates, 1);
+        assert!(stage("legacy-after-replay", &selected).is_err());
+        assert_eq!(count(&store), 0);
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
+            |row| row.get::<_,i64>(0)).unwrap(), 0);
+        // Restore the original authenticated fixture to exercise the positive
+        // staging, rollback and idempotent lookup paths below.
+        store.db.execute(
+            "INSERT INTO sa_event_occurrences(source_id,delivery_id,occurred_at) VALUES(?1,?2,?3)",
+            params![&on.id, &selected.delivery_id, occurred_at],
+        ).unwrap();
         let cursor = source(&store, &on.id).unwrap().last_sequence;
         store.db.execute("UPDATE sa_event_sources SET last_sequence=0 WHERE id=?1", [&on.id]).unwrap();
         assert!(stage("damaged-cursor", &selected).unwrap_err().to_string().contains("cursor"));

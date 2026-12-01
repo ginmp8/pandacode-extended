@@ -1873,19 +1873,23 @@ mod stale_capacity_tests {
             &mut store, &ticket.id, revision, false, Some(&original),
         ).unwrap();
         super::super::fail_launch(&store, &running, "test provider unavailable").unwrap();
-        let blocked = get_ticket(&store, &ticket.id).unwrap();
-        assert_eq!(blocked.state, "blocked");
+        let exhausted = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(exhausted.state, "failed");
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='worker_launch_budget_exhausted'",
+            [&ticket.id], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
         let audit_before: i64 = store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1",
             [&ticket.id], |r| r.get(0),
         ).unwrap();
 
-        assert!(enqueue(&store, &ticket.id, blocked.revision, "retry").unwrap_err()
-            .contains("attempt limit reached"));
-        assert!(enqueue_plan(&store, &ticket.id, blocked.revision, "cli-plan").is_err());
-        assert!(enqueue_desktop_plan(&store, &ticket.id, blocked.revision, "desktop-plan").is_err());
+        assert!(enqueue(&store, &ticket.id, exhausted.revision, "retry").unwrap_err()
+            .contains("Only a blocked or queued Demand"));
+        assert!(enqueue_plan(&store, &ticket.id, exhausted.revision, "cli-plan").is_err());
+        assert!(enqueue_desktop_plan(&store, &ticket.id, exhausted.revision, "desktop-plan").is_err());
         assert!(pending_batch(&store).unwrap().is_empty());
-        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, exhausted.revision);
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1",
             [&ticket.id], |r| r.get::<_, i64>(0),

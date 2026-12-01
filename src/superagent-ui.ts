@@ -463,7 +463,8 @@ let demandArchived = false;
     const titleLabel = pull ? 'Pull request' : 'Issue';
     const receipts = decisions.filter(d => d.sourceId === source.id &&
       d.eventKind === source.eventKind && d.decision === 'observed_permitted' &&
-      d.policyRevision === source.policyRevision && typedThread.test(d.subjectKey));
+      d.policyRevision === source.policyRevision && typedThread.test(d.subjectKey) &&
+      typeof d.occurredAt === 'number' && Number.isSafeInteger(d.occurredAt) && d.occurredAt > 0);
     return eligibleWorkers.length && receipts.length
       ? {team, source, workers:eligibleWorkers, receipts, subjectLabel, titleLabel} : null;
   }

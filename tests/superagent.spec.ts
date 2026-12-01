@@ -1093,7 +1093,7 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
     const team = {id:'team',name:'Issue Team',coordinatorBotId:'router',workerBotId:'worker',
       enabled:true,policyRevision:3,workerCount:1,reviewerCount:0};
     const source = {id:'source',orchestrationId:'team',repository:'owner/repo',
-      actorFilter:'trusted',eventKind,mode:'observe',policyRevision:2,lastSequence:5};
+      actorFilter:'trusted',eventKind,mode:'observe',policyRevision:2,lastSequence:6};
     mountSuperagent(host, async (command,args) => {
       if(command==='bots_list') return [
         {id:'router',name:'Router',paused:false},{id:'worker',name:'Worker',paused:false}
@@ -1104,11 +1104,11 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
       if(command==='superagent_source_integrity') return {
         sourceId:'source',repository:'owner/repo',repositoryId:456,actorId:123,
         mode:'observe',policyRevision:2,cursorKind:'github_event_identity_high_watermark',
-        lastSequence:5,maxReceiptSequence:5,receiptCount:4,permittedReceiptCount:3,
-        cursorConsistent:true,receiptCapacityReached:false,historyGapCursor:5,
+        lastSequence:6,maxReceiptSequence:6,receiptCount:6,permittedReceiptCount:5,
+        cursorConsistent:true,receiptCapacityReached:false,historyGapCursor:6,
         historyGapReason:'window_unverified',historyGapOccurrences:1,
         historyGapVerifiedAt:gapVerified?1794444000000:null,
-        historyGapVerifiedSequence:gapVerified?5:null,
+        historyGapVerifiedSequence:gapVerified?6:null,
         backgroundSelected:gapVerified,nextAction:gapVerified?'explicit_observe_available':'investigate_unverified_github_history',
         observationalOnly:true,
       } as never;
@@ -1117,6 +1117,8 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
         return {scanned:1,recorded:0,duplicates:1,selfIgnored:0,pagesFetched:1} as never;
       }
       if(command==='superagent_source_decisions') return [
+        {sourceId:'source',deliveryId:'6',eventKind,subjectKey:prefix+':47',
+          decision:'observed_permitted',sequence:6,policyRevision:2,at:1794444000000},
         {sourceId:'source',deliveryId:'5',eventKind,subjectKey:prefix+':42',
           decision:'observed_permitted',sequence:5,policyRevision:2,at:1794444000000,occurredAt:1794443940000},
         {sourceId:'source',deliveryId:'4',eventKind,subjectKey:prefix+':43',
@@ -1148,12 +1150,14 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   await expect(timeline.locator('li').filter({hasText:'Delivery 5'})).toContainText('Received');
   await expect(timeline.locator('li').filter({hasText:'Delivery 5'})).not.toContainText('Occurred Unavailable');
   await expect(timeline.locator('li').filter({hasText:'Delivery 4'})).toContainText('Occurred Unavailable');
+  await expect(timeline.locator('li').filter({hasText:'Delivery 6'})).toContainText('Occurred Unavailable');
   const pull = eventKind.startsWith('pull_request.');
   const label = pull ? 'pull request' : 'issue';
   const titleLabel = pull ? 'Pull request' : 'Issue';
   const coordinated = eventKind.endsWith('.reopened');
   const issues=host.getByRole('combobox',{name:'Observed '+label});
   await expect(issues.locator('option')).toHaveCount(2);
+  await expect(issues.locator('option[value="6"]')).toHaveCount(0);
   await host.getByRole('button',{name:'Inspect source health'}).click();
   await expect(host.getByRole('region',{name:'Source integrity'})).toContainText('New '+label+' Demand staging is blocked');
   await expect(host.getByRole('button',{name:'Review '+label+' Demand'})).toHaveCount(0);

@@ -3238,6 +3238,171 @@ fn unforced_s2_later_numeric_trigger_cannot_erase_historical_findings() {
 }
 
 #[test]
+fn flat_s2_malformed_score_history_never_admits_or_approves_a_fresh_wave() {
+    for forced in [false, true] {
+        let mut config = on(9.0, 4, 2);
+        config.strategy = council::CouncilExecutionStrategy::Escalated;
+        config.force_escalation = forced;
+        let baseline = team_with(config.clone(), vec![
+            seat("initial-security", 1, Some(if forced { 9.6 } else { 8.0 }), SINCE + 1),
+            seat("initial-quality", 1, Some(9.5), SINCE + 2),
+        ]);
+        assert_eq!(council::round_for(&baseline, &config, None).unwrap(), 2);
+        let mut fresh_a = seat("fresh-security", 2, Some(9.7), SINCE + 3);
+        fresh_a.council.as_mut().unwrap().lens = "lens initial-security".into();
+        let mut fresh_b = seat("fresh-quality", 2, Some(9.8), SINCE + 4);
+        fresh_b.council.as_mut().unwrap().lens = "lens initial-quality".into();
+        let mut complete = baseline.clone();
+        complete.workers.extend([fresh_a, fresh_b]);
+        assert_eq!(council::status(&complete).unwrap().state, "passed");
+        for malformed in [-0.1, 10.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut pending = baseline.clone();
+            pending.workers[0].council.as_mut().unwrap().score = Some(malformed);
+            assert_eq!(council::status(&pending).unwrap().state, "blocked");
+            assert!(council::round_for(&pending, &config, None).is_err(),
+                "malformed evidence cannot mint another reviewer");
+            assert!(finish_refusal(&pending).unwrap().contains("invalid persisted reviewer score"));
+
+            let mut restored = complete.clone();
+            restored.workers[0].council.as_mut().unwrap().score = Some(malformed);
+            assert_eq!(council::status(&restored).unwrap().state, "blocked",
+                "a fresh high score cannot conceal a corrupted previous wave");
+            assert!(finish_refusal(&restored).unwrap().contains("invalid persisted reviewer score"));
+            assert!(council::round_for(&restored, &config, None).is_err());
+        }
+    }
+}
+
+/// The unforced S2 branch must distinguish a clean wave from a genuine
+/// low-score trigger in every flat mode. Exercise issued native sessions,
+/// task receipts and both outcomes rather than only the forced S2 matrix.
+#[test]
+fn root_m1_m2_m3_on_demand_s2_native_callbacks_require_a_real_trigger() {
+    for (mode, direct_count, automatic_count) in [
+        ("m1", 0_usize, 0_usize),
+        ("m2", 2_usize, 0_usize),
+        ("m3", 1_usize, 1_usize),
+    ] {
+        for triggered in [false, true] {
+            crate::providers::with_test_executable_override("codex", || {
+                let (state, sid) = state_fixture();
+                {
+                    let store = state.store.lock().unwrap();
+                    let project = store.session(&sid).unwrap().project_id;
+                    for index in 0..direct_count {
+                        let bot_id = format!("direct-{index}");
+                        store.db.execute(
+                            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                             VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                            rusqlite::params![bot_id, project, storage::now()],
+                        ).unwrap();
+                    }
+                    let mut config = on(9.0, 3, 0);
+                    config.reviewer_bot_ids =
+                        (0..direct_count).map(|index| format!("direct-{index}")).collect();
+                    config.automatic_reviewers = automatic_count;
+                    config.strategy = council::CouncilExecutionStrategy::Escalated;
+                    assert_eq!(config.mode(), mode);
+                    config.validate().unwrap();
+                    let mut root = load(&store, &sid).unwrap().unwrap();
+                    root.config.council = Some(config);
+                    root.status = "ready".into();
+                    root.round = 0;
+                    save(&store, &mut root).unwrap();
+                }
+                let (started, _) = start_state(
+                    &state, &sid, "Verify native on-demand review callbacks", None, None,
+                ).unwrap();
+                let (project, artifact, request) = {
+                    let store = state.store.lock().unwrap();
+                    let project = store.session(&sid).unwrap().project_id;
+                    let artifact = "e".repeat(64);
+                    let request = council_requests::admit_native_task(
+                        &store, &sid, &project, "on-demand-matrix", &artifact,
+                    ).unwrap();
+                    (project, artifact, request)
+                };
+                let automatic = if mode == "m1" { 2 } else { automatic_count };
+                let waves = if triggered { 2 } else { 1 };
+                for round in 1..=waves {
+                    let mut assignments = Vec::new();
+                    for index in 0..direct_count {
+                        let mut reviewer = reviewer_assignment(
+                            &format!("round-{round}-direct-{index}"),
+                            &format!("Direct criterion {index}"),
+                        );
+                        reviewer["councilReviewerSource"] = json!("direct_bot");
+                        assignments.push(reviewer);
+                    }
+                    for index in 0..automatic {
+                        let mut reviewer = reviewer_assignment(
+                            &format!("round-{round}-automatic-{index}"),
+                            &format!("Automatic criterion {index}"),
+                        );
+                        if mode != "m1" {
+                            reviewer["councilReviewerSource"] = json!("automatic");
+                        }
+                        assignments.push(reviewer);
+                    }
+                    call(&state, &sid, "pandacode_dispatch_workers",
+                        json!({"assignments": assignments})).unwrap();
+                    for index in 0..(direct_count + automatic) {
+                        let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+                        let (run, _) = claim(&state, action);
+                        assert!(run.config.reviewer_boundary);
+                        let score = if triggered && round == 1 && index == 0 { 8.0 } else { 9.7 };
+                        finish(&state, &run, &format!(
+                            "Independent native S2 review.\nCouncil score: {score}/10"
+                        ), true);
+                    }
+                    if round < waves {
+                        let pending = saved(&state, &sid);
+                        assert_eq!(council::status(&pending).unwrap().state, "dispatch",
+                            "{mode}: a real low score must admit a fresh wave");
+                        let store = state.store.lock().unwrap();
+                        assert!(!verified_council_pass(&store, &pending));
+                        assert!(council_requests::record_native_terminal(
+                            &store, &sid, &project, "on-demand-matrix", &artifact, &request.request_id,
+                        ).is_err(), "{mode}: a triggering wave cannot issue a terminal receipt");
+                    }
+                }
+                let snapshot = saved(&state, &sid);
+                assert_eq!(council::status(&snapshot).unwrap().state, "passed");
+                assert!(council::round_for(
+                    &snapshot, snapshot.config.council.as_ref().unwrap(), None,
+                ).is_err(), "{mode}: a clean wave must not authorize additional review");
+                let (settled, _) = dispatch_state(
+                    &state, &sid, started.generation, "pandacode_finish_team",
+                    json!({"summary":"Native S2 review completed"}),
+                    &std::sync::atomic::AtomicBool::new(false),
+                ).unwrap();
+                assert_eq!(settled["completed"], true);
+                let store = state.store.lock().unwrap();
+                let receipt = council_requests::record_native_terminal(
+                    &store, &sid, &project, "on-demand-matrix", &artifact, &request.request_id,
+                ).unwrap();
+                assert_eq!(receipt.outcome, "passed");
+                assert_eq!(receipt.reviewed_round, Some(waves));
+                let mut ids = std::collections::HashSet::new();
+                for worker in snapshot.workers.iter().filter(|worker| worker.council.is_some()) {
+                    assert!(ids.insert(worker.session_id.as_str()));
+                    let binding = worker.reviewer_binding.as_ref().unwrap();
+                    assert!(reviewer_security::validate_recorded_authority(
+                        &store, &sid, binding,
+                    ).is_ok());
+                    assert_eq!(council::latest_score(&store, &worker.session_id),
+                        worker.council.as_ref().unwrap().score);
+                }
+                assert_eq!(ids.len(), waves * (direct_count + automatic));
+                assert_eq!(council_requests::read_native_terminal(
+                    &store, &sid, &project, "on-demand-matrix", &artifact, &request.request_id,
+                ).unwrap(), receipt);
+            });
+        }
+    }
+}
+
+#[test]
 fn automatic_s2_clean_wave_rejects_scored_reviewer_file_changes() {
     let mut config = on(9.0, 3, 2);
     config.strategy = council::CouncilExecutionStrategy::Escalated;

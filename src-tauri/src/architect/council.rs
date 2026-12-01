@@ -2026,6 +2026,9 @@ pub(super) fn round_for(team: &TeamSnapshot, config: &CouncilConfig, replaces: O
     if s3_invalid_score_history(team, config) {
         return Err(S3_INVALID_SCORE_HISTORY.into());
     }
+    if flat_s2_invalid_score_history(team, config) {
+        return Err(S2_INVALID_SCORE_HISTORY.into());
+    }
     if flat_s2_unsafe_scored_history(team, config, latest) {
         return Err(S2_REVIEWER_POLICY_VIOLATION.into());
     }
@@ -2305,6 +2308,18 @@ const S3_INVALID_SCORE_HISTORY: &str = "S3 two-phase Council has an invalid pers
 /// reviewer cannot repair the frozen S3 history or authorize a fresh challenge.
 fn s3_invalid_score_history(team: &TeamSnapshot, config: &CouncilConfig) -> bool {
     config.strategy == CouncilExecutionStrategy::TwoPhase
+        && seats(team).any(|(_, seat)| seat.score.is_some_and(|score| !valid_composed_score(score)))
+}
+
+const S2_INVALID_SCORE_HISTORY: &str = "S2 on-demand Council has an invalid persisted reviewer score; start a new task cycle.";
+
+
+/// A scored seat in the current flat S2 cycle is immutable review history.
+/// Malformed numeric evidence is not a legitimate failure or missing-review
+/// trigger; a later passing wave must never make that history approvable.
+fn flat_s2_invalid_score_history(team: &TeamSnapshot, config: &CouncilConfig) -> bool {
+    config.strategy == CouncilExecutionStrategy::Escalated
+        && config.nested_bot_reviewers.is_empty()
         && seats(team).any(|(_, seat)| seat.score.is_some_and(|score| !valid_composed_score(score)))
 }
 
@@ -2746,6 +2761,9 @@ fn verdict_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> Opt
     }
     if s3_invalid_score_history(team, config) {
         return Some((S3_INVALID_SCORE_HISTORY.into(), false));
+    }
+    if flat_s2_invalid_score_history(team, config) {
+        return Some((S2_INVALID_SCORE_HISTORY.into(), false));
     }
     if flat_s2_unsafe_scored_history(team, config, round) {
         return Some((S2_REVIEWER_POLICY_VIOLATION.into(), false));
@@ -3454,6 +3472,7 @@ fn status_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> Coun
     } else if round == 0 {
         "waiting"
     } else if s3_invalid_score_history(team, config)
+        || flat_s2_invalid_score_history(team, config)
         || flat_s2_unsafe_scored_history(team, config, round) {
         "blocked"
     } else if asking {

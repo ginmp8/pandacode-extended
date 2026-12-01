@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
+
+The 0.3.168 candidate incorporates upstream Colab transport/authentication, runtime creation, deadline/cancellation and kernel recovery changes, with VM and MCP integration and external process cleanup. Native Colab, Settings, Windows process cleanup, updater installation and browser validation remain unverified. Earlier installer artifacts (0.3.165) do not validate the new application identity. Exact parent CI was green; candidate CI remains pending.
+
 ## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
 
 The 0.3.167 routing and team-catalog regression suite is imported, including the Architect dispatch case; Rust, Node, native Settings and external integrations remain unverified for this candidate. Earlier 0.3.165 installer artifacts are not current build evidence.

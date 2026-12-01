@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
+
+Application 0.3.168 updates the four npm/Cargo version-only files and the Tauri identity; existing dependency resolutions, overrides and X25519 remediation are retained. Upstream Colab authentication, TLS and cancellation hardening is inherited. No new dependency vulnerability remediation is claimed. Candidate npm and RustSec audits are pending.
+
 ## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
 
 Application identity advances to 0.3.167 only: the upstream npm and Cargo changes affect the application version fields, not dependency resolutions. Existing Extended overrides and X25519 remediation remain unchanged; candidate audits remain pending.

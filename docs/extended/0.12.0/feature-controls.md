@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
+
+The inherited Colab and VM tool deadline changes retain the Extended management admission checks (catalog filtering and dispatch), MCP strict-configuration regression, existing credential permissions and approval paths. The duplicate upstream sidebar updater banner is removed; the header update action remains, as do the Extended Off default and the pre-install admission recheck. Native On/Off and live Google Colab acceptance are pending.
+
 ## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
 
 The inherited Devin Medium preference is eligible only within the existing routing pool, honors explicit model tiers and exclusions, does not apply to Quality or failed assignments, and retains fallback candidates. Existing Extended Settings, authentication and authorization remain unchanged. Native acceptance remains pending.

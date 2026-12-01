@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
+
+Application identity and pinned source advance to 0.3.168; the Extended distribution remains 0.12.0 DRAFT. All 30 delta paths are incorporated or reconciled in the candidate, including the upstream deletion of the obsolete banner spec. Parent push and PR CI passed 11/11 each. Local Git DNS failed; Cargo and GH CLI are unavailable; candidate release, Node, Rust, browser and native checks are not executed locally. No release, tag, installer or deployment authorized.
+
 ## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
 
 Inherited model routing changes from fork main `ff89bb77cf4feda5259ccc3cbdee24aed1b826e2`: nine new model cards, verified Devin aliases, eligible fresh medium-work preference and a configurable Devin team-catalog slot. Upstream routing and team-catalog tests are imported; the Architect dispatch regression is added without replacing Extended tests. Application manifests and source pins advance to 0.3.167; Extended 0.12.0 remains DRAFT. No dependency, feature-control, workflow or publication policy changes. Exact parent `f47c98c0f3e3e897017b49f607a72af3b4bc15a4` passed both [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46490998694) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46491014727), 11/11 each. Candidate CI and native acceptance remain pending; prior installer artifacts are 0.3.165. Local Git DNS failed and Cargo/GH CLI are unavailable. No full functional parity or release approval claimed.

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Mobile minimatch security checkpoint
+
+Parent CI [46722413286](https://github.com/ginmp8/pandacode-extended/actions/runs/46722413286/job/142928027962) reported [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) in mobile minimatch 11.0.5. Pin 11.0.7 using [registry metadata](https://registry.npmjs.org/minimatch/11.0.7), preserving the brace-expansion and matcher overrides, dependencies, engines, and all other lock records. Six lock entries and both existing regression expectations are aligned; static JSON comparison passed. This is not a claim of exploitation or a successful audit of the new SHA; npm install, runtime tests and audit remain unverified locally. No audit gate or application identity change.
+
 ## 2026-12-01 — PandaOS native checkpoint
 
 Add the upstream direct SHA-1 dependency for SSH known-host compatibility, retaining the existing locked 0.10.7 record and all Extended remediation pins. App version remains 0.3.168 until closure; locked compilation and candidate audit remain pending.

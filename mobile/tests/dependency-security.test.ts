@@ -51,7 +51,7 @@ test('minimatch override resolves the existing patched brace-expansion lock entr
   const manifest = require('../package.json') as { overrides: { minimatch: { '.': string; 'brace-expansion': string } } };
   const lock = require('../package-lock.json') as { packages: Record<string, { version?: string; dependencies?: Record<string, string> }> };
   const rule = manifest.overrides.minimatch;
-  assert.equal(rule['.'], '11.0.5');
+  assert.equal(rule['.'], '11.0.7');
   assert.equal(rule['brace-expansion'], '5.0.12');
   assert.equal(lock.packages['node_modules/brace-expansion']?.version, rule['brace-expansion']);
   for (const [path, record] of Object.entries(lock.packages)) {
@@ -68,7 +68,7 @@ test('mobile lockfile retains the patched spawn and glob dependency chain', () =
   const fixed = {
     "cross-spawn": "7.1.0",
     "glob": "14.0.6",
-    "minimatch": "11.0.5",
+    "minimatch": "11.0.7",
     "@isaacs/nonrecursive-glob-match": "1.1.0"
   };
   assert.equal(manifest.overrides['cross-spawn'], fixed['cross-spawn']);

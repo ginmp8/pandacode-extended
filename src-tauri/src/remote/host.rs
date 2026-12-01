@@ -953,30 +953,24 @@ async fn task_root(state: &AppState, session_id: &str) -> Result<PathBuf> {
     .await
 }
 
-async fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, i64)> {
-    let store = state.store.clone();
-    let session_id = session_id.to_owned();
-    crate::blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
-        let number = task.pull_request.as_ref().map(|link| link.number).ok_or("This task has no linked pull request.")?;
-        let root = store.workspace_root(&task.project_id, Some(&session_id))?;
-        Ok((root, number))
-    })
-    .await
+async fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, String, i64)> {
+    optional_pull(state, session_id).await?.ok_or_else(|| "This task has no linked pull request.".into())
 }
 
-async fn optional_pull(state: &AppState, session_id: &str) -> Result<Option<(PathBuf, i64)>> {
+async fn optional_pull(state: &AppState, session_id: &str) -> Result<Option<(PathBuf, String, i64)>> {
     let store = state.store.clone();
     let session_id = session_id.to_owned();
     crate::blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
-        let Some(number) = task.pull_request.map(|link| link.number) else { return Ok(None) };
-        let root = store.workspace_root(&task.project_id, Some(&session_id))?;
-        Ok(Some((root, number)))
-    })
-    .await
+        let (root, link) = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let task = local_session_from(&store, &session_id)?;
+            let Some(link) = task.pull_request else { return Ok(None) };
+            let root = store.workspace_root(&task.project_id, Some(&session_id))?;
+            (root, link)
+        };
+        let repo = crate::github_pull::pinned_repo(&root, Some(&link.url))?;
+        Ok(Some((root, repo, link.number)))
+    }).await
 }
 
 async fn run(app: &tauri::AppHandle, from: &str, call: Call, full_access: bool) -> Result<Value> {
@@ -1898,35 +1892,35 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             Ok(json!({}))
         }
         Call::Pull { session_id } => {
-            let Some((root, number)) = optional_pull(&state, &session_id).await? else { return Ok(json!({"pull": null })) };
-            let pull = pull_detail_cached(&session_id, root, number).await?;
+            let Some((root, repo, number)) = optional_pull(&state, &session_id).await? else { return Ok(json!({"pull": null })) };
+            let pull = pull_detail_cached(&session_id, root, repo, number, crate::workspace::Trust::phone(full_access)).await?;
             Ok(json!({"pull": pull}))
         }
         Call::PullDiff { session_id, path } => {
-            let (root, number) = linked_pull(&state, &session_id).await?;
+            let (root, repo, number) = linked_pull(&state, &session_id).await?;
             if let Some(path) = path {
                 let full = super::grants::scope_name(app, from) == Some("full");
                 let (check_root, check_path) = (root.clone(), path.clone());
                 let (secret, linked) = crate::blocking(move || Ok((secret_path(&check_root, &check_path), crate::workspace::hard_linked(&check_root.join(&check_path))))).await?;
                 if !full && secret { return Err(SECRET_DIFF_REFUSED.into()); }
                 if linked { return Ok(hard_linked_pull_patch()); }
-                let reply = pull_diff_cached(&session_id, root.clone(), number, path).await?;
+                let reply = pull_diff_cached(&session_id, root.clone(), repo, number, path, crate::workspace::Trust::phone(full_access)).await?;
                 if full { Ok(reply) } else { crate::blocking(move || Ok(without_secret_pull_patch(&root, reply))).await }
             } else {
-                let pull = pull_detail_cached(&session_id, root, number).await?;
+                let pull = pull_detail_cached(&session_id, root, repo, number, crate::workspace::Trust::phone(full_access)).await?;
                 Ok(fit_pull_files(pull["files"].clone()))
             }
         }
         Call::PullMerge { session_id, method } => {
             let merging = claim_merge(&session_id)?;
-            let (root, number) = linked_pull(&state, &session_id).await?;
+            let (root, repo, number) = linked_pull(&state, &session_id).await?;
             crate::github_pull::merge_flag(&method)?;
             let store = state.store.clone();
             let cache_session_id = session_id.clone();
             crate::blocking(move || {
                 // Hold the claim until the blocking GitHub call actually returns, even if the async caller drops.
                 let _merging = merging;
-                let link = crate::github_pull::merge(&root, number, &method)?;
+                let link = crate::github_pull::merge_as(&root, Some(&repo), number, &method, crate::workspace::Trust::phone(full_access))?;
                 store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link)).map(|_| ())
             })
             .await?;
@@ -1934,7 +1928,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let _ = app.emit("sessions-changed", ());
             Ok(json!({}))
         }
-        Call::PullDetect { session_id } => detect_pull(app, &state, &session_id).await,
+        Call::PullDetect { session_id } => detect_pull(app, &state, &session_id, full_access).await,
         Call::Changes { session_id } => {
             let root = task_root(&state, &session_id).await?;
             crate::blocking(move || {
@@ -2416,16 +2410,18 @@ struct PullCacheEntry {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PullFlightKey {
-    Detail(String, i64),
-    Diff(String, i64, String),
-    Detect(String, i64, Option<i64>),
+    Detail(PullIdentity),
+    Diff(PullIdentity, String),
+    Detect(DetectIdentity),
 }
+type PullIdentity = (String, String, i64, crate::workspace::Trust);
+type DetectIdentity = (String, i64, Option<String>, Vec<String>, crate::workspace::Trust);
 
 #[derive(Default)]
 struct PullCache {
-    details: HashMap<(String, i64), PullCacheEntry>,
-    diffs: HashMap<(String, i64, String), PullCacheEntry>,
-    detects: HashMap<(String, i64, Option<i64>), PullCacheEntry>,
+    details: HashMap<PullIdentity, PullCacheEntry>,
+    diffs: HashMap<(PullIdentity, String), PullCacheEntry>,
+    detects: HashMap<DetectIdentity, PullCacheEntry>,
     flights: HashMap<PullFlightKey, Arc<tokio::sync::Mutex<()>>>,
     /// Per task, bumped by every [`invalidate_pull_cache`]: a fetch stores its result only if
     /// the generation it read before fetching is still current, so one that started before an
@@ -2441,9 +2437,9 @@ impl PullCache {
 
     fn invalidate(&mut self, session_id: &str) {
         *self.generations.entry(session_id.to_owned()).or_insert(0) += 1;
-        self.details.retain(|(id, _), _| id != session_id);
-        self.diffs.retain(|(id, _, _), _| id != session_id);
-        self.detects.retain(|(id, _, _), _| id != session_id);
+        self.details.retain(|(id, _, _, _), _| id != session_id);
+        self.diffs.retain(|((id, _, _, _), _), _| id != session_id);
+        self.detects.retain(|(id, _, _, _, _), _| id != session_id);
     }
 
     /// Whether a fetch for `session_id` that read generation `started` may store its result.
@@ -2489,19 +2485,19 @@ fn pull_flight(key: PullFlightKey) -> Arc<tokio::sync::Mutex<()>> {
     })
 }
 
-async fn pull_detail_cached(session_id: &str, root: PathBuf, number: i64) -> Result<Value> {
-    let key = (session_id.to_owned(), number);
+async fn pull_detail_cached(session_id: &str, root: PathBuf, repo: String, number: i64, trust: crate::workspace::Trust) -> Result<Value> {
+    let key = (session_id.to_owned(), repo.to_ascii_lowercase(), number, trust);
     if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key)) {
         return Ok(value);
     }
-    let flight = pull_flight(PullFlightKey::Detail(key.0.clone(), key.1));
+    let flight = pull_flight(PullFlightKey::Detail(key.clone()));
     let _flight = flight.lock().await;
     // The generation is read with the cache check, before fetching.
     let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key).ok_or_else(|| cache.generation(session_id))) {
         Ok(value) => return Ok(value),
         Err(started) => started,
     };
-    let mut value = serde_json::to_value(crate::blocking(move || crate::github_pull::detail(&root, number)).await?)
+    let mut value = serde_json::to_value(crate::blocking(move || crate::github_pull::detail_as(&root, Some(&repo), number, trust)).await?)
         .map_err(|error| error.to_string())?;
     fit_pull_detail(&mut value);
     with_pull_cache(|cache| {
@@ -2512,19 +2508,19 @@ async fn pull_detail_cached(session_id: &str, root: PathBuf, number: i64) -> Res
     Ok(value)
 }
 
-async fn pull_diff_cached(session_id: &str, root: PathBuf, number: i64, path: String) -> Result<Value> {
-    let key = (session_id.to_owned(), number, path.clone());
+async fn pull_diff_cached(session_id: &str, root: PathBuf, repo: String, number: i64, path: String, trust: crate::workspace::Trust) -> Result<Value> {
+    let key = ((session_id.to_owned(), repo.to_ascii_lowercase(), number, trust), path.clone());
     if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key)) {
         return Ok(value);
     }
-    let flight = pull_flight(PullFlightKey::Diff(key.0.clone(), key.1, key.2.clone()));
+    let flight = pull_flight(PullFlightKey::Diff(key.0.clone(), key.1.clone()));
     let _flight = flight.lock().await;
     let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key).ok_or_else(|| cache.generation(session_id))) {
         Ok(value) => return Ok(value),
         Err(started) => started,
     };
     let value = crate::blocking(move || {
-        let diff = crate::github_pull::diff(&root, number)?;
+        let diff = crate::github_pull::diff_as(&root, Some(&repo), number, trust)?;
         let (patch, truncated) = pull_file_patch(&diff.patch, &path, diff.truncated);
         let (patch, truncated) = bounded_diff(patch, truncated);
         Ok(json!({"patch": patch, "truncated": truncated}))
@@ -2538,21 +2534,23 @@ async fn pull_diff_cached(session_id: &str, root: PathBuf, number: i64, path: St
     Ok(value)
 }
 
-fn cached_pull_detect(session_id: &str, latest_message_id: i64, existing_number: Option<i64>) -> Option<Value> {
-    let key = (session_id.to_owned(), latest_message_id, existing_number);
-    with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, &key))
+fn cached_pull_detect(key: &DetectIdentity) -> Option<Value> {
+    with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, key))
 }
 
-fn store_pull_detect(session_id: &str, latest_message_id: i64, existing_number: Option<i64>, value: Value) {
-    let key = (session_id.to_owned(), latest_message_id, existing_number);
-    with_pull_cache(|cache| store_pull_entry(&mut cache.detects, key, value));
+fn store_pull_detect(key: DetectIdentity, started: u64, value: Value) {
+    with_pull_cache(|cache| {
+        if cache.may_store(&key.0, started) {
+            store_pull_entry(&mut cache.detects, key, value);
+        }
+    });
 }
 
 fn invalidate_pull_cache(session_id: &str) {
     with_pull_cache(|cache| cache.invalidate(session_id));
 }
 
-async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str) -> Result<Value> {
+async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str, full_access: bool) -> Result<Value> {
     let store = state.store.clone();
     let session_id_owned = session_id.to_owned();
     let context = crate::blocking(move || {
@@ -2576,46 +2574,55 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str)
             return Ok(None);
         }
         let root = store.workspace_root(&task.project_id, Some(&session_id_owned))?;
-        Ok(Some((root, turn, started, task.pull_request.map(|link| link.number), latest_message_id)))
+        Ok(Some((root, turn, started, task.pull_request.map(|link| link.url), latest_message_id)))
     })
     .await?;
-    let Some((root, turn, started, existing_number, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
-    if let Some(value) = cached_pull_detect(session_id, latest_message_id, existing_number) {
-        return Ok(value);
-    }
-    let flight = pull_flight(PullFlightKey::Detect(session_id.to_owned(), latest_message_id, existing_number));
+    let Some((root, turn, started, existing_url, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
+    let trust = crate::workspace::Trust::phone(full_access);
+    let (repo_root, prior_url) = (root.clone(), existing_url.clone());
+    let repos = crate::blocking(move || {
+        let mut repos = crate::github_hub::github_remotes(&repo_root);
+        if let Ok(linked) = crate::github_pull::pinned_repo(&repo_root, prior_url.as_deref()) {
+            if !repos.contains(&linked) { repos.push(linked); }
+        }
+        Ok(repos)
+    }).await?;
+    if repos.is_empty() { return Ok(json!({"pull": null})); }
+    let key = (session_id.to_owned(), latest_message_id, existing_url.clone(), repos.clone(), trust);
+    if let Some(value) = cached_pull_detect(&key) { return Ok(value); }
+    let flight = pull_flight(PullFlightKey::Detect(key.clone()));
     let _flight = flight.lock().await;
-    if let Some(value) = cached_pull_detect(session_id, latest_message_id, existing_number) {
-        return Ok(value);
-    }
+    let started_generation = match with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(generation) => generation,
+    };
     let detect_root = root.clone();
     let detection = crate::blocking(move || {
-        let repo = match crate::github::repository(&detect_root) {
-            Ok(repo) => repo,
-            Err(error) if error.is_empty() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let branch = crate::workspace::git_status(&detect_root).map(|status| status.branch).unwrap_or_default();
-        crate::github_pull::detect(&detect_root, &repo, &turn, &branch, started)
-    })
-    .await?;
+        // Only the branch is needed; do not refresh the entire working tree.
+        let branch = crate::workspace::git_inspect_for_phone(&detect_root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 8192, Duration::from_secs(10), full_access)
+            .ok().filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout.bytes).trim().to_owned())
+            .unwrap_or_default();
+        crate::github_pull::detect_in_as(&detect_root, &repos, &turn, &branch, started, trust)
+    }).await?;
     let Some(link) = detection else {
         let value = json!({"pull": null});
-        store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+        store_pull_detect(key, started_generation, value.clone());
         return Ok(value);
     };
-    if existing_number == Some(link.number) {
+    if existing_url.as_deref() == Some(link.url.as_str()) {
         let value = json!({"pull": null});
-        store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+        store_pull_detect(key, started_generation, value.clone());
         return Ok(value);
     }
-    let pull = pull_detail_cached(session_id, root, link.number).await?;
+    let repo = crate::github_pull::pinned_repo(&root, Some(&link.url))?;
+    let pull = pull_detail_cached(session_id, root, repo, link.number, trust).await?;
     let store = state.store.clone();
     let session_id_owned = session_id.to_owned();
     let saved_link = link.clone();
     let saved = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id_owned)?.pull_request.is_some_and(|current| current.number == saved_link.number) {
+        if store.session(&session_id_owned)?.pull_request.map(|current| current.url) != existing_url {
             return Ok(false);
         }
         store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
@@ -2626,7 +2633,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str)
         let _ = app.emit("sessions-changed", ());
     }
     let value = if saved { json!({"pull": pull}) } else { json!({"pull": null}) };
-    store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+    store_pull_detect(key, started_generation, value.clone());
     Ok(value)
 }
 
@@ -4902,7 +4909,7 @@ mod tests {
 
     #[test]
     fn concurrent_pull_misses_for_the_same_key_share_a_flight() {
-        let key = PullFlightKey::Detail("flight-test-task".into(), 101);
+        let key = PullFlightKey::Detail(("flight-test-task".into(), "owner/repo".into(), 101, crate::workspace::Trust::phone(false)));
         let first = pull_flight(key.clone());
         let second = pull_flight(key);
         assert!(Arc::ptr_eq(&first, &second));
@@ -5740,7 +5747,7 @@ mod tests {
         let source = include_str!("host.rs");
         let call = &source[source.find("Call::PullMerge { session_id, method } => {").unwrap()..];
         let call = &call[..call.find("Ok(json!({}))").unwrap()];
-        assert!(call.find("claim_merge(&session_id)?").unwrap() < call.find("crate::github_pull::merge(").unwrap());
+        assert!(call.find("claim_merge(&session_id)?").unwrap() < call.find("crate::github_pull::merge_as(").unwrap());
     }
 
     #[test]
@@ -5748,7 +5755,7 @@ mod tests {
         let mut cache = PullCache::default();
         let before = cache.generation("task");
         assert!(cache.may_store("task", before), "nothing invalidated: store");
-        store_pull_entry(&mut cache.details, ("task".to_owned(), 7), json!({"number": 7}));
+        store_pull_entry(&mut cache.details, ("task".to_owned(), "owner/repo".into(), 7, crate::workspace::Trust::phone(false)), json!({"number": 7}));
         let other = cache.generation("other");
         cache.invalidate("task");
         assert!(cache.details.is_empty(), "invalidate clears the task's entries");
@@ -5766,6 +5773,19 @@ mod tests {
             assert!(read < body.find("crate::blocking(").unwrap(), "{name}: read before fetching");
             assert!(body.contains("if cache.may_store(session_id, started)"), "{name}: store only if unchanged");
         }
+    }
+
+
+    #[test]
+    fn remote_pull_cache_separates_repository_and_trust() {
+        let mut cache = PullCache::default();
+        let key = ("task".to_owned(), "up/stream".to_owned(), 7, crate::workspace::Trust::phone(false));
+        store_pull_entry(&mut cache.details, key.clone(), json!({"number": 7}));
+        assert!(cached_pull_entry(&mut cache.details, &key).is_some());
+        assert!(cached_pull_entry(&mut cache.details, &("task".into(), "me/fork".into(), 7, crate::workspace::Trust::phone(false))).is_none());
+        assert!(cached_pull_entry(&mut cache.details, &("task".into(), "up/stream".into(), 7, crate::workspace::Trust::phone(true))).is_none());
+        cache.invalidate("task");
+        assert!(cached_pull_entry(&mut cache.details, &key).is_none());
     }
 
 }

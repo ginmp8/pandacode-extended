@@ -234,6 +234,174 @@ fn skip_submodule_args() -> Vec<&'static str> {
 }
 
 
+/// Trust boundary for Git commands delegated to GitHub CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Trust {
+    Desktop,
+    Phone { full_access: bool },
+}
+impl Trust {
+    pub fn phone(full_access: bool) -> Self { Self::Phone { full_access } }
+    pub fn untrusted(self) -> bool { matches!(self, Self::Phone { full_access: false }) }
+}
+
+const PLAIN_SCHEMES: [&str; 6] = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
+
+/// Whether a remote URL reaches another machine through Git's own transports: a plain-scheme
+/// URL or scp-like `host:path`. Never a local path or `file://` (the target repository's
+/// receive hooks would run), `<helper>::<address>`, `ext::`, an unknown scheme (a
+/// `git-remote-<scheme>` helper) or a value that starts like an option.
+fn plain_remote_url(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return false;
+    }
+    match value.split_once("://") {
+        Some((scheme, _)) => PLAIN_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()),
+        None => scp_like_url(value),
+    }
+}
+
+/// `host:path` as Git reads it: a colon before any slash, with a host longer than one letter
+/// (`C:` is a Windows drive). Anything else is a local path.
+fn scp_like_url(value: &str) -> bool {
+    if value.contains("::") {
+        return false;
+    }
+    let Some((host, _)) = value.split_once(':') else { return false };
+    host.len() > 1 && !host.contains(['/', '\\'])
+}
+
+/// Whether `branch.*.remote`/`pushRemote` names a remote (resolved through `remote.*.url`,
+/// which the allowlist checks itself) or holds a plain network URL. `.` (this repository) and
+/// anything path-like refuse: Git would push into a local repository.
+fn plain_remote_name(value: &str) -> bool {
+    let value = value.trim();
+    if value.contains(':') {
+        return plain_remote_url(value);
+    }
+    !value.is_empty() && !value.starts_with(['-', '.']) && !value.contains(['/', '\\'])
+}
+
+/// Whether a repository-local config entry is one PandaCode knows runs no program, so a phone
+/// may use Git on the checkout with hooks skipped. An allowlist: anything else (filters, diff
+/// and merge drivers, signing programs, `url.*.insteadOf`, `protocol.*`, `core.sshCommand`,
+/// `core.alternateRefsCommand`, includes, credential helpers, keys Git adds later…) refuses.
+/// `core.hooksPath` and `core.fsmonitor` are allowed because every hooks-skipped call
+/// overrides both on the command line (see `tool_git_env`).
+fn config_entry_is_inert(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let Some((section, rest)) = key.split_once('.') else { return false };
+    let (sub, name) = match rest.rsplit_once('.') {
+        Some((sub, name)) => (Some(sub), name),
+        None => (None, rest),
+    };
+    let flag = || matches!(value.trim().to_ascii_lowercase().as_str(), "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0");
+    match (section, sub.is_some(), name) {
+        (
+            "core",
+            false,
+            "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode" | "symlinks"
+            | "autocrlf" | "eol" | "safecrlf" | "sparsecheckout" | "sparsecheckoutcone" | "hookspath" | "untrackedcache"
+            | "checkstat" | "trustctime" | "quotepath",
+        ) => true,
+        ("core", false, "fsmonitor") => flag(),
+        ("remote", true, "url" | "pushurl") | ("submodule", true, "url") => plain_remote_url(value),
+        ("branch", true, "remote" | "pushremote") => plain_remote_name(value),
+        (
+            "remote",
+            true,
+            "fetch" | "push" | "tagopt" | "prune" | "prunetags" | "mirror" | "promisor" | "partialclonefilter" | "skipdefaultupdate" | "skipfetchall",
+        ) => true,
+        ("branch", true, "merge" | "rebase" | "description") => true,
+        ("submodule", _, "active") => true,
+        ("user", false, "name" | "email") => true,
+        ("pull", false, "rebase" | "ff") => true,
+        ("push", false, "default" | "autosetupremote") => true,
+        ("init", false, "defaultbranch") => true,
+        ("extensions", false, "worktreeconfig" | "objectformat" | "refstorage" | "partialclone") => true,
+        ("fetch", false, "prune" | "prunetags") => true,
+        // Thresholds and expiry times only: `gc.recentObjectsHook` is a shell command, and any
+        // other gc key Git adds later refuses until it is vetted here.
+        (
+            "gc",
+            false,
+            "auto" | "autopacklimit" | "autodetach" | "reflogexpire" | "reflogexpireunreachable" | "pruneexpire" | "worktreepruneexpire"
+            | "packrefs" | "aggressivewindow" | "aggressivedepth" | "bigpackthreshold" | "logexpiry",
+        ) => true,
+        ("gc", true, "reflogexpire" | "reflogexpireunreachable") => true,
+        // Signing uses the user's own (global) gpg settings; a local gpg.* key refuses.
+        ("commit", false, "gpgsign") => flag(),
+        // Written by `git lfs install`; the LFS filter itself lives in the user's global config.
+        ("lfs", false, "repositoryformatversion") | ("lfs", true, "access") => true,
+        _ => false,
+    }
+}
+
+/// The keys PandaCode cannot vouch for among `git config --null --list` output (`key\nvalue\0`).
+fn program_config_keys(listing: &[u8]) -> Vec<String> {
+    let mut keys: Vec<String> = String::from_utf8_lossy(listing)
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            (!key.is_empty() && !config_entry_is_inert(key, value)).then(|| key.to_string())
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+pub(crate) const TOOL_GIT_CONFIG: [(&str, &str); 6] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("protocol.ext.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+];
+
+/// Environment for a tool that runs Git itself on a phone's behalf: nothing for the desktop or
+/// a Full-access phone; for an untrusted phone [`UNTRUSTED_ENV`] plus [`TOOL_GIT_CONFIG`] as
+/// environment config (which outranks every config file, like `-c`).
+pub(crate) fn tool_git_env(trust: Trust) -> Vec<(String, String)> {
+    if !trust.untrusted() {
+        return Vec::new();
+    }
+    let mut env: Vec<(String, String)> = UNTRUSTED_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+    env.push(("GIT_CONFIG_COUNT".into(), TOOL_GIT_CONFIG.len().to_string()));
+    for (index, (key, value)) in TOOL_GIT_CONFIG.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{index}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
+    }
+    env
+}
+
+/// Check repository-local programs before an untrusted phone's GitHub merge.
+pub(crate) fn refuse_untrusted_programs(root: &Path, trust: Trust) -> Result<(), String> {
+    if !trust.untrusted() { return Ok(()); }
+    let mut keys: Vec<String> = local_config_listings(root)?.iter().flat_map(|listing| program_config_keys(listing)).collect();
+    keys.sort();
+    keys.dedup();
+    if !keys.is_empty() {
+        return Err(format!("This repository's git config runs programs ({}); turn on Full access for remote tasks on this computer to merge from the phone.", keys.join(", ")));
+    }
+    refuse_submodules_for(root, "merge")
+}
+
+fn refuse_submodules_for(root: &Path, action: &str) -> Result<(), String> {
+    let mut found = root.join(".gitmodules").exists() || root.join(".git").join("modules").exists();
+    if !found {
+        let output = checked(run_git(root, &["rev-parse", "--git-common-dir"], 8192, false)?)?;
+        let common = String::from_utf8_lossy(&output.bytes).trim_end_matches(['\n', '\r']).to_string();
+        found = !common.is_empty() && root.join(common).join("modules").exists();
+    }
+    if found {
+        return Err(format!("This repository has submodules, which carry their own git config; turn on Full access for remote tasks on this computer to {action} from the phone."));
+    }
+    Ok(())
+}
+
 fn local_config_listings(root: &Path) -> Result<Vec<Vec<u8>>, String> {
     const LIMIT: usize = 256 * 1024;
     let mut listings = Vec::new();
@@ -3036,4 +3204,37 @@ mod tests {
         ]);
         assert!(legacy_worktree_parent(&unrelated, std::slice::from_ref(&fixture.root)).is_none());
     }
+
+    #[test]
+    fn program_config_keys_cover_drivers_signing_and_transports() {
+        let listing = b"core.bare\nfalse\0filter.lfs.process\ngit-lfs\0diff.pdf.textconv\npdftotext\0diff.external\nx\0merge.ours.driver\ntrue\0gpg.program\ngpg2\0gpg.ssh.program\nx\0core.sshcommand\nssh\0core.fsmonitor\n./hook\0credential.helper\nstore\0credential.https://h.helper\nx\0includeif.gitdir:/x.path\ny\0remote.origin.url\next::sh -c x\0remote.up.url\nhttps://h/x\0user.name\nme\0";
+        assert_eq!(
+            program_config_keys(listing),
+            ["core.fsmonitor", "core.sshcommand", "credential.helper", "credential.https://h.helper", "diff.external", "diff.pdf.textconv", "filter.lfs.process", "gpg.program", "gpg.ssh.program", "includeif.gitdir:/x.path", "merge.ours.driver", "remote.origin.url"]
+        );
+    }
+
+
+    #[test]
+    fn the_allowlist_takes_only_keys_known_to_run_nothing() {
+        let listing = b"core.repositoryformatversion\n0\0core.filemode\ntrue\0core.hookspath\n.husky\0remote.origin.url\ngit@github.com:o/r.git\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0branch.release-0.3.18.remote\norigin\0branch.feat/x.pushremote\nhttps://github.com/o/r.git\0branch.main.merge\nrefs/heads/main\0user.email\na@b\0commit.gpgsign\nfalse\0submodule.lib.url\nhttps://h/lib\0lfs.repositoryformatversion\n0\0gc.auto\n0\0";
+        assert!(program_config_keys(listing).is_empty(), "{:?}", program_config_keys(listing));
+        let listing = b"url.ext::sh -c touch% x.insteadof\nhttps://e/\0url.ext::y.pushinsteadof\nhttps://e/\0protocol.allow\nalways\0gpg.ssh.defaultkeycommand\nx\0core.alternaterefscommand\nx\0remote.a.url\ncodecommit::us-east-1://r\0remote.b.url\nevil://h/r\0remote.c.url\n-oProxyCommand=x\0branch.m.remote\next::sh\0submodule.s.update\n!sh\0remote.d.vcs\nx\0core.editor\nx\0commit.gpgsign\nsometimes\0";
+        assert_eq!(
+            program_config_keys(listing),
+            ["branch.m.remote", "commit.gpgsign", "core.alternaterefscommand", "core.editor", "gpg.ssh.defaultkeycommand", "protocol.allow", "remote.a.url", "remote.b.url", "remote.c.url", "remote.d.vcs", "submodule.s.update", "url.ext::sh -c touch% x.insteadof", "url.ext::y.pushinsteadof"]
+        );
+        assert!(plain_remote_url("ssh://[::1]/repo") && plain_remote_url("HTTPS://h/r") && plain_remote_url("git@github.com:o/r.git") && plain_remote_url("host:repo"));
+        assert!(!plain_remote_url("ext::sh") && !plain_remote_url("foo::bar") && !plain_remote_url("hg://h/r"));
+        // Round 7: a local-path or file:// remote runs the target repository's receive hooks.
+        for local in ["/srv/git/r.git", "../lib", "./x", "r.git", "file:///srv/r.git", "FILE://h/r", "C:\\repo", "C:/repo", "a/b:c", ""] {
+            assert!(!plain_remote_url(local), "{local}");
+        }
+        assert!(plain_remote_name("origin") && plain_remote_name("up-stream") && plain_remote_name("https://h/r"));
+        for local in [".", "..", "../x", "/srv/r", "a/b", "file:///r", "-x", ""] {
+            assert!(!plain_remote_name(local), "{local}");
+        }
+        assert_eq!(program_config_keys(b"submodule.lib.url\n../lib\0remote.o.url\n/srv/r\0remote.o.pushurl\nfile:///r\0branch.m.remote\n.\0"), ["branch.m.remote", "remote.o.pushurl", "remote.o.url", "submodule.lib.url"]);
+    }
+
 }

@@ -408,6 +408,103 @@ pub fn project_repo(root: &Path) -> Option<String> {
     repo_from_remote(&origin_url(&read_bounded(&path)?)?)
 }
 
+/// The repository `gh` itself acts on in the checkout at (or above) `root`, so a phone's pull
+/// requests and GitHub lists match the desktop's `gh` in a fork checkout (Round 22): the remote
+/// marked `gh-resolved` (`gh repo set-default`), then `upstream`, then `origin`. Like
+/// [`project_repo`] it only reads the config file and runs nothing.
+pub fn base_repo(root: &Path) -> Option<String> {
+    base_of(&remotes(&checkout_config(root)?))
+}
+
+/// Every GitHub repository the checkout's remotes name, [`base_repo`]'s first, without
+/// repeats; read like [`base_repo`]. `task.pullDetect` accepts pull request links in any of them.
+pub fn github_remotes(root: &Path) -> Vec<String> {
+    let Some(config) = checkout_config(root) else { return Vec::new() };
+    let remotes = remotes(&config);
+    let mut repos: Vec<String> = base_of(&remotes).into_iter().collect();
+    for repo in remotes.iter().filter_map(|remote| remote.url.as_deref().and_then(repo_from_remote)) {
+        if !repos.contains(&repo) {
+            repos.push(repo);
+        }
+    }
+    repos
+}
+
+fn checkout_config(root: &Path) -> Option<String> {
+    read_bounded(&git_common_dir(root)?.join("config"))
+}
+
+/// One `[remote "<name>"]` of a Git config: its last `url` and `gh-resolved` values.
+#[derive(Debug, Default, PartialEq)]
+struct Remote {
+    name: String,
+    url: Option<String>,
+    resolved: Option<String>,
+}
+
+/// `gh`'s choice among `remotes`: a `gh-resolved` remote (`base` means its own URL's
+/// repository, any other value names `owner/name` or `github.com/owner/name`), then
+/// `upstream`, then `origin`; only GitHub repositories count.
+fn base_of(remotes: &[Remote]) -> Option<String> {
+    let url_repo = |remote: &Remote| remote.url.as_deref().and_then(repo_from_remote);
+    let resolved = remotes.iter().find_map(|remote| {
+        let value = remote.resolved.as_deref()?.trim();
+        if value.is_empty() {
+            return None;
+        }
+        if value == "base" {
+            return url_repo(remote);
+        }
+        valid_repo(value.strip_prefix("github.com/").unwrap_or(value)).ok()
+    });
+    resolved.or_else(|| ["upstream", "origin"].iter().find_map(|name| remotes.iter().find(|remote| remote.name == *name).and_then(url_repo)))
+}
+
+/// The remotes of a Git config file's text, in order of first appearance, read as
+/// [`origin_url`] reads `origin` (no includes; the last value of a key wins).
+fn remotes(config: &str) -> Vec<Remote> {
+    let mut remotes: Vec<Remote> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut lines = config.lines();
+    while let Some(raw) = lines.next() {
+        let mut line = raw.trim_start();
+        if let Some(header) = line.strip_prefix('[') {
+            let Some((header, rest)) = header.split_once(']') else { continue };
+            current = section_remote(header.trim()).map(|name| match remotes.iter().position(|remote| remote.name == name) {
+                Some(at) => at,
+                None => {
+                    remotes.push(Remote { name, ..Remote::default() });
+                    remotes.len() - 1
+                }
+            });
+            line = rest.trim_start();
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+        }
+        let Some(at) = current else { continue };
+        let Some((name, _)) = line.split_once('=') else { continue };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("url") {
+            remotes[at].url = key_value(line, "url", &mut lines);
+        } else if name.eq_ignore_ascii_case("gh-resolved") {
+            remotes[at].resolved = key_value(line, "gh-resolved", &mut lines);
+        }
+    }
+    remotes
+}
+
+/// The remote a section header names: `remote "<name>"` (exact subsection) or the old
+/// lowercased `remote.<name>` form.
+fn section_remote(header: &str) -> Option<String> {
+    if let Some((name, sub)) = header.split_once(char::is_whitespace) {
+        let sub = sub.trim();
+        return (name.eq_ignore_ascii_case("remote") && sub.len() >= 2 && sub.starts_with('"') && sub.ends_with('"')).then(|| unescape_sub(&sub[1..sub.len() - 1]));
+    }
+    let (name, sub) = header.split_once('.')?;
+    (name.eq_ignore_ascii_case("remote") && !sub.is_empty()).then(|| sub.to_ascii_lowercase())
+}
+
 /// Largest Git config or `.git` file [`project_repo`] reads.
 const CONFIG_LIMIT: u64 = 256 * 1024;
 
@@ -724,6 +821,35 @@ mod tests {
             assert!(!body.contains("run_gh"), "{function} runs nothing");
         }
         assert!(!code.contains("include_path") && !code.contains("INCLUDE_DEPTH"), "Round 20: includes are not followed");
+    }
+
+
+    #[test]
+    fn base_repo_follows_gh_resolved_then_upstream_then_origin() {
+        let fork = "[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n[remote \"upstream\"]\n\turl = https://github.com/up/stream.git\n";
+        assert_eq!(base_of(&remotes(fork)).as_deref(), Some("up/stream"), "upstream before origin");
+        assert_eq!(base_of(&remotes("[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n")).as_deref(), Some("me/fork"));
+        let resolved = format!("{fork}[remote \"origin\"]\n\tgh-resolved = base\n");
+        assert_eq!(base_of(&remotes(&resolved)).as_deref(), Some("me/fork"), "gh repo set-default wins");
+        let named = "[remote \"mine\"]\n\turl = https://github.com/me/fork\n\tgh-resolved = other/repo\n[remote \"upstream\"]\n\turl = https://github.com/up/stream\n";
+        assert_eq!(base_of(&remotes(named)).as_deref(), Some("other/repo"), "a gh-resolved owner/name");
+        let hosted = "[remote.mine]\n\turl = https://github.com/me/fork\n\tGH-Resolved = github.com/other/hosted\n";
+        assert_eq!(base_of(&remotes(hosted)).as_deref(), Some("other/hosted"));
+        let not_github = "[remote \"upstream\"]\n\turl = https://gitlab.com/up/stream\n\tgh-resolved = base\n[remote \"origin\"]\n\turl = https://github.com/me/fork\n";
+        assert_eq!(base_of(&remotes(not_github)).as_deref(), Some("me/fork"), "only GitHub remotes count");
+        assert_eq!(base_of(&remotes("[remote \"Upstream\"]\n\turl = https://github.com/up/stream\n")), None, "names match exactly");
+        assert_eq!(base_of(&remotes("[core]\n\tgh-resolved = base\n\turl = https://github.com/no/core\n")), None);
+        let base = std::env::temp_dir().join(format!("pandacode-hub-base-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join(".git/config"), format!("{fork}[remote \"backup\"]\n\turl = https://github.com/me/backup\n[remote \"gitlab\"]\n\turl = https://gitlab.com/x/y\n")).unwrap();
+        assert_eq!(base_repo(&base).as_deref(), Some("up/stream"));
+        assert_eq!(project_repo(&base).as_deref(), Some("me/fork"), "project_repo still names origin");
+        assert_eq!(github_remotes(&base), ["up/stream", "me/fork", "me/backup"]);
+        std::fs::write(base.join(".git/config"), resolved).unwrap();
+        assert_eq!(base_repo(&base).as_deref(), Some("me/fork"));
+        assert_eq!(github_remotes(&base), ["me/fork", "up/stream"]);
+        assert_eq!(base_repo(&base.join("missing")), base_repo(&base), "found from inside the checkout");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
 }

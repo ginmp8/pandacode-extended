@@ -97,7 +97,53 @@ test('file cache releases an undone draft and leaves an in-flight save intact', 
   assert.equal(saving.draft, saved);
 });
 
-// The source's editor undo/reopen integration regression is tracked separately until the editor host is reconciled.
+test('reopening an evicted text tab after undo reloads it cleanly', async () => {
+  const body = { classList: { add() {} }, isConnected: true };
+  const strip = { contains: () => false, querySelector: () => null, addEventListener() {} };
+  const view = { ...strip, dataset: {}, querySelector: selector => selector === '.file-view-body' ? body : null };
+  const pane = { ...strip, querySelector: selector => selector === '#file-tabs' ? strip : view, focus() {} };
+  const document = { querySelector: selector => selector === '#file-panel' ? pane : { append() {} } };
+  let edit, opened;
+  const { createFileTabs } = load('file-tabs', { document, CSS: { escape: String } }, {
+    './dom': { escape: String, fileIcon: () => '', icon: () => '' },
+    './file-window': { createFileWindow: () => ({ show() {}, hide() {} }) },
+    './file-links': { isPreviewableFile: () => false },
+    './diff-viewer': {
+      mountCodeEditor(_body, _path, content, _key, onChange) {
+        edit = onChange;
+        opened = content;
+        return { dispose() {} };
+      },
+    },
+    './error-text': { errorText: error => { throw error; } },
+  });
+  const context = { projectId: 'project' };
+  const path = 'large.txt', original = 'x'.repeat(32 * 1024 * 1024 + 1);
+  let reads = 0;
+  const files = createFileTabs({
+    async call(command) {
+      if (command === 'workspace_file_stamp') return 'stamp';
+      assert.equal(command, 'read_file');
+      return ++reads === 1 ? original : 'updated on disk';
+    },
+    canAttach: () => false, emptied() {},
+  });
+  const settle = () => new Promise(setImmediate);
+  files.show('one', 'workspace');
+  files.open(path, context);
+  await settle();
+  assert.equal(opened, original);
+  edit('edited');
+  assert.equal(files.hasChanges(context, path), true);
+  edit(original);
+  files.show('two', 'workspace');
+  assert.equal(files.hasChanges(context, path), false);
+  files.show('one', 'workspace');
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(opened, 'updated on disk');
+  assert.equal(files.hasChanges(context, path), false);
+});
 
 test('PR caches cap details and pending patches by count while protecting the mounted PR', () => {
   const { trimPullCaches } = load('github-pull');

@@ -2,11 +2,12 @@ import type { FileEntry } from './types';
 
 type Args = Record<string, any>;
 const initial: Record<string, string[]> = {
-  '': ['src/', 'public/', 'index.html', 'package.json', 'README.md', 'tsconfig.json', 'report.pdf', 'proposal.docx', 'budget.xlsx', 'screenshot.png'],
+  '': ['src/', 'public/', 'index.html', 'package.json', 'README.md', 'tsconfig.json', 'report.pdf', 'proposal.docx', 'budget.xlsx', 'screenshot.png', '.gitignore', 'docs/'],
   src: ['components/', 'lib/', 'main.ts', 'style.css'],
   public: ['favicon.svg'],
   'src/components': ['search.ts', 'search.test.ts'],
-  'src/lib': ['search.ts', 'search.test.ts'],
+  'src/lib': ['search.ts', 'search.test.ts', 'search-index.ts'],
+  docs: ['design notes.md'],
 };
 export function createPreviewFileExplorer() {
   const workspaces = new Map<string, { files: Map<string, FileEntry>; contents: Map<string, string>; revisions: Map<string, number> }>();

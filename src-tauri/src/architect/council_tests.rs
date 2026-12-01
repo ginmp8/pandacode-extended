@@ -315,6 +315,11 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
             ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
               VALUES('finding-owner','direct','finding-thread',?1,1)",
              "DELETE FROM bot_threads WHERE session_id=?1"),
+            ("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')",
+             "DELETE FROM architect_teams WHERE session_id=?1"),
+            ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+              VALUES(?1,'foreign-request','dispatch','{}','foreign-worker')",
+             "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key='foreign-request'"),
         ] {
             store.db.execute(insert, [&reviewer_session]).unwrap();
             let hidden = council_inspection_state(&store, &sid).unwrap().unwrap();
@@ -322,6 +327,30 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
             assert!(hidden.historical_reported_findings.is_empty(),
                 "competing bot ownership cannot expose a native review as history");
             store.db.execute(delete, [&reviewer_session]).unwrap();
+            let restored = council_inspection_state(&store, &sid).unwrap().unwrap();
+            if historical {
+                assert_eq!(restored.historical_reported_findings.len(), 1);
+            } else {
+                assert_eq!(restored.reported_findings.len(), 1);
+            }
+        }
+        let original = store.session(&reviewer_session).unwrap();
+        for (provider, model) in [
+            ("foreign-provider", original.model.as_str()),
+            (original.provider.as_str(), "foreign-model"),
+        ] {
+            store.db.execute(
+                "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+                rusqlite::params![&reviewer_session, provider, model],
+            ).unwrap();
+            let hidden = council_inspection_state(&store, &sid).unwrap().unwrap();
+            assert!(hidden.reported_findings.is_empty());
+            assert!(hidden.historical_reported_findings.is_empty(),
+                "a drifted native harness cannot expose the original review");
+            store.db.execute(
+                "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+                rusqlite::params![&reviewer_session, &original.provider, &original.model],
+            ).unwrap();
             let restored = council_inspection_state(&store, &sid).unwrap().unwrap();
             if historical {
                 assert_eq!(restored.historical_reported_findings.len(), 1);

@@ -988,8 +988,13 @@ fn finding_session_is_isolated(
            AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id)
+           AND NOT EXISTS (SELECT 1 FROM architect_teams WHERE session_id=w.session_id)
+           AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE parent_session_id=w.session_id)
+           AND NOT EXISTS (SELECT 1 FROM architect_requests WHERE parent_session_id=w.session_id)
+           AND (?4=0 OR (reviewer.provider=?5 AND reviewer.model=?6))
            LIMIT 1",
-        params![team.session_id, worker.id, worker.session_id],
+        params![team.session_id, worker.id, worker.session_id,
+            worker.reviewer_binding.is_some(), worker.provider, worker.model],
         |row| row.get::<_, i64>(0),
     ).optional().ok().flatten() == Some(1)
 }

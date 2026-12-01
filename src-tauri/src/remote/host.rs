@@ -1812,7 +1812,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
                 // If the run ended between the check and the add, nothing would deliver the
                 // entry: take it back (unless a run end already did) and send it now.
-                if busy()? || message_queue::take(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
+                if busy()? || message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
                     let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
                     return Ok(json!({"queued": true}));
                 }

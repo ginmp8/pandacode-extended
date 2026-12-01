@@ -206,6 +206,7 @@ test('Steer sends a queued entry into a steerable running turn', async ({ page }
   await expect(steer).toHaveText('Steer');
   await steer.click();
   await expect.poll(async () => (await calls(page, 'steer_task')).map(c => c.args.text)).toEqual(['Steer me']);
+  await expect.poll(async () => (await calls(page, 'queue_take_steered')).length).toBe(1);
   await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
   expect(await calls(page, 'stop_session')).toEqual([]);
 });

@@ -6,7 +6,7 @@
 use crate::{providers::RunInput, storage::Store, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 
 const MAX_PER_TASK: i64 = 50;
 const MAX_ATTACHMENTS: usize = 1024 * 1024;
@@ -131,6 +131,15 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 
 /// Removes and returns an entry for delivery, so it can only ever be sent once.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
+    let entry = withdraw(store, id)?;
+    record_deliveries(&entry.session_id, 1);
+    Ok(entry)
+}
+
+/// Removes and returns an entry without counting a queue delivery: a sender that queued an
+/// entry and takes it straight back to send it itself (the run ended in between) is a direct
+/// send, not the queue moving on.
+pub(crate) fn withdraw(store: &Store, id: &str) -> Result<QueuedMessage> {
     store.in_transaction_immediate(|| {
         store
             .db
@@ -139,6 +148,26 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "This queued message was already sent or removed.".into())
     })
+}
+
+/// Round 22: removes an entry that left the queue for a run or on someone else's behalf (the
+/// desktop's steer took it into the running turn, a shared channel stopped its assignment, an
+/// agent removed it) and counts it like [`take`], so a phone's queue Undo held from before is
+/// refused rather than putting an entry back into a queue that moved on. An entry already gone
+/// is no error and counts nothing, as [`remove`]. The delete is one statement, so a racing
+/// [`take`] and this never both count.
+pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
+    let session: Option<String> = store.in_transaction_immediate(|| {
+        store
+            .db
+            .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
+            .and_then(|mut delete| delete_returning(&mut delete, id, |row| row.get(0)))
+            .map_err(|e| e.to_string())
+    })?;
+    if let Some(session) = session {
+        record_deliveries(&session, 1);
+    }
+    Ok(())
 }
 
 fn delete_returning<T>(
@@ -153,10 +182,36 @@ fn delete_returning<T>(
     Ok(entry)
 }
 
+/// How many entries each task's queue has handed out for delivery since launch. Taking queued
+/// entries for delivery moves it up and [`restore`] (a failed delivery) moves it back down, so a prompt sent
+/// straight to the task never does; PandaConnect's queue Undo compares it to refuse putting
+/// an entry back once the queue moved on.
+static DELIVERIES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn record_deliveries(session_id: &str, change: i64) {
+    // A poisoned lock still holds a usable map.
+    let mut counts = DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = counts.entry(session_id.to_owned()).or_default();
+    *count = count.saturating_add_signed(change);
+}
+
+/// The number of entries delivered from the task's queue since launch.
+#[cfg(test)]
+fn deliveries(session_id: &str) -> u64 {
+    DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session_id).copied().unwrap_or(0)
+}
+
 /// Puts a taken entry back at the front of its queue after a failed delivery, keeping
 /// its id, text, attachments and creation time. The queue limit does not apply: the
 /// entry already held its place.
 pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
+    let restored = reinsert(store, entry)?;
+    record_deliveries(&entry.session_id, -1);
+    Ok(restored)
+}
+
+/// Restores a removed entry without counting a delivery reversal.
+fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     store.session(&entry.session_id)?;
     let encoded = validate(&entry.text, &entry.attachments)?;
     store
@@ -255,6 +310,22 @@ pub async fn queue_update(
 pub async fn queue_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     remove(&store, &id)
+}
+
+/// A successfully steered queue entry has already been delivered.
+#[tauri::command]
+pub async fn queue_take_steered(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<()> {
+    let session_id = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let session_id = get(&store, &id).ok().map(|entry| entry.session_id);
+        remove_delivered(&store, &id)?;
+        session_id
+    };
+    if let Some(session_id) = session_id {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+        crate::headless::queue_changed(&app, &session_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -391,6 +462,7 @@ mod tests {
         let result = take(&store, &entry.id);
         assert_eq!(get(&store, &entry.id).unwrap(), entry);
         assert!(result.is_err(), "take must report the rejected commit");
+        assert_eq!(deliveries(&task), 0, "a rejected commit cannot count as delivery");
     }
 
     #[test]
@@ -411,6 +483,39 @@ mod tests {
         assert_eq!(list(&store, None).unwrap().len(), 2);
         // A new message goes to the end even after reordering.
         assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 3);
+    }
+
+    #[test]
+    fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
+        let (store, task) = store();
+        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+        reject_commits(&store);
+        assert!(remove_delivered(&store, &entry.id).is_err());
+        assert_eq!(get(&store, &entry.id).unwrap(), entry);
+        assert_eq!(deliveries(&task), 0);
+    }
+
+    #[test]
+    fn only_real_deliveries_are_counted() {
+        let (store, task) = store();
+        let first = add(&store, &task, "first", &json!([])).unwrap();
+        let withdrawn = withdraw(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 0);
+        reinsert(&store, &withdrawn).unwrap();
+        let taken = take(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
+        assert!(take(&store, &first.id).is_err());
+        assert_eq!(deliveries(&task), 1);
+        restore(&store, &taken).unwrap();
+        assert_eq!(deliveries(&task), 0);
+        assert!(restore(&store, &taken).is_err());
+        assert_eq!(deliveries(&task), 0);
+        remove_delivered(&store, &first.id).unwrap();
+        remove_delivered(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
+        let discarded = add(&store, &task, "discard", &json!([])).unwrap();
+        remove(&store, &discarded.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
     }
 
     #[test]

@@ -5028,6 +5028,7 @@ pub fn run() {
                 message_queue::queue_add,
                 message_queue::queue_update,
                 message_queue::queue_remove,
+                message_queue::queue_take_steered,
                 message_queue::queue_reorder,
                 message_queue::queue_take,
                 message_queue::queue_restore,

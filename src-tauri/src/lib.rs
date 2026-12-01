@@ -1033,7 +1033,7 @@ async fn sessions_missing(state: State<'_, AppState>, ids: Vec<String>) -> Resul
 }
 /// Tasks as the sidebar shows them, with stale running states settled.
 pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
-    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let agents = registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let tasks = store.sessions()?;
     Ok(reconcile_listed(&store, &agents, tasks))
@@ -1069,7 +1069,7 @@ async fn reorder_sessions(app: tauri::AppHandle, state: State<'_, AppState>, ses
 }
 #[tauri::command]
 async fn get_task(state: State<'_, AppState>, session_id: String) -> Result<Session> {
-    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let agents = registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     Ok(reconcile_inactive_task(
         &store,

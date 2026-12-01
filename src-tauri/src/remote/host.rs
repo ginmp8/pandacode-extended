@@ -2415,6 +2415,29 @@ struct PullCache {
     diffs: HashMap<(String, i64, String), PullCacheEntry>,
     detects: HashMap<(String, i64, Option<i64>), PullCacheEntry>,
     flights: HashMap<PullFlightKey, Arc<tokio::sync::Mutex<()>>>,
+    /// Per task, bumped by every [`invalidate_pull_cache`]: a fetch stores its result only if
+    /// the generation it read before fetching is still current, so one that started before an
+    /// invalidation never caches a stale value after it. Never trimmed (a removed entry would
+    /// read as 0 again); one small entry per task whose cache was ever cleared.
+    generations: HashMap<String, u64>,
+}
+
+impl PullCache {
+    fn generation(&self, session_id: &str) -> u64 {
+        self.generations.get(session_id).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, session_id: &str) {
+        *self.generations.entry(session_id.to_owned()).or_insert(0) += 1;
+        self.details.retain(|(id, _), _| id != session_id);
+        self.diffs.retain(|(id, _, _), _| id != session_id);
+        self.detects.retain(|(id, _, _), _| id != session_id);
+    }
+
+    /// Whether a fetch for `session_id` that read generation `started` may store its result.
+    fn may_store(&self, session_id: &str, started: u64) -> bool {
+        self.generation(session_id) == started
+    }
 }
 
 static PULL_CACHE: OnceLock<StdMutex<PullCache>> = OnceLock::new();
@@ -2461,13 +2484,19 @@ async fn pull_detail_cached(session_id: &str, root: PathBuf, number: i64) -> Res
     }
     let flight = pull_flight(PullFlightKey::Detail(key.0.clone(), key.1));
     let _flight = flight.lock().await;
-    if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key)) {
-        return Ok(value);
-    }
+    // The generation is read with the cache check, before fetching.
+    let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(started) => started,
+    };
     let mut value = serde_json::to_value(crate::blocking(move || crate::github_pull::detail(&root, number)).await?)
         .map_err(|error| error.to_string())?;
     fit_pull_detail(&mut value);
-    with_pull_cache(|cache| store_pull_entry(&mut cache.details, key, value.clone()));
+    with_pull_cache(|cache| {
+        if cache.may_store(session_id, started) {
+            store_pull_entry(&mut cache.details, key, value.clone());
+        }
+    });
     Ok(value)
 }
 
@@ -2478,9 +2507,10 @@ async fn pull_diff_cached(session_id: &str, root: PathBuf, number: i64, path: St
     }
     let flight = pull_flight(PullFlightKey::Diff(key.0.clone(), key.1, key.2.clone()));
     let _flight = flight.lock().await;
-    if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key)) {
-        return Ok(value);
-    }
+    let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(started) => started,
+    };
     let value = crate::blocking(move || {
         let diff = crate::github_pull::diff(&root, number)?;
         let (patch, truncated) = pull_file_patch(&diff.patch, &path, diff.truncated);
@@ -2488,7 +2518,11 @@ async fn pull_diff_cached(session_id: &str, root: PathBuf, number: i64, path: St
         Ok(json!({"patch": patch, "truncated": truncated}))
     })
     .await?;
-    with_pull_cache(|cache| store_pull_entry(&mut cache.diffs, key, value.clone()));
+    with_pull_cache(|cache| {
+        if cache.may_store(session_id, started) {
+            store_pull_entry(&mut cache.diffs, key, value.clone());
+        }
+    });
     Ok(value)
 }
 
@@ -2503,11 +2537,7 @@ fn store_pull_detect(session_id: &str, latest_message_id: i64, existing_number: 
 }
 
 fn invalidate_pull_cache(session_id: &str) {
-    with_pull_cache(|cache| {
-        cache.details.retain(|(id, _), _| id != session_id);
-        cache.diffs.retain(|(id, _, _), _| id != session_id);
-        cache.detects.retain(|(id, _, _), _| id != session_id);
-    });
+    with_pull_cache(|cache| cache.invalidate(session_id));
 }
 
 async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str) -> Result<Value> {
@@ -5624,4 +5654,30 @@ mod tests {
         let call = &call[..call.find("Ok(json!({}))").unwrap()];
         assert!(call.find("claim_merge(&session_id)?").unwrap() < call.find("crate::github_pull::merge(").unwrap());
     }
+
+    #[test]
+    fn a_pull_fetch_started_before_an_invalidation_is_not_cached() {
+        let mut cache = PullCache::default();
+        let before = cache.generation("task");
+        assert!(cache.may_store("task", before), "nothing invalidated: store");
+        store_pull_entry(&mut cache.details, ("task".to_owned(), 7), json!({"number": 7}));
+        let other = cache.generation("other");
+        cache.invalidate("task");
+        assert!(cache.details.is_empty(), "invalidate clears the task's entries");
+        assert!(!cache.may_store("task", before), "a fetch from before the invalidation is dropped");
+        assert!(cache.may_store("other", other), "another task is unaffected");
+        let after = cache.generation("task");
+        assert!(cache.may_store("task", after), "a fetch started afterwards stores");
+        cache.invalidate("task");
+        assert!(!cache.may_store("task", after), "each invalidation bumps it again");
+        let source = include_str!("host.rs");
+        for name in ["async fn pull_detail_cached(", "async fn pull_diff_cached("] {
+            let body = &source[source.find(name).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let read = body.find("cache.generation(session_id)").expect(name);
+            assert!(read < body.find("crate::blocking(").unwrap(), "{name}: read before fetching");
+            assert!(body.contains("if cache.may_store(session_id, started)"), "{name}: store only if unchanged");
+        }
+    }
+
 }

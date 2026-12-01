@@ -6,8 +6,14 @@ import { version } from './common.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
-export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes }) {
+const isReconciliationBranch = (refType, refName) => refType === 'branch' && typeof refName === 'string' && refName.startsWith('reconcile/');
+
+export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes, sourceHistoryVersion }) {
   const app = version(appVersion);
+  if (isReconciliationBranch(refType, refName)) {
+    const history = version(sourceHistoryVersion);
+    if (app !== history) throw new Error(`Application version ${app} does not match imported upstream history ${history}; finish source reconciliation before building artifacts.`);
+  }
   const releaseTag = refType === 'tag' ? refName : `v${app}`;
   if (typeof releaseTag !== 'string' || !releaseTag.startsWith('v')) throw new Error('Release tag must be vX.Y.Z.');
   const release = version(releaseTag.slice(1));
@@ -26,10 +32,14 @@ export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes 
 
 function main() {
   const appVersion = JSON.parse(readFileSync(resolve(root, 'src-tauri/tauri.conf.json'), 'utf8')).version;
+  const refType = process.env.GITHUB_REF_TYPE, refName = process.env.GITHUB_REF_NAME;
+  let sourceHistoryVersion;
+  if (isReconciliationBranch(refType, refName)) {
+    const source = JSON.parse(readFileSync(resolve(root, 'docs/extended/upstream/source-baseline.json'), 'utf8'));
+    sourceHistoryVersion = source.release_history === undefined ? source.version : source.release_history?.version;
+  }
   const identity = resolveReleaseIdentity({
-    appVersion,
-    refType: process.env.GITHUB_REF_TYPE,
-    refName: process.env.GITHUB_REF_NAME,
+    appVersion, refType, refName, sourceHistoryVersion,
     hasNotes: path => {
       try { return Boolean(readFileSync(resolve(root, path), 'utf8').trim()); }
       catch (error) { if (error.code === 'ENOENT') return false; throw error; }

@@ -1063,10 +1063,13 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
         .ok_or("council_task_stale: native root team disappeared.".into())
 }
 
-/// Child reservations, child TeamSnapshots and native child receipts can change
-/// without bumping the root TeamSnapshot revision. Keep their current-cycle
-/// persisted projection in the same read transaction as the root binding.
-/// Historical cycles and unrelated root tasks must not invalidate the check.
+/// Child reservations, native ownership, session state, issued leaf authority,
+/// child TeamSnapshots and composite receipts can change without bumping the
+/// root TeamSnapshot revision. Capture the current-cycle projection in the
+/// same read transaction as the root binding. Historical cycles and unrelated
+/// root tasks must not invalidate the check. Older v4 observations made with
+/// a narrower child projection remain readable but cannot match the expanded
+/// projection for nested reviews.
 fn native_host_child_snapshot(
     store: &Store, session_id: &str, cycle_id: &str,
 ) -> Result<Vec<String>> {
@@ -1076,13 +1079,34 @@ fn native_host_child_snapshot(
         .filter(|cycle| *cycle > 0)
         .ok_or("council_task_stale: invalid native host check cycle.")?;
     let pattern = format!("native-council-child*:{cycle}:*");
+    let parent_pattern = format!("native-council-parent-seat:{cycle}:*");
     let mut stmt = store.db.prepare(
-        "SELECT json_array(r.key,r.kind,r.worker_id,r.content,t.content)
+        "SELECT json_array(r.key,r.kind,r.worker_id,r.content,t.content,
+             json_array(s.id,s.project_id,s.worktree_path,s.worktree_branch,s.provider,s.model,
+                        s.reasoning_effort,s.mode,s.remote_device,s.archived,s.task_stage,s.status,
+                        s.restart_interrupted,s.stop_requested,s.task_description),
+             json_array(owner.parent_session_id,owner.worker_id),
+             (SELECT json_group_array(entry) FROM (
+                 SELECT json_array(w.worker_id,w.session_id,l.id,l.project_id,l.worktree_path,l.worktree_branch,
+                                   l.provider,l.model,l.reasoning_effort,l.mode,l.remote_device,l.archived,
+                                   l.task_stage,l.status,l.restart_interrupted,l.stop_requested,l.task_description,
+                                   EXISTS(SELECT 1 FROM architect_requests AS revoked
+                                          WHERE revoked.parent_session_id=w.session_id
+                                            AND revoked.key='native-council-revoked-leaf')) AS entry
+                 FROM architect_workers AS w LEFT JOIN sessions AS l ON l.id=w.session_id
+                 WHERE w.parent_session_id=r.worker_id ORDER BY w.worker_id,w.session_id
+             )),
+             (SELECT json_group_array(entry) FROM (
+                 SELECT json_array(g.key,g.kind,g.worker_id,g.content) AS entry
+                 FROM architect_requests AS g WHERE g.parent_session_id=r.worker_id
+                   AND g.kind='reviewer_authority' ORDER BY g.key
+             )))
          FROM architect_requests AS r LEFT JOIN architect_teams AS t ON t.session_id=r.worker_id
-         WHERE r.parent_session_id=?1 AND r.kind IN ('council_child','council_child_receipt','council_child_s2_receipt','council_child_s3_receipt')
-           AND r.key GLOB ?2 ORDER BY r.key",
+         LEFT JOIN sessions AS s ON s.id=r.worker_id
+         LEFT JOIN architect_workers AS owner ON owner.session_id=r.worker_id
+         WHERE r.parent_session_id=?1 AND (r.key GLOB ?2 OR r.key GLOB ?3) ORDER BY r.key",
     ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![session_id, pattern], |row| row.get::<_, String>(0))
+    let rows = stmt.query_map(params![session_id, pattern, parent_pattern], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
 }
@@ -1460,6 +1484,7 @@ mod native_snapshot_tests {
             let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
             let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
             let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let leaf = store.create_session(&project.id, "codex", "default", "plan").unwrap();
             let cycle = format!("{}:42", root.id);
             let snapshot = || native_host_child_snapshot(&store, &root.id, &cycle).unwrap();
             let insert = |parent: &str, key: &str, kind: &str, content: &str| {
@@ -1480,6 +1505,12 @@ mod native_snapshot_tests {
             store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
                 params![child.id, "{\"revision\":2}"]).unwrap();
             assert_ne!(admitted, snapshot());
+            store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
+                VALUES(?1,'parent-seat',?2),(?2,'leaf-seat',?3)",
+                params![root.id, child.id, leaf.id]).unwrap();
+            store.db.execute("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                VALUES(?1,'leaf-authority','reviewer_authority','{}','leaf-seat')",
+                [&child.id]).unwrap();
             let current = snapshot();
             let current_digest = native_host_review_digest("root unchanged", &current).unwrap();
             let mut observation = NativeTaskHostCheckReceipt {
@@ -1496,6 +1527,32 @@ mod native_snapshot_tests {
             let matches = |receipt: &NativeTaskHostCheckReceipt| native_host_check_review_state(
                 receipt, 7, 2, Some(&native_host_review_digest("root unchanged", &snapshot()).unwrap()),
             );
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+            // Changes outside TeamSnapshot must still invalidate the binding.
+            // Roll each fixture mutation back to prove independent sensitivity.
+            for (sql, sid) in [
+                ("UPDATE sessions SET archived=1 WHERE id=?1", child.id.as_str()),
+                ("UPDATE sessions SET stop_requested=1 WHERE id=?1", child.id.as_str()),
+                ("UPDATE architect_workers SET worker_id='other-seat' WHERE session_id=?1", child.id.as_str()),
+                ("UPDATE sessions SET mode='full' WHERE id=?1", leaf.id.as_str()),
+                ("DELETE FROM architect_workers WHERE session_id=?1", leaf.id.as_str()),
+                ("UPDATE architect_requests SET content='changed' WHERE parent_session_id=?1 AND key='leaf-authority'", child.id.as_str()),
+                ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                  VALUES(?1,'native-council-revoked-leaf','council_revoked_leaf','{}',?1)", leaf.id.as_str()),
+            ] {
+                store.db.execute_batch("SAVEPOINT authority_drift").unwrap();
+                assert_eq!(store.db.execute(sql, [sid]).unwrap(), 1);
+                assert_ne!(current, snapshot(), "{sql}");
+                assert_eq!(matches(&observation), ReviewState::ReviewStateChanged, "{sql}");
+                store.db.execute_batch("ROLLBACK TO authority_drift; RELEASE authority_drift").unwrap();
+                assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+            }
+            store.db.execute_batch("SAVEPOINT composite_drift").unwrap();
+            insert(&root.id, "native-council-parent-seat:42:a", "council_parent_seat", "{}");
+            assert_eq!(matches(&observation), ReviewState::ReviewStateChanged);
+            store.db.execute_batch("ROLLBACK TO composite_drift; RELEASE composite_drift").unwrap();
+            assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+            store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&foreign.id]).unwrap();
             assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             insert(&root.id, "native-council-child:41:old", "council_child", "{}");
             insert(&foreign.id, "native-council-child:42:a", "council_child", "{}");

@@ -19,6 +19,7 @@ pub(crate) mod routes;
 mod secrets;
 mod socket;
 mod start;
+mod workspace_image;
 
 pub(crate) use mirror::route;
 

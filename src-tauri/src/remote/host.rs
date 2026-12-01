@@ -1792,8 +1792,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::WorkspaceImage { session_id, path, variant, offset } => {
             let root = task_root(&state, &session_id).await?;
+            let full = match super::grants::scope_name(app, from) {
+                Some("full") => true,
+                Some("view" | "control") => false,
+                _ => return Err("This device is not approved.".into()),
+            };
             crate::blocking(move || {
-                let data_url = crate::workspace::image_data_url(&root, &path)?;
+                let data_url = super::workspace_image::checked_image_data_url(&root, &path, full)?;
                 let (header, encoded) = data_url.split_once(',').ok_or("Invalid workspace image.")?;
                 let mime = header.strip_prefix("data:").and_then(|value| value.strip_suffix(";base64")).ok_or("Invalid workspace image.")?;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|error| error.to_string())?;

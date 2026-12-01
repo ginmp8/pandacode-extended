@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-01 — Standalone PandaOS relay checkpoint
+
+The standalone relay import does not change desktop Settings or existing native command admission. Desktop PandaOS Connect, install approvals, server setup and the interaction with existing Extended On/Off controls remain open. Do not treat standalone relay availability as desktop integration or native acceptance.
+
 ## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
 
 The inherited Colab and VM tool deadline changes retain the Extended management admission checks (catalog filtering and dispatch), MCP strict-configuration regression, existing credential permissions and approval paths. The duplicate upstream sidebar updater banner is removed; the header update action remains, as do the Extended Off default and the pre-install admission recheck. Native On/Off and live Google Colab acceptance are pending.

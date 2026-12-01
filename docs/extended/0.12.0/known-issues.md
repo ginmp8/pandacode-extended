@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Standalone PandaOS relay checkpoint
+
+The 0.3.169 target is frozen but not complete. The 49-path standalone relay checkpoint does not yet include the coupled storage/install-lock migration, native grants and transport, desktop Settings/wizard, full CI and installer integration. Native acceptance and current installer evidence remain pending. The app identity remains 0.3.168.
+
 ## 2026-12-01 — Mobile security verification pending
 
 The parent mobile npm audit reported a critical cross-spawn advisory and a moderate glob advisory. Candidate lockfile pins address both advisory ranges; successful npm ci, mobile test/typecheck/Expo and exact-candidate audit are still required. See [dependency tracking](dependency-security.md). No confirmed exploitation or release approval.

@@ -1,5 +1,12 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Standalone PandaOS relay checkpoint
+
+- [x] Verify exact standalone relay source paths and modes.
+- [ ] Verify relay typecheck, unit tests, self-host tests and dependency audit on the candidate SHA.
+- [ ] Complete the remaining 141 upstream paths, including storage and native authorization integration, then align application identity and source baseline atomically.
+- [ ] Verify native Settings and installer identity; do not publish a release from this checkpoint.
+
 ## 2026-12-01 — Mobile dependency audit gate
 
 - [ ] Verify exact-candidate mobile npm audit, npm ci, tests, typecheck and Expo compatibility after the cross-spawn/glob/minimatch dependency updates. See [dependency tracking](dependency-security.md).

@@ -1262,12 +1262,18 @@ fn validate_admitted(
         {
             return Err(invalid().into());
         }
-        let grandchild: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM architect_workers WHERE parent_session_id=?1",
+        // A leaf is never an Architect coordinator. Reject even a partially
+        // persisted foreign team or dispatch request before it owns a worker.
+        // Checking only architect_workers misses orphaned coordinator state
+        // after an interrupted or unauthorized native dispatch.
+        let owns_native_state: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id=?1)
+                 OR EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)
+                 OR EXISTS(SELECT 1 FROM architect_requests WHERE parent_session_id=?1)",
             [&leaf.session_id], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
-        if grandchild != 0 {
-            return Err("child_council_denied: a leaf reviewer cannot create grandchildren.".into());
+        if owns_native_state {
+            return Err("child_council_denied: a leaf reviewer cannot create grandchildren or own native coordinator state.".into());
         }
     }
     Ok(())

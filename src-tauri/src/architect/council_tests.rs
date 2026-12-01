@@ -9288,6 +9288,28 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
     ).unwrap(), 1, "review admission must not delete unrelated history");
     store.db.execute("DELETE FROM messages WHERE id=?1", [foreign_message]).unwrap();
 
+    // A leaf cannot be a second Architect, even before any grandchild worker
+    // is created. Orphaned native dispatch state must not be inherited.
+    let coordinator_states = [
+        ("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')",
+         "DELETE FROM architect_teams WHERE session_id=?1"),
+        ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+          VALUES(?1,'foreign-leaf-dispatch','dispatch','{}','')",
+         "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key='foreign-leaf-dispatch'"),
+    ];
+    for (insert, remove) in coordinator_states {
+        store.db.execute(insert, [&leaf_sid]).unwrap();
+        let denied = child_council::next_leaf_launch(
+            &store, &std::collections::HashMap::new(), &root,
+        ).err().expect("a leaf with native coordinator state cannot launch");
+        assert!(denied.contains("cannot create grandchildren or own native coordinator state"), "{denied}");
+        assert_eq!(serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap(),
+            child_before, "denied coordinator state must not consume a queued seat");
+        assert!(child_council::inspect(&store, &root).is_err());
+        assert_eq!(store.db.execute(remove, [&leaf_sid]).unwrap(), 1,
+            "denial must not erase foreign state");
+    }
+
     // Neither an ordinary bot conversation, bot task nor Channel delivery is a
     // task-owned native reviewer. Check both leaf and coordinator ownership.
     let now = storage::now();
@@ -9374,6 +9396,22 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
     ).unwrap().unwrap();
     assert_eq!(launch.sid, leaf_sid);
     child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    // The same fence must apply after admission, before another provider
+    // action or receipt can rely on this leaf's authority.
+    let admitted_before = serde_json::to_value(
+        load(&store, &child_id).unwrap().unwrap(),
+    ).unwrap();
+    for (insert, remove) in coordinator_states {
+        store.db.execute(insert, [&leaf_sid]).unwrap();
+        let denied = child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+            .unwrap_err();
+        assert!(denied.contains("cannot create grandchildren or own native coordinator state"), "{denied}");
+        assert!(child_council::inspect(&store, &root).is_err());
+        assert_eq!(serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap(),
+            admitted_before, "denied callback must not change native review state");
+        assert_eq!(store.db.execute(remove, [&leaf_sid]).unwrap(), 1);
+        child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    }
     // Ownership can change after admission. Recheck before accepting the
     // provider callback, not only before scheduling the initial review.
     for native_sid in [&leaf_sid, &child_id] {

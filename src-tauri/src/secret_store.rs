@@ -112,33 +112,54 @@ pub(crate) fn peek(service: &str, account: &str) -> Option<String> {
     }
 }
 
+/// Best-effort removal for callers with nothing to roll back.
 pub(crate) fn remove(service: &str, account: &str) {
+    if let Err(error) = try_remove(service, account) {
+        eprintln!("{error}");
+    }
+}
+
+/// Deletes one secret and reports any failure, so a caller never claims a credential is gone
+/// while it is still stored. A secret that is already missing counts as removed.
+pub(crate) fn try_remove(service: &str, account: &str) -> crate::Result<()> {
     #[cfg(test)]
     {
         memory().lock().unwrap().remove(&key(service, account));
+        Ok(())
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        match app_dir().and_then(|dir| file_set(dir, service, account, None)) {
-            Ok(()) => legacy::forget(&legacy::Keychain, service, account),
-            Err(error) => eprintln!("{error}"),
-        }
+        file_remove(app_dir()?, service, account, &legacy::Keychain)
     }
     #[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
     {
         if file_mode() {
-            match app_dir().and_then(|dir| file_set(dir, service, account, None)) {
-                Ok(()) => legacy::forget(&legacy::NoStore, service, account),
-                Err(error) => eprintln!("{error}"),
-            }
-        } else if let Ok(entry) = keyring::Entry::new(service, account) {
-            let _ = entry.delete_credential();
+            file_remove(app_dir()?, service, account, &legacy::NoStore)
+        } else {
+            keyring_removed(keyring::Entry::new(service, account).and_then(|entry| entry.delete_credential()))
         }
     }
     #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux", target_os = "windows"))))]
     {
         let _ = (service, account);
+        Ok(())
     }
+}
+
+/// A keyring deletion: no entry means already removed; any other error is reported.
+#[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
+fn keyring_removed(result: keyring::Result<()>) -> crate::Result<()> {
+    match result {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("Could not remove the secret from secure storage.".into()),
+    }
+}
+
+/// Forget the legacy item first so a failed deletion cannot expose it to migration.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn file_remove(dir: &Path, service: &str, account: &str, keychain: &impl legacy::Legacy) -> crate::Result<()> {
+    legacy::forget(keychain, service, account)?;
+    file_set(dir, service, account, None)
 }
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -157,7 +178,10 @@ fn file_get(dir: &Path, service: &str, account: &str, keychain: &impl legacy::Le
     if let Some(value) = map.get(&name) {
         return Some(value.clone());
     }
-    legacy::migrate(keychain, service, account, |value| file_set(dir, service, account, Some(value)))
+    legacy::migrate(keychain, service, account, |value| file_set(dir, service, account, Some(value)));
+    // Another thread may have saved the item while this caller waited to migrate it.
+    // Resolve both cases from disk so a removed item can never come back from memory.
+    load::<Map>(&dir.join(FILE), LABEL).map_err(|error| eprintln!("{error}")).ok()?.remove(&name)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -233,52 +257,59 @@ fn write_atomic(dir: &Path, path: &Path, file: &str, bytes: &[u8]) -> std::io::R
 /// Keychain items saved by PandaCode before secrets moved to the file.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod legacy {
-    use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
     pub(super) trait Legacy {
         /// Attributes only, never the data, so it cannot prompt.
-        fn exists(&self, service: &str, account: &str) -> bool;
+        fn exists(&self, service: &str, account: &str) -> crate::Result<bool>;
         /// The one read that may prompt.
         fn read(&self, service: &str, account: &str) -> Option<String>;
-        fn delete(&self, service: &str, account: &str);
+        fn delete(&self, service: &str, account: &str) -> crate::Result<()>;
     }
 
-    /// Each item read this launch, by key (none when the read failed or was denied), so no
-    /// item is read twice in one launch. The file is always checked first.
-    fn tried() -> &'static Mutex<HashMap<String, Option<String>>> {
-        static TRIED: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    /// Only the names of items already checked this launch. The file owns the values.
+    fn tried() -> &'static Mutex<HashSet<String>> {
+        static TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
         TRIED.get_or_init(Default::default)
     }
 
     /// Moves one item into the file: missing costs one attributes query, an item is read once,
     /// saved, then deleted; a failed read is remembered until the next launch.
-    pub(super) fn migrate(keychain: &impl Legacy, service: &str, account: &str, save: impl FnOnce(&str) -> crate::Result<()>) -> Option<String> {
+    pub(super) fn migrate(keychain: &impl Legacy, service: &str, account: &str, save: impl FnOnce(&str) -> crate::Result<()>) {
         let name = super::key(service, account);
         let mut tried = tried().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(outcome) = tried.get(&name) {
-            return outcome.clone();
+        if !tried.insert(name) {
+            return;
         }
-        if !keychain.exists(service, account) {
-            return None;
+        match keychain.exists(service, account) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                return;
+            }
         }
         let value = keychain.read(service, account);
         match value.as_deref().map(save) {
-            Some(Ok(())) => keychain.delete(service, account),
+            Some(Ok(())) => {
+                if let Err(error) = keychain.delete(service, account) {
+                    eprintln!("{error}");
+                }
+            }
             Some(Err(error)) => eprintln!("{error}"),
             None => eprintln!("Could not move the Keychain item {service} to PandaCode secrets; it stays until the next launch."),
         }
-        // Kept even after a save, so a caller that waited on this lock gets the value too.
-        tried.insert(name, value.clone());
-        value
     }
 
-    /// After a removal: no stale value from this launch, and no legacy item to migrate back.
-    pub(super) fn forget(keychain: &impl Legacy, service: &str, account: &str) {
-        tried().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&super::key(service, account));
-        if keychain.exists(service, account) {
-            keychain.delete(service, account);
+    /// Clear the legacy item and keep it ineligible for migration this launch.
+    pub(super) fn forget(keychain: &impl Legacy, service: &str, account: &str) -> crate::Result<()> {
+        let mut tried = tried().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if keychain.exists(service, account)? {
+            keychain.delete(service, account)?;
         }
+        tried.insert(super::key(service, account));
+        Ok(())
     }
 
     /// File mode away from macOS: there is no legacy store to migrate from or forget.
@@ -287,29 +318,38 @@ mod legacy {
 
     #[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
     impl Legacy for NoStore {
-        fn exists(&self, _: &str, _: &str) -> bool {
-            false
+        fn exists(&self, _: &str, _: &str) -> crate::Result<bool> {
+            Ok(false)
         }
         fn read(&self, _: &str, _: &str) -> Option<String> {
             None
         }
-        fn delete(&self, _: &str, _: &str) {}
+        fn delete(&self, _: &str, _: &str) -> crate::Result<()> {
+            Ok(())
+        }
     }
 
     #[cfg(all(not(test), target_os = "macos"))]
     pub(super) struct Keychain;
 
     #[cfg(all(not(test), target_os = "macos"))]
+    const ITEM_NOT_FOUND: i32 = -25300; // errSecItemNotFound
+
+    #[cfg(all(not(test), target_os = "macos"))]
     impl Legacy for Keychain {
-        fn exists(&self, service: &str, account: &str) -> bool {
+        fn exists(&self, service: &str, account: &str) -> crate::Result<bool> {
             use security_framework::item::{ItemClass, ItemSearchOptions};
-            ItemSearchOptions::new()
+            match ItemSearchOptions::new()
                 .class(ItemClass::generic_password())
                 .service(service)
                 .account(account)
                 .load_attributes(true)
                 .search()
-                .is_ok_and(|found| !found.is_empty())
+            {
+                Ok(items) => Ok(!items.is_empty()),
+                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(false),
+                Err(error) => Err(format!("Keychain lookup for {service} failed ({}): {error}", error.code())),
+            }
         }
 
         fn read(&self, service: &str, account: &str) -> Option<String> {
@@ -322,8 +362,12 @@ mod legacy {
             }
         }
 
-        fn delete(&self, service: &str, account: &str) {
-            let _ = security_framework::passwords::delete_generic_password(service, account);
+        fn delete(&self, service: &str, account: &str) -> crate::Result<()> {
+            match security_framework::passwords::delete_generic_password(service, account) {
+                Ok(()) => Ok(()),
+                Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+                Err(error) => Err(format!("Keychain deletion for {service} failed ({}): {error}", error.code())),
+            }
         }
     }
 }
@@ -346,6 +390,8 @@ mod tests {
         probes: Cell<u32>,
         reads: Cell<u32>,
         deletes: Cell<u32>,
+        fail_lookup: bool,
+        fail_delete: bool,
     }
 
     impl Fake {
@@ -356,17 +402,24 @@ mod tests {
     }
 
     impl legacy::Legacy for Fake {
-        fn exists(&self, _: &str, _: &str) -> bool {
+        fn exists(&self, _: &str, _: &str) -> crate::Result<bool> {
             self.probes.set(self.probes.get() + 1);
-            self.item.borrow().is_some()
+            if self.fail_lookup {
+                return Err("Keychain lookup failed".into());
+            }
+            Ok(self.item.borrow().is_some())
         }
         fn read(&self, _: &str, _: &str) -> Option<String> {
             self.reads.set(self.reads.get() + 1);
             self.item.borrow().clone().flatten()
         }
-        fn delete(&self, _: &str, _: &str) {
+        fn delete(&self, _: &str, _: &str) -> crate::Result<()> {
             self.deletes.set(self.deletes.get() + 1);
+            if self.fail_delete {
+                return Err("Keychain deletion failed".into());
+            }
             *self.item.borrow_mut() = None;
+            Ok(())
         }
     }
 
@@ -418,10 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn external_removal_does_not_revive_a_migrated_secret() {
+        let dir = temp_dir();
+        let account = unique("external-remove");
+        let keychain = Fake::with(Some(Some("old")));
+        assert_eq!(file_get(&dir, "boat", &account, &keychain).as_deref(), Some("old"));
+        file_set(&dir, "boat", &account, None).unwrap();
+        assert_eq!(file_get(&dir, "boat", &account, &keychain), None);
+        assert_eq!((keychain.probes.get(), keychain.reads.get(), keychain.deletes.get()), (1, 1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_missing_legacy_item_is_never_read() {
         let dir = temp_dir();
         let keychain = Fake::with(None);
-        assert_eq!(file_get(&dir, "s", &unique("missing"), &keychain), None);
+        let account = unique("missing");
+        for _ in 0..2 {
+            assert_eq!(file_get(&dir, "s", &account, &keychain), None);
+        }
         assert_eq!((keychain.probes.get(), keychain.reads.get(), keychain.deletes.get()), (1, 0, 0));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -435,12 +503,89 @@ mod tests {
             assert_eq!(file_get(&dir, "s", &account, &keychain), None);
         }
         assert_eq!((keychain.probes.get(), keychain.reads.get(), keychain.deletes.get()), (1, 1, 0));
-        // A removal forgets the failure and deletes the item, so nothing comes back.
-        legacy::forget(&keychain, "s", &account);
+        // A removal deletes the legacy item without enabling another migration attempt.
+        legacy::forget(&keychain, "s", &account).unwrap();
         assert_eq!(keychain.deletes.get(), 1);
         assert_eq!(file_get(&dir, "s", &account, &keychain), None);
         assert_eq!(keychain.reads.get(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_file_removal_is_reported_and_a_missing_secret_counts_as_removed() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(FILE), "{not json").unwrap();
+        let keychain = Fake::with(Some(Some("old")));
+        assert!(file_remove(&dir, "s", "a", &keychain).unwrap_err().contains("corrupt"));
+        assert_eq!(keychain.deletes.get(), 1, "legacy deletion precedes the file update");
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "{not json");
+        std::fs::write(dir.join(FILE), r#"{"s/a":"v"}"#).unwrap();
+        file_remove(&dir, "s", "a", &keychain).unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert_eq!(keychain.deletes.get(), 1);
+        file_remove(&dir, "s", "a", &Fake::with(None)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_remove_reports_legacy_lookup_and_deletion_errors() {
+        let dir = temp_dir();
+        let account = unique("remove");
+        let mut keychain = Fake::with(Some(Some("old")));
+        keychain.fail_lookup = true;
+        file_set(&dir, "s", &account, Some("new")).unwrap();
+        assert_eq!(file_remove(&dir, "s", &account, &keychain).unwrap_err(), "Keychain lookup failed");
+        assert_eq!(keychain.deletes.get(), 0);
+
+        keychain.fail_lookup = false;
+        keychain.fail_delete = true;
+        assert_eq!(file_remove(&dir, "s", &account, &keychain).unwrap_err(), "Keychain deletion failed");
+        assert_eq!(keychain.deletes.get(), 1);
+        assert!(keychain.item.borrow().is_some());
+
+        keychain.fail_delete = false;
+        file_remove(&dir, "s", &account, &keychain).unwrap();
+        assert_eq!(keychain.deletes.get(), 2);
+        assert!(keychain.item.borrow().is_none());
+        file_remove(&dir, "s", &account, &keychain).unwrap();
+        assert_eq!(keychain.deletes.get(), 2);
+        assert_eq!(file_get(&dir, "s", &account, &keychain), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_legacy_deletion_preserves_the_current_boat_record() {
+        let dir = temp_dir();
+        let account = unique("boat-remove");
+        let mut keychain = Fake::with(Some(Some("old-server-a-key")));
+        keychain.fail_delete = true;
+        let current = r#"{"v":1,"key":"current-key","apiUrl":"https://server-b.example/api/v1"}"#;
+        file_set(&dir, "boat", &account, Some(current)).unwrap();
+        assert_eq!(file_remove(&dir, "boat", &account, &keychain).unwrap_err(), "Keychain deletion failed");
+        assert_eq!(file_get(&dir, "boat", &account, &keychain).as_deref(), Some(current));
+        assert_eq!(keychain.reads.get(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_skips_failed_lookups_and_keeps_a_saved_value_if_legacy_deletion_fails() {
+        let dir = temp_dir();
+        let account = unique("migrate-failed");
+        let mut keychain = Fake::with(Some(Some("old")));
+        keychain.fail_lookup = true;
+        assert_eq!(file_get(&dir, "s", &account, &keychain), None);
+        assert_eq!((keychain.reads.get(), keychain.deletes.get()), (0, 0));
+        assert!(!dir.join(FILE).exists());
+
+        keychain.fail_lookup = false;
+        assert_eq!(file_get(&dir, "s", &account, &keychain), None);
+        assert_eq!(keychain.probes.get(), 1);
+        let account = unique("migrate-delete-failed");
+        keychain.fail_delete = true;
+        assert_eq!(file_get(&dir, "s", &account, &keychain).as_deref(), Some("old"));
+        assert_eq!(load::<Map>(&dir.join(FILE), LABEL).unwrap()[&key("s", &account)], "old");
+        assert_eq!((keychain.reads.get(), keychain.deletes.get()), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

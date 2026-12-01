@@ -92,6 +92,7 @@ test('file explorer: rejects duplicate names and traversal without dismissing th
 
 test('file explorer: preserves unsaved edits across file tabs and rejects stale saves', async ({ page }) => {
   await item(page, 'README.md').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   const original = await disk(page, 'read_file', { path: 'README.md' });
   await replaceEditor(page, 'README.md', '# My draft\n');
   await page.locator('#file-tabs [data-file-tab="close"]').click();
@@ -311,6 +312,7 @@ test('file explorer: visible Files and open tabs stay fresh after a long idle wi
   const periods = await trackPollTimer(page);
   const polls = await countPolls(page);
   await item(page, 'README.md').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(page.locator('#file-panel [contenteditable="true"]')).toBeVisible();
   const original = await disk(page, 'read_file', { path: 'README.md' });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));

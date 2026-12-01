@@ -153,12 +153,17 @@ fn run_git(root: &Path, args: &[&str], limit: usize, commit: bool) -> Result<Git
         Duration::from_secs(if commit { 120 } else { 30 }),
     )
 }
-pub(crate) fn run_git_bounded(
+pub(crate) fn run_git_bounded(root: &Path, args: &[&str], limit: usize, commit: bool, timeout: Duration) -> Result<GitOutput, String> {
+    run_git_scoped(root, args, limit, commit, timeout, false)
+}
+
+fn run_git_scoped(
     root: &Path,
     args: &[&str],
     limit: usize,
     commit: bool,
     timeout: Duration,
+    untrusted: bool,
 ) -> Result<GitOutput, String> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -177,6 +182,10 @@ pub(crate) fn run_git_bounded(
     if !commit {
         command.args(["-c", "core.hooksPath=/dev/null"]);
     }
+    if untrusted {
+        for rule in SKIP_HOOKS_PROTOCOLS { command.args(["-c", rule]); }
+        command.args(UNTRUSTED_ARGS).args(MAINTENANCE_OFF).envs(UNTRUSTED_ENV);
+    }
     command
         .arg("-C")
         .arg(git_path(root))
@@ -187,6 +196,156 @@ pub(crate) fn run_git_bounded(
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C");
     run_process(command, "Git", limit, timeout)
+}
+
+
+// Source-derived read gate: remote reads do not inherit checkout filters, submodules, or lazy fetch.
+const SKIP_HOOKS_PROTOCOLS: [&str; 7] = [
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.http.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.git.allow=always",
+    "protocol.file.allow=never",
+    "protocol.ext.allow=never",
+];
+
+const SKIP_SUBMODULES: [&str; 5] = [
+    "diff.ignoreSubmodules=all",
+    "status.submoduleSummary=false",
+    "submodule.recurse=false",
+    "push.recurseSubmodules=no",
+    "fetch.recurseSubmodules=false",
+];
+
+const INCLUDES_REFUSED: &str = "This repository's git config includes other config files; turn on Full access for remote tasks on this computer to see its changes from the phone.";
+
+const WORKTREE_REFUSED: &str = "This repository's git config points its working tree outside the project (core.worktree); turn on Full access for remote tasks on this computer to see its changes from the phone.";
+
+pub(crate) const UNTRUSTED_ENV: [(&str, &str); 2] = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+
+pub(crate) const UNTRUSTED_ARGS: [&str; 4] = ["-c", "credential.helper=", "-c", "core.askPass="];
+
+pub(crate) const MAINTENANCE_OFF: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+
+fn skip_submodule_args() -> Vec<&'static str> {
+    SKIP_SUBMODULES.iter().flat_map(|rule| ["-c", rule]).collect()
+}
+
+
+fn local_config_listings(root: &Path) -> Result<Vec<Vec<u8>>, String> {
+    const LIMIT: usize = 256 * 1024;
+    let mut listings = Vec::new();
+    for scope in ["--local", "--worktree"] {
+        let output = run_git(root, &["config", scope, "--null", "--list"], LIMIT, false)?;
+        // --worktree fails without extensions.worktreeConfig in a linked worktree: nothing to read.
+        // --local exits 1 with no entries only when the file is empty or missing.
+        if !output.status.success() {
+            if scope == "--local" && !output.stdout.bytes.is_empty() {
+                return Err("Could not read this repository's git config.".into());
+            }
+            continue;
+        }
+        if output.stdout.truncated {
+            return Err("This repository's git config is too large to check; turn on Full access for remote tasks on this computer to use Git from the phone.".into());
+        }
+        listings.push(output.stdout.bytes);
+    }
+    Ok(listings)
+}
+
+
+fn untrusted_inspection_args(root: &Path) -> Result<Vec<String>, String> {
+    let listings = local_config_listings(root)?;
+    let entries: Vec<String> = listings.iter().flat_map(|listing| String::from_utf8_lossy(listing).split('\0').map(str::to_owned).collect::<Vec<_>>()).collect();
+    if entries.iter().any(|entry| config_entry_includes(entry)) {
+        return Err(INCLUDES_REFUSED.into());
+    }
+    if entries.iter().any(|entry| config_entry_moves_worktree(entry)) {
+        return Err(WORKTREE_REFUSED.into());
+    }
+    let mut risky: Vec<String> = entries.iter().filter_map(|entry| network_program_key(entry)).collect();
+    if !risky.is_empty() {
+        risky.sort();
+        risky.dedup();
+        return Err(format!(
+            "This repository's git config can run programs or fetch from the network while reading it ({}); turn on Full access for remote tasks on this computer to see its changes from the phone.",
+            risky.join(", ")
+        ));
+    }
+    let mut names: Vec<String> = entries.iter().filter_map(|entry| filter_name(entry)).collect();
+    names.sort();
+    names.dedup();
+    let mut args: Vec<String> = Vec::new();
+    for name in &names {
+        if name.contains('=') || name.contains('\n') {
+            return Err("This repository's git config defines a filter PandaCode cannot switch off; turn on Full access for remote tasks on this computer to see its changes from the phone.".into());
+        }
+        for (option, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            args.extend(["-c".to_string(), format!("filter.{name}.{option}={value}")]);
+        }
+    }
+    args.extend(skip_submodule_args().into_iter().map(String::from));
+    Ok(args)
+}
+
+
+fn network_program_key(entry: &str) -> Option<String> {
+    let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+    let lower = key.to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    let falsy = matches!(value.as_str(), "false" | "no" | "off" | "0");
+    let risky = match lower.as_str() {
+        "core.sshcommand" | "core.askpass" => true,
+        "extensions.partialclone" => !value.is_empty(),
+        _ if lower.starts_with("credential.") => true,
+        _ if lower.starts_with("remote.") && lower.ends_with(".promisor") => !falsy,
+        _ => false,
+    };
+    risky.then_some(lower)
+}
+
+
+fn config_entry_moves_worktree(entry: &str) -> bool {
+    entry.split_once('\n').map_or(entry, |(key, _)| key).eq_ignore_ascii_case("core.worktree")
+}
+
+
+fn config_entry_includes(entry: &str) -> bool {
+    let key = entry.split_once('\n').map_or(entry, |(key, _)| key).to_ascii_lowercase();
+    key.starts_with("include.") || key.starts_with("includeif.")
+}
+
+
+fn inspection_args<'a>(untrusted: Option<&'a [String]>, subcommand: &[&'a str]) -> Vec<&'a str> {
+    let mut args: Vec<&str> = untrusted.map(|prefix| prefix.iter().map(String::as_str).collect()).unwrap_or_default();
+    args.extend_from_slice(&subcommand[..1]);
+    if untrusted.is_some() {
+        args.push("--ignore-submodules=all");
+    }
+    args.extend_from_slice(&subcommand[1..]);
+    args
+}
+
+
+fn filter_name(entry: &str) -> Option<String> {
+    let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
+    key.get(..7).filter(|head| head.eq_ignore_ascii_case("filter."))?;
+    let (name, _) = key[7..].rsplit_once('.')?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+
+fn run_git_inspecting(root: &Path, args: &[&str], limit: usize, untrusted: bool) -> Result<GitOutput, String> {
+    run_git_scoped(root, args, limit, false, Duration::from_secs(30), untrusted)
+}
+
+pub(crate) fn git_inspect_for_phone(root: &Path, args: &[&str], limit: usize, timeout: Duration, full_access: bool) -> Result<GitOutput, String> {
+    let prefix = if full_access { Vec::new() } else { untrusted_inspection_args(root)? };
+    let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    all.extend_from_slice(args);
+    run_git_scoped(root, &all, limit, false, timeout, !full_access)
 }
 
 /// Run a prepared external command with a null stdin, byte-bounded pipes, and a
@@ -601,18 +760,22 @@ pub fn git_status(root: &Path) -> Result<GitStatus, String> {
 
 /// `git status` for a root already known to be the repository root.
 fn read_status(root: &Path) -> Result<GitStatus, String> {
-    let output = checked(run_git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--branch",
-            "-z",
-            "--untracked-files=all",
-        ],
-        STATUS_LIMIT,
-        false,
-    )?)?;
+    status_with(root, None)
+}
+
+pub(crate) fn git_status_for_phone(root: &Path, full_access: bool) -> Result<GitStatus, String> {
+    if !is_repository(root)? { return Ok(GitStatus { branch: String::new(), files: vec![], is_repo: false }); }
+    let result = (|| {
+        let prefix = if full_access { None } else { Some(untrusted_inspection_args(root)?) };
+        status_with(root, prefix.as_deref())
+    })();
+    if result.is_err() { forget_repository(root); }
+    result
+}
+
+fn status_with(root: &Path, untrusted: Option<&[String]>) -> Result<GitStatus, String> {
+    let args = inspection_args(untrusted, &["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all"]);
+    let output = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
     if output.truncated {
         return Err("Git status exceeds the 1 MiB inspection limit".into());
     }
@@ -675,13 +838,10 @@ fn diff_text(bytes: &[u8], truncated: bool) -> String {
 }
 
 /// The path itself when Git reports it untracked (exact match, as in `git status`).
-fn untracked_path(root: &Path, path: &str) -> Result<Vec<String>, String> {
-    let output = checked(run_git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z", "--", path],
-        STATUS_LIMIT,
-        false,
-    )?)?;
+fn untracked_path(root: &Path, path: &str, untrusted: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut args: Vec<&str> = untrusted.map(|prefix| prefix.iter().map(String::as_str).collect()).unwrap_or_default();
+    args.extend(["ls-files", "--others", "--exclude-standard", "-z", "--", path]);
+    let output = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
     let untracked = output.bytes.split(|byte| *byte == 0).any(|entry| entry == path.as_bytes());
     Ok(if untracked { vec![path.to_string()] } else { Vec::new() })
 }
@@ -697,32 +857,145 @@ pub fn git_diff(root: &Path, path: Option<String>, staged: bool) -> Result<Strin
 
 fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<String, String> {
     require_repository(root)?;
+    diff_with(root, path, staged, None, false).map(|(diff, _)| diff)
+}
+
+pub(crate) fn git_diff_for_phone(root: &Path, path: Option<String>, staged: bool, full_access: bool) -> Result<(String, usize), String> {
+    let result = (|| {
+        require_repository(root)?;
+        let prefix = if full_access { None } else { Some(untrusted_inspection_args(root)?) };
+        diff_with(root, path, staged, prefix.as_deref(), true)
+    })();
+    if result.is_err() { forget_repository(root); }
+    result
+}
+
+const PATHSPEC_CHUNK_BYTES: usize = 8 * 1024;
+
+const DIFF_PREFIX_CONFIG: [&str; 4] = ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"];
+
+const DIFF_PATH_PREFIXES: [&str; 2] = ["--src-prefix=a/", "--dst-prefix=b/"];
+
+
+fn pathspec_chunks(names: &[String], budget: usize) -> Vec<&[String]> {
+    let (mut chunks, mut start, mut used) = (Vec::new(), 0, 0);
+    for (index, name) in names.iter().enumerate() {
+        let size = name.len() + 1;
+        if index > start && used + size > budget {
+            chunks.push(&names[start..index]);
+            (start, used) = (index, 0);
+        }
+        used += size;
+    }
+    if start < names.len() {
+        chunks.push(&names[start..]);
+    }
+    chunks
+}
+
+
+pub fn hard_linked(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+
+fn without_hard_links(root: &Path, path: Option<&str>, staged: bool, untrusted: Option<&[String]>) -> Result<(Option<Vec<String>>, usize), String> {
+    let (linked, shown): (Vec<String>, Vec<String>) = changed_names(root, path, staged, untrusted)?
+        .into_iter()
+        .partition(|name| hard_linked(&root.join(name)));
+    Ok(if linked.is_empty() { (None, 0) } else { (Some(shown), linked.len()) })
+}
+
+
+fn changed_names(root: &Path, path: Option<&str>, staged: bool, untrusted: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-only", "--no-renames", "-z"]));
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.extend(path);
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    Ok(names
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
+
+fn diff_with(root: &Path, path: Option<String>, staged: bool, untrusted: Option<&[String]>, skip_links: bool) -> Result<(String, usize), String> {
     let target = path.as_deref().map(|path| scoped_path(root, path)).transpose()?;
-    let mut args = vec![
+    if skip_links && target.as_deref().is_some_and(hard_linked) {
+        return Ok((String::new(), 1));
+    }
+    let (shown, mut skipped) = if skip_links { without_hard_links(root, path.as_deref(), staged, untrusted)? } else { (None, 0) };
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &[
         "diff",
+        DIFF_PATH_PREFIXES[0],
+        DIFF_PATH_PREFIXES[1],
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
         "--submodule=short",
         "--unified=3",
-    ];
+    ]));
     if staged {
         args.push("--cached");
     }
     args.push("--");
-    if let Some(path) = &path {
-        args.push(path);
-    }
-    let mut output = checked(run_git(root, &args, DIFF_LIMIT, false)?)?;
+    let mut output = match &shown {
+        // Every tracked change is a hard-linked file: no tracked diff at all.
+        Some(shown) if shown.is_empty() => Capture { bytes: Vec::new(), truncated: false },
+        Some(shown) => {
+            // In bounded chunks: the list may be long (ARG_MAX). Git sorts the names, so the
+            // chunks' diffs concatenate in the same order one diff would print them.
+            let mut output = Capture { bytes: Vec::new(), truncated: false };
+            for chunk in pathspec_chunks(shown, PATHSPEC_CHUNK_BYTES) {
+                let remaining = DIFF_LIMIT.saturating_sub(output.bytes.len());
+                if remaining == 0 {
+                    output.truncated = true;
+                    break;
+                }
+                let mut chunk_args = args.clone();
+                chunk_args.extend(chunk.iter().map(String::as_str));
+                let part = checked(run_git_inspecting(root, &chunk_args, remaining, untrusted.is_some())?)?;
+                output.bytes.extend_from_slice(&part.bytes);
+                output.truncated |= part.truncated;
+                if output.truncated {
+                    break;
+                }
+            }
+            output
+        }
+        None => {
+            args.extend(path.as_deref());
+            checked(run_git_inspecting(root, &args, DIFF_LIMIT, untrusted.is_some())?)?
+        }
+    };
     if !staged && !output.truncated {
         // `git diff` omits untracked files. Preview them without altering the index.
         let untracked = match &path {
             // A path with tracked changes can't be untracked; otherwise ask about it alone.
             Some(path) if output.bytes.is_empty() && target.as_ref().is_some_and(|t| t.is_file()) => {
-                untracked_path(root, path)?
+                untracked_path(root, path, untrusted)?
             }
             Some(_) => vec![],
-            None => read_status(root)?
+            None => status_with(root, untrusted)?
                 .files
                 .into_iter()
                 .filter(|file| file.index == "?")
@@ -734,26 +1007,19 @@ fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<St
             if !target.is_file() {
                 continue;
             }
+            if skip_links && hard_linked(&target) {
+                skipped += 1;
+                continue;
+            }
             let remaining = DIFF_LIMIT.saturating_sub(output.bytes.len());
             if remaining == 0 {
                 output.truncated = true;
                 break;
             }
-            let result = run_git(
-                root,
-                &[
-                    "diff",
-                    "--no-index",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--",
-                    "/dev/null",
-                    &file,
-                ],
-                remaining,
-                false,
-            )?;
+            let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+            args.extend(untrusted.into_iter().flatten().map(String::as_str));
+            args.extend(["diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--", "/dev/null", &file]);
+            let result = run_git_inspecting(root, &args, remaining, untrusted.is_some())?;
             if result.status.success() || result.status.code() == Some(1) {
                 output.bytes.extend_from_slice(&result.stdout.bytes);
                 output.truncated |= result.stdout.truncated;
@@ -765,8 +1031,9 @@ fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<St
             }
         }
     }
-    Ok(diff_text(&output.bytes, output.truncated))
+    Ok((diff_text(&output.bytes, output.truncated), skipped))
 }
+
 
 pub fn git_stage(root: &Path, paths: Vec<String>, staged: bool) -> Result<(), String> {
     require_repository(root)?;
@@ -1628,6 +1895,111 @@ fn read_bounded_file(path: &Path, limit: u64, follow: bool) -> std::io::Result<V
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn phone_diffs_leave_out_hard_linked_files() {
+        let f = Fixture::new(true);
+        let secret = f.base.join("id_rsa");
+        fs::write(&secret, "PRIVATE KEY MATERIAL\n").unwrap();
+        fs::write(f.root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(f.root.join("plain.txt"), "one\n").unwrap();
+        f.git(&["add", "tracked.txt", "plain.txt"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-m", "Tracked"]);
+        // Untracked: a hard link named like a note; tracked: a file swapped for a hard link.
+        fs::hard_link(&secret, f.root.join("notes.txt")).unwrap();
+        fs::remove_file(f.root.join("tracked.txt")).unwrap();
+        fs::hard_link(&secret, f.root.join("tracked.txt")).unwrap();
+        fs::write(f.root.join("plain.txt"), "two\n").unwrap();
+        fs::write(f.root.join("fresh.txt"), "new\n").unwrap();
+        for full_access in [false, true] {
+            let (diff, skipped) = git_diff_for_phone(&f.root, None, false, full_access).unwrap();
+            assert!(!diff.contains("PRIVATE KEY"), "{diff}");
+            assert!(!diff.contains("notes.txt") && !diff.contains("tracked.txt"), "{diff}");
+            assert!(diff.contains("+two") && diff.contains("fresh.txt"), "other files still show: {diff}");
+            assert_eq!(skipped, 2);
+            for path in ["notes.txt", "tracked.txt"] {
+                assert_eq!(git_diff_for_phone(&f.root, Some(path.into()), false, full_access).unwrap(), (String::new(), 1), "{path}");
+            }
+        }
+        f.git(&["add", "tracked.txt", "notes.txt"]);
+        let (staged, skipped) = git_diff_for_phone(&f.root, None, true, false).unwrap();
+        assert!(!staged.contains("PRIVATE KEY") && skipped == 2, "{staged}");
+        // Every tracked change linked: nothing but the remaining untracked file.
+        let (only, _) = git_diff_for_phone(&f.root, None, true, true).unwrap();
+        assert!(only.is_empty(), "{only}");
+        let (desktop, skipped) = diff_with(&f.root, None, false, None, false).unwrap();
+        assert_eq!(skipped, 0, "the desktop's own diff is unchanged");
+        assert!(desktop.contains("+two"), "{desktop}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_with_hooks_skipped_switches_off_the_checkouts_filters() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("tracked.txt"), "one").unwrap();
+        git_stage(&f.root, vec!["tracked.txt".into()], true).unwrap();
+        git_commit(&f.root, "Tracked".into()).unwrap();
+        let marker = f.base.join("filter-ran");
+        fs::write(f.root.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        f.git(&["config", "filter.x.clean", &format!("touch '{}'; cat", marker.display())]);
+        f.git(&["config", "filter.x.required", "true"]);
+        // Same size, older mtime: status must hash the file, through its clean filter.
+        let touch = |file: &Path| assert!(Command::new("touch").args(["-t", "200001010000"]).arg(file).status().unwrap().success());
+        touch(&f.root.join("tracked.txt"));
+        let status = git_status_for_phone(&f.root, false).unwrap();
+        assert!(status.is_repo && status.files.iter().any(|file| file.path == ".gitattributes"));
+        assert!(!marker.exists(), "no filter ran");
+        // The desktop's status (the user's own config) does run it: the check above means something.
+        git_status(&f.root).unwrap();
+        assert!(marker.exists(), "the fixture reaches the clean filter");
+        assert_eq!(filter_name("filter.a.b.clean\nx").as_deref(), Some("a.b"));
+        assert_eq!(filter_name("Filter.Up.smudge").as_deref(), Some("Up"));
+        assert!(filter_name("diff.x.textconv\ny").is_none());
+        // An allowlisted checkout gets the plain status.
+        let plain = Fixture::new(true);
+        assert!(git_status_for_phone(&plain.root, false).unwrap().is_repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_diffs_with_many_paths_run_in_chunks() {
+        let f = Fixture::new(true);
+        let secret = f.base.join("id_rsa");
+        fs::write(&secret, "PRIVATE KEY MATERIAL\n").unwrap();
+        // Enough names that one command line would exceed a chunk several times over.
+        let names: Vec<String> = (0..400).map(|i| format!("dir/{}-{i:04}.txt", "n".repeat(60))).collect();
+        assert!(names.iter().map(|name| name.len() + 1).sum::<usize>() > 3 * PATHSPEC_CHUNK_BYTES);
+        fs::create_dir_all(f.root.join("dir")).unwrap();
+        for name in &names {
+            fs::write(f.root.join(name), "one\n").unwrap();
+        }
+        fs::write(f.root.join("linked.txt"), "one\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-m", "Many"]);
+        for name in &names {
+            fs::write(f.root.join(name), "two\n").unwrap();
+        }
+        fs::remove_file(f.root.join("linked.txt")).unwrap();
+        fs::hard_link(&secret, f.root.join("linked.txt")).unwrap();
+        let (diff, skipped) = git_diff_for_phone(&f.root, None, false, false).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(!diff.contains("PRIVATE KEY") && !diff.contains("linked.txt"));
+        let headers: Vec<&str> = diff.lines().filter(|line| line.starts_with("diff --git ")).collect();
+        assert_eq!(headers.len(), names.len(), "every other file, once");
+        let expected: Vec<String> = names.iter().map(|name| format!("diff --git a/{name} b/{name}")).collect();
+        assert_eq!(headers, expected, "in Git's order");
+    }
+
+    #[test]
+    fn pathspec_chunks_keep_order_within_the_budget() {
+        let names: Vec<String> = ["aaaa", "bbbb", "cccc", "dddddddddddd", "e"].map(String::from).to_vec();
+        let chunks = pathspec_chunks(&names, 10);
+        assert_eq!(chunks, [&names[0..2], &names[2..3], &names[3..4], &names[4..5]]);
+        assert_eq!(chunks.concat(), names, "every name once, in order");
+        assert!(pathspec_chunks(&[], 10).is_empty());
+        assert_eq!(pathspec_chunks(&names, 1 << 20), [&names[..]]);
+    }
+
     use super::*;
     use std::{fs, process::Command};
 

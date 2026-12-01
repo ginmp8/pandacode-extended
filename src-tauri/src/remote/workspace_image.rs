@@ -77,7 +77,7 @@ fn is_secret_name(name: &str) -> bool {
 
 /// Whether a path names a secret file: by its name ([`SECRET_FILES`]), by its folder and
 /// name ([`SECRET_PATHS`]), or by lying under a [`SECRET_FOLDERS`] folder.
-fn is_secret_path(path: &Path) -> bool {
+pub(super) fn is_secret_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str());
     if name.is_some_and(is_secret_name) {
         return true;
@@ -138,7 +138,7 @@ fn home_dir() -> Option<PathBuf> {
 /// Round 22: refuses a checkout that [`exposes_home`] to a device below Full, for `files.*`,
 /// `task.diff`, `turn.diff` and `task.workspaceImage`. Touches the file system (canonicalize),
 /// so callers run it inside `blocking`.
-fn allow_root(root: &Path, full: bool) -> Result<()> {
+pub(super) fn allow_root(root: &Path, full: bool) -> Result<()> {
     if !full && exposes_home(root, home_dir().as_deref()) {
         return Err(HOME_ROOT_REFUSED.into());
     }

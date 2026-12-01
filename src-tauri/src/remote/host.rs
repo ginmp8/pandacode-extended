@@ -9,7 +9,6 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1906,7 +1905,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::PullDiff { session_id, path } => {
             let (root, number) = linked_pull(&state, &session_id).await?;
             if let Some(path) = path {
-                pull_diff_cached(&session_id, root, number, path).await
+                let full = super::grants::scope_name(app, from) == Some("full");
+                let (check_root, check_path) = (root.clone(), path.clone());
+                let (secret, linked) = crate::blocking(move || Ok((secret_path(&check_root, &check_path), crate::workspace::hard_linked(&check_root.join(&check_path))))).await?;
+                if !full && secret { return Err(SECRET_DIFF_REFUSED.into()); }
+                if linked { return Ok(hard_linked_pull_patch()); }
+                let reply = pull_diff_cached(&session_id, root.clone(), number, path).await?;
+                if full { Ok(reply) } else { crate::blocking(move || Ok(without_secret_pull_patch(&root, reply))).await }
             } else {
                 let pull = pull_detail_cached(&session_id, root, number).await?;
                 Ok(fit_pull_files(pull["files"].clone()))
@@ -1933,19 +1938,26 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::Changes { session_id } => {
             let root = task_root(&state, &session_id).await?;
             crate::blocking(move || {
-                let status = crate::workspace::git_status(&root)?;
-                let (ahead, behind) = if status.is_repo { ahead_behind(&root)? } else { (0, 0) };
+                let status = crate::workspace::git_status_for_phone(&root, full_access)?;
+                let (ahead, behind) = if status.is_repo { ahead_behind(&root, full_access)? } else { (0, 0) };
                 Ok(changes_reply(status, ahead, behind))
             })
             .await
         }
         Call::Diff { session_id, path, staged } => {
             let root = task_root(&state, &session_id).await?;
+            let full = super::grants::scope_name(app, from) == Some("full");
             crate::blocking(move || {
-                let diff = crate::workspace::git_diff(&root, path, staged)?;
+                super::workspace_image::allow_root(&root, full)?;
+                if !full && path.as_deref().is_some_and(|path| secret_path(&root, path)) { return Err(SECRET_DIFF_REFUSED.into()); }
+                let (diff, linked) = crate::workspace::git_diff_for_phone(&root, path, staged, full_access)?;
+                let (diff, hidden) = if full { (diff, 0) } else { without_secret_patches(&root, &diff) };
+                let hidden = hidden + linked;
                 let underlying_truncated = diff.contains("[Preview truncated at 256 KiB]");
                 let (diff, truncated) = bounded_diff(diff, underlying_truncated);
-                Ok(json!({"diff": diff, "truncated": truncated}))
+                let mut reply = json!({"diff": diff, "truncated": truncated});
+                if hidden > 0 { reply["hiddenSecrets"] = json!(hidden); }
+                Ok(reply)
             })
             .await
         }
@@ -2650,10 +2662,8 @@ fn bots_list(state: &AppState) -> Result<Value> {
     Ok(json!({"bots": items}))
 }
 
-fn ahead_behind(root: &Path) -> Result<(usize, usize)> {
-    let mut command = Command::new("git");
-    command.args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).current_dir(root);
-    let output = crate::workspace::run_process(command, "Git", 8192, Duration::from_secs(10))?;
+fn ahead_behind(root: &Path, full_access: bool) -> Result<(usize, usize)> {
+    let output = crate::workspace::git_inspect_for_phone(root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], 8192, Duration::from_secs(10), full_access)?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr.bytes).to_ascii_lowercase();
         if error.contains("upstream") || error.contains("unknown revision") || error.contains("ambiguous argument") {
@@ -2690,6 +2700,73 @@ fn changes_reply(status: crate::workspace::GitStatus, ahead: usize, behind: usiz
     shrink(&mut reply, PAGE_BUDGET);
     reply
 }
+
+const SECRET_DIFF_REFUSED: &str = "This file may hold secrets. Give this phone Full access on the computer to see its changes.";
+
+
+fn secret_path(root: &Path, path: &str) -> bool {
+    use super::workspace_image::is_secret_path;
+    is_secret_path(Path::new(path)) || root.join(path).canonicalize().is_ok_and(|resolved| is_secret_path(&resolved))
+}
+
+
+fn without_secret_patches(root: &Path, diff: &str) -> (String, usize) {
+    let mut out = String::with_capacity(diff.len());
+    let (mut section, mut hidden, mut in_header, mut count) = (String::new(), false, false, 0);
+    let mut flush = |section: &mut String, hidden: bool, out: &mut String| {
+        if hidden {
+            count += 1;
+        } else {
+            out.push_str(section);
+        }
+        section.clear();
+    };
+    for line in diff.split_inclusive('\n') {
+        if let Some(paths) = line.strip_prefix("diff --git ") {
+            flush(&mut section, hidden, &mut out);
+            hidden = paths.split_whitespace().map(|part| part.trim_matches('"')).map(|part| part.strip_prefix("a/").or_else(|| part.strip_prefix("b/")).unwrap_or(part)).any(|part| secret_path(root, part));
+            in_header = true;
+        } else if in_header {
+            if line.starts_with("@@") {
+                in_header = false;
+            } else if let Some(path) = header_path(line) {
+                hidden |= header_path_is_secret(root, &path);
+            }
+        }
+        section.push_str(line);
+    }
+    flush(&mut section, hidden, &mut out);
+    (out, count)
+}
+
+
+fn header_path(line: &str) -> Option<String> {
+    let rest = ["--- ", "+++ ", "rename from ", "rename to ", "copy from ", "copy to "].iter().find_map(|prefix| line.strip_prefix(prefix))?;
+    let rest = rest.trim_end_matches(['\n', '\r']).trim_end_matches('\t');
+    (rest != "/dev/null" && !rest.is_empty()).then(|| unquote_git_path(rest).unwrap_or_else(|| rest.to_owned()))
+}
+
+
+fn header_path_is_secret(root: &Path, path: &str) -> bool {
+    secret_path(root, path) || path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).is_some_and(|path| secret_path(root, path))
+}
+
+
+fn without_secret_pull_patch(root: &Path, mut reply: Value) -> Value {
+    let Some(patch) = reply["patch"].as_str() else { return reply };
+    let (patch, hidden) = without_secret_patches(root, patch);
+    if hidden > 0 {
+        reply["patch"] = json!(patch);
+        reply["hiddenSecrets"] = json!(hidden);
+    }
+    reply
+}
+
+
+fn hard_linked_pull_patch() -> Value {
+    json!({"patch": "", "truncated": false, "hiddenSecrets": 1})
+}
+
 
 fn bounded_diff(mut diff: String, truncated: bool) -> (String, bool) {
     const MARKER: &str = "\n…[cut on the host to fit a remote diff]";
@@ -3853,6 +3930,17 @@ fn cut_to(message: &mut Value, max: usize) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn remote_diff_filter_hides_secret_names_and_rename_sources() {
+        let root = std::path::Path::new(".");
+        let diff = "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-OLD\n+SECRET\ndiff --git a/config/.env.local b/notes.txt\nrename from config/.env.local\nrename to notes.txt\ndiff --git a/plain.txt b/plain.txt\n--- a/plain.txt\n+++ b/plain.txt\n@@ -1 +1 @@\n-before\n+after\n";
+        let (filtered, hidden) = without_secret_patches(root, diff);
+        assert_eq!(hidden, 2);
+        assert!(!filtered.contains("SECRET") && !filtered.contains("notes.txt"));
+        assert!(filtered.contains("+after"));
+        assert_eq!(hard_linked_pull_patch()["hiddenSecrets"], 1);
+    }
     use super::*;
 
     fn worker_fixture(id: &str, status: &str) -> crate::architect::Worker {

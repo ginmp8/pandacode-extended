@@ -3263,6 +3263,17 @@ fn reached_harness() {
     let _ = HARNESS.try_with(|reached| reached.store(true, std::sync::atomic::Ordering::SeqCst));
 }
 
+/// Native task authority owns the final process spawn, after asynchronous
+/// provider preparation. The caller may hold the task Store lock across
+/// revalidation and spawn; this cannot be supplied by provider or model text.
+pub(crate) type NativeLaunchGuard =
+    Box<dyn FnOnce(&mut Command, &RunConfig) -> Result<Child, String> + Send>;
+
+pub(crate) fn spawn_provider_process(command: &mut Command, provider: &str) -> Result<Child, String> {
+    reached_harness();
+    command.spawn().map_err(|e| format!("Could not start {provider}: {e}"))
+}
+
 /// `harness` is set once the run reaches the harness (`reached_harness`).
 pub async fn run_with_tools(
     config: RunConfig,
@@ -3270,6 +3281,17 @@ pub async fn run_with_tools(
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    run_with_tools_guarded(config, sink, input, host, harness, None).await
+}
+
+pub(crate) async fn run_with_tools_guarded(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    harness: Arc<std::sync::atomic::AtomicBool>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
@@ -3285,11 +3307,11 @@ pub async fn run_with_tools(
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     // Reviewer cycles must not rotate or persist Connection/account assignments.
-    let pooled = !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let pooled = native_launch.is_none() && !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let result = if pooled {
         HARNESS.scope(harness, pool::run(config, sink.clone(), input, host)).await
     } else {
-        HARNESS.scope(harness, run_inner(config, sink.clone(), input, host)).await
+        HARNESS.scope(harness, run_inner_guarded(config, sink.clone(), input, host, native_launch)).await
     };
     if let Err(error) = &result {
         sink(identity.event("error", error.clone(), None));
@@ -3634,10 +3656,20 @@ fn enforce_opencode_after_connection(
 }
 
 async fn run_inner(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_inner_guarded(config, sink, input, host, None).await
+}
+
+async fn run_inner_guarded(
     mut config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     if ![
         "claude",
@@ -3699,7 +3731,11 @@ async fn run_inner(
     config = prepared;
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
-    if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
+    if native_launch.is_some() {
+        if crate::cloud_agents::transport::is_cloud(&config.session_id) {
+            return Err("policy_unsupported: native SuperAgent cloud launch is unavailable.".into());
+        }
+    } else if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
         crate::blocking_snapshot(|| {
             configure_command_with_agents(command, &config, &disabled, &opencode_agents)
         })
@@ -3771,13 +3807,14 @@ async fn run_inner(
     } else {
         None
     };
-    run_process_with_tools(
+    run_process_with_tools_guarded(
         config,
         sink,
         input,
         command,
         image_blocks,
         host,
+        native_launch,
     )
     .await
     .map_err(|error| {
@@ -3859,12 +3896,30 @@ fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>
 async fn run_process_with_tools(
     config: RunConfig,
     sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    command: Command,
+    image_blocks: Vec<Value>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_process_with_tools_guarded(config, sink, input, command, image_blocks, host, None).await
+}
+
+async fn run_process_with_tools_guarded(
+    config: RunConfig,
+    sink: Sink,
     mut input: UnboundedReceiver<RunInput>,
     mut command: Command,
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     enforce_reviewer_policy(&config, host.is_some())?;
+    if native_launch.is_some()
+        && (!config.reviewer_boundary || config.reviewer_policy.as_ref()
+            != Some(&crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly))
+    {
+        return Err("policy_unsupported: native SuperAgent launch requires read-only enforcement.".into());
+    }
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
             .into_iter()
@@ -3876,7 +3931,7 @@ async fn run_process_with_tools(
     };
     // A warm agent started after the task's last turn: same launch, tools already listed.
     let mut spare = match &host {
-        Some(tools) if warm::supported(&config) => {
+        Some(tools) if native_launch.is_none() && warm::supported(&config) => {
             // The key reads the task's switches and saved settings: off the runtime.
             let (keyed, catalog) = (config.clone(), tools.tools.clone());
             let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
@@ -3946,7 +4001,9 @@ async fn run_process_with_tools(
         }
         _ => None,
     };
-    reached_harness();
+    if native_launch.is_none() {
+        reached_harness();
+    }
     let lingers = config.provider == "antigravity" && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let mut agent_temp = None;
     let (mut child, mut group) = if let Some(spare) = spare {
@@ -3975,9 +4032,14 @@ async fn run_process_with_tools(
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
+        // All async provider preparation is finished. A native SuperAgent
+        // must revalidate task authority here, not only before entering this
+        // pipeline. No warm process or pooled retry can bypass this boundary.
+        let child = match native_launch {
+            Some(guard) => guard(&mut command, &config)?,
+            None => command.spawn()
+                .map_err(|e| format!("Could not start {}: {e}", config.provider))?,
+        };
         let group = ProcessGroup::register(child.id());
         (child, group)
     };
@@ -4696,6 +4758,42 @@ mod tests {
             .await;
         assert!(started.unwrap_err().starts_with("Could not start"));
         assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn native_launch_denial_precedes_provider_spawn_and_model_health() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut local = config("claude");
+        local.mode = "plan".into();
+        local.reviewer_boundary = true;
+        local.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+        let sink: Sink = Arc::new(|_| {});
+        let reached: Arc<AtomicBool> = Default::default();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let denied: NativeLaunchGuard = Box::new(|_, _| {
+            Err("policy_unsupported: native authority revoked during provider preparation.".into())
+        });
+        let error = HARNESS.scope(reached.clone(), run_process_with_tools_guarded(
+            local.clone(), sink.clone(), rx,
+            Command::new("/nonexistent/pandacode-harness"), Vec::new(), None, Some(denied),
+        )).await.unwrap_err();
+        assert!(error.contains("native authority revoked"));
+        assert!(!reached.load(Ordering::SeqCst));
+
+        // A permitted launch reaches the actual OS spawn boundary, rather
+        // than fabricating success from a policy check.
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let permitted: NativeLaunchGuard = Box::new(|command, actual| {
+            spawn_provider_process(command, &actual.provider)
+        });
+        let error = HARNESS.scope(reached.clone(), run_process_with_tools_guarded(
+            local, sink, rx,
+            Command::new("/nonexistent/pandacode-harness"), Vec::new(), None, Some(permitted),
+        )).await.unwrap_err();
+        assert!(error.starts_with("Could not start"));
+        assert!(reached.load(Ordering::SeqCst));
     }
 
     #[test]

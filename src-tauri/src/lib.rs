@@ -2547,6 +2547,37 @@ async fn launch_operation_admitted(
                 "Team tools could not be initialized. No unrestricted tool fallback was used."
                     .into(),
             )
+        } else if superagent_session {
+            let launch_store = store.clone();
+            let launch_stopped = stopped.clone();
+            let original_session = config.session_id.clone();
+            let original_cwd = config.cwd.clone();
+            let guard: providers::NativeLaunchGuard = Box::new(move |command, actual| {
+                let db = launch_store.lock().map_err(|e| e.to_string())?;
+                if launch_stopped.load(Ordering::SeqCst)
+                    || actual.session_id != original_session
+                    || actual.cwd != providers::external_path(&original_cwd)
+                    || crate::cloud_agents::transport::is_cloud(&actual.session_id)
+                {
+                    return Err("policy_unsupported: native SuperAgent launch was stopped or its checkout changed.".into());
+                }
+                // Provider preparation normalizes the external process path.
+                // Check the actual prepared configuration, translating only
+                // the already verified path back to the native Store form.
+                let mut actual = actual.clone();
+                actual.cwd = original_cwd;
+                superagent::guard_prepared_provider_launch(&db, &actual)?;
+                if launch_stopped.load(Ordering::SeqCst) {
+                    return Err("policy_unsupported: native SuperAgent launch was stopped.".into());
+                }
+                // Keep local Store ownership through the synchronous spawn.
+                // Detached Store writers are still checked by the native
+                // authority snapshot immediately before this boundary.
+                providers::spawn_provider_process(command, &actual.provider)
+            });
+            providers::run_with_tools_guarded(
+                config, sink, rx, host, reached_harness.clone(), Some(guard),
+            ).await
         } else {
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };

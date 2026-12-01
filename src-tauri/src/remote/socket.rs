@@ -329,11 +329,17 @@ enum Lane {
     /// Each `task.start` on its own (bounded by [`MAX_STARTS`]): a clone can take minutes,
     /// and stops, answers and prompts must not wait behind it.
     Start,
+    /// A slow PR merge must not hold the ordered lane; the host claims one merge per task.
+    Background,
+    /// Slow reads have their own slots so reconnect reads remain responsive.
+    SlowRead,
 }
 
 fn lane(method: &str) -> Lane {
     match method {
         "task.start" => Lane::Start,
+        "task.pullMerge" => Lane::Background,
+        "usage.get" | "slash.list" => Lane::SlowRead,
         "batch" | "task.cancelStart" => Lane::Read,
         method if host::is_read_only_method(method) => Lane::Read,
         _ => Lane::Ordered,
@@ -345,11 +351,13 @@ struct PendingRequests {
     reads: VecDeque<Request>,
     ordered: VecDeque<Request>,
     starts: VecDeque<Request>,
+    background: VecDeque<Request>,
+    slow_reads: VecDeque<Request>,
 }
 
 impl PendingRequests {
     fn len(&self) -> usize {
-        self.reads.len() + self.ordered.len() + self.starts.len()
+        self.reads.len() + self.ordered.len() + self.starts.len() + self.background.len() + self.slow_reads.len()
     }
 
     fn push(&mut self, request: Request) {
@@ -357,7 +365,28 @@ impl PendingRequests {
             Lane::Read => self.reads.push_back(request),
             Lane::Ordered => self.ordered.push_back(request),
             Lane::Start => self.starts.push_back(request),
+            Lane::Background => self.background.push_back(request),
+            Lane::SlowRead => self.slow_reads.push_back(request),
         }
+    }
+
+    /// At most two slow merges from one peer run beside its ordered requests.
+    fn next_background(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= BACKGROUND_PER_PEER {
+            return None;
+        }
+        let request = self.background.pop_front()?;
+        *active += 1;
+        Some(request)
+    }
+
+    fn next_slow_read(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= SLOW_READS_PER_PEER {
+            return None;
+        }
+        let request = self.slow_reads.pop_front()?;
+        *active += 1;
+        Some(request)
     }
 
     fn next_ordered(&mut self, active: &mut bool) -> Option<Request> {
@@ -652,18 +681,30 @@ fn refuse(app: &tauri::AppHandle, from: &str, request: Request, error: &str) {
 /// Whether a request waited so long that its caller gave up; running it now could run a
 /// retried prompt twice. A start is kept: `startId` makes a repeated one harmless.
 fn expired(method: &str, waited: Duration) -> bool {
-    method != "task.start" && waited >= EXPIRED
+    match method {
+        "task.start" => false,
+        // The phone's MERGE_TIMEOUT_MS is 60 s; reserve two seconds for relay transit.
+        "task.pullMerge" | "usage.get" => waited >= Duration::from_secs(58),
+        "slash.list" => waited >= Duration::from_secs(28),
+        _ => waited >= EXPIRED,
+    }
 }
 
 const READS_PER_PEER: usize = 4;
+const BACKGROUND_PER_PEER: usize = 2;
+const SLOW_READS_PER_PEER: usize = 2;
 
 /// Read-only requests overlap up to a small bound. State-changing requests share one FIFO
-/// lane; each `task.start` runs on its own. Response ids let replies return in any order.
+/// lane; each `task.start` runs on its own and slow PR merges use a bounded background lane.
+/// Slow usage and slash discovery reads never occupy reconnect read slots.
+/// Response ids let replies return in any order.
 async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<Request>) {
     let mut pending = PendingRequests::default();
     let mut in_flight = FuturesUnordered::<BoxFuture<'static, Lane>>::new();
     let mut active_reads = 0usize;
     let mut active_starts = 0usize;
+    let mut active_background = 0usize;
+    let mut active_slow_reads = 0usize;
     let mut ordered_active = false;
     let mut input_open = true;
 
@@ -685,6 +726,20 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
                 Lane::Read
             }));
         }
+        while let Some(request) = pending.next_slow_read(&mut active_slow_reads) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::SlowRead
+            }));
+        }
+        while let Some(request) = pending.next_background(&mut active_background) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::Background
+            }));
+        }
         if let Some(request) = pending.next_ordered(&mut ordered_active) {
             let (app, from) = (app.clone(), from.clone());
             in_flight.push(Box::pin(async move {
@@ -698,13 +753,15 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 
         tokio::select! {
             request = requests.recv(), if input_open => match request {
-                Some(request) if pending.len() + active_reads + active_starts + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
+                Some(request) if pending.len() + active_reads + active_starts + active_background + active_slow_reads + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
                 Some(request) => busy(&app, &from, request),
                 None => input_open = false,
             },
             completed = in_flight.next(), if !in_flight.is_empty() => match completed {
                 Some(Lane::Read) => active_reads -= 1,
                 Some(Lane::Start) => active_starts -= 1,
+                Some(Lane::Background) => active_background -= 1,
+                Some(Lane::SlowRead) => active_slow_reads -= 1,
                 Some(Lane::Ordered) => ordered_active = false,
                 None => {}
             },
@@ -1002,9 +1059,10 @@ mod tests {
     #[test]
     fn stops_and_answers_never_wait_behind_a_start() {
         assert_eq!(lane("task.start"), Lane::Start);
-        for method in ["task.stop", "approval.respond", "input.respond", "task.send", "task.pullMerge"] {
+        for method in ["task.stop", "approval.respond", "input.respond", "task.send"] {
             assert_eq!(lane(method), Lane::Ordered, "{method}");
         }
+        assert_eq!(lane("task.pullMerge"), Lane::Background);
         // Cancelling and asking about a start overlap with it.
         for method in ["task.cancelStart", "task.startStatus", "subscribe", "batch"] {
             assert_eq!(lane(method), Lane::Read, "{method}");
@@ -1018,6 +1076,51 @@ mod tests {
         assert!(expired("task.send", EXPIRED));
         assert!(expired("approval.respond", Duration::from_secs(60)));
         assert!(!expired("task.start", Duration::from_secs(600)), "startId makes a repeated start harmless");
+        assert!(!expired("task.pullMerge", Duration::from_secs(50)));
+        assert!(expired("task.pullMerge", Duration::from_secs(58)));
+        assert!(!expired("usage.get", Duration::from_secs(55)));
+        assert!(expired("usage.get", Duration::from_secs(58)));
+        assert!(!expired("slash.list", Duration::from_secs(25)));
+        assert!(expired("slash.list", Duration::from_secs(28)));
+    }
+
+    #[test]
+    fn slow_merges_are_bounded_and_do_not_delay_a_stop() {
+        let mut pending = PendingRequests::default();
+        for method in ["task.pullMerge", "task.pullMerge", "task.pullMerge", "task.stop"] {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+        }
+        let (mut background, mut ordered) = (0, false);
+        assert_eq!(pending.len(), 4);
+        for _ in 0..BACKGROUND_PER_PEER {
+            assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "task.pullMerge");
+        }
+        assert!(pending.next_background(&mut background).is_none());
+        assert_eq!(pending.next_ordered(&mut ordered).unwrap().message["method"], "task.stop");
+        assert_eq!(pending.len(), 1);
+        background -= 1;
+        assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "task.pullMerge");
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn slow_reads_leave_the_reconnect_reads_free() {
+        let mut pending = PendingRequests::default();
+        for method in ["usage.get", "slash.list", "usage.get", "subscribe", "tasks.list", "task.messages"] {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+        }
+        let mut active = 0;
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "usage.get");
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "slash.list");
+        assert!(pending.next_slow_read(&mut active).is_none());
+        for method in ["subscribe", "tasks.list", "task.messages"] {
+            assert_eq!(lane(method), Lane::Read);
+            assert_eq!(pending.reads.pop_front().unwrap().message["method"], method);
+        }
+        assert_eq!(pending.len(), 1);
+        active -= 1;
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "usage.get");
+        assert_eq!(pending.len(), 0);
     }
 
     #[test]

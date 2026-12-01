@@ -246,7 +246,7 @@ impl Call {
 }
 
 /// These methods may be run concurrently because they do not change task state.
-/// `task.pullMerge` intentionally stays ordered because it changes the linked PR.
+/// `task.pullMerge` is state-changing and uses the bounded background lane with a per-task claim.
 pub(crate) fn is_read_only_method(method: &str) -> bool {
     matches!(
         method,

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Mobile security verification pending
+
+The parent mobile npm audit reported a critical cross-spawn advisory and a moderate glob advisory. Candidate lockfile pins address both advisory ranges; successful npm ci, mobile test/typecheck/Expo and exact-candidate audit are still required. See [dependency tracking](dependency-security.md). No confirmed exploitation or release approval.
+
 ## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
 
 The 0.3.168 candidate incorporates upstream Colab transport/authentication, runtime creation, deadline/cancellation and kernel recovery changes, with VM and MCP integration and external process cleanup. Native Colab, Settings, Windows process cleanup, updater installation and browser validation remain unverified. Earlier installer artifacts (0.3.165) do not validate the new application identity. Exact parent CI was green; candidate CI remains pending.

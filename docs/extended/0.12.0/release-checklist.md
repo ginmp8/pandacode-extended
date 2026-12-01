@@ -1,5 +1,10 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Mobile dependency audit gate
+
+- [ ] Verify exact-candidate mobile npm audit, npm ci, tests, typecheck and Expo compatibility after the cross-spawn/glob/minimatch dependency updates. See [dependency tracking](dependency-security.md).
+- [ ] Keep the existing 0.3.168 native and installer acceptance gaps open.
+
 ## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
 
 Application identity and pinned source advance to 0.3.168; the Extended distribution remains 0.12.0 DRAFT. All 30 delta paths are incorporated or reconciled in the candidate, including the upstream deletion of the obsolete banner spec. Parent push and PR CI passed 11/11 each. Local Git DNS failed; Cargo and GH CLI are unavailable; candidate release, Node, Rust, browser and native checks are not executed locally. No release, tag, installer or deployment authorized.

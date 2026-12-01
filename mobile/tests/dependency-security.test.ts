@@ -51,12 +51,25 @@ test('minimatch override resolves the existing patched brace-expansion lock entr
   const manifest = require('../package.json') as { overrides: { minimatch: { '.': string; 'brace-expansion': string } } };
   const lock = require('../package-lock.json') as { packages: Record<string, { version?: string; dependencies?: Record<string, string> }> };
   const rule = manifest.overrides.minimatch;
-  assert.equal(rule['.'], '11.0.3');
+  assert.equal(rule['.'], '11.0.5');
   assert.equal(rule['brace-expansion'], '5.0.12');
   assert.equal(lock.packages['node_modules/brace-expansion']?.version, rule['brace-expansion']);
   for (const [path, record] of Object.entries(lock.packages)) {
-    if (path.endsWith('/minimatch') && record.version === rule['.']) {
+    if (path.endsWith('/minimatch')) {
+      assert.equal(record.version, rule['.'], `${path} must resolve the pinned minimatch`);
       assert.equal(record.dependencies?.['brace-expansion'], '^5.0.12', `${path} must accept the pinned brace-expansion`);
     }
   }
+});
+
+
+test('glob lock resolves the patched ignore-pattern implementation and required matcher', () => {
+  const manifest = require('../package.json') as { overrides: { glob: string; minimatch: { '.': string } } };
+  const lock = require('../package-lock.json') as { packages: Record<string, { version?: string; dependencies?: Record<string, string> }> };
+  assert.equal(manifest.overrides.glob, '14.0.6');
+  assert.equal(lock.packages['node_modules/glob']?.version, manifest.overrides.glob);
+  assert.equal(lock.packages['node_modules/glob']?.dependencies?.minimatch, '^11.0.5');
+  assert.equal(manifest.overrides.minimatch['.'], '11.0.5');
+  assert.equal(lock.packages['node_modules/@isaacs/nonrecursive-glob-match']?.version, '1.1.0');
+  assert.equal(require('glob/package.json').version, manifest.overrides.glob);
 });

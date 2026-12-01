@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Mobile glob ignore-pattern CPU exhaustion
+
+[GHSA-qxr8-q827-836c](https://github.com/advisories/GHSA-qxr8-q827-836c) (CVE-2026-137196) affects glob 13.0.5 through 14.0.5; 14.0.6 is patched. [Exact parent audit](https://github.com/ginmp8/pandacode-extended/actions/runs/46570362367/job/142379795040) fails on the existing mobile 14.0.3 override. Update the mobile glob override and lock to 14.0.6, minimatch to its required 11.0.5, and @isaacs/nonrecursive-glob-match to 1.1.0. Package integrity and dependency metadata were obtained from the npm registry for each exact version; existing brace-expansion 5.0.12 and all unrelated constraints are retained. The existing smoke and lock tests are preserved with the new version and a stronger lock-resolution assertion. Local npm registry DNS is unavailable, so installation, runtime regression and npm audit are pending exact-HEAD CI. The release identity guard is unchanged.
+
 ## 2026-11-29 — Colab deadline fixture reconciliation
 
 The upstream test-only delta at `b83127129b9bd1da7380d6694352c45b0fbbf285` changes no dependency or security policy. The retained X25519 remediation remains unchanged; RustSec and npm audits passed on parent `c5660bf4a1ef2f1405a980163431053ac8ec732c`. Candidate audit is pending.

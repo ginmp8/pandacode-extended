@@ -913,6 +913,52 @@ fn native_criterion_inspector_never_converts_scored_reports_to_required_evidence
 }
 
 #[test]
+fn native_round_and_criterion_observations_reject_invalid_persisted_scores() {
+    for criteria_source in [
+        council::CouncilCriteriaSource::Architect,
+        council::CouncilCriteriaSource::User,
+        council::CouncilCriteriaSource::Hybrid,
+    ] {
+        let mut config = on(9.0, 3, 2);
+        config.criteria_source = criteria_source;
+        if criteria_source != council::CouncilCriteriaSource::Architect {
+            config.criteria = vec![council::CouncilCriterion {
+                id: "security".into(), lens: "Security".into(), required: true,
+                target: 9.8, evidence_required: false, native_evidence: None,
+            }];
+        }
+        let mut reviewers = vec![
+            seat("reviewer-a", 1, Some(9.9), SINCE + 1),
+            seat("reviewer-b", 1, Some(10.0), SINCE + 2),
+        ];
+        for worker in &mut reviewers {
+            worker.council.as_mut().unwrap().lens = "Security".into();
+        }
+        let mut team = team_with(config.clone(), reviewers);
+        assert!(council::complete(&team, &config, 1));
+        for invalid in [10.1, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            team.workers[1].council.as_mut().unwrap().score = Some(invalid);
+            assert!(!council::complete(&team, &config, 1), "invalid score {invalid}");
+            assert_ne!(council::status(&team).unwrap().state, "passed");
+            if criteria_source != council::CouncilCriteriaSource::Architect {
+                assert!(!council::root_wave_evidence_satisfied(&team, &config, 1));
+                let inspected = council::inspection(&team, false).unwrap();
+                let criterion = &inspected.criterion_observations[0];
+                assert_eq!(criterion.state, "invalid_root_score");
+                assert_eq!(criterion.root_scored_seats, 1);
+                assert_eq!(criterion.lowest_root_score, Some(9.9));
+            }
+        }
+        team.workers[1].council.as_mut().unwrap().score = Some(0.0);
+        assert!(council::complete(&team, &config, 1), "zero is a valid failing score");
+        assert_ne!(council::status(&team).unwrap().state, "passed");
+        team.workers[1].council.as_mut().unwrap().score = Some(10.0);
+        assert!(council::complete(&team, &config, 1));
+        assert_eq!(council::status(&team).unwrap().state, "passed");
+    }
+}
+
+#[test]
 fn criterion_failures_cannot_complete_by_exhausting_round_limit() {
     let mut config = on(9.0, 1, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;

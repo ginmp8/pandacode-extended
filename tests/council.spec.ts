@@ -694,6 +694,27 @@ test('Council inspector exposes native mandatory evidence gaps without manufactu
   await expect(panel(page).getByText('Native pass not verified', { exact: false })).toBeVisible();
 });
 
+test('Council inspector identifies malformed native criterion scores without displaying a false pass', async ({ page }) => {
+  const inspection = {
+    mode: 'm3', strategy: 'parallel', criteriaSource: 'hybrid',
+    sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 9,
+    status: { state: 'reviewing', round: 1, lowest: 9.9, target: 9, stale: false },
+    verifiedPass: false,
+    criteria: [{ id: 'security', lens: 'Security', required: true, target: 9.8, evidenceRequired: false }],
+    criterionObservations: [{ id: 'security', round: 1,
+      rootScoredSeats: 1, lowestRootScore: 9.9, state: 'invalid_root_score' }],
+    attempts: [],
+  };
+  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  await button(page).click();
+  await panel(page).getByText('Review evidence and usage').click();
+  const observations = panel(page).getByRole('region', { name: 'Native criterion observations' });
+  await expect(observations).toContainText('Invalid native reviewer score; criterion cannot pass');
+  await expect(observations).toContainText('Scored root reports 1');
+  await expect(observations).toContainText('Lowest root score 9.9/10');
+  await expect(panel(page).getByText('Native pass not verified', { exact: false })).toBeVisible();
+});
+
 test('Council inspector presents native TOML syntax evidence without promoting a Council pass', async ({ page }) => {
   const inspection = {
     mode: 'm3', strategy: 'parallel', criteriaSource: 'user',

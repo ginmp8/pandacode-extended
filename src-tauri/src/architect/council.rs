@@ -651,7 +651,7 @@ pub struct CouncilCriterionObservation {
     pub round: usize,
     pub root_scored_seats: usize,
     pub lowest_root_score: Option<f64>,
-    /// optional | awaiting_review | missing_root_score | below_target |
+    /// optional | awaiting_review | missing_root_score | invalid_root_score | below_target |
     /// native_evidence_unverified | pinned_input_integrity_verified | reviewed_file_sha256_verified | reviewed_file_text_contains_verified | reviewed_file_json_verified | reviewed_file_toml_verified | root_scores_observed
     pub state: &'static str,
 }
@@ -661,15 +661,18 @@ fn criterion_observations(
     config.criteria.iter().map(|criterion| {
         // This is deliberately not the native pass oracle: child leaves do not
         // occupy root seats, and model-produced scores cannot attest an artifact.
-        let scores: Vec<f64> = in_round(team, round)
+        let reports: Vec<f64> = in_round(team, round)
             .filter(|(worker, seat)| counts(worker, seat)
                 && worker.status == "completed"
                 && same_lens(&seat.lens, &criterion.lens))
-            .filter_map(|(_, seat)| seat.score.filter(|score| score.is_finite()))
+            .filter_map(|(_, seat)| seat.score)
             .collect();
+        let invalid = reports.iter().any(|score| !valid_composed_score(*score));
+        let scores: Vec<f64> = reports.into_iter().filter(|score| valid_composed_score(*score)).collect();
         let lowest = scores.iter().copied().reduce(f64::min);
         let state = if !criterion.required { "optional" }
             else if round == 0 { "awaiting_review" }
+            else if invalid { "invalid_root_score" }
             else if lowest.is_none() { "missing_root_score" }
             else if lowest.is_some_and(|score| score < criterion.target.max(config.target)) { "below_target" }
             else if criterion.evidence_required {
@@ -1537,7 +1540,8 @@ pub(super) fn same_lens(a: &str, b: &str) -> bool {
 }
 /// Seats that have settled with a score.
 fn scored(team: &TeamSnapshot, round: usize) -> impl Iterator<Item = f64> + '_ {
-    in_round(team, round).filter(|(w, seat)| counts(w, seat) && !unsettled(&w.status)).filter_map(|(_, seat)| seat.score)
+    in_round(team, round).filter(|(w, seat)| counts(w, seat) && !unsettled(&w.status))
+        .filter_map(|(_, seat)| seat.score.filter(|score| valid_composed_score(*score)))
 }
 fn lowest(team: &TeamSnapshot, round: usize) -> Option<f64> {
     scored(team, round).reduce(f64::min)
@@ -1667,12 +1671,15 @@ pub(super) fn native_criterion_check_verified(
 fn criterion_blockers(team: &TeamSnapshot, config: &CouncilConfig, round: usize) -> Vec<String> {
     config.criteria.iter().filter(|criterion| criterion.required)
         .filter_map(|criterion| {
-            let lowest = in_round(team, round)
+            let scores: Vec<f64> = in_round(team, round)
                 .filter(|(worker, seat)| counts(worker, seat) && !unsettled(&worker.status)
                     && same_lens(&seat.lens, &criterion.lens))
                 .filter_map(|(_, seat)| seat.score)
-                .reduce(f64::min);
-            let score = lowest?;
+                .collect();
+            if scores.iter().any(|score| !valid_composed_score(*score)) {
+                return Some(format!("criterion {} has an invalid native reviewer score", criterion.id));
+            }
+            let score = scores.into_iter().reduce(f64::min)?;
             let target = criterion.target.max(config.target);
             if score < target {
                 return Some(format!("criterion {} scored {score}, below {target}", criterion.id));

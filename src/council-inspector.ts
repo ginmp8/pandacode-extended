@@ -282,6 +282,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     optional: 'Optional, not a required pass gate',
     awaiting_review: 'No review round admitted',
     missing_root_score: 'No settled scored root reviewer for this lens',
+    invalid_root_score: 'Invalid native reviewer score; criterion cannot pass',
     below_target: 'Observed root reviewer score below required target',
     native_evidence_unverified: 'Independent native criterion evidence not verified; approval blocked',
     pinned_input_integrity_verified: 'Native pinned-input integrity verified for this criterion; this does not prove project tests, artifact correctness or Council approval',
@@ -299,7 +300,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       nativeCriterionObservations.map(item => '<li><strong>' + escape(item.id) + '</strong> · Round ' +
         escape(String(item.round)) + ' · Scored root reports ' +
         escape(String(item.rootScoredSeats)) + ' · Lowest root score ' +
-        (item.lowestRootScore == null || !Number.isFinite(item.lowestRootScore)
+        (item.lowestRootScore == null || !Number.isFinite(item.lowestRootScore) || item.lowestRootScore < 0 || item.lowestRootScore > 10
           ? 'unknown' : escape(item.lowestRootScore.toFixed(1)) + '/10') + ' · ' +
         escape(criterionObservationLabels[item.state] ?? 'Unrecognized native observation; no approval') + '</li>').join('') +
       '</ul></section>'

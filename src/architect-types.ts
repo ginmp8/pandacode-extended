@@ -137,7 +137,7 @@ export interface CouncilInspection {
   /** Host-observed root-only scored coverage. Never native evidence or root/child approval. */
   criterionObservations?: {
     id: string; round: number; rootScoredSeats: number; lowestRootScore: number | null;
-    state: 'optional' | 'awaiting_review' | 'missing_root_score' | 'below_target' |
+    state: 'optional' | 'awaiting_review' | 'missing_root_score' | 'invalid_root_score' | 'below_target' |
       'native_evidence_unverified' | 'pinned_input_integrity_verified' | 'reviewed_file_sha256_verified' | 'reviewed_file_text_contains_verified' | 'reviewed_file_json_verified' | 'reviewed_file_toml_verified' | 'root_scores_observed';
   }[];
   attempts: CouncilInspectionAttempt[];

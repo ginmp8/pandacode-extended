@@ -1014,6 +1014,14 @@ function trayCommand(command: string, args: Record<string, any>): unknown {
   };
 }
 /** The Running agents widget's commands (header and pinned window). */
+/** The native banner is a no-op in the browser preview; specs read its arguments. */
+function previewNotifications<T>(command: string, args: Record<string, any>): T {
+  if (command === 'notifications_show') {
+    ((window as any).__notificationsShow ??= []).push(args);
+    return undefined as T;
+  }
+  throw new Error(`Unknown notifications command: ${command}`);
+}
 function previewAgentsDock<T>(command: string, args: Record<string, any>): T {
   if (command === 'agents_dock_snapshot') {
     // Tests push a native change event with this, as the app does when a run's state changes.
@@ -1495,6 +1503,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   });
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
+  if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);

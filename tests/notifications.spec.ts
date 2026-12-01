@@ -223,3 +223,15 @@ test('the end of a Council ask withdraws its still-waiting notification', async 
   await page.waitForTimeout(6_500);
   expect(await shown(page)).toEqual([]);
 });
+
+test('an authoritative native stop remains silent even when end notices are enabled', async ({ page }) => {
+  await open(page, { 'pandacode.notifications.finished': 'true', 'pandacode.notifications.failed': 'true' });
+  await page.evaluate(() => {
+    document.hasFocus = () => false;
+    const emit = (outcome: string) => (window as any).__previewEmit('agent-event', { sessionId: 'session-1', kind: 'done', text: '', data: { outcome } });
+    emit('stopped');
+    emit('successful');
+  });
+  await expect.poll(async () => (await shown(page)).length).toBe(1);
+  expect(String((await shown(page))[0].title)).toContain('finished');
+});

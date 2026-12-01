@@ -123,6 +123,8 @@ import { createSearchPanel } from './search-panel';
 import { createTokenSaver } from './token-saver-panel';
 import { createCouncil } from './council-panel';
 import { acceptsCouncilSnapshot, councilNotice } from './council';
+import { cancelRequest, cancelSession, notifyEvent } from './notifications';
+import { workerActive } from './architect-worker-list';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
 import { attachmentChips, parseAttachments } from './message-attachments';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
@@ -232,6 +234,7 @@ let inspectorChosen = true;
 type ThreadPanel = { workspace: string; open: boolean; tab: typeof state.inspectorTab; folders: string[]; file: string; kind: typeof state.selectedKind; staged: boolean; context?: FileLinkContext; browserUrl: string };
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
+const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
 let architectSetupCleanup: (() => void) | undefined;
@@ -257,7 +260,7 @@ async function ensureArchitectView(): Promise<ArchitectView> {
 }
 function onArchitect(team: TeamEvent): void {
   if (deletedSessions.has(team.sessionId)) return;
-  if ('removed' in team) { teams.set(team.sessionId, null); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); } return; }
+  if ('removed' in team) { teams.set(team.sessionId, null); pendingTeamEnds.delete(team.sessionId); cancelRequest('input', team.sessionId); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); } return; }
   const current = teams.get(team.sessionId) ?? null;
   if (!acceptsCouncilSnapshot(team, current, team.sessionId)) return;
   // Pauses and failures the user did not ask for would otherwise only show inside the panel.
@@ -268,6 +271,14 @@ function onArchitect(team: TeamEvent): void {
   teams.set(team.sessionId, team);
   if (team.sessionId === state.sessionId) syncTeamButton();
   const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
+  const heldEnd = pendingTeamEnds.get(team.sessionId);
+  if (heldEnd && (team.status === 'paused' || team.status === 'interrupted' || team.councilStatus?.state === 'asking')) pendingTeamEnds.delete(team.sessionId);
+  else if (heldEnd && (team.status === 'ready' || team.status === 'completed' || team.status === 'failed') && !state.streams.has(team.sessionId) && !team.workers.some(worker => workerActive(worker))) {
+    pendingTeamEnds.delete(team.sessionId);
+    notifyEvent(team.status === 'failed' ? 'failed' : heldEnd.kind, team.sessionId, heldEnd.title);
+  }
+  if (team.councilStatus?.state === 'asking' && current?.councilStatus?.state !== 'asking') notifyEvent('input', team.sessionId, (task?.title ?? 'Task').replace(/ · You$/, ''));
+  if (current?.councilStatus?.state === 'asking' && team.councilStatus?.state !== 'asking') cancelRequest('input', team.sessionId);
   if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
   if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
   void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); });
@@ -2904,6 +2915,7 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   pendingApprovals.add(approvalKey); renderApprovalBar(); btwPanel.event(sessionId, 'approval');
   try {
     await call('respond_approval', { sessionId, requestId: id, approved });
+    cancelRequest('approval', sessionId, id);
     current.approvals.delete(id); approvalDetails.delete(approvalKey); current.revision++;
     if (!current.approvals.size && current.status === 'Waiting for approval') current.status = 'Continuing task';
   } finally { pendingApprovals.delete(approvalKey); current.revision++; renderStream(); renderNavigation(); renderApprovalBar(); btwPanel.event(sessionId, 'approval'); }
@@ -3667,6 +3679,7 @@ function removeDeletedSessions(ids: string[]): void {
   const removed = new Set(ids);
   for (const id of removed) {
     deletedSessions.add(id); queueThreadLoads.delete(id); writeLink(localStorage, id, null);
+    cancelSession(id); pendingTeamEnds.delete(id);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); finishingStreams.delete(id); teams.delete(id);
     state.drafts.delete(id); state.browserAttachments.delete(id); state.moodboardAttachments.delete(id);
@@ -4826,9 +4839,17 @@ function onAgent(event: AgentEvent): void {
   if (event.kind === 'done') tilePages.delete(event.sessionId);
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
+  if (event.kind === 'done') cancelSession(event.sessionId);
+  if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
+  if (event.kind === 'input_cancelled' && event.requestId) cancelRequest('input', event.sessionId, event.requestId);
   // Managed workers are deliberately absent from sidebar/board task summaries.
   // Route their live output and approval forms to the team's worker inspector.
   if (!state.sessions.some(s => s.id === event.sessionId)) {
+    // Queue before loading the inspector so a cancellation cannot overtake a request.
+    if ((event.kind === 'approval' || event.kind === 'input_request') && event.requestId) {
+      const owner = [...teams.values()].flatMap(team => team?.workers ?? []).find(worker => worker.sessionId === event.sessionId);
+      if (workerActive(owner)) notifyEvent(event.kind === 'approval' ? 'approval' : 'input', event.sessionId, 'A worker', event.requestId);
+    }
     void ensureArchitectView().then(view => {
       if (deletedSessions.has(event.sessionId)) return;
       view.receive(event);
@@ -4850,7 +4871,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (event.kind === 'turn_complete') return;
   if (event.kind === 'turn_changes') { if (event.sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (event.kind === 'turn_start') return;
+  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); return; }
   if (event.kind === 'commands_changed') { if (event.sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (event.kind === 'subagent') { subagents.receive(event.sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -4883,6 +4904,14 @@ function onAgent(event: AgentEvent): void {
     updateWorkTimer();
     // A failed or stopped run holds the queue; a clean finish sends the next queued message.
     const ending = runEndings.get(event.sessionId); runEndings.delete(event.sessionId);
+    // Native outcomes take priority over legacy local inference; limits and stops stay silent.
+    const outcome = (event.data as { outcome?: string } | null)?.outcome;
+    const kind: 'done' | 'failed' | null = ending === 'limited' || ending === 'stopped' ? null : outcome ? (outcome === 'failed' ? 'failed' : outcome === 'successful' ? 'done' : null)
+      : ending === 'failed' ? 'failed' : !ending ? 'done' : null;
+    const team = teams.get(event.sessionId);
+    if (!kind || team?.status === 'paused' || team?.status === 'interrupted' || team?.councilStatus?.state === 'asking') pendingTeamEnds.delete(event.sessionId);
+    else if (s && (teamActive(team) || team?.workers.some(worker => workerActive(worker)))) pendingTeamEnds.set(event.sessionId, { kind, title: (s.title ?? 'Task').replace(/ · You$/, '') });
+    else if (s) notifyEvent(kind, event.sessionId, (s.title ?? 'Task').replace(/ · You$/, ''));
     // Hold even an empty queue: a message saved a moment later must not slip past a failure or limit.
     const first = sendFirst.get(event.sessionId);
     if (first?.stopping) sendFirst.set(event.sessionId, { id: first.id });
@@ -4958,7 +4987,7 @@ function onAgent(event: AgentEvent): void {
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
   if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); current.tools.push({ key: 'error:' + transientId--, content: 'Error: ' + event.text.slice(0, 8192), statusOnly: true }); trimLiveActivity(current, event.sessionId); current.revision++; notify(event.text); }
-  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`); }
+  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
   }
@@ -4966,6 +4995,7 @@ function onAgent(event: AgentEvent): void {
     const requestId = event.requestId;
     current.inputs.set(requestId, createAgentInput(event.sessionId, requestId, event.data, () => {
       current.inputs.get(requestId)?.dispose(); current.inputs.delete(requestId); current.revision++;
+      cancelRequest('input', event.sessionId, requestId);
       if (!current.inputs.size && current.status === 'Waiting for your answer') updateStreamStatus(current, 'Continuing task');
       if (event.sessionId === state.sessionId) renderStream();
       btwPanel.event(event.sessionId, 'input');
@@ -4973,6 +5003,7 @@ function onAgent(event: AgentEvent): void {
     }, Boolean(s?.remoteDevice)));
     current.revision++; updateStreamStatus(current, 'Waiting for your answer');
     if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs your answer`);
+    notifyEvent('input', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), requestId);
   }
   if (event.kind === 'input_cancelled' && event.requestId) {
     current.inputs.get(event.requestId)?.dispose(); current.inputs.delete(event.requestId); current.revision++;
@@ -7860,6 +7891,7 @@ async function boot(): Promise<void> {
   await subscribe('architect-event', onArchitect);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
+  await subscribe('open-task', event => { if (event?.sessionId) run(selectSession(event.sessionId, true)); });
   await subscribe('sessions-changed', () => run(reloadSessions()));
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
   // An agent booted or asked to show a simulator: bring the panel forward.

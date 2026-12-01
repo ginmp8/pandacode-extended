@@ -69,6 +69,7 @@ mod model_routing;
 mod moodboards;
 mod attachments;
 mod prompt_attachments;
+mod notifications;
 mod overlay;
 mod panda_router;
 mod provider_settings;
@@ -3125,7 +3126,11 @@ async fn launch_operation_admitted(
         };
         // Before `done`, so the window's tray_seen for the open task lands after it.
         tray::finished(&app, &session_id, was_stopped, successful);
-        let _ = app.emit("agent-event", event(&session_id, "done", done));
+        // Report the actual native outcome even when a window missed the preceding events.
+        let outcome = if was_stopped { "stopped" } else if successful { "successful" } else { "failed" };
+        let mut end = event(&session_id, "done", done);
+        end.data = Some(serde_json::json!({ "outcome": outcome }));
+        let _ = app.emit("agent-event", end);
         remote::run_finished(&app, &session_id, successful, was_stopped, done);
         // A wake turn that never reached the agent gives its claim back (at-least-once).
         let restored = kind.is_some() && turn_message_id != 0 && store.lock().ok().is_some_and(|db| remote::orchestrate::restore_wake(&db, &session_id, turn_message_id).unwrap_or(false));
@@ -4806,6 +4811,7 @@ pub fn run() {
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // Updates come only from GitHub Releases, verified against the public key in tauri.conf.json.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -4821,7 +4827,9 @@ pub fn run() {
                 let dir = setup_common(app)?;
                 app.manage(voice::Voice::new(dir.clone()));
                 agents_dock::setup(app.handle(), &dir)?;
-                overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())
+                overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())?;
+                notifications::setup(app.handle());
+                Ok(())
             })();
             if let Err(error) = ready {
                 crash_guard::desktop_startup_failed(&error);
@@ -4953,6 +4961,7 @@ pub fn run() {
                 overlay::overlay_launch,
                 overlay::overlay_select_model,
                 overlay::overlay_open_task,
+                notifications::notifications_show,
                 remote::remote_status,
                 remote::remote_sign_in_start,
                 remote::remote_sign_in_finish,

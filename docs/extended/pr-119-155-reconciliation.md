@@ -377,3 +377,12 @@ Source #119: `f1366911ba42742b2a28734e0871e523499fc030`; original destination #1
   - `src-tauri/src/overlay.rs`: `eb4dce751ad54051fad49971673d718044af8fb6` / `baba257a8ac27ff576711a3086fc30d0ae161544` (3).
   - `src-tauri/src/agent_tools.rs`: `011c539511922d8ed2ff3b45a0bae7d58f357c3e` / `352177ffae4f7e3f7efe94944c30e8885b8d3e4d` (3).
 - Only the reviewed lock expressions changed. Existing lock tracking, deletion and task admission regressions remain applicable; native compilation/tests unavailable locally. Cross-team admission, overlay open-target and workspace RPC contracts remain unresolved. Three direct-copy candidates remain conditional on registry or asset-reference integration. Exact-head CI required; keep draft and original refs unchanged.
+
+
+### Remote task-start trust propagation
+
+- Source target: `fe7ba20bf34d744d128eed874fe1e961610ad5c6`; destination: `ee1369aa1b9e0319685008a57cd431f7bcf2e1c2`; candidate parent: `2971f55af01dfcc5be1b89032ba0f3540beeeea4`.
+- `src-tauri/src/remote/start.rs`: `9646b7052f95be20cf0ac6184b2246ed2f46c616`. Reconcile clone refusal, per-operation trust through branch selection, fetch, checkout, worktree creation and cleanup; preserve bounded origin resolution and bot project exclusion. Refresh project/skill inventory after clone and attachment. Recheck device grant and host authority before preparing and committing the task.
+- `src-tauri/src/workspace.rs`: `2290b3e2e0180d9d1cc9d22135ff4aedb23d88cb`. Reuse the existing config allowlist, submodule refusal and bounded Git execution; retain desktop worktree behavior and existing merge/read restrictions. Only a network fetch retains the user's credential helper.
+- `src-tauri/src/remote/host.rs`: `673d158061ecd3a9d38c75ded37f48e9c2d3b3ea`. Propagate the host's authorized Full-access state; ignore wire-supplied authority. Existing team and mode controls remain in place. No dormant RPC is enabled.
+- Validation: three isolated local Git checks passed (closed checkout suppresses hooks, trusted positive control runs hooks, repository-local executable filter is visible in config input). Static review preserved existing tests and added three native regressions. The sandbox has no Rust compiler/Cargo; new native tests and complete candidate CI are not yet verified. This batch does not establish complete remote registry or migration parity.

@@ -165,6 +165,18 @@ fn run_git_scoped(
     timeout: Duration,
     untrusted: bool,
 ) -> Result<GitOutput, String> {
+    run_git_scoped_with_network(root, args, limit, commit, timeout, untrusted, false)
+}
+
+fn run_git_scoped_with_network(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+    commit: bool,
+    timeout: Duration,
+    untrusted: bool,
+    network: bool,
+) -> Result<GitOutput, String> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -184,7 +196,8 @@ fn run_git_scoped(
     }
     if untrusted {
         for rule in SKIP_HOOKS_PROTOCOLS { command.args(["-c", rule]); }
-        command.args(UNTRUSTED_ARGS).args(MAINTENANCE_OFF).envs(UNTRUSTED_ENV);
+        if !network { command.args(UNTRUSTED_ARGS); }
+        command.args(MAINTENANCE_OFF).envs(UNTRUSTED_ENV);
     }
     command
         .arg("-C")
@@ -379,14 +392,39 @@ pub(crate) fn tool_git_env(trust: Trust) -> Vec<(String, String)> {
 
 /// Check repository-local programs before an untrusted phone's GitHub merge.
 pub(crate) fn refuse_untrusted_programs(root: &Path, trust: Trust) -> Result<(), String> {
+    refuse_untrusted_programs_for(root, trust, "merge")
+}
+
+pub(crate) fn refuse_untrusted_programs_for(root: &Path, trust: Trust, action: &str) -> Result<(), String> {
     if !trust.untrusted() { return Ok(()); }
     let mut keys: Vec<String> = local_config_listings(root)?.iter().flat_map(|listing| program_config_keys(listing)).collect();
     keys.sort();
     keys.dedup();
     if !keys.is_empty() {
-        return Err(format!("This repository's git config runs programs ({}); turn on Full access for remote tasks on this computer to merge from the phone.", keys.join(", ")));
+        return Err(format!("This repository's git config runs programs ({}); turn on Full access for remote tasks on this computer to {action} from the phone.", keys.join(", ")));
     }
-    refuse_submodules_for(root, "merge")
+    refuse_submodules_for(root, action)
+}
+
+/// A remote start's Git command. An untrusted checkout cannot supply executable configuration,
+/// hooks or submodules. Only network fetches retain the user's own credential helper.
+pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Duration, network: bool, trust: Trust) -> Result<GitOutput, String> {
+    if !trust.untrusted() {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(git_path(root)).args(args);
+        return run_process(command, "Git", limit, timeout);
+    }
+    refuse_untrusted_programs_for(root, trust, "start a task")?;
+    let mut all = skip_submodule_args();
+    all.extend_from_slice(args);
+    run_git_scoped_with_network(root, &all, limit, false, timeout, true, network)
+}
+
+fn git_worktree_for(root: &Path, args: &[&str], limit: usize, trust: Trust) -> Result<GitOutput, String> {
+    if !trust.untrusted() { return run_git(root, args, limit, false); }
+    let mut all = skip_submodule_args();
+    all.extend_from_slice(args);
+    run_git_scoped(root, &all, limit, false, Duration::from_secs(30), true)
 }
 
 fn refuse_submodules_for(root: &Path, action: &str) -> Result<(), String> {
@@ -1314,15 +1352,23 @@ pub fn create_worktree_with(
     base: Option<&str>,
     existing: bool,
 ) -> Result<Worktree, String> {
+    create_worktree_for(root, branch, base, existing, Trust::Desktop)
+}
+
+pub(crate) fn create_worktree_for(
+    root: &Path,
+    branch: &str,
+    base: Option<&str>,
+    existing: bool,
+    trust: Trust,
+) -> Result<Worktree, String> {
     require_repository(root)?;
+    refuse_untrusted_programs_for(root, trust, "create a worktree")?;
+    let git = |args: &[&str], limit| git_worktree_for(root, args, limit, trust);
+    let exists = |reference: &str| git(&["rev-parse", "--verify", "--quiet", reference], 8192).map(|output| output.status.success());
     let branch = worktree_branch_name(branch)?;
-    checked(run_git(
-        root,
-        &["check-ref-format", "--branch", &branch],
-        8192,
-        false,
-    )?)?;
-    let branch_exists = ref_exists(root, &format!("refs/heads/{branch}"))?;
+    checked(git(&["check-ref-format", "--branch", &branch], 8192)?)?;
+    let branch_exists = exists(&format!("refs/heads/{branch}"))?;
     if existing && !branch_exists {
         return Err(format!("Branch {branch} does not exist yet. Create it instead."));
     }
@@ -1339,7 +1385,7 @@ pub fn create_worktree_with(
             if !valid_start_point(base) {
                 return Err("Choose a valid branch to start from.".into());
             }
-            if !ref_exists(root, &format!("{base}^{{commit}}"))? {
+            if !exists(&format!("{base}^{{commit}}"))? {
                 return Err(format!("Start point {base} was not found."));
             }
             Some(base.to_string())
@@ -1377,7 +1423,7 @@ pub fn create_worktree_with(
     } else if let Some(base) = &base {
         args.push(base);
     }
-    checked(run_git(root, &args, 16 * 1024, false)?)?;
+    checked(git(&args, 16 * 1024)?)?;
     let path = fs::canonicalize(destination).map_err(|e| e.to_string())?;
     Ok(Worktree { path, branch })
 }
@@ -1463,12 +1509,11 @@ struct WorktreeEntry {
 
 /// The registered entry for a checkout, including one whose folder is gone.
 fn worktree_entry(root: &Path, path: &Path) -> Result<Option<WorktreeEntry>, String> {
-    let output = checked(run_git(
-        root,
-        &["worktree", "list", "--porcelain"],
-        256 * 1024,
-        false,
-    )?)?;
+    worktree_entry_for(root, path, Trust::Desktop)
+}
+
+fn worktree_entry_for(root: &Path, path: &Path, trust: Trust) -> Result<Option<WorktreeEntry>, String> {
+    let output = checked(git_worktree_for(root, &["worktree", "list", "--porcelain"], 256 * 1024, trust)?)?;
     let wanted = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = String::from_utf8_lossy(&output.bytes);
     for block in text.split("\n\n") {
@@ -1678,11 +1723,26 @@ pub fn remove_worktree(
     stored_branch: Option<&str>,
     delete_branch: bool,
 ) -> Result<WorktreeRemoval, String> {
+    remove_worktree_for(main, path, stored_branch, delete_branch, Trust::Desktop)
+}
+
+pub(crate) fn remove_worktree_for(
+    main: &Path,
+    path: &Path,
+    stored_branch: Option<&str>,
+    delete_branch: bool,
+    trust: Trust,
+) -> Result<WorktreeRemoval, String> {
     require_repository(main)?;
     if path == main {
         return Err("The main checkout cannot be removed.".into());
     }
-    let entry = worktree_entry(main, path)?;
+    refuse_untrusted_programs_for(main, trust, "remove a worktree")?;
+    if path.is_dir() && path.join(".git").is_file() {
+        refuse_untrusted_programs_for(path, trust, "remove a worktree")?;
+    }
+    let git = |args: &[&str], limit| git_worktree_for(main, args, limit, trust);
+    let entry = worktree_entry_for(main, path, trust)?;
     let branch = stored_branch
         .map(str::to_string)
         .or_else(|| entry.as_ref().and_then(|e| e.branch.clone()))
@@ -1693,18 +1753,13 @@ pub fn remove_worktree(
             return Err("This folder is not a worktree of the project.".into());
         }
         let path_text = git_path(path).to_str().ok_or("Worktree path is not UTF-8")?;
-        checked(run_git(
-            main,
-            &["worktree", "remove", "--", path_text],
-            16 * 1024,
-            false,
-        )?)?;
+        checked(git(&["worktree", "remove", "--", path_text], 16 * 1024)?)?;
     }
-    checked(run_git(main, &["worktree", "prune"], 16 * 1024, false)?)?;
+    checked(git(&["worktree", "prune"], 16 * 1024)?)?;
     let mut note = String::new();
     let mut branch_deleted = false;
     if delete_branch && !branch.is_empty() {
-        match checked(run_git(main, &["branch", "-d", &branch], 16 * 1024, false)?) {
+        match checked(git(&["branch", "-d", &branch], 16 * 1024)?) {
             Ok(_) => branch_deleted = true,
             Err(message) => {
                 note = format!(

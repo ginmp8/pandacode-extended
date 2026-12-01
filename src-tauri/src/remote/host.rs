@@ -600,7 +600,7 @@ pub(crate) fn fresh_request(inner: &mut super::Inner, message: &Value, now_ms: i
 /// Checked when a queued request is about to run, not when it arrived: remote control is
 /// still on and the sender is still in presence. Returns whether remote tasks may use
 /// Full access.
-fn admit(inner: &super::Inner, from: &str) -> Result<bool> {
+pub(super) fn admit(inner: &super::Inner, from: &str) -> Result<bool> {
     gate(inner.settings.host_enabled)?;
     inner.callable(from)?;
     Ok(inner.settings.remote_full_access)
@@ -619,20 +619,20 @@ fn cap_mode(call: Call, full_access: bool) -> Result<Call> {
     const SAFE: &str = "ask";
     if full_access {
         return Ok(match call {
-            Call::Start(start) => Call::Start(start::Start { team: true, ..start }),
+            Call::Start(start) => Call::Start(start::Start { team: true, full_access: true, ..start }),
             other => other,
         });
     }
     let refuse = || Err(full_access_off());
     Ok(match call {
         Call::Start(start) if start.mode.as_deref() == Some("full") => return refuse(),
-        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), team: false, ..start }),
+        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), team: false, full_access: false, ..start }),
         Call::Configure { mode: Some(mode), .. } if mode == "full" => return refuse(),
         other => other,
     })
 }
 
-fn full_access_off() -> String {
+pub(super) fn full_access_off() -> String {
     format!("Full access is off for remote tasks on {}.", super::config::device_name())
 }
 
@@ -5047,6 +5047,18 @@ mod tests {
         assert_eq!(fresh_request(&mut inner, &request("nonce-0000000000000003"), now), Ok(()));
         assert!(fresh_request(&mut inner, &request("nonce-0000000000000003"), now + 90_000).is_err(), "replayed or stale");
         assert!(fresh_request(&mut inner, &request("nonce-0000000000000004"), now + 90_000).is_err(), "stale on arrival");
+    }
+
+    #[test]
+    fn remote_start_trust_is_host_authorized_not_wire_authorized() {
+        let params = json!({"projectId":"p1","prompt":"test","provider":"codex","model":"default","fullAccess":true,"full_access":true,"team":true});
+        let Call::Start(parsed) = parse(true, "task.start", &params).unwrap() else { panic!("not a start") };
+        assert!(!parsed.full_access && !parsed.team);
+        for full_access in [false, true] {
+            let Call::Start(start) = cap_mode(parse(true, "task.start", &params).unwrap(), full_access).unwrap() else { panic!("not a start") };
+            assert_eq!(start.full_access, full_access);
+            assert_eq!(start.team, full_access);
+        }
     }
 
     #[test]

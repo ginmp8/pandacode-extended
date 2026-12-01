@@ -1605,6 +1605,8 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         && potentially_live_unresolved_tickets(store, Some(&ticket.id), None)? > 0;
     let terminal = matches!(ticket.state.as_str(),
         "completed" | "failed" | "stopped" | "interrupted" | "inconclusive");
+    let mandate_scope_current = mandate.is_some()
+        && read_only_mandate_scope_current(store, &ticket.id, now)?;
     let next_action = if ticket.state == "running" && !mandate_present {
         // Missing authority takes precedence over expiry: expiry quarantine
         // requires a Mandate row, while orphan quarantine explicitly handles
@@ -1644,6 +1646,11 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         // A current Ticket revision alone cannot authorize a decision or
         // retry once its admitted Mandate is no longer usable.
         "investigate_revoked_or_expired_native_mandate"
+    } else if !terminal && !mandate_scope_current {
+        // A syntactically valid, unexpired grant can still be detached from
+        // its original actor, project, revision or enabled Team. Do not
+        // recommend human acceptance or dispatch for such a Demand.
+        "investigate_drifted_native_mandate_scope"
     } else if ticket.state == "waiting_review" {
         "await_fresh_task_bound_native_council"
     } else if ticket.state == "waiting_approval" {
@@ -1671,6 +1678,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
             || ticket.active_assignment_id.is_some() || pending > 0 || unverified_effect_host,
         "mandateMissing": !mandate_present,
         "mandateCorrupt": mandate_corrupt,
+        "readOnlyMandateScopeCurrent": mandate_scope_current,
         "mandateRevoked": mandate.as_ref().map(|m| m.revoked),
         "mandateExpired": mandate.as_ref().map(|m| m.expires_at <= now),
         "terminal": terminal,
@@ -4989,12 +4997,11 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     let role_current = assignment_role_authorized(
         store, &task_id, &bot_id, attempt, &cfg.coordinator_bot_id, &selected_worker_id,
     )?;
-    let authorized: bool = tx.query_row(
-        "SELECT m.revoked=0 AND m.expires_at>?2 AND m.policy_revision=o.policy_revision AND o.enabled=1
-         AND m.allowed_side_effects=0 AND m.allowed_tools='[]'
-         AND m.project_id=t.project_id AND m.actor=t.actor
-         AND trim(m.authorization_id)<>''
-         AND t.policy_revision=o.policy_revision AND o.project_id=t.project_id
+    let authorized = read_only_mandate_scope_current(store, &task_id, storage::now())?
+        && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_tickets t
+         JOIN sa_orchestrations o ON o.id=t.orchestration_id
+         WHERE t.id=?1
          AND EXISTS (
            SELECT 1 FROM bots coordinator
            WHERE coordinator.id=o.coordinator_bot_id AND coordinator.paused=0
@@ -5003,14 +5010,13 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
            SELECT 1 FROM sa_assignments active
            JOIN bots current_bot ON current_bot.id=active.bot_id
            JOIN sessions active_session ON active_session.id=active.session_id
-           WHERE active.id=t.active_assignment_id AND current_bot.paused=0
+           WHERE active.id=t.active_assignment_id AND active.ticket_id=t.id
+             AND current_bot.paused=0
              AND current_bot.project_id=active_session.project_id
              AND (active.bot_id=o.coordinator_bot_id OR
                (active.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=active.id) AND current_bot.project_id=t.project_id))
-         )
-         FROM sa_mandates m JOIN sa_tickets t ON t.id=m.ticket_id
-         JOIN sa_orchestrations o ON o.id=t.orchestration_id WHERE t.id=?1",
-        params![task_id,storage::now()], |r| r.get(0),
+         ))",
+        [&task_id], |r| r.get::<_, bool>(0),
     ).map_err(|e| e.to_string())?;
     let provenance_ok = if coordinator { true } else {
         bots::get(store, &cfg.coordinator_bot_id)
@@ -5165,6 +5171,9 @@ fn accept_with_pause(
     }
     if has_unsettled_assignment(store, &ticket)? {
         return Err("SuperAgent has an unsettled native Assignment; recover it before accepting.".into());
+    }
+    if !read_only_mandate_scope_current(store, ticket_id, storage::now())? {
+        return Err("Mandate expired, was revoked or revised; acceptance denied.".into());
     }
     // A provider timeout or restart can leave a remote change uncertain
     // even after the worker produced text evidence. Human acceptance must
@@ -6941,26 +6950,41 @@ fn retry_blocked_with_request(
 /// Check the immutable local read-only authorization before reserving a new
 /// provider attempt or durable dispatch intent. Callers hold their immediate
 /// admission transaction; a later launch guard still rechecks live authority.
-fn manual_dispatch_mandate_current(
-    store: &Store, ticket_id: &str, config: &Orchestration,
-) -> Result<bool> {
+/// Common immutable read-only scope fence for admission, provider settlement,
+/// human acceptance and recovery inspection. It does not grant tools, attest
+/// evidence or replace phase-specific session, role, lease and revision checks.
+fn read_only_mandate_scope_current(store: &Store, ticket_id: &str, now: i64) -> Result<bool> {
     let issuer: Option<String> = store.db.query_row(
         "SELECT m.authorization_id FROM sa_mandates m
          JOIN sa_tickets t ON t.id=m.ticket_id
+         JOIN sa_orchestrations o ON o.id=t.orchestration_id
          WHERE m.ticket_id=?1 AND m.revoked=0 AND m.expires_at>?2
-           AND m.policy_revision=?3 AND m.project_id=?4
-           AND t.policy_revision=m.policy_revision AND t.project_id=m.project_id
-           AND m.allowed_side_effects=0 AND m.allowed_tools='[]'
+           AND m.policy_revision=t.policy_revision AND t.policy_revision=o.policy_revision
+           AND m.project_id=t.project_id AND t.project_id=o.project_id
+           AND o.enabled=1 AND m.allowed_side_effects=0 AND m.allowed_tools='[]'
            AND m.actor=t.actor AND t.actor='local-user'
-           AND t.active_assignment_id IS NULL
-           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
-           AND NOT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.ticket_id=t.id AND a.state='running')",
-        params![ticket_id, storage::now(), config.policy_revision, config.project_id],
-        |row| row.get(0),
+           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)",
+        params![ticket_id, now], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    // SQLite trim() defaults to ASCII spaces, unlike the provider guard.
-    // Never reserve a session or spend an attempt on a whitespace-only issuer.
+    // SQLite trim() defaults to ASCII spaces. Match the native provider's
+    // Rust whitespace semantics at every boundary, including late callbacks.
     Ok(issuer.is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn manual_dispatch_mandate_current(
+    store: &Store, ticket_id: &str, config: &Orchestration,
+) -> Result<bool> {
+    if !read_only_mandate_scope_current(store, ticket_id, storage::now())? {
+        return Ok(false);
+    }
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_tickets t
+         WHERE t.id=?1 AND t.policy_revision=?2 AND t.project_id=?3
+           AND t.active_assignment_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.ticket_id=t.id AND a.state='running'))",
+        params![ticket_id, config.policy_revision, config.project_id],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())
 }
 
 fn retry_blocked_with_active(
@@ -10355,6 +10379,20 @@ mod tests {
              "investigate_revoked_or_expired_native_mandate"),
             ("expired", "UPDATE sa_mandates SET expires_at=1 WHERE ticket_id=?1",
              "investigate_revoked_or_expired_native_mandate"),
+            ("blank issuer", "UPDATE sa_mandates SET authorization_id=char(9)||char(10) WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("unicode blank issuer", "UPDATE sa_mandates SET authorization_id=char(8195) WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("actor", "UPDATE sa_mandates SET actor='other-actor' WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("project", "UPDATE sa_mandates SET project_id='other-project' WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("revision", "UPDATE sa_mandates SET policy_revision=policy_revision+1 WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("tool", "UPDATE sa_mandates SET allowed_tools='[\"shell\"]' WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
+            ("effect", "UPDATE sa_mandates SET allowed_side_effects=1 WHERE ticket_id=?1",
+             "investigate_drifted_native_mandate_scope"),
         ] {
             let mut store = fixture();
             let cfg = enabled(&store);
@@ -10387,6 +10425,40 @@ mod tests {
             assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
             assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
             assert_eq!(history(&store, &ticket.id, 100).unwrap().len(), audit_before);
+        }
+    }
+
+    #[test]
+    fn whitespace_only_mandate_issuer_cannot_settle_native_worker_or_coordinator_evidence() {
+        for coordinate in [false, true] {
+            for issuer in ["\t\n", "\u{2003}"] {
+                let mut store = fixture();
+                let team = enabled(&store);
+                let (ticket, started) = admit_role(
+                    &mut store, &team.id, "Inspect revoked authority",
+                    "blank-issuer-callback", false, coordinate,
+                ).unwrap();
+                assert!(started);
+                let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+                store.db.execute(
+                    "UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+                    params![&ticket.id, issuer],
+                ).unwrap();
+                assert!(read_only_policy(&store, &sid).is_err());
+                assert!(on_run_finished(&store, &sid, true, "Untrusted provider evidence").unwrap());
+                let settled = get_ticket(&store, &ticket.id).unwrap();
+                assert_eq!(settled.state, "blocked");
+                assert!(settled.evidence.is_none());
+                let (state, result): (String, Option<String>) = store.db.query_row(
+                    "SELECT state,result FROM sa_assignments WHERE session_id=?1",
+                    [&sid], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).unwrap();
+                assert_eq!(state, "failed");
+                assert!(result.is_none());
+                assert!(!on_run_finished(&store, &sid, true, "Late evidence").unwrap());
+                assert!(history(&store, &ticket.id, 100).unwrap().iter()
+                    .any(|entry| entry.kind == "callback_rejected"));
+            }
         }
     }
 

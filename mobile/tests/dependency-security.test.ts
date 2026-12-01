@@ -92,3 +92,24 @@ test('cross-spawn is pinned to the patched Windows command and argument escaping
   assert.equal(result.status, 0);
   assert.equal(result.stdout, argument);
 });
+
+test('mobile lockfile retains the patched spawn and glob dependency chain', () => {
+  const manifest = require('../package.json');
+  const lock = require('../package-lock.json');
+  const fixed = {
+    "cross-spawn": "7.1.0",
+    "glob": "14.0.6",
+    "minimatch": "11.0.5",
+    "@isaacs/nonrecursive-glob-match": "1.1.0"
+  };
+  assert.equal(manifest.overrides['cross-spawn'], fixed['cross-spawn']);
+  assert.equal(manifest.overrides.glob, fixed.glob);
+  assert.equal(manifest.overrides.minimatch['.'], fixed.minimatch);
+  for (const [name, version] of Object.entries(fixed)) {
+    const entries = Object.entries(lock.packages).filter(([path]) => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
+    assert.ok(entries.length > 0, `${name} must remain present`);
+    for (const [path, record] of entries) {
+      assert.equal((record as { version?: string }).version, version, path);
+    }
+  }
+});

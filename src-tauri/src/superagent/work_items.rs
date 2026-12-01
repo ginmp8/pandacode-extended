@@ -910,6 +910,21 @@ pub(super) fn accept_current_attempt(
         require_complete_accepted_evidence(store, ticket_id)?;
         return Ok(false);
     };
+    // A predecessor's accepted receipt is not sufficient if its native
+    // evidence disappeared after dispatch. Recheck both the legacy parent
+    // and additional dependencies before accepting even an intermediate
+    // WorkItem; otherwise a downstream continuation could trust stale work.
+    let (items, truncated) = list(store, ticket_id, 100)?;
+    if truncated {
+        return Err("Demand WorkItem plan exceeds the native acceptance limit.".into());
+    }
+    let item = items.iter().find(|item| item.id == item_id)
+        .ok_or("Current Worker evidence has no matching WorkItem in this Demand.")?;
+    for dependency in item.parent_id.iter().chain(item.dependency_ids.iter()) {
+        if super::accepted_work_item_evidence(store, ticket_id, dependency)?.is_none() {
+            return Err("WorkItem dependency has no correlated native evidence; recover it before accepting dependent work.".into());
+        }
+    }
     store.db.execute(
         "INSERT INTO sa_work_item_acceptances(item_id,assignment_id,accepted_revision,accepted_at)
          VALUES(?1,?2,?3,?4)",
@@ -1124,6 +1139,85 @@ mod headless_tests {
         assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
         assert_eq!(superagent::assignments(&store, &ticket.id, 10).unwrap().len(), 2);
         assert!(list(&store, &ticket.id, 100).unwrap().0.iter().all(|item| item.state == "accepted"));
+        assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+    }
+
+
+    #[test]
+    fn intermediate_join_acceptance_rechecks_all_native_predecessor_evidence() {
+        let path = std::env::temp_dir().join(format!(
+            "sa-join-acceptance-evidence-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-join-acceptance')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Join acceptance".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_team_attempt_limits(orchestration_id,max_worker_attempts) VALUES(?1,4)
+             ON CONFLICT(orchestration_id) DO UPDATE SET max_worker_attempts=4",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Inspect joined components", "join-acceptance",
+            false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let items = plan_batch(&store, &ticket.id, ticket.revision, &decode_plan(
+            r#"[{"requestKey":"a","summary":"Inspect A"},{"requestKey":"b","summary":"Inspect B"},{"requestKey":"join","summary":"Join evidence","parentRequestKey":"a","dependencyRequestKeys":["b"]},{"requestKey":"verify","summary":"Verify join","parentRequestKey":"join"}]"#,
+        ).unwrap()).unwrap();
+        for _ in 0..2 {
+            let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+            superagent::retry_blocked_at_revision(&mut store, &ticket.id, revision, false).unwrap();
+            let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(superagent::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+            let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "blocked");
+        }
+        let roots = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(roots.iter().filter(|item| item.state == "accepted").count(), 2);
+        let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+        superagent::retry_blocked_at_revision(&mut store, &ticket.id, revision, false).unwrap();
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(superagent::on_run_finished(&store, &session, true, "Join evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        for predecessor in &items[..2] {
+            let assignment = roots.iter().find(|item| item.id == predecessor.id)
+                .unwrap().assignment_id.as_deref().unwrap();
+            assert_eq!(store.db.execute(
+                "UPDATE sa_assignments SET result='' WHERE id=?1", [assignment],
+            ).unwrap(), 1);
+            assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+                .contains("WorkItem dependency has no correlated native evidence"));
+            let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(unchanged.revision, waiting.revision);
+            assert_eq!(unchanged.state, "waiting_approval");
+            assert_eq!(list(&store, &ticket.id, 100).unwrap().0.iter()
+                .filter(|item| item.state == "accepted").count(), 2);
+            assert_eq!(store.db.execute(
+                "UPDATE sa_assignments SET result='Root evidence' WHERE id=?1", [assignment],
+            ).unwrap(), 1);
+        }
+        let blocked = superagent::accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        let accepted = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(accepted.iter().filter(|item| item.state == "accepted").count(), 3);
+        assert!(accepted.iter().any(|item| item.id == items[2].id && item.state == "accepted"));
+        assert_eq!(superagent::assignments(&store, &ticket.id, 100).unwrap().len(), 3);
         assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
     }
 

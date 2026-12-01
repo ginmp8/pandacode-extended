@@ -364,3 +364,16 @@ Source #119: `f1366911ba42742b2a28734e0871e523499fc030`; original destination #1
 - Reconciled the Antigravity ACP-only label with the native provider version contract. The preview regression explicitly delivers the existing version-report event instead of assuming the source preview's asynchronous probe implementation.
 - Added the source solid-surfaces regression, the source Antigravity CLI/ACP distinction regression adapted to the current preview event, and a reading-width/still-sky persistence regression. Existing named tests preserved. Static source/caller comparison only; native/browser execution and exact-head CI are pending.
 - Remaining Settings notification/web server/provider roster work is not included in this batch. Do not activate inactive remote RPCs without the corresponding authorization and dispatcher integration.
+
+
+### Registry lock tracking and mobile CI repair (2026-12-01)
+
+- Frozen source #119 `fe7ba20bf34d744d128eed874fe1e961610ad5c6`; destination #155 `ee1369aa1b9e0319685008a57cd431f7bcf2e1c2`; parent #163 `0f41c107ca45c9ff7998c1b41c1f29cd41f6e524` (tree `be5c87372ed495c2a653bdce0f7825fd44f68ad4`); merge base `dbd4e3f39685603bff21069439edf5e5201e021d`.
+- Parent CI [46582822613](https://github.com/ginmp8/pandacode-extended/actions/runs/46582822613), mobile job 142421498397: installed cross-spawn 7.1.0 returned null as the successful error sentinel, not undefined. Use Node strict assert.ifError; retain installed-version, manifest, lock-entry, exit-status and stdout assertions. Independently checked the nullish assertion contract on Node 22.16.0; full mobile suite not run locally. No dependency pin or audit gate weakened.
+- Adapt twelve reviewed upstream registry lock sites to the active Extended registry_locks adapter without changing lock scope, order, error handling, Council/worker fields or existing tests. Source / parent blobs and site counts:
+  - `src-tauri/src/connections.rs`: `1d9aef3a490462597a9b2b4d61a09e87ad8bb4a3` / `dd510f87691ddb20af311127e8251a1a7a649660` (2).
+  - `src-tauri/src/cloud_agents/tasks.rs`: `943072102f6de4b04bf137088d421442ddeaa5d7` / `1fc76aab0d52b78cf92af30553edd5596cc16af9` (3).
+  - `src-tauri/src/task_deletion.rs`: `4de180024ed9bdddb86d9a7312a3ed8df9a53172` / `58eadd46b4af4df8fe519ef629282d990bca4ae8` (1).
+  - `src-tauri/src/overlay.rs`: `eb4dce751ad54051fad49971673d718044af8fb6` / `baba257a8ac27ff576711a3086fc30d0ae161544` (3).
+  - `src-tauri/src/agent_tools.rs`: `011c539511922d8ed2ff3b45a0bae7d58f357c3e` / `352177ffae4f7e3f7efe94944c30e8885b8d3e4d` (3).
+- Only the reviewed lock expressions changed. Existing lock tracking, deletion and task admission regressions remain applicable; native compilation/tests unavailable locally. Cross-team admission, overlay open-target and workspace RPC contracts remain unresolved. Three direct-copy candidates remain conditional on registry or asset-reference integration. Exact-head CI required; keep draft and original refs unchanged.

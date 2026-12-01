@@ -88,7 +88,7 @@ test('cross-spawn is pinned to the patched Windows command and argument escaping
   const spawn = require('cross-spawn');
   const argument = 'PandaCode argument with spaces';
   const result = spawn.sync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', argument], { encoding: 'utf8' });
-  assert.equal(result.error, undefined);
+  assert.ifError(result.error);
   assert.equal(result.status, 0);
   assert.equal(result.stdout, argument);
 });

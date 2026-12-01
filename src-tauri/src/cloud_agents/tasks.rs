@@ -87,7 +87,7 @@ fn colab_holder(store: &Store, endpoint: &str, running: impl Fn(&str) -> bool) -
 /// store can't be read the runtime counts as in use, so it is never stopped blindly.
 pub(crate) fn colab_runtime_in_use(app: &tauri::AppHandle, endpoint: &str) -> Option<String> {
     let state = app.try_state::<AppState>()?;
-    let running: std::collections::HashSet<String> = state.agents.lock().map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
+    let running: std::collections::HashSet<String> = crate::registry_locks::lock_agents(&state.agents).map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
     let store = match state.store.lock() {
         Ok(store) => store,
         Err(_) => return Some(String::new()),
@@ -128,7 +128,7 @@ pub(crate) fn colab_agent_runtime(app: &tauri::AppHandle, endpoint: &str) -> boo
 pub(crate) fn colab_runtime_released(app: &tauri::AppHandle, endpoint: &str) -> Vec<String> {
     let idle = {
         let Some(state) = app.try_state::<AppState>() else { return Vec::new() };
-        let running: std::collections::HashSet<String> = state.agents.lock().map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
+        let running: std::collections::HashSet<String> = crate::registry_locks::lock_agents(&state.agents).map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
         let Ok(store) = state.store.lock() else { return Vec::new() };
         idle_colab_tasks(&store, endpoint, |id| running.contains(id)).unwrap_or_default()
     };
@@ -543,7 +543,7 @@ fn prepare_and_send(app: tauri::AppHandle, sid: String) {
 #[tauri::command]
 pub(crate) async fn cloud_agent_action(app: tauri::AppHandle, session_id: String, action: String) -> Result<Value> {
     let state = with_store(&app, |store| super::load(store, &session_id))?.ok_or("This task does not run on a cloud machine.")?;
-    let running = app.state::<AppState>().agents.lock().map_err(|e| e.to_string())?.contains_key(&session_id);
+    let running = crate::registry_locks::lock_agents(&app.state::<AppState>().agents).map_err(|e| e.to_string())?.contains_key(&session_id);
     if action == "open" {
         return Ok(json!({"machine": state.machine}));
     }

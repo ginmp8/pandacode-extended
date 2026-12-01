@@ -577,7 +577,7 @@ pub(super) fn ticket_worker_attempt_limit(store:&Store,ticket_id:&str)->Result<i
 // operators may commit a new Team policy between two SQLite SELECTs.
 // Reuse a caller-owned transaction (including admission/write transactions)
 // rather than opening a nested transaction or releasing their authority.
-fn with_roster_snapshot<T>(store:&Store,read:impl FnOnce()->Result<T>)->Result<T> {
+pub(super) fn with_roster_snapshot<T>(store:&Store,read:impl FnOnce()->Result<T>)->Result<T> {
     if !store.db.is_autocommit() {
         return read();
     }

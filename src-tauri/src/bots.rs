@@ -670,14 +670,14 @@ pub(crate) fn workspace_root() -> PathBuf {
 pub(crate) fn get(store: &Store, id: &str) -> Result<Bot> {
     store
         .db
-        .query_row(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id=?1"), [id], bot_row)
-        .optional()
+        .prepare_cached(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id=?1"))
+        .and_then(|mut statement| statement.query_row([id], bot_row).optional())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "This bot no longer exists.".into())
 }
 
 pub(crate) fn list(store: &Store) -> Result<Vec<Bot>> {
-    let mut statement = store.db.prepare(&format!("SELECT {BOT_COLUMNS} FROM bots ORDER BY created_at")).map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(&format!("SELECT {BOT_COLUMNS} FROM bots ORDER BY created_at")).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], bot_row).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
@@ -801,39 +801,196 @@ pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
 
 /// Deletes the bot and its records. Its workspace folder stays on disk.
 pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
-    crate::superagent::invalidate_bot(store, id, true)?;
-    let open = shared_channels::open_posts(store, id)?;
-    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
-    let channels: Vec<String> = {
-        let mut statement = store.db.prepare("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
-    };
+    let channels: Vec<String> = store.in_transaction_immediate(|| {
+        // Revoke Extended SuperAgent mandates in the same transaction as deletion.
+        crate::superagent::invalidate_bot(store, id, true)?;
+        let open = shared_channels::open_posts(store, id)?;
+        store.db.prepare_cached("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+        let channels: Vec<String> = {
+            let mut statement = store.db.prepare_cached("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
+            let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        store.db.prepare_cached("DELETE FROM bots WHERE id=?1").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+        shared_channels::settle_posts(store, &open)?;
+        Ok(channels)
+    })?;
+    // Secrets go once the records are: a failed delete leaves the bot whole.
     for channel in channels {
         secrets::remove_all(&channel);
     }
-    store.db.execute("DELETE FROM bots WHERE id=?1", [id]).map_err(|e| e.to_string())?;
-    shared_channels::settle_posts(store, &open)?;
     Ok(())
 }
 
+/// Activity rows kept per bot; older ones are trimmed as new ones are logged.
+const ACTIVITY_CAP: i64 = 5000;
+
+/// Appends one activity row in autocommit mode or in the caller's transaction. The Store lock
+/// keeps the `MAX(id)` read and the insert together. The occasional trim is a separate statement.
+/// A trim failure is logged and deferred to the next rowid block if the insert survives.
+/// If SQLite rolls back the caller's transaction during the trim, the trim error is returned.
 pub(crate) fn log(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<()> {
+    let (summary, detail) = (clean(summary, 300), detail.to_string());
+    // The bot's newest row before this insert: one seek of `bot_activity_bot(bot_id,id)`.
+    let previous: Option<i64> = store
+        .db
+        .prepare_cached("SELECT MAX(id) FROM bot_activity WHERE bot_id=?1")
+        .and_then(|mut statement| statement.query_row([bot_id], |r| r.get(0)))
+        .map_err(|e| e.to_string())?;
     store
         .db
-        .execute("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES(?1,?2,?3,?4,?5)", params![bot_id, kind, clean(summary, 300), detail.to_string(), crate::storage::now()])
+        .prepare_cached("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES(?1,?2,?3,?4,?5)")
+        .and_then(|mut statement| statement.execute(params![bot_id, kind, summary, detail, crate::storage::now()]))
         .map_err(|e| e.to_string())?;
-    // Keep the audit trail bounded per bot.
-    store
-        .db
-        .execute("DELETE FROM bot_activity WHERE bot_id=?1 AND id <= (SELECT id FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1 OFFSET 5000)", [bot_id])
-        .map_err(|e| e.to_string())?;
+    let inserted = store.db.last_insert_rowid();
+    if trim_due(previous, inserted) {
+        // The cutoff walks ACTIVITY_CAP entries of the covering `bot_activity_bot(bot_id,id)`
+        // index (no table rows read).
+        let guard = crate::storage::RollbackGuard::new(&store.db);
+        let trimmed = store
+            .db
+            .prepare_cached("DELETE FROM bot_activity WHERE bot_id=?1 AND id <= (SELECT id FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)")
+            .and_then(|mut statement| statement.execute(params![bot_id, ACTIVITY_CAP]));
+        if let Err(error) = trimmed {
+            if guard.rolled_back() {
+                return Err(error.to_string());
+            }
+            eprintln!("Trimming bot {bot_id} activity: {error}");
+        }
+    }
     Ok(())
+}
+
+/// Rowid block width for the periodic trim in `log`.
+const TRIM_EVERY: i64 = 128;
+
+/// Whether `log` trims after inserting row `inserted`, given the bot's newest row before it.
+///
+/// Trimming walks ACTIVITY_CAP index entries, so it runs only when this insert enters a new
+/// block of TRIM_EVERY rowids for this bot (always when `inserted % 128 == 0` follows an older
+/// row), or when the bot had no row. Rowids are AUTOINCREMENT, so increasing and never reused:
+/// a run of untrimmed inserts and the insert before it all fall in one block of 128 ids, so at
+/// most 127 rows land between trims, even with other bots' rows interleaved. A bot therefore
+/// holds at most ACTIVITY_CAP + 127 rows. (Gating on the global `inserted % 128 == 0` alone
+/// would not bound it: two bots logging alternately could leave one of them never trimmed.)
+fn trim_due(previous: Option<i64>, inserted: i64) -> bool {
+    previous.is_none_or(|previous| previous.div_euclid(TRIM_EVERY) != inserted.div_euclid(TRIM_EVERY))
+}
+
+#[cfg(test)]
+mod log_trim_tests {
+    use super::*;
+
+    fn count(store: &Store, bot_id: &str) -> i64 {
+        store.db.query_row("SELECT COUNT(*) FROM bot_activity WHERE bot_id=?1", [bot_id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn log_reports_rejected_commit_without_persisting_activity() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // The bundled SQLite exposes this hook without rusqlite's optional hooks feature.
+        unsafe extern "C" fn reject_commit(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+            1
+        }
+        // SAFETY: The connection is live and the callback uses no context or borrowed data.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                store.db.handle(),
+                Some(reject_commit),
+                std::ptr::null_mut(),
+            );
+        }
+        let result = log(&store, "a", "note", "unsaved", json!({}));
+        assert_eq!(count(&store, "a"), 0);
+        assert!(result.is_err(), "log must report the rejected commit");
+    }
+
+    #[test]
+    fn trim_runs_once_per_rowid_block() {
+        assert!(trim_due(None, 7));
+        assert!(!trim_due(Some(128), 129));
+        assert!(!trim_due(Some(128), 255));
+        assert!(trim_due(Some(127), 128));
+        assert!(trim_due(Some(10), 200));
+    }
+
+    #[test]
+    fn logging_past_the_cap_keeps_each_bot_bounded_and_newest_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let total = ACTIVITY_CAP + 300;
+        for n in 0..total {
+            // Interleaved bots share the rowid sequence; each must still be bounded.
+            log(&store, "a", "note", &format!("a{n}"), json!({})).unwrap();
+            log(&store, "b", "note", &format!("b{n}"), json!({})).unwrap();
+            for bot in ["a", "b"] {
+                assert!(count(&store, bot) < ACTIVITY_CAP + TRIM_EVERY, "{bot} after {n}");
+            }
+        }
+        for bot in ["a", "b"] {
+            assert!(count(&store, bot) >= ACTIVITY_CAP, "{bot}");
+            let newest: String = store.db.query_row("SELECT summary FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1", [bot], |r| r.get(0)).unwrap();
+            assert_eq!(newest, format!("{bot}{}", total - 1));
+            let oldest_kept: i64 = store.db.query_row("SELECT COUNT(*) FROM bot_activity WHERE bot_id=?1 AND summary=?2", params![bot, format!("{bot}0")], |r| r.get(0)).unwrap();
+            assert_eq!(oldest_kept, 0, "the oldest rows were trimmed");
+        }
+    }
+
+    fn store_due_for_trim() -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // Rows 1..=5119 put the next insert (5120) at the start of a new block, so it trims,
+        // and there are more than ACTIVITY_CAP rows for the trim to delete.
+        store.db.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5119) INSERT INTO bot_activity(id,bot_id,kind,summary,detail,at) SELECT i,'a','note','old','{}',0 FROM n").unwrap();
+        store
+    }
+
+    #[test]
+    fn a_failed_trim_still_reports_the_saved_row() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER block_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ABORT,'trim blocked'); END;").unwrap();
+        log(&store, "a", "note", "new", json!({})).unwrap();
+        let saved: (i64, String) = store.db.query_row("SELECT id,summary FROM bot_activity WHERE bot_id='a' ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(saved, (5120, "new".into()));
+        assert_eq!(count(&store, "a"), 5120, "the blocked trim deleted nothing");
+        assert!(store.db.is_autocommit());
+    }
+
+    #[test]
+    fn a_failed_trim_in_transaction_keeps_outer_transaction_intact() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER block_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ABORT,'trim blocked'); END;").unwrap();
+        store.in_transaction(|| {
+            log(&store, "a", "note", "new", json!({})).unwrap();
+            assert!(!store.db.is_autocommit());
+            Ok(())
+        }).unwrap();
+        assert!(store.db.is_autocommit());
+        assert_eq!(activity(&store, "a", None, 1).unwrap()[0].summary, "new");
+        assert_eq!(count(&store, "a"), 5120);
+    }
+
+    #[test]
+    fn a_rolled_back_trim_in_transaction_returns_error() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER rollback_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ROLLBACK,'trim rollback'); END;").unwrap();
+        let error = store.in_transaction(|| {
+            let result = log(&store, "a", "note", "new", json!({}));
+            assert!(result.as_ref().unwrap_err().contains("trim rollback"));
+            result
+        }).unwrap_err();
+        assert!(error.contains("trim rollback"), "{error}");
+        assert!(store.db.is_autocommit());
+        assert_eq!(activity(&store, "a", None, 1).unwrap()[0].summary, "old");
+        assert_eq!(count(&store, "a"), 5119);
+    }
 }
 
 pub(crate) fn activity(store: &Store, bot_id: &str, before: Option<i64>, limit: i64) -> Result<Vec<Activity>> {
     let mut statement = store
         .db
-        .prepare("SELECT id,kind,summary,detail,at FROM bot_activity WHERE bot_id=?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3")
+        .prepare_cached("SELECT id,kind,summary,detail,at FROM bot_activity WHERE bot_id=?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3")
         .map_err(|e| e.to_string())?;
     let rows = statement
         .query_map(params![bot_id, before, limit.clamp(1, 200)], |r| {
@@ -844,7 +1001,7 @@ pub(crate) fn activity(store: &Store, bot_id: &str, before: Option<i64>, limit: 
 }
 
 pub(crate) fn memories(store: &Store, bot_id: &str) -> Result<Vec<Memory>> {
-    let mut statement = store.db.prepare("SELECT id,content,source,created_at FROM bot_memories WHERE bot_id=?1 ORDER BY created_at").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT id,content,source,created_at FROM bot_memories WHERE bot_id=?1 ORDER BY created_at").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([bot_id], |r| Ok(Memory { id: r.get(0)?, content: r.get(1)?, source: r.get(2)?, created_at: r.get(3)? }))
         .map_err(|e| e.to_string())?;
@@ -857,33 +1014,42 @@ pub(crate) fn remember(store: &Store, bot_id: &str, content: &str, source: &str)
     if content.is_empty() {
         return Err("A memory needs some text.".into());
     }
-    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id=?1", [bot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM bot_memories WHERE bot_id=?1").and_then(|mut statement| statement.query_row([bot_id], |r| r.get(0))).map_err(|e| e.to_string())?;
     if count >= MAX_MEMORIES {
         return Err(format!("A bot keeps up to {MAX_MEMORIES} memories. Remove some first."));
     }
-    let duplicate: Option<String> = store.db.query_row("SELECT id FROM bot_memories WHERE bot_id=?1 AND lower(content)=lower(?2)", params![bot_id, content], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let duplicate: Option<String> = store.db.prepare_cached("SELECT id FROM bot_memories WHERE bot_id=?1 AND lower(content)=lower(?2)").and_then(|mut statement| statement.query_row(params![bot_id, content], |r| r.get(0)).optional()).map_err(|e| e.to_string())?;
     if let Some(existing) = duplicate {
         return memories(store, bot_id)?.into_iter().find(|memory| memory.id == existing).ok_or_else(|| "Memory not found.".into());
     }
     let id = crate::storage::id();
     let now = crate::storage::now();
-    store.db.execute("INSERT INTO bot_memories(id,bot_id,content,source,created_at) VALUES(?1,?2,?3,?4,?5)", params![id, bot_id, content, source, now]).map_err(|e| e.to_string())?;
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1", [bot_id]).map_err(|e| e.to_string())?;
-    log(store, bot_id, "memory", &format!("Remembered: {}", content.chars().take(120).collect::<String>()), json!({"source": source}))?;
+    store.in_transaction(|| {
+        store.db.prepare_cached("INSERT INTO bot_memories(id,bot_id,content,source,created_at) VALUES(?1,?2,?3,?4,?5)").and_then(|mut statement| statement.execute(params![id, bot_id, content, source, now])).map_err(|e| e.to_string())?;
+        bump_memory_version(store, bot_id)?;
+        log(store, bot_id, "memory", &format!("Remembered: {}", content.chars().take(120).collect::<String>()), json!({"source": source}))
+    })?;
     Ok(Memory { id, content, source: source.into(), created_at: now })
 }
 
+fn bump_memory_version(store: &Store, bot_id: &str) -> Result<()> {
+    store.db.prepare_cached("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1").and_then(|mut statement| statement.execute([bot_id])).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn forget(store: &Store, bot_id: &str, memory_id: &str) -> Result<()> {
-    let removed = store.db.execute("DELETE FROM bot_memories WHERE id=?1 AND bot_id=?2", params![memory_id, bot_id]).map_err(|e| e.to_string())?;
-    if removed == 0 {
-        return Err("That memory was already removed.".into());
-    }
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1", [bot_id]).map_err(|e| e.to_string())?;
-    log(store, bot_id, "memory", "Forgot a memory", json!({}))
+    store.in_transaction(|| {
+        let removed = store.db.prepare_cached("DELETE FROM bot_memories WHERE id=?1 AND bot_id=?2").and_then(|mut statement| statement.execute(params![memory_id, bot_id])).map_err(|e| e.to_string())?;
+        if removed == 0 {
+            return Err("That memory was already removed.".into());
+        }
+        bump_memory_version(store, bot_id)?;
+        log(store, bot_id, "memory", "Forgot a memory", json!({}))
+    })
 }
 
 pub(crate) fn threads(store: &Store, bot_id: &str) -> Result<Vec<Thread>> {
-    let mut statement = store.db.prepare("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([bot_id], |r| Ok(Thread { channel_id: r.get(0)?, external_id: r.get(1)?, session_id: r.get(2)?, updated_at: r.get(3)? }))
         .map_err(|e| e.to_string())?;

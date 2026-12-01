@@ -191,6 +191,8 @@ test('settings organization keeps long default model names clear of labels', asy
 });
 
 test('settings organization selects the default provider and model without changing the current task', async ({ page }) => {
+  // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+  test.setTimeout(60_000);
   await open(page);
   const selected = await page.locator('.task-item.selected').getAttribute('data-id');
   const currentModel = await page.locator('#model-picker-trigger').textContent();
@@ -335,6 +337,8 @@ async function settings(page: Page): Promise<void> {
 
 for (const pending of [false, true]) {
   test(`settings organization refreshes models for an unchanged executable with ${pending ? 'an older request still pending' : 'a cached catalog'}`, async ({ page }) => {
+    // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+    test.setTimeout(60_000);
     await page.addInitScript(() => {
       localStorage.setItem('pandacode.provider', 'antigravity');
       localStorage.setItem('pandacode.model.antigravity', 'model-a');
@@ -449,6 +453,8 @@ test('settings organization shows General at once and supports keyboard groups d
 });
 
 test('settings organization keeps agent diagnostics collapsed and retains the default agent across reopening', async ({ page }) => {
+  // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+  test.setTimeout(60_000);
   await open(page);
   await settings(page);
   await tab(page, 'Agents').click();

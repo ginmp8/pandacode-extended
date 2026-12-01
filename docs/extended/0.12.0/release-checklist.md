@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Mobile node-forge and Terser audit gate
+
+- [x] Verify registry metadata and update exactly two affected lock records and the existing node-forge override.
+- [ ] Verify exact-candidate mobile audit, npm ci, tests, typecheck and Expo compatibility.
+- [ ] Verify native acceptance and current installer identity; no release approval.
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 - [x] Reconcile the 16-path later source delta and pin the current source HEAD.

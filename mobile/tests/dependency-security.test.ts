@@ -96,3 +96,16 @@ test('mobile websocket lockfile retains patched versions on both supported major
     assert.equal(record.version, fixed[path as keyof typeof fixed], path);
   }
 });
+
+
+test('mobile lockfile retains patched node-forge and terser dependencies', () => {
+  const manifest = require('../package.json');
+  const lock = require('../package-lock.json') as { packages: Record<string, { version?: string }> };
+  const fixed = { 'node-forge': '1.4.4', terser: '5.51.3' };
+  assert.equal(manifest.overrides['node-forge'], fixed['node-forge']);
+  for (const [name, version] of Object.entries(fixed)) {
+    const entries = Object.entries(lock.packages).filter(([path]) => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
+    assert.ok(entries.length > 0, `${name} must remain present`);
+    for (const [path, record] of entries) assert.equal(record.version, version, path);
+  }
+});

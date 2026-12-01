@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Mobile security verification pending
+
+Two additional advisories in the exact-parent mobile audit are addressed by node-forge 1.4.4 and Terser 5.51.3. See [dependency tracking](dependency-security.md). Candidate npm audit, installation and runtime regression checks remain pending. Native acceptance and 0.3.169 installers are not established.
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 Fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` (tree `4d869b2f68f44d2842cc73f04da900b12721f9db`, application 0.3.169) is structurally reconciled. The 16-path follow-up includes ten exact forward fixes already present, four new exact imports and two justified existing adaptations. App identity and all 213 original release-note hashes remain unchanged. Full current-HEAD functional parity, CI success and 0.3.169 installers are not established; last observed installers were 0.3.165.

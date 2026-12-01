@@ -236,7 +236,9 @@ pub(super) fn dispatch_state(
     {
         return Err("reviewer_session_mismatch: native root Council session is no longer authorized.".into());
     }
-    if team.generation != generation || !active(&team.status) {
+    if team.generation != generation || !active(&team.status)
+        || (team.council_since > 0 && team.council_accepted == Some(team.council_since))
+    {
         return Err("reviewer_session_mismatch: Council is no longer active.".into());
     }
     let index = team.workers.iter().position(|w| w.id == *id && w.attempt == *attempt
@@ -279,6 +281,14 @@ pub(super) fn dispatch_state(
         reviewer_security::validate_issued_authority(&store, parent, binding)?;
     } else {
         reviewer_security::validate_recorded_authority(&store, parent, binding)?;
+    }
+    // A retained child skill host must revalidate the owning root, the
+    // complete frozen child roster and the current artifact just like the
+    // file-evidence host. An active immediate parent alone is not authority.
+    if super::parent_of(&store, parent)?.is_some() {
+        super::child_council::authorize_leaf(&store, &reviewer_session.id, &Admission {
+            parent: parent.to_owned(), generation,
+        })?;
     }
     let frozen = binding.snapshot.skills.as_ref()
         .ok_or("reviewer_skill_unavailable: seat has no frozen skills.")?;
@@ -358,6 +368,7 @@ fn dispatch_file_state(
         || matches!(root.status.as_str(),
             "interrupted" | "error" | "paused" | "stopped" | "completed")
         || team.generation != generation || !active(&team.status)
+        || (team.council_since > 0 && team.council_accepted == Some(team.council_since))
     {
         return Err("reviewer_session_mismatch: Council is no longer authorized.".into());
     }
@@ -372,6 +383,7 @@ fn dispatch_file_state(
         || native.project_id != root.project_id || native.worktree_path != root.worktree_path
         || native.worktree_branch != root.worktree_branch
         || native.mode != root.mode || native.archived || native.task_stage == "completed"
+        || native.provider != worker.provider || native.model != worker.model
         || matches!(native.status.as_str(),
             "interrupted" | "error" | "completed" | "paused" | "stopped")
         || !worker.read_only || worker.wrote_at != 0 || !worker.files.is_empty()

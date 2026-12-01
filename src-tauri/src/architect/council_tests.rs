@@ -1219,6 +1219,32 @@ fn native_skill_tools_observe_retrieval_and_integrity_without_model_self_reports
     let generation = team.generation;
     let actor = coordination::Actor::Worker { id: "native-seat".into(), attempt: 1 };
     let args = || json!({"skillId": "native-check"});
+    // An accepted cycle no longer authorizes even an otherwise valid retained
+    // native skill host. Acceptance must not be a window to mint new evidence.
+    {
+        let store = state.store.lock().unwrap();
+        let mut accepted = load(&store, &sid).unwrap().unwrap();
+        accepted.council_accepted = Some(accepted.council_since);
+        save(&store, &mut accepted).unwrap();
+    }
+    let accepted_snapshot = serde_json::to_value(
+        load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+    ).unwrap();
+    for tool in ["pandacode_reviewer_skill_open", "pandacode_reviewer_skill_verify"] {
+        let denied = reviewer_skill_evidence::dispatch_state(
+            &state, &sid, generation, &actor, tool, args(),
+        ).unwrap_err();
+        assert!(denied.contains("Council is no longer active"), "{denied}");
+        assert_eq!(serde_json::to_value(
+            load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+        ).unwrap(), accepted_snapshot);
+    }
+    {
+        let store = state.store.lock().unwrap();
+        let mut restored = load(&store, &sid).unwrap().unwrap();
+        restored.council_accepted = None;
+        save(&store, &mut restored).unwrap();
+    }
     assert!(reviewer_skill_evidence::dispatch_state(&state, &sid, generation,
         &actor, "pandacode_reviewer_skill_verify", args()).unwrap_err().contains("first open"));
     assert!(reviewer_skill_evidence::dispatch_state(&state, &sid, generation,
@@ -1652,6 +1678,8 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
             ).unwrap();
             let mut worker = seat(id, 1, Some(9.8), SINCE + i as i64 + 1);
             worker.status = "running".into();
+            worker.provider = reviewer_session.provider.clone();
+            worker.model = reviewer_session.model.clone();
             worker.session_id = reviewer_session.id.clone();
             worker.council.as_mut().unwrap().lens = "File SHA-256: expected.txt".into();
             let binding = reviewer_security::ReviewerBinding::native(
@@ -1742,6 +1770,58 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
         assert_eq!(serde_json::to_value(
             load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
         ).unwrap(), before_pause, "revoked host calls must not persist file evidence");
+    }
+
+    // Issued native identity is part of a host evidence receipt, not merely
+    // a property of the later approval gate. A retained host must fail closed
+    // before reading checkout bytes after either identity is changed.
+    let original_native = state.store.lock().unwrap().session(&first_file_session).unwrap();
+    for (provider, model) in [
+        ("foreign-provider", original_native.model.as_str()),
+        (original_native.provider.as_str(), "foreign-model"),
+    ] {
+        {
+            let store = state.store.lock().unwrap();
+            store.db.execute(
+                "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+                rusqlite::params![&first_file_session, provider, model],
+            ).unwrap();
+        }
+        let denied = reviewer_skill_evidence::dispatch_state(
+            &state, &sid, generation, &first_actor, "pandacode_reviewer_file_verify",
+            json!({"criterionId":"file-proof"}),
+        ).unwrap_err();
+        assert!(denied.contains("native reviewer scope or read-only authority changed"), "{denied}");
+        assert_eq!(serde_json::to_value(
+            load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+        ).unwrap(), before_pause, "identity drift must not mint file evidence");
+    }
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute(
+            "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
+            rusqlite::params![&first_file_session, &original_native.provider, &original_native.model],
+        ).unwrap();
+        let mut accepted = load(&store, &sid).unwrap().unwrap();
+        accepted.council_accepted = Some(accepted.council_since);
+        save(&store, &mut accepted).unwrap();
+    }
+    let accepted_snapshot = serde_json::to_value(
+        load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+    ).unwrap();
+    let denied = reviewer_skill_evidence::dispatch_state(
+        &state, &sid, generation, &first_actor, "pandacode_reviewer_file_verify",
+        json!({"criterionId":"file-proof"}),
+    ).unwrap_err();
+    assert!(denied.contains("Council is no longer authorized"), "{denied}");
+    assert_eq!(serde_json::to_value(
+        load(&state.store.lock().unwrap(), &sid).unwrap().unwrap()
+    ).unwrap(), accepted_snapshot);
+    {
+        let store = state.store.lock().unwrap();
+        let mut restored = load(&store, &sid).unwrap().unwrap();
+        restored.council_accepted = None;
+        save(&store, &mut restored).unwrap();
     }
 
     for id in &reviewer_ids {
@@ -1838,6 +1918,8 @@ fn required_project_json_syntax_uses_host_bytes_not_reviewer_claims() {
             ).unwrap();
             let mut worker = seat(id, 1, Some(9.8), SINCE + i as i64 + 1);
             worker.status = "running".into();
+            worker.provider = reviewer_session.provider.clone();
+            worker.model = reviewer_session.model.clone();
             worker.session_id = reviewer_session.id;
             worker.council.as_mut().unwrap().lens = "File valid JSON: package.json".into();
             let binding = reviewer_security::ReviewerBinding::native(
@@ -1949,6 +2031,8 @@ fn required_project_toml_syntax_uses_host_bytes_not_reviewer_claims() {
             ).unwrap();
             let mut worker = seat(id, 1, Some(9.8), SINCE + i as i64 + 1);
             worker.status = "running".into();
+            worker.provider = reviewer_session.provider.clone();
+            worker.model = reviewer_session.model.clone();
             worker.session_id = reviewer_session.id;
             worker.council.as_mut().unwrap().lens = "File valid TOML: Cargo.toml".into();
             let binding = reviewer_security::ReviewerBinding::native(
@@ -2054,6 +2138,8 @@ fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
             ).unwrap();
             let mut worker = seat(id, 1, Some(9.8), SINCE + i as i64 + 1);
             worker.status = "running".into();
+            worker.provider = native.provider.clone();
+            worker.model = native.model.clone();
             worker.session_id = native.id;
             worker.council.as_mut().unwrap().lens = "File contains: policy.txt".into();
             let binding = reviewer_security::ReviewerBinding::native(
@@ -12567,6 +12653,32 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
         };
         let actor = coordination::Actor::Worker { id: worker_id, attempt };
         if assigned && !relink_denied {
+            // The retained skill host must recheck the root even when its
+            // immediate child and worker snapshots remain running. No skill
+            // is inherited by this leaf; root revocation takes precedence.
+            let (original_status, child_snapshot) = {
+                let store = state.store.lock().unwrap();
+                let original_status = store.session(&sid).unwrap().status;
+                store.db.execute("UPDATE sessions SET status='paused' WHERE id=?1", [&sid]).unwrap();
+                (original_status, serde_json::to_value(
+                    load(&store, &launch.admission.parent).unwrap().unwrap()
+                ).unwrap())
+            };
+            for tool in ["pandacode_reviewer_skill_open", "pandacode_reviewer_skill_verify"] {
+                let denied = reviewer_skill_evidence::dispatch_state(
+                    &state, &launch.admission.parent, generation, &actor, tool,
+                    json!({"skillId":"unassigned"}),
+                ).unwrap_err();
+                assert!(denied.contains("child_council_revoked"), "{denied}");
+                assert_eq!(serde_json::to_value(
+                    load(&state.store.lock().unwrap(), &launch.admission.parent).unwrap().unwrap()
+                ).unwrap(), child_snapshot);
+            }
+            {
+                let store = state.store.lock().unwrap();
+                store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+                    rusqlite::params![&sid, original_status]).unwrap();
+            }
             let before = {
                 let store = state.store.lock().unwrap();
                 attach_executor_delivery_without_council(&store, &launch.sid, "file-security-child");

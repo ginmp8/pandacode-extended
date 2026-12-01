@@ -2,6 +2,7 @@ import './file-tabs.css';
 import { webMode } from './bridge';
 import { renderDocument } from './document-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
+import { createFileWindow } from './file-window';
 import { isPreviewableFile } from './file-links';
 import type { OfficeKind } from './office-viewer';
 import { errorText } from './error-text';
@@ -41,7 +42,7 @@ const sameContent = (a: Tab['content'], b: Tab['content']): boolean => {
   for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
   return true;
 };
-type Thread = { workspace: string; tabs: Tab[]; active: string };
+type Thread = { workspace: string; tabs: Tab[]; active: string; visible: boolean };
 type Deps = {
   call<T>(command: string, args: Record<string, unknown>): Promise<T>;
   /** Attaching only applies to the task shown, so the host decides. */
@@ -53,18 +54,20 @@ type Deps = {
   selection(request: CodeSelection & { context: Context; path: string; unsaved: boolean }): Promise<void>;
   /** Where focus goes when the last file tab closes from the keyboard. */
   focusConversation(): void;
-  emptied(): void;
+  changed(): void;
 };
 
 export function createFileTabs(deps: Deps) {
   const pane = document.querySelector<HTMLElement>('#file-panel')!;
   const strip = pane.querySelector<HTMLElement>('#file-tabs')!;
   const view = pane.querySelector<HTMLElement>('#file-view')!;
+  document.querySelector('.workspace')!.append(pane);
   const threads = new Map<string, Thread>();
-  let key = '', workspace = '';
+  let key = '', workspace = '', suppressed = false;
   let disposeOffice = () => {};
   let tick = 0, selectionBusy = false;
   let selectedCode: SelectedCode | undefined, questionCode: SelectedCode | undefined;
+  const floating = createFileWindow(pane, () => { const entry = thread(); if (entry) entry.visible = false; render(); }, deps.focusConversation);
 
   const thread = (): Thread | undefined => threads.get(key);
   const current = (): Tab | undefined => thread()?.tabs.find(tab => tab.path === thread()!.active);
@@ -83,6 +86,8 @@ export function createFileTabs(deps: Deps) {
     trim();
     const focused = document.activeElement, onStrip = strip.contains(focused), inView = view.contains(focused);
     draw();
+    deps.changed();
+    if (pane.hidden) return;
     const now = document.activeElement;
     if (inView && (!now || now === document.body)) { pane.focus({ preventScroll: true }); return; }
     if (!onStrip && !(focused && pane.contains(focused) && (!now || now === document.body || now.closest('[inert]')))) return;
@@ -93,19 +98,20 @@ export function createFileTabs(deps: Deps) {
   function draw(): void {
     const entry = thread(), active = current();
     selectedCode = questionCode = undefined;
+    if (!suppressed && entry?.visible && active) floating.show(); else floating.hide();
     // Re-reading the file on screen keeps the reader's place in it.
     const scroll = active && view.dataset.path === active.path ? view.querySelector('.file-view-body')?.scrollTop ?? 0 : 0;
     view.dataset.path = active?.path ?? '';
     disposeOffice(); disposeOffice = () => {};
     strip.hidden = !entry?.tabs.length;
-    view.hidden = !active;
+    view.hidden = suppressed || !active || !entry?.visible;
     if (!entry?.tabs.length) { strip.innerHTML = ''; view.innerHTML = ''; return; }
     const tabButton = (path: string, label: string, glyph: string) => {
       const selected = entry.active === path;
       return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(path)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(path)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
     };
     strip.innerHTML = entry.tabs.map(tab => tabButton(tab.path, name(tab.path) + (dirty(tab) ? ' ●' : ''), fileIcon(name(tab.path), false))).join('');
-    if (!active) { view.innerHTML = ''; return; }
+    if (suppressed || !active || !entry.visible) { view.innerHTML = ''; return; }
     const attach = deps.canAttach(active.context) ? `<button data-file-tab="attach">${icon('attach')} Attach</button>` : '';
     const preview = isPreviewableFile(active.path) ? `<button class="icon-button" data-file-tab="preview" aria-label="Preview in browser" title="Preview in browser">${icon('globe')}</button>` : '';
     const editor = typeof active.content === 'string' ? `<button data-file-tab="save"${active.saving || !dirty(active) ? ' disabled' : ''}>${active.saving ? 'Saving…' : 'Save'}</button><button data-file-tab="discard"${active.saving || !dirty(active) ? ' disabled' : ''}>Discard</button><button data-file-tab="${active.editing ? 'reader' : 'edit'}">${active.editing ? 'Preview' : 'Edit'}</button>` : '';
@@ -188,7 +194,6 @@ export function createFileTabs(deps: Deps) {
     entry.tabs = entry.tabs.filter(tab => tab.path !== path);
     if (entry.active === path) entry.active = (entry.tabs[index] ?? entry.tabs[index - 1])?.path ?? '';
     if (entry !== thread()) return;
-    if (!entry.tabs.length) deps.emptied();
     render(); const tab = current(); if (tab) void load(tab);
   }
 
@@ -227,7 +232,7 @@ export function createFileTabs(deps: Deps) {
       }
       await deps.selection({ ...selection, action, question: input.value.trim(), context: { ...tab.context }, path: tab.path, unsaved: dirty(tab) });
       form.hidden = true;
-      if (action === 'ask' && current() === tab) deps.focusConversation();
+      if (action === 'ask' && current() === tab) { const entry = thread(); if (entry) entry.visible = false; render(); deps.focusConversation(); }
     } catch (error) {
       if (form.isConnected) { form.hidden = false; alert.textContent = error instanceof Error ? error.message : String(error); alert.hidden = false; }
       else deps.report(error);
@@ -317,7 +322,8 @@ export function createFileTabs(deps: Deps) {
     },
     open(path: string, context: Context, source = false): void {
       let entry = thread();
-      if (!entry) { entry = { workspace, tabs: [], active: '' }; threads.set(key, entry); }
+      if (!entry) { entry = { workspace, tabs: [], active: '', visible: true }; threads.set(key, entry); }
+      entry.visible = true;
       const fresh: Tab = { path, context: { ...context }, ...(source ? { source } : {}) };
       const existing = entry.tabs.find(tab => tab.path === path);
       if (!existing) entry.tabs = [...entry.tabs, fresh];
@@ -346,6 +352,9 @@ export function createFileTabs(deps: Deps) {
       render();
     },
     forget(id: string): void { threads.delete(id); if (id === key) render(); },
+    setSuppressed(value: boolean): void { if (suppressed !== value) { suppressed = value; render(); } },
+    toggle(): void { const entry = thread(); if (!suppressed && entry?.tabs.length) { entry.visible = !entry.visible; render(); } },
+    get visible(): boolean { return !suppressed && Boolean(thread()?.visible && thread()?.tabs.length); },
     get active(): string { return thread()?.active ?? ''; },
     get count(): number { return thread()?.tabs.length ?? 0; },
   };

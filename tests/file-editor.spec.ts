@@ -104,6 +104,9 @@ test('file editor: hiding and switching tasks retain drafts and undo history', a
 
 test('file editor: preview keeps unsaved Markdown and closing a dirty tab preserves edits', async ({ page }) => {
   await page.locator('.file-row').getByRole('button', { name: 'README.md', exact: true }).click();
+  // Extended preserves reader-first document opening; editing is still available.
+  await expect(page.locator('#file-panel .doc-reader')).toBeVisible();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', '# Unsaved preview\n\nStill editable.');
   await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(page.locator('#file-panel .doc-reader h1')).toHaveText('Unsaved preview');

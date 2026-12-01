@@ -6583,6 +6583,15 @@ fn next_work_item(store: &Store, ticket_id: &str) -> Result<Option<work_items::W
 fn next_work_item_with_preference(
     store: &Store, ticket_id: &str, prefer_new: bool,
 ) -> Result<Option<work_items::WorkItem>> {
+    next_work_item_with_live_availability(store, ticket_id, prefer_new, |_| Ok(false), RETRY_WORKER_OCCUPIED)
+}
+
+// The live host can exclude a busy Worker without changing any reviewed
+// route. Ordinary one-item dispatch retains its original selection semantics.
+fn next_work_item_with_live_availability(
+    store: &Store, ticket_id: &str, prefer_new: bool,
+    is_occupied: impl Fn(&str) -> Result<bool>, occupied_error: &str,
+) -> Result<Option<work_items::WorkItem>> {
     let (items, truncated) = work_items::list(store, ticket_id, 100)?;
     if truncated {
         return Err("Demand WorkItem plan exceeds the native admission limit.".into());
@@ -6629,14 +6638,24 @@ fn next_work_item_with_preference(
     // advance another independent new item only. Storage/snapshot failures
     // still propagate; actual admission rechecks the member and authority.
     if prefer_new && ready.iter().any(|item| item.assignment_id.is_none()) {
+        let mut live_occupied = false;
         for item in ready.iter().copied().filter(|item| item.assignment_id.is_none()) {
             let worker_id = match item.worker_bot_id.as_deref() {
                 Some(worker) => worker.to_owned(),
                 None => ticket_worker(store, ticket_id)?,
             };
             if roster::reviewed_worker_available(store,ticket_id,&worker_id,item.worker_bot_id.is_some())? {
+                if is_occupied(&worker_id)? {
+                    live_occupied = true;
+                    continue;
+                }
                 return Ok(Some(item.clone()));
             }
+        }
+        // A live conflict is retryable, not a rejected authorization. The
+        // poller preserves the original intent until its finite expiry.
+        if live_occupied {
+            return Err(occupied_error.into());
         }
         return Err("All dependency-ready new WorkItems have unavailable Workers (paused, unsupported or changed profile); inspect their original routes.".into());
     }
@@ -6895,7 +6914,11 @@ fn retry_blocked_with_active(
         return Err("Configured Council reviewers require a native task-bound review.".into());
     }
     let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
-    let selected_item = next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    let selected_item = next_work_item_with_live_availability(
+        store, ticket_id, prefer_new,
+        |worker| active_manual_conflict(store, active, worker, &config.project_id),
+        RETRY_WORKER_OCCUPIED,
+    )?;
     let selected_worker_id = worker_for_selected_item(store,ticket_id,selected_item.as_ref())?;
     if members.worker_bot_ids.len() > 1 {
         // A legacy blocked Ticket must not acquire a new multi-member roster
@@ -7087,7 +7110,11 @@ fn prepare_coordinated_worker_with_active(
     }
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
     let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
-    let selected_item = next_work_item_with_preference(store,ticket_id,prefer_new)?;
+    let selected_item = next_work_item_with_live_availability(
+        store, ticket_id, prefer_new,
+        |worker| active_manual_conflict(store, active, worker, &config.project_id),
+        COORDINATED_WORKER_OCCUPIED,
+    )?;
     let worker = direct_team_member(store, &config, &worker_for_selected_item(store,ticket_id,selected_item.as_ref())?)?;
     if coordinator.paused || worker.paused || worker.project_id != config.project_id
     {
@@ -19524,6 +19551,108 @@ mod tests {
             assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
             assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
             assert!(items.iter().find(|w| w.id == child.id).unwrap().assignment_id.is_none());
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn reviewed_plan_skips_live_busy_worker_without_bypassing_checkout_lease() {
+        for (coordinated, desktop) in [(false, false), (true, true)] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('peer','Peer Worker','project','codex','default','plan',?1,?1)",
+                [storage::now()],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+                 VALUES(?1,'worker',1,'peer')", [&team.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO projects(id,name,path)
+                 VALUES('old-project','Old checkout','/tmp/sa-reviewed-live-old')", [],
+            ).unwrap();
+            let (ticket, launched) = admit_role_with_staging_member(
+                &mut store, &team.id, "Inspect independent components", "live-reviewed-route",
+                false, ManualAdmissionOptions { coordinate: coordinated, headless_staging: !coordinated,
+                    selected_worker_id: Some("worker") },
+            ).unwrap();
+            assert_eq!(launched, coordinated);
+            let id = &ticket.id;
+            if coordinated {
+                let session = assignment_session(&store, id).unwrap().unwrap();
+                assert!(on_run_finished(&store, &session, true, "Coordinator evidence").unwrap());
+            }
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"backend","summary":"Inspect backend","workerBotId":"worker","routingReason":"Backend specialist"},{"requestKey":"frontend","summary":"Inspect frontend","workerBotId":"peer","routingReason":"Frontend specialist"}]"#,
+            ).unwrap();
+            let items = work_items::plan_batch(
+                &store, id, get_ticket(&store, id).unwrap().revision, &plan,
+            ).unwrap();
+            let first = next_work_item(&store, id).unwrap().unwrap();
+            let second = items.iter().find(|item| item.id != first.id).unwrap();
+            let first_worker = first.worker_bot_id.as_deref().unwrap();
+            let second_worker = second.worker_bot_id.as_deref().unwrap();
+
+            // An ordinary bot conversation may still own a live session in a
+            // previous workspace. The native owner and session checkout are
+            // distinct inputs to the admission conflict predicate.
+            let bot = bots::get(&store, first_worker).unwrap();
+            let old_chat = bots::thread_session(
+                &store, &bot, bots::DESKTOP, "old-project-chat", "Ordinary chat",
+            ).unwrap().0;
+            store.db.execute(
+                "UPDATE sessions SET project_id='old-project' WHERE id=?1", [&old_chat],
+            ).unwrap();
+            let active = vec![old_chat];
+            assert!(active_manual_conflict(&store, &active, first_worker, "project").unwrap());
+            assert!(!active_manual_conflict(&store, &active, second_worker, "project").unwrap());
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let request = if desktop {
+                headless_dispatch::enqueue_desktop_plan(&store, id, revision, "live-reviewed").unwrap()
+            } else {
+                headless_dispatch::enqueue_plan(&store, id, revision, "live-reviewed").unwrap()
+            };
+            let dispatch = |store: &mut Store, request: &headless_dispatch::DispatchRequest, active: &[String]| {
+                if request.kind == "coordinated" {
+                    prepare_coordinated_worker_with_active(store, id, request.expected_revision, false, Some(request), active)
+                } else {
+                    retry_blocked_with_active(store, id, request.expected_revision, false, Some(request), active)
+                }
+            };
+            // A real overlapping checkout blocks both routes and leaves the
+            // exact reviewed request pending, with no new native assignment.
+            let same_checkout = store.create_session("project", "codex", "default", "ask").unwrap();
+            let error = dispatch(&mut store, &request, &[same_checkout.id]).unwrap_err();
+            assert_eq!(error, if coordinated { COORDINATED_WORKER_OCCUPIED } else { RETRY_WORKER_OCCUPIED });
+            assert!(headless_dispatch::settle_poll_failure(&store, &request, &error).unwrap());
+            assert_eq!(get_ticket(&store, id).unwrap().revision, revision);
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 1 } else { 0 });
+            assert_eq!(headless_dispatch::next_pending(&store).unwrap().unwrap().id, request.id);
+
+            let (_, _, worker, packet) = dispatch(&mut store, &request, &active).unwrap();
+            assert_eq!(worker, second_worker);
+            assert!(packet.contains(second.id.as_str()));
+            assert!(!packet.contains(first.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            let pending = accept(&store, id, waiting.revision).unwrap();
+            let continuation = headless_dispatch::next_pending(&store).unwrap().unwrap();
+            assert_eq!(continuation.expected_revision, pending.revision);
+            let error = dispatch(&mut store, &continuation, &active).unwrap_err();
+            assert_eq!(error, if continuation.kind == "coordinated" { COORDINATED_WORKER_OCCUPIED } else { RETRY_WORKER_OCCUPIED });
+            assert!(headless_dispatch::settle_poll_failure(&store, &continuation, &error).unwrap());
+            assert_eq!(headless_dispatch::next_pending(&store).unwrap().unwrap().id, continuation.id);
+            let (_, _, worker, packet) = dispatch(&mut store, &continuation, &[]).unwrap();
+            assert_eq!(worker, first_worker);
+            assert!(packet.contains(first.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Original route evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
     }

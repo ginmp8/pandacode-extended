@@ -6434,9 +6434,22 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
   // Apply bot identities and Channel membership from the same refresh.
   // A delayed response must not restore an older reviewer roster or archive state.
   if (channelRequest > channelListApplied) {
+    // Channel detail and roster reads run independently. If detail wins the
+    // race, it may have rendered against the previous reviewer identities.
+    const channel = state.sharedChannelDetail;
+    const previousForm = channel ? sharedChannelComposerHtml(channel, sidebarBots) : '';
+    const previousActions = channel ? sharedChannelActionsHtml(channel, sidebarBots) : '';
     sidebarBots = nextBots;
     sidebarChannels = nextChannels;
     channelListApplied = channelRequest;
+    // Reconcile only the active Channel and only when its controls changed.
+    // The existing composer restoration requires explicit confirmation for
+    // removed reviewers and retains the unsent criteria and message.
+    if (channel && channel.id === state.sharedChannelId
+      && (previousForm !== sharedChannelComposerHtml(channel, sidebarBots)
+        || previousActions !== sharedChannelActionsHtml(channel, sidebarBots))) {
+      renderComposer();
+    }
   }
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));

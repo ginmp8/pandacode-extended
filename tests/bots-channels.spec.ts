@@ -1990,6 +1990,48 @@ test.describe('shared bot channels', () => {
     await expect(sidebar(page).getByRole('group', { name: 'Channels', exact: true }).getByRole('button', { name: '#launch' })).toHaveCount(0);
   });
 
+  test('a roster arriving after Channel detail reconciles the open Council without silently dropping a selected reviewer', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.route('**/src/preview-bots.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(/(case\s+['"]bots_list['"]\s*:[\s\S]*?)(\bbreak\s*;)/, (_match, listCase, end) =>
+        listCase + ' if (window.__deferCouncilRoster) { window.__deferCouncilRoster = false; ' +
+        'await new Promise(resolve => { window.__releaseCouncilRoster = resolve; }); ' +
+        'window.__changedCouncilRoster = true; } if (window.__changedCouncilRoster) { ' +
+        'result = result.filter(bot => bot.name !== "Ledger").map(bot => bot.name === "Writer" ? {...bot, name: "Current Writer"} : bot); } ' + end);
+      if (body === source) throw new Error('Delayed Council roster interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const composer = page.locator('#shared-channel-composer');
+    const prompt = composer.getByRole('textbox', { name: 'Message channel' });
+    await prompt.fill('Keep the pending review draft.');
+    await composer.getByRole('button', { name: 'Council: off' }).click();
+    const panel = composer.getByRole('dialog', { name: 'Council' });
+    await panel.getByRole('switch', { name: 'Council' }).check();
+    await panel.getByRole('radio', { name: 'Bots' }).check();
+    await panel.getByRole('checkbox', { name: 'Writer', exact: true }).check();
+    await panel.getByRole('checkbox', { name: 'Ledger', exact: true }).check();
+    await panel.getByRole('spinbutton', { name: 'Additional automatic reviewers' }).fill('1');
+    await page.evaluate(() => { (window as any).__deferCouncilRoster = true; });
+    await refreshUnchangedChannel(page, 'sample-launch');
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseCouncilRoster)).toBe('function');
+    await expect(panel.getByRole('checkbox', { name: 'Ledger', exact: true })).toBeChecked();
+    await page.evaluate(() => (window as any).__releaseCouncilRoster());
+    await expect(sidebar(page).getByRole('button', { name: 'Current Writer settings' })).toBeVisible();
+    await expect(panel.getByRole('checkbox', { name: 'Current Writer', exact: true })).toBeChecked();
+    await expect(panel.getByRole('checkbox', { name: 'Ledger', exact: true })).toHaveCount(0);
+    await expect(panel.getByRole('alert')).toContainText('A selected Council reviewer is no longer available');
+    await expect(panel.getByRole('spinbutton', { name: 'Additional automatic reviewers' })).toHaveValue('1');
+    await expect(prompt).toHaveValue('Keep the pending review draft.');
+    await page.keyboard.press('Escape');
+    await composer.locator('button[type=submit]').click();
+    await expect(page.locator('#toast')).toHaveText('Confirm the updated Council reviewer roster before sending.');
+    await expect(prompt).toHaveValue('Keep the pending review draft.');
+  });
+
   test('a late bot roster cannot restore stale reviewer identities in the sidebar', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview-bots.ts*', async route => {

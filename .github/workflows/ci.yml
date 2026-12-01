@@ -202,6 +202,25 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  relay:
+    name: Connect relay typecheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:selfhost
+
   rust:
     name: Rust check and tests (Linux)
     runs-on: ubuntu-22.04

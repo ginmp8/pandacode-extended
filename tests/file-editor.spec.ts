@@ -1,18 +1,23 @@
-import { expect, test } from '@playwright/test';
+import { expect, test as base } from '@playwright/test';
 import { editorModifier, replaceEditor } from './file-editor-helper';
 
-test.beforeEach(async ({ page }) => {
-  await page.route('**/src/preview.ts*', async route => {
-    const response = await route.fetch(), source = await response.text();
-    const marker = /switch\s*\(command\)\s*\{/;
-    expect(source).toMatch(marker);
-    await route.fulfill({ response, body: source.replace(marker, `(window.__editorCalls ??= []).push({ command, args: structuredClone(args) }); switch (command) {`) });
-  });
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Toggle file explorer', exact: true }).click();
-  await page.locator('.file-row').getByRole('button', { name: 'src', exact: true }).click();
-  await page.locator('.file-row').getByRole('button', { name: 'main.ts', exact: true }).click();
-  await expect(page.locator('#file-panel').getByRole('textbox', { name: 'src/main.ts', exact: true })).toBeVisible();
+const test = base.extend<{ editorReady: void }>({
+  // The preview startup and editor navigation have their own bounded setup budget.
+  // Keep the existing scenario and assertion deadlines for the editor interactions.
+  editorReady: [async ({ page }, use) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      await route.fulfill({ response, body: source.replace(marker, `(window.__editorCalls ??= []).push({ command, args: structuredClone(args) }); switch (command) {`) });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Toggle file explorer', exact: true }).click();
+    await page.locator('.file-row').getByRole('button', { name: 'src', exact: true }).click();
+    await page.locator('.file-row').getByRole('button', { name: 'main.ts', exact: true }).click();
+    await expect(page.locator('#file-panel').getByRole('textbox', { name: 'src/main.ts', exact: true })).toBeVisible();
+    await use(undefined);
+  }, { auto: true, timeout: 30_000 }],
 });
 
 test('file editor: opens editable code in a floating window beside the project tree', async ({ page }) => {

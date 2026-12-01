@@ -276,8 +276,9 @@ export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot
   const stopped = [...channel.messages].reverse().find(message => (message.status === 'Stopped' || message.status === 'Failed') && message.kind === 'user');
   const members = channel.memberIds.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
   const queued = channel.messages.filter(message => message.kind === 'assigned' && message.status === 'Queued').map(message => message.authorBotId ?? '');
-  const busy = [...new Set([...channel.activeBotIds, ...queued])].map(id => bots.find(bot => bot.id === id)?.name ?? 'bot');
-  const stop = busy.length ? `<button type="button" class="secondary-button" data-shared-action="stop">${escape(`Stop ${busy.length > 1 ? `${busy.slice(0, -1).join(', ')} and ${busy.at(-1)}` : busy[0]}`)}</button>` : '';
+  const busyIds = [...new Set([...channel.activeBotIds, ...queued])];
+  const busy = busyIds.map(id => bots.find(bot => bot.id === id)?.name ?? 'bot');
+  const stop = busy.length ? `<button type="button" class="secondary-button" data-shared-action="stop" data-stop-bots="${escape(JSON.stringify(busyIds))}">${escape(`Stop ${busy.length > 1 ? `${busy.slice(0, -1).join(', ')} and ${busy.at(-1)}` : busy[0]}`)}</button>` : '';
   const stoppedRow = stopped && members.length ? `<span>${stopped.status === 'Failed' ? 'This message failed.' : 'This message stopped.'}</span><button type="button" class="secondary-button" data-shared-action="continue" data-message="${escape(stopped.id)}">Continue</button><button type="button" class="secondary-button" data-shared-action="reassign-toggle" aria-expanded="false">Reassign ${icon('down')}</button><div class="bc-reassign-menu" hidden>${members.map(bot => `<button type="button" data-shared-action="reassign" data-message="${escape(stopped.id)}" data-bot="${escape(bot.id)}">${botAvatarHtml(bot.avatar, bot.name, 'bc-pick-face', bot.color)}${escape(bot.name)}</button>`).join('')}</div>` : '';
   return stop || stoppedRow ? `<div class="bc-channel-actions" role="group" aria-label="Channel activity">${stop}${stoppedRow}</div>` : '';
 }
@@ -293,19 +294,32 @@ export function replaceSharedChannelActions(composerArea: HTMLElement, composer:
   };
   const previous = parse(previousMarkup);
   const next = parse(nextMarkup);
-  if (live && previous?.querySelector('.bc-reassign-menu') && next?.querySelector('.bc-reassign-menu')) {
+  if (live && previous && next) {
     const stopSelector = ':scope > [data-shared-action="stop"]';
-    previous.querySelector(stopSelector)?.remove();
+    const previousStop = previous.querySelector<HTMLElement>(stopSelector);
     const nextStop = next.querySelector<HTMLElement>(stopSelector);
-    nextStop?.remove();
-    // Compare the generated stopped-message identity, status and entire roster,
-    // not the live menu's transient expanded/focused state.
-    if (previous.outerHTML === next.outerHTML) {
-      const currentStop = live.querySelector<HTMLElement>(stopSelector);
-      if (currentStop && nextStop) {
-        if (currentStop.outerHTML !== nextStop.outerHTML) currentStop.replaceWith(nextStop);
-      } else if (currentStop) currentStop.remove();
-      else if (nextStop) live.prepend(nextStop);
+    const currentStop = live.querySelector<HTMLElement>(stopSelector);
+    if (previous.querySelector('.bc-reassign-menu') && next.querySelector('.bc-reassign-menu')) {
+      previousStop?.remove();
+      nextStop?.remove();
+      // Compare the generated stopped-message identity, status and entire roster,
+      // not the live menu's transient expanded/focused state.
+      if (previous.outerHTML === next.outerHTML) {
+        if (currentStop && nextStop) {
+          if (currentStop.outerHTML !== nextStop.outerHTML) currentStop.replaceWith(nextStop);
+        } else if (currentStop) currentStop.remove();
+        else if (nextStop) live.prepend(nextStop);
+        return;
+      }
+    }
+    // A new failed/stopped delivery must replace its old Continue/Reassign
+    // controls, but not an independent Stop action with the same native targets.
+    // The generated button includes the exact bot IDs, not only their names.
+    if (currentStop && previousStop && nextStop
+      && currentStop.outerHTML === previousStop.outerHTML
+      && previousStop.outerHTML === nextStop.outerHTML) {
+      for (const node of [...live.childNodes]) if (node !== currentStop) node.remove();
+      for (const node of [...next.childNodes]) if (node !== nextStop) live.append(node);
       return;
     }
   }

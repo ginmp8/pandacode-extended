@@ -61,6 +61,8 @@ test('file editor: edits, indents, undoes, searches and saves without losing syn
 });
 
 test('file editor: drags, resizes vertically, maximizes and restores without resizing the terminal', async ({ page }) => {
+  // CI includes preview startup and multiple editor interactions in this scenario; keep the default assertion and action deadlines.
+  test.setTimeout(60_000);
   await page.locator('#terminal-toggle').click();
   await expect(page.locator('#terminal-drawer')).toBeVisible();
   const terminalHeight = (await page.locator('#terminal-drawer').boundingBox())!.height;
@@ -88,6 +90,8 @@ test('file editor: drags, resizes vertically, maximizes and restores without res
 });
 
 test('file editor: hiding and switching tasks retain drafts and undo history', async ({ page }) => {
+  // CI includes preview startup and multiple editor interactions in this scenario; keep the default assertion and action deadlines.
+  test.setTimeout(60_000);
   await replaceEditor(page, 'src/main.ts', 'const draft = 7;');
   await page.getByRole('button', { name: 'Hide editor', exact: true }).click();
   await expect(page.locator('#file-panel')).toBeHidden();
@@ -134,6 +138,8 @@ test('file editor: asks about an unchanged file after moving focus from the sele
 });
 
 test('file editor: asks about highlighted buffer text without saving or replacing the composer draft', async ({ page }) => {
+  // CI includes preview startup and multiple editor interactions in this scenario; keep the default assertion and action deadlines.
+  test.setTimeout(60_000);
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
   await prompt.fill('Keep my draft');
   const editor = await replaceEditor(page, 'src/main.ts', 'const selected = 42;\nconst unselected = 99;');

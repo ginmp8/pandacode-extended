@@ -823,6 +823,8 @@ fn native_root_reviewer_session_is_current(
         session.project_id == parent.project_id
             && session.worktree_path == parent.worktree_path
             && session.worktree_branch == parent.worktree_branch
+            && session.provider == worker.provider
+            && session.model == worker.model
             && !session.archived
             && !matches!(session.status.as_str(), "interrupted" | "error" | "paused" | "stopped")
     })

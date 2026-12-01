@@ -13449,6 +13449,34 @@ fn assert_native_root_reviewer_checkout(
             store, sid, project, assignment, artifact, request_id,
         ).unwrap(), expected.clone(),
             "{assignment}: restoring the admitted checkout must recover the same receipt");
+
+        // Admission authenticates provider and model as well as checkout.
+        // Terminal and read-only inspection must retain those exact pins.
+        let session = store.session(&reviewer.session_id).unwrap();
+        let foreign_provider = format!("{}-foreign", session.provider);
+        let foreign_model = format!("{}-foreign", session.model);
+        for (provider, model) in [
+            (foreign_provider.as_str(), session.model.as_str()),
+            (session.provider.as_str(), foreign_model.as_str()),
+        ] {
+            store.db.execute(
+                "UPDATE sessions SET provider=?2, model=?3 WHERE id=?1",
+                rusqlite::params![&reviewer.session_id, provider, model],
+            ).unwrap();
+            assert!(!verified_council_pass(store, &root),
+                "{assignment}: changed native reviewer provider/model must revoke approval");
+            assert!(council_requests::read_native_terminal(
+                store, sid, project, assignment, artifact, request_id,
+            ).is_err(), "{assignment}: changed provider/model cannot replay a receipt");
+            store.db.execute(
+                "UPDATE sessions SET provider=?2, model=?3 WHERE id=?1",
+                rusqlite::params![&reviewer.session_id, &session.provider, &session.model],
+            ).unwrap();
+            assert_eq!(council_requests::read_native_terminal(
+                store, sid, project, assignment, artifact, request_id,
+            ).unwrap(), expected.clone(),
+                "{assignment}: restoring the admitted provider/model recovers the same receipt");
+        }
     }
 }
 

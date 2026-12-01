@@ -180,13 +180,14 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       : evidence.receipt == null;
   });
   const proof = inspection.verifiedCompletion;
-  const verified = inspection.verifiedPass && inspection.status.state === 'passed' && !inspection.status.stale
+  const verified = inspection.verifiedPass === true && inspection.status.state === 'passed' && inspection.status.stale === false
     && proof != null && typeof inspection.sessionId === 'string' && inspection.sessionId.length > 0
     && proof.sessionId === inspection.sessionId
     && proof.cycleId === `${proof.sessionId}:${inspection.cycleStartedAt}`
     && proof.teamRevision === inspection.teamRevision
     && proof.round === inspection.status.round
-    && Number.isFinite(proof.lowest) && proof.lowest === inspection.status.lowest
+    && Number.isFinite(inspection.status.target) && inspection.status.target >= 1 && inspection.status.target <= 10
+    && Number.isFinite(proof.lowest) && proof.lowest >= 0 && proof.lowest <= 10 && proof.lowest === inspection.status.lowest
     && proof.lowest >= inspection.status.target && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
   // A historical user exception is not authorization for a newer revision.
   // The read-only presenter must never promote stale acceptance to a current gate.

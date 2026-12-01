@@ -1508,7 +1508,9 @@ test('verified M4 S2 inspector distinguishes authenticated root completion from 
   await expect(child).not.toContainText('root native pass verified');
 });
 
-test('native M4 S3 child challenge inspector correlates distinct phases without approving the root', async ({ page }) => {
+// Each independent inspector scenario gets its own browser fixture. This avoids
+// accumulating multiple full app navigations inside a single 60s test deadline.
+function m4S3ChildChallengeFixture() {
   const receipt = {
     rootCycleId: 'session-1:1000', childSessionId: 'task-owned-child', botId: 'child-reviewer',
     objectiveSha256: 'frozen-objective', policySha256: 'frozen-policy',
@@ -1537,6 +1539,21 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
       },
     }],
   };
+  const approvedInspection = {
+    ...inspection,
+    sessionId: 'session-1',
+    status: { state: 'passed', round: 2, lowest: 9.7, target: 9.0, stale: false },
+    verifiedPass: true,
+    verifiedCompletion: {
+      sessionId: 'session-1', cycleId: 'session-1:1000',
+      teamRevision: 20, round: 2, lowest: 9.7,
+    },
+  };
+  return { receipt, inspection, approvedInspection };
+}
+
+test('native M4 S3 child challenge inspector correlates distinct phases without approving the root', async ({ page }) => {
+  const { inspection } = m4S3ChildChallengeFixture();
   await page.setViewportSize({ width: 360, height: 640 });
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
   await button(page).click();
@@ -1549,19 +1566,11 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await expect(children.getByRole('list', { name: 'S3 child challenge reviewer evidence identifiers' }).locator('li')).toHaveCount(2);
   await expect(panel(page)).toContainText('Native pass not verified');
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
+});
 
-  // This browser fixture is display-only: it must reflect a correlated
-  // native root completion, then fail closed if its revision no longer matches.
-  const approvedInspection = {
-    ...inspection,
-    sessionId: 'session-1',
-    status: { state: 'passed', round: 2, lowest: 9.7, target: 9.0, stale: false },
-    verifiedPass: true,
-    verifiedCompletion: {
-      sessionId: 'session-1', cycleId: 'session-1:1000',
-      teamRevision: 20, round: 2, lowest: 9.7,
-    },
-  };
+test('native M4 S3 child challenge inspector shows correlated root completion', async ({ page }) => {
+  const { approvedInspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
   await open(page, '/?council', {}, 0, '', {}, undefined, approvedInspection);
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
@@ -1570,7 +1579,11 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await expect(panel(page)).toContainText('Verified native pass');
   await expect(passedChild).toContainText('Independent S3 challenge receipt and root native pass are verified');
   await expect(passedChild).toContainText('Native S3 challenge child receipt recorded (root native pass verified)');
+});
 
+test('native M4 S3 child challenge inspector rejects conflicts and refreshes embedded evidence', async ({ page }) => {
+  const { receipt, approvedInspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
   // Even a matching root completion cannot be presented as verified when
   // an included child receipt contradicts the native task or reviewer identity.
   const conflictingInspection = structuredClone(approvedInspection);
@@ -1598,8 +1611,6 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await embeddedConflict.getByRole('button', { name: 'Refresh native evidence' }).click();
   await expect(embeddedConflict).toContainText('Verified native pass');
   await expect(embeddedConflict).not.toContainText('Conflicting child receipts in this inspection');
-
-  // A valid sibling challenge cannot cover an absent required phase receipt.
   const pendingSibling = {
     ...approvedInspection,
     reservedChildren: [...approvedInspection.reservedChildren, {
@@ -1615,12 +1626,31 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await expect(embeddedConflict).toContainText('Required child phase receipts are pending');
   await expect(embeddedConflict).not.toContainText('Conflicting child receipts in this inspection');
   await expect(embeddedConflict).not.toContainText('Verified native pass');
+});
+
+test('native M4 S3 child challenge inspector denies root pass when a sibling receipt is pending', async ({ page }) => {
+  const { receipt, approvedInspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
+  const pendingSibling = {
+    ...approvedInspection,
+    reservedChildren: [...approvedInspection.reservedChildren, {
+      ...approvedInspection.reservedChildren[0], botId: 'pending-child',
+      childSessionId: 'pending-child-task', status: 'child_challenge_reviewing',
+      verifiedChildReceipt: { ...receipt, botId: 'pending-child',
+        childSessionId: 'pending-child-task', leafWorkerIds: ['pending-a', 'pending-b'] },
+      verifiedChallengeReceipt: null, leafAttempts: [],
+    }],
+  };
   await open(page, '/?council', {}, 0, '', {}, undefined, pendingSibling);
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   await expect(panel(page)).toContainText('Required child phase receipts are pending');
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
+});
 
+test('native M4 S3 child challenge inspector denies stale root completion', async ({ page }) => {
+  const { approvedInspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
   const staleInspection = {
     ...approvedInspection,
     verifiedCompletion: { ...approvedInspection.verifiedCompletion, teamRevision: 19 },
@@ -1634,7 +1664,11 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await expect(staleChild).toContainText('The challenge receipt is authenticated; root approval remains pending');
   await expect(staleChild).not.toContainText('root native pass verified');
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
+});
 
+test('native M4 S3 child challenge inspector rejects reused first-phase reviewer identities', async ({ page }) => {
+  const { inspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
   inspection.reservedChildren[0].verifiedChallengeReceipt.phaseTwo.leafWorkerIds[0] = 'first-a';
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
   await button(page).click();
@@ -1643,10 +1677,15 @@ test('native M4 S3 child challenge inspector correlates distinct phases without 
   await tampered.locator('summary').click();
   await expect(tampered.getByRole('alert')).toContainText('S3 challenge receipt correlation or reviewer identity mismatch');
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
+});
 
+test('native M4 S3 child challenge inspector safely rejects malformed reviewer identities', async ({ page }) => {
+  const { inspection } = m4S3ChildChallengeFixture();
+  await page.setViewportSize({ width: 360, height: 640 });
   // Untrusted inspection payloads must not crash the panel or become evidence.
-  inspection.reservedChildren[0].verifiedChallengeReceipt.phaseTwo.leafWorkerIds = 'not-an-array';
-  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  const malformedInspection = structuredClone(inspection) as any;
+  malformedInspection.reservedChildren[0].verifiedChallengeReceipt.phaseTwo.leafWorkerIds = 'not-an-array';
+  await open(page, '/?council', {}, 0, '', {}, undefined, malformedInspection);
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   const malformed = panel(page).getByRole('region', { name: 'Task-owned child Councils' });
@@ -1941,6 +1980,48 @@ for (const [tamper, receipt] of [
     await expect(panel(page).locator('img')).toHaveCount(0);
   });
 }
+test('Council inspector rejects self-consistent malformed native root scores and targets', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const base = {
+      sessionId: 'session-1', mode: 'm1', cycleStartedAt: 1000, teamRevision: 17,
+      status: { state: 'passed', round: 1, lowest: 9.4, target: 9, stale: false },
+      verifiedPass: true,
+      verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 17, round: 1, lowest: 9.4 },
+      criteria: [], attempts: [],
+    };
+    const cases = [
+      { name: 'valid', status: {}, proof: {}, pass: true },
+      { name: 'valid upper boundary', status: { lowest: 10, target: 10 }, proof: { lowest: 10 }, pass: true },
+      { name: 'valid lower boundary', status: { lowest: 1, target: 1 }, proof: { lowest: 1 }, pass: true },
+      { name: 'matching out-of-range score', status: { lowest: 10.1 }, proof: { lowest: 10.1 }, pass: false },
+      { name: 'negative score and target', status: { lowest: -1, target: -2 }, proof: { lowest: -1 }, pass: false },
+      { name: 'zero target', status: { target: 0 }, proof: {}, pass: false },
+      { name: 'nonfinite target', status: { target: -Infinity }, proof: {}, pass: false },
+      { name: 'string target', status: { target: '9' }, proof: {}, pass: false },
+      { name: 'stale', status: { stale: true }, proof: {}, pass: false },
+      { name: 'missing stale flag', status: { stale: undefined }, proof: {}, pass: false },
+      { name: 'foreign round', status: {}, proof: { round: 2 }, pass: false },
+      { name: 'below target matching score', status: { lowest: 8 }, proof: { lowest: 8 }, pass: false },
+    ];
+    return cases.map(({ name, status, proof, pass }) => {
+      const html = councilInspectionHtml({
+        ...base, status: { ...base.status, ...status },
+        verifiedCompletion: { ...base.verifiedCompletion, ...proof },
+      } as any);
+      const host = document.createElement('div');
+      host.innerHTML = html;
+      return { name, expected: pass, verified: host.textContent?.includes('Verified native pass') ?? false,
+        completion: host.querySelectorAll('.council-verified-completion').length };
+    });
+  });
+  for (const { name, expected, verified, completion } of results) {
+    expect(verified, name).toBe(expected);
+    expect(completion, name).toBe(expected ? 1 : 0);
+  }
+});
+
 test('Council inspector never promotes a legacy pass without a root task identity', async ({ page }) => {
   const inspection = {
     cycleStartedAt: 1000, teamRevision: 17,

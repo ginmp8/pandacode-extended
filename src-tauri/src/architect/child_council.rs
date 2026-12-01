@@ -1161,6 +1161,16 @@ fn validate_admitted(
     for (index, leaf) in team.workers.iter().enumerate() {
         let expected_round = if index < choice.child_reviewers { 1 } else { 2 };
         let session = store.session(&leaf.session_id)?;
+        // The scheduler stamps started_at in the same transaction that
+        // consumes a queued seat. A mutable active/settled status alone is
+        // not a valid native launch, nor can a launch predate its issuance.
+        // Stopped or failed unstarted seats remain inspectable for recovery.
+        if leaf.council.as_ref().is_some_and(|seat|
+            (seat.started_at <= 0 && (super::active(&leaf.status) || leaf.status == "completed"))
+                || (seat.started_at != 0 && seat.started_at < leaf.created_at))
+        {
+            return Err("child_council_stale: native leaf launch timestamp does not match issued authority.".into());
+        }
         // An unstarted native reviewer must begin with its own fresh provider
         // context. Do not silently resume an unrelated provider thread merely
         // because the queued session still belongs to the correct child.

@@ -9699,6 +9699,51 @@ fn queued_native_child_reviewer_cannot_relaunch_a_live_or_completed_session() {
         .session_id.clone();
     let previous_status = store.session(&leaf_sid).unwrap().status;
     assert!(!matches!(previous_status.as_str(), "running" | "waiting" | "completed"));
+
+    // A persisted active/settled status does not prove that the native
+    // scheduler actually started this seat in the current cycle.
+    let original_child = load(&store, &child_id).unwrap().unwrap();
+    let original_content: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&child_id], |row| row.get(0),
+    ).unwrap();
+    let admission = Admission {
+        parent: child_id.clone(), generation: original_child.generation,
+    };
+    for (status, started_at) in [
+        ("running", 0),
+        ("waiting", 0),
+        ("completed", 0),
+        ("running", original_child.workers[0].created_at - 1),
+    ] {
+        let mut tampered = original_child.clone();
+        tampered.workers[0].status = status.into();
+        tampered.workers[0].council.as_mut().unwrap().started_at = started_at;
+        let content = serde_json::to_string(&tampered).unwrap();
+        store.db.execute(
+            "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+            rusqlite::params![&child_id, &content],
+        ).unwrap();
+        assert!(child_council::authorize_leaf(&store, &leaf_sid, &admission).is_err(),
+            "an unstarted or pre-issuance leaf cannot acquire native callback authority");
+        let denied = child_council::next_leaf_launch(
+            &store, &std::collections::HashMap::new(), &root,
+        ).err().expect("a malformed roster must block sibling dispatch");
+        assert!(denied.contains("native leaf launch timestamp"), "{denied}");
+        assert!(child_council::inspect(&store, &root).is_err());
+        let after: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&child_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(after, content, "denial must preserve the original stored evidence");
+    }
+    store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        rusqlite::params![&child_id, &original_content],
+    ).unwrap();
+    assert_eq!(serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap(),
+        child_before, "restore the genuine queued snapshot before normal scheduling");
+
     // An unused task-scoped leaf must not adopt a provider thread from a
     // different task, even if the native session still appears idle.
     store.db.execute(

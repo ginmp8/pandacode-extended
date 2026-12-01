@@ -267,6 +267,10 @@ A reviewed dependency plan may include `dependencyRequestKeys` (up to 15 additio
 
 Reviewed Desktop and headless plan progression now binds the complete additional dependency graph in its native digest. Plans without extra edges keep their legacy digest; a historical join intent whose digest did not cover those edges is stale and requires a new explicit confirmation. The existing native admission, evidence, cancellation and retry guards still apply. No prior intent is rewritten or automatically replayed.
 
+### Recoverable reviewed Worker failures
+
+An authorized failed provider callback on an exact admitted reviewed WorkItem with remaining immutable Worker budget preserves the failed Assignment and blocks the Demand for a fresh explicit operator decision. It clears the current approval evidence, records a native failure audit, and creates no continuation. The existing reviewed-plan command or Desktop control may then advance an independent new item before an explicitly authorized repair. The failed item cannot satisfy a dependency or a final acceptance. Revoked, stale, unbound and exhausted attempts never receive new authority. Ordinary unplanned failures retain their terminal state; no old terminal Ticket is reopened. This remains read-only, not autonomous failure continuation or external-effect reconciliation.
+
 ### Reviewed plans and live Worker contention
 
 A previously reviewed dependency plan can advance a different dependency-ready, unattempted WorkItem when its original Worker is occupied by a live native conversation in a separate checkout. No WorkItem is reassigned and no ordinary one-item retry is silently substituted. The native admission transaction still checks the selected Worker, immutable plan, Mandate and all project/checkout leases. If every eligible route is occupied, the original dispatch intent remains pending within its finite expiry; an overlapping checkout or unknown live-session metadata cannot be bypassed. Desktop and headless hosts use this same selection. Human acceptance, read-only execution and external-effect restrictions remain unchanged.

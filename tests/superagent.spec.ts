@@ -3213,6 +3213,10 @@ test('pending native Coordinator keeps WorkItem planning unavailable', async ({p
 });
 
 test('reviewed dependency plan sends one revision-bound native batch', async ({page}) => {
+  // The full invalid/save/extend journey reached the 20s total test deadline
+  // on CI while the extension textarea was already resolved. Preserve all
+  // assertions and locator bounds; allow the same budget as adjacent journeys.
+  test.setTimeout(40_000);
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');

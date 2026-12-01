@@ -5047,7 +5047,14 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // A provider response is not remote reconciliation. Do not stage its
     // result for approval or Coordinator dispatch while any effect is unknown.
     let authorized = authorized && unique_running && !unresolved_effects;
-    let next = if !authorized { "blocked" }
+    // A failed, individually bound reviewed WorkItem is a recoverable plan
+    // interruption only while its exact admission and finite budget survive.
+    // No provider failure constitutes acceptance or consent to continue.
+    let recoverable_plan_failure = authorized && !successful && !coordinator
+        && headless_dispatch::reviewed_failure_can_recover(
+            store, &ticket, &assignment_id, &cfg.coordinator_bot_id,
+        )?;
+    let next = if !authorized || recoverable_plan_failure { "blocked" }
         else if !successful { "failed" }
         else if trimmed.is_empty() { "inconclusive" }
         else if coordinator { "queued" }
@@ -5069,7 +5076,7 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         "UPDATE sa_tickets SET state=?2,evidence=?3,active_assignment_id=NULL,
          revision=revision+1,updated_at=?4
          WHERE id=?1 AND state='running' AND active_assignment_id=?5",
-        params![task_id,next,trusted_result,now,assignment_id],
+        params![task_id,next,if recoverable_plan_failure { None } else { trusted_result },now,assignment_id],
     ).map_err(|e| e.to_string())?;
     if updated != 1 { return Err("SuperAgent ticket changed before settlement.".into()); }
     // Atomically pin the native Council cycle and exact finished artifact,
@@ -5084,9 +5091,11 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         params![task_id,if unresolved_effects { "callback_effect_unresolved" }
             else if !within_budget { "assignment_timed_out" }
             else if !authorized { "callback_rejected" }
+            else if recoverable_plan_failure { "reviewed_work_item_failed" }
             else if coordinator && next == "queued" { "coordinator_planned" }
             else if coordinator { "coordinator_settled" } else { "turn_settled" },
             if !unique_running { "blocked: conflicting running Assignments require native recovery" }
+            else if recoverable_plan_failure { "Worker failed; inspect the attempt and explicitly confirm independent work or bounded repair" }
             else { next },now],
     ).map_err(|e| e.to_string())?;
     if authorized && oversized_plan {
@@ -19640,6 +19649,118 @@ mod tests {
             assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
             assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
             assert!(items.iter().find(|w| w.id == child.id).unwrap().assignment_id.is_none());
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn reviewed_worker_failure_requires_fresh_confirmation_and_preserves_independent_work() {
+        for (desktop, revoke, exhaust) in [
+            (false, false, false), (true, false, false), (false, true, false),
+            (true, true, false), (false, false, true),
+        ] {
+            let mut store = fixture();
+            let initial = enabled(&store);
+            let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+            let configured = roster::set_worker_attempt_limit(
+                &store, &disabled.id, disabled.policy_revision, 4,
+            ).unwrap();
+            let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect independent components", "failed-reviewed-plan",
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"},{"requestKey":"join","summary":"Inspect join","parentRequestKey":"root","dependencyRequestKeys":["peer"]}]"#,
+            ).unwrap();
+            let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+            let join = items.iter().find(|item| item.request_key == "join").unwrap();
+            let enqueue = |store: &Store, revision, key: &str| {
+                if desktop { headless_dispatch::enqueue_desktop_plan(store, id, revision, key) }
+                else { headless_dispatch::enqueue_plan(store, id, revision, key) }
+            };
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let request = enqueue(&store, revision, "first").unwrap();
+            let (running, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, revision, false, Some(&request),
+            ).unwrap();
+            let failed_item = items.iter().find(|item| packet.contains(item.id.as_str())).unwrap();
+            assert_ne!(failed_item.id, join.id);
+            let independent = items.iter().find(|item|
+                item.id != failed_item.id && item.id != join.id).unwrap();
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            if revoke {
+                store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [id]).unwrap();
+            }
+            assert!(on_run_finished(&store, &session, false, "Provider failed").unwrap());
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert!(blocked.evidence.is_none());
+            assert_eq!(blocked.revision, running.revision + 1);
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+            assert!(accept(&store, id, blocked.revision).is_err());
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+            assert_eq!(assignments(&store, id, 10).unwrap()[0].state, "failed");
+            assert!(work_items::list(&store, id, 100).unwrap().0.iter().all(|w| w.state == "planned"));
+            assert_eq!(history(&store, id, 100).unwrap().iter()
+                .filter(|event| event.kind == "reviewed_work_item_failed").count(), if revoke { 0 } else { 1 });
+            if revoke {
+                assert!(enqueue(&store, blocked.revision, "denied").is_err());
+                continue;
+            }
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            assert_eq!(get_ticket(&reopened, id).unwrap().state, "blocked");
+            drop(reopened);
+            assert_eq!(enqueue(&store, revision, "first").unwrap().id, request.id);
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert!(enqueue(&store, revision, "stale").is_err());
+            let next = enqueue(&store, blocked.revision, "independent").unwrap();
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&next),
+            ).unwrap();
+            assert!(packet.contains(independent.id.as_str()));
+            assert!(!packet.contains(failed_item.id.as_str()));
+            assert!(!packet.contains(join.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            let blocked = accept(&store, id, waiting.revision).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            let repair = enqueue(&store, blocked.revision, "repair").unwrap();
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&repair),
+            ).unwrap();
+            assert!(packet.contains(failed_item.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Repaired evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            let blocked = accept(&store, id, waiting.revision).unwrap();
+            let continuation = headless_dispatch::next_pending(&store).unwrap().unwrap();
+            assert_eq!(continuation.expected_revision, blocked.revision);
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&continuation),
+            ).unwrap();
+            assert!(packet.contains(join.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            if exhaust {
+                assert!(on_run_finished(&store, &session, false, "Final attempt failed").unwrap());
+                let failed = get_ticket(&store, id).unwrap();
+                assert_eq!(failed.state, "failed");
+                assert!(enqueue(&store, failed.revision, "over-budget").is_err());
+                assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+                assert_eq!(assignments(&store, id, 10).unwrap().len(), 4);
+                continue;
+            }
+            assert!(on_run_finished(&store, &session, true, "Join evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), 4);
+            assert_eq!(history(&store, id, 100).unwrap().iter()
+                .filter(|event| event.kind == "human_accepted").count(), 1);
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
     }

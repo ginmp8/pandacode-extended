@@ -474,6 +474,36 @@ fn previous_item_attempt(db: &rusqlite::Connection, ticket_id: &str, assignment_
     ).map_err(|e| e.to_string())
 }
 
+/// A failed provider callback can leave an explicitly reviewed WorkItem
+/// recoverable, but cannot inherit a continuation or accept its evidence.
+/// Require the exact admitted plan, attempt, revision and remaining budget.
+pub(super) fn reviewed_failure_can_recover(
+    store: &Store, ticket: &Ticket, assignment_id: &str, coordinator_id: &str,
+) -> Result<bool> {
+    let digest: Option<String> = store.db.query_row(
+        "SELECT p.plan_sha256 FROM sa_headless_plan_dispatch p
+         JOIN sa_headless_dispatch_requests r ON r.id=p.request_id
+         JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id AND b.ticket_id=r.ticket_id
+         JOIN sa_work_items w ON w.id=b.item_id AND w.ticket_id=b.ticket_id
+         WHERE r.ticket_id=?1 AND r.assignment_id=?2 AND r.state='admitted'
+           AND b.confirmed_revision=r.expected_revision AND r.expected_revision=?3
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)",
+        params![ticket.id, assignment_id, ticket.revision.saturating_sub(1)],
+        |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some(digest) = digest else { return Ok(false); };
+    let previous = previous_item_attempt(&store.db, &ticket.id, assignment_id)?;
+    if digest != attempt_plan_digest(&plan_digest(&store.db, &ticket.id)?, previous.as_deref()) {
+        return Ok(false);
+    }
+    let attempts: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1 AND bot_id<>?2",
+        params![ticket.id, coordinator_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(attempts < super::roster::ticket_worker_attempt_limit(store, &ticket.id)?)
+}
+
 fn binding(db: &rusqlite::Connection, request_id: &str) -> Result<Option<String>> {
     db.query_row("SELECT plan_sha256 FROM sa_headless_plan_dispatch WHERE request_id=?1",
         [request_id],|r|r.get(0)).optional().map_err(|e|e.to_string())

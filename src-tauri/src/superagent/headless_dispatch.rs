@@ -701,17 +701,38 @@ fn enqueue_in_transaction(
 pub(super) fn advance_after_acceptance(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, accepted_revision: i64, now: i64,
 ) -> Result<()> {
-    let prior:Option<(String,String,String)>=tx.query_row(
-        "SELECT r.id,p.plan_sha256,b.assignment_id FROM sa_headless_plan_dispatch p
-         JOIN sa_headless_dispatch_requests r ON r.id=p.request_id
-         JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id
-         JOIN sa_work_item_acceptances v ON v.assignment_id=b.assignment_id AND v.item_id=b.item_id
-         WHERE r.ticket_id=?1 AND b.ticket_id=r.ticket_id AND r.state='admitted'
-           AND v.accepted_revision=?2
-           AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
-        params![ticket_id,accepted_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).optional().map_err(|e|e.to_string())?;
-    advance_reviewed_plan(store,tx,ticket_id,accepted_revision,now,prior)
+    // The verified human decision precedes continuation. Isolate the whole
+    // continuation, including preflight and stale-intent maintenance, rather
+    // than only its final enqueue. A failed cleanup must never replay work
+    // or undo accepted evidence if the durable pause can be recorded.
+    tx.execute_batch("SAVEPOINT sa_acceptance_continuation")
+        .map_err(|e|e.to_string())?;
+    let continuation = (|| -> Result<()> {
+        let prior:Option<(String,String,String)>=tx.query_row(
+            "SELECT r.id,p.plan_sha256,b.assignment_id FROM sa_headless_plan_dispatch p
+             JOIN sa_headless_dispatch_requests r ON r.id=p.request_id
+             JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id
+             JOIN sa_work_item_acceptances v ON v.assignment_id=b.assignment_id AND v.item_id=b.item_id
+             WHERE r.ticket_id=?1 AND b.ticket_id=r.ticket_id AND r.state='admitted'
+               AND v.accepted_revision=?2
+               AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
+            params![ticket_id,accepted_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).optional().map_err(|e|e.to_string())?;
+        advance_reviewed_plan(store,tx,ticket_id,accepted_revision,now,prior)
+    })();
+    if continuation.is_err() {
+        tx.execute_batch("ROLLBACK TO sa_acceptance_continuation; RELEASE sa_acceptance_continuation")
+            .map_err(|e|e.to_string())?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'headless_plan_progression_paused',
+             'Accepted WorkItem continuation unavailable; explicit recovery required',?2)",
+            params![ticket_id,now],
+        ).map_err(|e|e.to_string())?;
+    } else {
+        tx.execute_batch("RELEASE sa_acceptance_continuation").map_err(|e|e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Called only from the native local rejection transaction after its exact
@@ -1768,6 +1789,100 @@ mod stale_capacity_tests {
         store.db.execute_batch("DROP TRIGGER fail_next_binding;").unwrap();
         let next = enqueue_desktop_plan(&store, &ticket.id, accepted.revision, "recover").unwrap();
         assert_ne!(next.id, request.id);
+        let (_, _, _, packet) = super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, accepted.revision, false, Some(&next),
+        ).unwrap();
+        assert!(packet.contains(child.id.as_str()));
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+    }
+
+    #[test]
+    fn reviewed_plan_acceptance_survives_failed_same_ticket_maintenance() {
+        let path = std::env::temp_dir().join(format!("sa-plan-maintenance-failure-{}.sqlite3", storage::id()));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-plan-isolation')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Plan isolation".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = super::super::admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect two components", "isolated-plan", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let root = super::super::work_items::plan(
+            &store, &ticket.id, ticket.revision, "root", "Inspect root", None,
+        ).unwrap();
+        let child = super::super::work_items::plan(
+            &store, &ticket.id, get_ticket(&store, &ticket.id).unwrap().revision,
+            "child", "Inspect child", Some(&root.id),
+        ).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let request = enqueue_desktop_plan(&store, &ticket.id, revision, "reviewed").unwrap();
+        super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, revision, false, Some(&request),
+        ).unwrap();
+        let session = super::super::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(super::super::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+
+        // Simulate a legacy writer leaving a stale pending intent for this
+        // Demand. Its failed cleanup must not undo verified human acceptance.
+        let stale_id = storage::id();
+        let now = storage::now();
+        store.db.execute(
+            "INSERT INTO sa_headless_dispatch_requests
+             (id,ticket_id,request_key,expected_revision,kind,state,created_at,updated_at)
+             VALUES(?1,?2,'stale-maintenance',?3,'retry','pending',?4,?4)",
+            params![&stale_id,&ticket.id,waiting.revision-1,now],
+        ).unwrap();
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_same_ticket_maintenance BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'test dispatch maintenance failure'); END;
+             CREATE TRIGGER fail_pause_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_plan_progression_paused'
+             BEGIN SELECT RAISE(ABORT,'test continuation pause audit failure'); END;"
+        ).unwrap();
+
+        assert!(super::super::accept(&store, &ticket.id, waiting.revision).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+        store.db.execute_batch("DROP TRIGGER fail_pause_audit;").unwrap();
+        let accepted = super::super::accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(accepted.state, "blocked");
+        assert_eq!(accepted.revision, waiting.revision + 1);
+        assert!(super::super::accept(&store, &ticket.id, waiting.revision).is_err());
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(pending_for_ticket(&reopened, &ticket.id).unwrap().unwrap().id, stale_id);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1
+             AND kind='headless_plan_progression_paused'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        let items = super::super::work_items::list(&reopened, &ticket.id, 100).unwrap().0;
+        assert!(items.iter().any(|item| item.id == root.id && item.state == "accepted"));
+        assert!(items.iter().any(|item| item.id == child.id && item.state == "planned"));
+        drop(reopened);
+
+        store.db.execute_batch("DROP TRIGGER fail_same_ticket_maintenance;").unwrap();
+        let next = enqueue_desktop_plan(&store, &ticket.id, accepted.revision, "recover").unwrap();
+        assert_ne!(next.id, request.id);
+        assert_eq!(by_key(&store, &ticket.id, "stale-maintenance").unwrap().unwrap().state, "rejected");
         let (_, _, _, packet) = super::super::retry_blocked_with_request(
             &mut store, &ticket.id, accepted.revision, false, Some(&next),
         ).unwrap();

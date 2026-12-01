@@ -1,5 +1,9 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
+
+Frozen target `ff89bb77cf4feda5259ccc3cbdee24aed1b826e2`, tree `ddf6f51313a2c4b308a7ac15fd29a7de9adf4e9a`, app 0.3.167; previous source `b83127129b9bd1da7380d6694352c45b0fbbf285`; destination parent `f47c98c0f3e3e897017b49f607a72af3b4bc15a4`. Full nontruncated inventory: 2,235 source paths, 17 upstream delta paths, 12 exact imports (including one new release note), five adaptations (four npm/Cargo version-only files retaining all Extended dependency contents; one additive Architect test). No deletion or rename. Previous shared divergences are retained; every changed upstream path is covered. The historical 210 release note hashes are unchanged and the new note is pinned; all six app version fields match. Parent CI 22/22 successful across both runs. Static source/destination checks only; candidate npm/Rust/release/Playwright/native tests are not executed here. Candidate CI pending; functional acceptance still open. No new publication or release approval.
+
 ## 2026-11-30 — Desktop updater pre-install admission
 
 Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (app 0.3.165) and Extended parent `4d072d62fb5235369ece34419eaf0516e0a28129` were re-read. Non-truncated inventory: 2,234 upstream paths, 2,135 exact, 99 shared differences, zero missing, 58 Extended-only before this change. All 210 inherited release-note blobs and all six required application version fields match. The registered source baseline remains unchanged; planned Extended 0.12.0 remains DRAFT. The previous 99 static review entries were rechecked against current blob prefixes (94 direct matches; five changed by the recorded schedule provenance, format-string and agent-update corrective commits, whose exact patches and final blobs were re-read).

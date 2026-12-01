@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
+
+The 0.3.167 routing and team-catalog regression suite is imported, including the Architect dispatch case; Rust, Node, native Settings and external integrations remain unverified for this candidate. Earlier 0.3.165 installer artifacts are not current build evidence.
+
 ## 2026-11-29 — Same-port Web listener regression fixture
 
 The same-port host-switch fixture previously encountered an occupied IPv4 port before the intended configuration-save failure. The bounded fixture-only retry retains the original save-error assertion and checks address reset on every attempt; exhausting retries fails. Candidate Linux Rust repetition and native Settings acceptance remain pending. See [pinned evidence](../upstream/parity-contract.md). Extended 0.12.0 remains DRAFT.

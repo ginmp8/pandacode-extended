@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Upstream 0.3.167 model routing checkpoint
+
+Application identity advances to 0.3.167 only: the upstream npm and Cargo changes affect the application version fields, not dependency resolutions. Existing Extended overrides and X25519 remediation remain unchanged; candidate audits remain pending.
+
 ## 2026-11-29 — Colab deadline fixture reconciliation
 
 The upstream test-only delta at `b83127129b9bd1da7380d6694352c45b0fbbf285` changes no dependency or security policy. The retained X25519 remediation remains unchanged; RustSec and npm audits passed on parent `c5660bf4a1ef2f1405a980163431053ac8ec732c`. Candidate audit is pending.

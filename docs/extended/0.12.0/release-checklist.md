@@ -1,5 +1,12 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Current upstream HEAD reconciliation
+
+- [x] Reconcile the 16-path later source delta and pin the current source HEAD.
+- [x] Verify full tree inventory, modes, exact imports and original release history.
+- [ ] Verify exact-SHA CI, full release/native tests and current installer identity.
+- [ ] No publication or release approval.
+
 ## 2026-12-01 — Frozen upstream 0.3.169 closure
 
 - [x] Close all 190 frozen-source delta paths; verify source path inventory, type/mode and adaptation provenance.

@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-01 — Current upstream HEAD reconciliation
+
+Fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` (tree `4d869b2f68f44d2842cc73f04da900b12721f9db`, application 0.3.169) is structurally reconciled. The 16-path follow-up includes ten exact forward fixes already present, four new exact imports and two justified existing adaptations. App identity and all 213 original release-note hashes remain unchanged. The source baseline now pins this HEAD; see the parity contract for provenance. Native acceptance and exact-SHA CI remain pending.
+
 ## 2026-12-01 — Frozen upstream 0.3.169 closure
 
 Frozen fork `3573aa763b9227365979adc3149d153b64cc1a45` (app 0.3.169, tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`) is structurally reconciled: all 190 changed source paths, zero missing paths or type/mode mismatches, six aligned app-version fields, 213 original release notes and exact release-date history. The application and source baseline advance together. Later fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate delta; this is not a full current-HEAD claim. Planned Extended 0.12.0 remains DRAFT.

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-01 — Current upstream HEAD reconciliation
+
+Existing Connect opt-in in test helpers, native command admission and production authorization remain intact. The follow-up changes Unix-only test helpers and PowerShell URL comparison; it does not change production authorization or Settings. Native On/Off acceptance remains pending.
+
 ## 2026-12-01 — Frozen upstream 0.3.169 closure
 
 The desktop and native PandaOS paths retain the Connect master and direct-route admission gates, explicit headless sign-in opt-in, cancel/reset availability, pending pairing cancellation on disable, one-shot target-bound install consent and existing external MCP, VM/cloud, credential-transfer and bot controls. Native On/Off acceptance has not been executed.

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Current upstream HEAD reconciliation
+
+No new upstream dependency resolutions are introduced by the 16-path follow-up. Existing minimatch 11.0.7 remediation and Extended dependency pins are retained. Exact-candidate audit and runtime checks remain unverified.
+
 ## 2026-12-01 — Frozen upstream 0.3.169 closure
 
 Application identity advances to 0.3.169 without changing existing hardened npm/Cargo resolutions or the already imported direct SHA-1 dependency. Mobile minimatch 11.0.7 addresses the reported GHSA-cf2h-pxjq-68xw range; six lock records and existing regression assertions are aligned. Exact-candidate audit, npm ci, RustSec and runtime verification remain pending.

@@ -34,7 +34,7 @@ fn spares() -> std::sync::MutexGuard<'static, HashMap<String, Spare>> {
 
 /// Only plain Claude Code: key-based relays carry per-launch credentials.
 pub fn supported(config: &RunConfig) -> bool {
-    config.provider == "claude" && config.goal.is_none() && config.skill.is_none()
+    config.provider == "claude" && config.goal.is_none() && config.skill.is_none() && config.install_lock.is_none()
 }
 
 /// Everything that shapes the launch: the command line, the folder and the tool catalog.
@@ -308,6 +308,7 @@ mod tests {
         }
         // Relays, goals and skills always start cold.
         assert!(supported(&base));
+        assert!(!supported(&RunConfig { install_lock: Some(crate::pandaos::InstallTarget::default()), ..base.clone() }));
         assert!(!supported(&crate::providers::tests::config("glm")));
         assert!(!supported(&RunConfig { skill: Some(("review".into(), PathBuf::from("/skills/review"))), ..base.clone() }));
     }

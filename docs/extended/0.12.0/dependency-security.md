@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — PandaOS native checkpoint
+
+Add the upstream direct SHA-1 dependency for SSH known-host compatibility, retaining the existing locked 0.10.7 record and all Extended remediation pins. App version remains 0.3.168 until closure; locked compilation and candidate audit remain pending.
+
 ## 2026-12-01 — Standalone PandaOS relay checkpoint
 
 The source-exact relay manifests introduce `ws` 8.23.1, `esbuild` 0.28.2 and `@types/ws` 8.18.2 with the upstream lock and integrity fields. Existing Extended audit thresholds and mobile hardening are unchanged. Relay typecheck, unit and self-host tests are added as an independent CI job; candidate dependency audits and runtime tests have not yet completed. The previous 0.3.168 parent push and PR CI completed successfully.

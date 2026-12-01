@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — PandaOS native checkpoint
+
+The native integration checkpoint leaves 58 frozen paths open (31 missing); frontend wiring, build workflows and app-version alignment are not complete. Native tests, exact-candidate CI and installer identity remain unverified.
+
 ## 2026-12-01 — Standalone PandaOS relay checkpoint
 
 The 0.3.169 target is frozen but not complete. The 49-path standalone relay checkpoint does not yet include the coupled storage/install-lock migration, native grants and transport, desktop Settings/wizard, full CI and installer integration. Native acceptance and current installer evidence remain pending. The app identity remains 0.3.168.

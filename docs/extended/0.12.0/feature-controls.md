@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-01 — PandaOS native checkpoint
+
+The Connect master gates PandaOS relay pairing start/finish and cancels the active attempt on disable; explicit headless sign-in opts in as before. Locked installation turns use cold Claude launches so one-shot consent cannot inherit incompatible warm-process settings. Existing schema, external MCP, bot and direct-route controls remain. Native On/Off acceptance remains pending.
+
 ## 2026-12-01 — Standalone PandaOS relay checkpoint
 
 The standalone relay import does not change desktop Settings or existing native command admission. Desktop PandaOS Connect, install approvals, server setup and the interaction with existing Extended On/Off controls remain open. Do not treat standalone relay availability as desktop integration or native acceptance.

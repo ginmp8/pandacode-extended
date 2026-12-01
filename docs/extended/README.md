@@ -1,5 +1,9 @@
 # PandaCode Extended documentation
 
+## 2026-12-01 — PandaOS native reconciliation checkpoint
+
+The native storage, install-consent, relay authorization and cloud/agent group is reconciled against frozen fork 0.3.169; app identity and complete baseline remain 0.3.168. The [open parity contract](upstream/parity-contract.md) lists 58 remaining paths. Extended 0.12.0 remains DRAFT. Native tests, CI and desktop/installer acceptance remain unverified for this checkpoint.
+
 ## 2026-12-01 — Upstream 0.3.168 Colab reliability and update UI checkpoint
 
 Frozen fork main `20e428f5151bd0617fa07d1fcf0fca0097ad8fb3` (tree `3963acff5df991eb6688dc0ea17cd2d0ef53765d`) declares application 0.3.168. Seven upstream commits since `ff89bb77cf4feda5259ccc3cbdee24aed1b826e2` include Colab authentication, TLS, bounded runtime creation, deadline/cancellation and kernel recovery, VM listing/exec, external process cleanup and removal of the redundant sidebar update banner (the header update action remains). The 30-path delta includes 19 exact imports, one upstream deletion of the obsolete sidebar banner spec and ten adaptations: four version-only npm/Cargo files preserving dependency hardening, MCP host and VM tool changes preserving strict-config regression and management guards, and four updater/UI/test files preserving Off defaults, pre-install admission and unrelated bot/thread fixes. Upstream release notes remain byte-exact; the six application version fields and baseline advance together. Extended 0.12.0 remains DRAFT. Parent `fe7ba20bf34d744d128eed874fe1e961610ad5c6` passed [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46565884473) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46565893977), 11/11 each. Candidate CI and native functional acceptance remain pending; local Git DNS failed, Cargo and GH CLI are unavailable. No local release or native tests executed; no release or installer publication.

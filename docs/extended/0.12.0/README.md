@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-01 — PandaOS native checkpoint
+
+The coupled native storage, consent, relay, cloud and agent group is reconciled (66 source paths). The app and complete baseline remain 0.3.168. Remaining: 58 frozen paths, especially frontend Settings, tests, workflows and app identity. See the [open reconciliation contract](../upstream/parity-contract.md).
+
 ## 2026-12-01 — Standalone PandaOS relay checkpoint
 
 A standalone relay checkpoint imports 49 source-exact paths from the frozen 0.3.169 target, including its independent CI job. The app identity and complete baseline remain 0.3.168. See the [open reconciliation contract](../upstream/parity-contract.md) for the remaining 141 paths and next storage/native integration group.

@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — PandaOS native checkpoint
+
+- [x] Reconcile 66 native paths and verify exact-source blobs and nonoverlapping hunk reconstruction.
+- [ ] Run native build and regressions, including pairing On/Off and locked installation consent.
+- [ ] Complete 58 remaining frozen paths, align app identity and baseline together, and verify current installer identity.
+
 ## 2026-12-01 — Standalone PandaOS relay checkpoint
 
 - [x] Verify exact standalone relay source paths and modes.

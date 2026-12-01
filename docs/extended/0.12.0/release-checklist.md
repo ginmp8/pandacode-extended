@@ -1,5 +1,13 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Frozen upstream 0.3.169 closure
+
+- [x] Close all 190 frozen-source delta paths; verify source path inventory, type/mode and adaptation provenance.
+- [x] Align six application version fields, exact original note/date history and source baseline in one commit.
+- [ ] Reconcile the later fork HEAD delta.
+- [ ] Verify exact-SHA CI, release tests, native Settings and platform acceptance, dependency audits and installer identity.
+- [ ] No release, tag or publication without separate authorization.
+
 ## 2026-12-01 — PandaOS native checkpoint
 
 - [x] Reconcile 66 native paths and verify exact-source blobs and nonoverlapping hunk reconstruction.

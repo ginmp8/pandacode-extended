@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Frozen upstream 0.3.169 closure
+
+Frozen-source structural reconciliation is complete; latest fork HEAD still needs follow-up reconciliation. Prior CI failures in PandaOS drift/shell coverage, systemd-run fixtures, Windows cfg and Clippy were addressed by the CI checkpoint; mobile minimatch was updated. New-SHA CI, local full test suite, native acceptance and installer evidence are not established. Do not infer release readiness.
+
 ## 2026-12-01 — PandaOS native checkpoint
 
 The native integration checkpoint leaves 58 frozen paths open (31 missing); frontend wiring, build workflows and app-version alignment are not complete. Native tests, exact-candidate CI and installer identity remain unverified.

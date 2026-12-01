@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-01 — Frozen upstream 0.3.169 closure
+
+Frozen fork `3573aa763b9227365979adc3149d153b64cc1a45` (app 0.3.169, tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`) is structurally reconciled: all 190 changed source paths, zero missing paths or type/mode mismatches, six aligned app-version fields, 213 original release notes and exact release-date history. The application and source baseline advance together. Later fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate delta; this is not a full current-HEAD claim. Planned Extended 0.12.0 remains DRAFT.
+
+Source CI coverage includes Chromium/WebKit, live relay, shell and platform regressions; the release workflow consumes a checksum-verified standalone relay artifact. The last observed installers remain 0.3.165, not the newly aligned manifests.
+
 ## 2026-12-01 — PandaOS native checkpoint
 
 The coupled native storage, consent, relay, cloud and agent group is reconciled (66 source paths). The app and complete baseline remain 0.3.168. Remaining: 58 frozen paths, especially frontend Settings, tests, workflows and app identity. See the [open reconciliation contract](../upstream/parity-contract.md).

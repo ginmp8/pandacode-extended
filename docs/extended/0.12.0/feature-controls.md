@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-01 — Frozen upstream 0.3.169 closure
+
+The desktop and native PandaOS paths retain the Connect master and direct-route admission gates, explicit headless sign-in opt-in, cancel/reset availability, pending pairing cancellation on disable, one-shot target-bound install consent and existing external MCP, VM/cloud, credential-transfer and bot controls. Native On/Off acceptance has not been executed.
+
 ## 2026-12-01 — PandaOS native checkpoint
 
 The Connect master gates PandaOS relay pairing start/finish and cancels the active attempt on disable; explicit headless sign-in opts in as before. Locked installation turns use cold Claude launches so one-shot consent cannot inherit incompatible warm-process settings. Existing schema, external MCP, bot and direct-route controls remain. Native On/Off acceptance remains pending.

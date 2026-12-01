@@ -1,10 +1,14 @@
 # Upstream functional parity contract — PandaCode Extended
 
-## 2026-12-01 — Open upstream 0.3.169 target: standalone relay checkpoint
+## 2026-12-01 — Frozen source 0.3.169 identity closure
+
+Frozen fork source `3573aa763b9227365979adc3149d153b64cc1a45`, tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`, application 0.3.169. Destination before closure `83db8009287914b9e01f3dbfde575573e79f2f47`. The 190-path upstream delta from `20e428f5151bd0617fa07d1fcf0fca0097ad8fb3` is structurally reconciled; the final seven identity/history paths close together with the source baseline. Prior changed-path adaptations were rechecked against the current blobs and their integration commits (native `4c89e427e4df`, frontend `414f19f409a9`, fixtures `112b71cc8e8a`, CI `b51b256feb29`, release/docs `83db80092879` and T3 `f71f25575b49`). Six application version fields are aligned; all 212 previous original note blobs are unchanged and the 213th source note and source release dates are pinned exactly. Existing npm/Cargo hardening and the direct SHA-1 dependency remain. The current fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` is newer than the frozen target; forward fixes already present are not a claim of full HEAD parity. Static reconciliation and Git tree validation are distinct from native On/Off acceptance, full release tests, exact-candidate CI and current installers, which remain unverified. Extended 0.12.0 remains DRAFT.
+
+## 2026-12-01 — Closed upstream 0.3.169 frozen target: standalone relay checkpoint
 
 Frozen source `3573aa763b9227365979adc3149d153b64cc1a45` (tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`), app 0.3.169; complete source baseline remains `20e428f5151bd0617fa07d1fcf0fca0097ad8fb3`, app 0.3.168. Destination parent `7f52d249a1793aaa6658fb77ea7a29aefb331ea0`. Full nontruncated inventory: 2352 source paths, 190 changed upstream paths, 28 concurrent adaptations at intake. The 49 standalone relay paths (package manifests/lock, protocol changes, server, admin approval, backpressure, pairing and all upstream relay tests) are copied byte-exact, with the source's independent relay CI job added without modifying existing audit or publishing gates. This is an internally scoped relay checkpoint, not desktop PandaOS Connect completion. Local Git DNS failed; Cargo/GH CLI unavailable; no runtime test or candidate CI claim. Parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622956956) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622970268) passed. The release notes, app version and baseline remain unchanged until full integration. Planned Extended 0.12.0 remains DRAFT.
 
-Remaining 7 upstream paths after the release workflow and documentation checkpoint. Frozen target unchanged; latest observed source HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate follow-up. Next: atomic application identity/history closure, with source-pinned review of prior adaptations.
+All seven remaining identity/history paths are reconciled in the closure checkpoint. Frozen target unchanged; latest observed source HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate follow-up. Next: reconcile the later source HEAD delta, and inspect exact-SHA CI and native acceptance.
 
 ### 2026-12-01 — PandaOS CI and platform regression repair
 
@@ -19,7 +23,7 @@ Parent CI [46722413286](https://github.com/ginmp8/pandacode-extended/actions/run
 
 The source standalone relay build/test/checksum job is integrated with the Extended action pins; both artifact preflight and explicit manual publish consume and verify its versioned bundle. Existing release authorization, signing, SBOM and identity gates are unchanged. Three documentation files are reconciled by nonoverlapping base-to-source and base-to-destination hunks, preserving headless opt-in, Connect master/direct routing, room authorization and Feature controls. Static reconstruction passed; workflow execution remains unverified. No release or tag was dispatched.
 
-- **App identity, locks and release history (7):** `package-lock.json`, `package.json`, `releases/0.3.169.md`, `src-tauri/Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `website/src/data/release-dates.json`.
+- **Closed app identity, locks and release history (7):** `package-lock.json`, `package.json`, `releases/0.3.169.md`, `src-tauri/Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `website/src/data/release-dates.json`.
 
 ### 2026-12-01 — Frontend and Settings reconciliation
 

@@ -860,14 +860,23 @@ fn list_sources(store: &Store, orchestration_id: &str) -> Result<Vec<EventSource
  * separate bounded explicit-PR-link rotation below.
  * This is not an Auto grant or a gap-free GitHub event subscription.
  */
+/// Bind periodic rotation to the native policy selected before asynchronous work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackgroundObservePolicy {
+    source_revision: i64,
+    team_revision: i64,
+}
+
+type BackgroundEventSelection = (i64, String, BackgroundObservePolicy);
+
 fn next_observe_subscription_sources(
     store: &Store, after: Option<(i64, &str)>,
-) -> Result<Vec<(i64, String)>> {
+) -> Result<Vec<BackgroundEventSelection>> {
     let (after_at, after_id) = after.map_or(
         (None, None), |(at, id)| (Some(at), Some(id)),
     );
     let mut stmt = store.db.prepare(
-        "SELECT s.created_at,s.id
+        "SELECT s.created_at,s.id,s.policy_revision,o.policy_revision
          FROM sa_event_sources s
          JOIN sa_orchestrations o ON o.id=s.orchestration_id
          WHERE o.enabled=1 AND s.mode='observe'
@@ -888,12 +897,13 @@ fn next_observe_subscription_sources(
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(
         params![after_at, after_id, AUTO_OBSERVE_BATCH, MAX_RECEIPTS],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+            BackgroundObservePolicy { source_revision: row.get(2)?, team_revision: row.get(3)? })),
     ).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
-type LinkedPrCheckKey = (String, String, String);
+type LinkedPrCheckKey = (String, String, String, BackgroundObservePolicy);
 
 /// Select at most one explicit PR link per interval independently of the
 /// Events feed cursor. Source ID + subject key is the native link primary
@@ -904,7 +914,7 @@ fn next_background_linked_pr_check(
     let (after_source, after_key) = after.map_or((None, None),
         |(source_id, key)| (Some(source_id), Some(key)));
     store.db.query_row(
-        "SELECT s.id,l.subject_key,l.ticket_id
+        "SELECT s.id,l.subject_key,l.ticket_id,s.policy_revision,o.policy_revision
          FROM sa_event_sources s
          JOIN sa_orchestrations o ON o.id=s.orchestration_id
          JOIN sa_source_thread_links l ON l.source_id=s.id
@@ -925,7 +935,8 @@ fn next_background_linked_pr_check(
            AND (?1 IS NULL OR s.id>?1 OR (s.id=?1 AND l.subject_key>?2))
          ORDER BY s.id,l.subject_key LIMIT 1",
         params![after_source,after_key,MAX_RECEIPTS],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,
+            BackgroundObservePolicy { source_revision: row.get(3)?, team_revision: row.get(4)? })),
     ).optional().map_err(|e| e.to_string())
 }
 
@@ -959,10 +970,10 @@ pub(crate) fn start_observe_subscriptions(app: tauri::AppHandle) {
                 }
             })();
             match next_check {
-                Ok(Some((source_id, pull_key, ticket_id))) => {
+                Ok(Some((source_id, pull_key, ticket_id, policy))) => {
                     after_check = Some((source_id.clone(), pull_key.clone()));
                     if poll_background_linked_pr_checks(
-                        &state, &source_id, &ticket_id, &pull_key,
+                        &state, &source_id, &ticket_id, &pull_key, policy,
                     ).await.is_err() {
                         eprintln!("SuperAgent Observe: linked PR Checks poll failed; inspect source health and GitHub credentials.");
                     }
@@ -973,7 +984,7 @@ pub(crate) fn start_observe_subscriptions(app: tauri::AppHandle) {
             if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return;
             }
-            let read_batch = |after: Option<(i64, &str)>| -> Result<Vec<(i64, String)>> {
+            let read_batch = |after: Option<(i64, &str)>| -> Result<Vec<BackgroundEventSelection>> {
                 let store = state.store.lock().map_err(|e| e.to_string())?;
                 next_observe_subscription_sources(&store, after)
             };
@@ -996,12 +1007,12 @@ pub(crate) fn start_observe_subscriptions(app: tauri::AppHandle) {
                     }
                 };
             }
-            for (created_at, source_id) in batch {
+            for (created_at, source_id, policy) in batch {
                 if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                     return;
                 }
                 after = Some((created_at, source_id.clone()));
-                if poll_source_authenticated(&state, &source_id, true, None).await.is_err() {
+                if poll_source_authenticated(&state, &source_id, Some(policy), None).await.is_err() {
                     // No GitHub response body, URL, token or provider text in logs.
                     eprintln!("SuperAgent Observe: authenticated source poll failed; inspect source health and GitHub credentials.");
                 }
@@ -2756,17 +2767,29 @@ fn observe_request_snapshot(
     Ok((selected, since, team_revision, verification))
 }
 
+fn background_events_request_snapshot(
+    store: &Store, source_id: &str, policy: BackgroundObservePolicy,
+) -> Result<ObserveRequestSnapshot> {
+    let snapshot = observe_request_snapshot(store, source_id, Some(policy.source_revision), true)?;
+    if snapshot.2 != Some(policy.team_revision) {
+        return Err("Team activation changed after background selection; observation cancelled.".into());
+    }
+    Ok(snapshot)
+}
+
 async fn poll_source_authenticated(
-    state: &AppState, source_id: &str, background: bool, expected_revision: Option<i64>,
+    state: &AppState, source_id: &str, background: Option<BackgroundObservePolicy>, expected_revision: Option<i64>,
 ) -> Result<AuthenticatedPoll> {
     // Off: no request, no inferred work. Snapshot all policy authority BEFORE
     // making the bounded read-only GitHub request.
     let (snapshot, since, team_revision, verification) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        if background {
+        if let Some(policy) = background {
             require_observe_host_running(&state.shutdown)?;
+            background_events_request_snapshot(&store, source_id, policy)?
+        } else {
+            observe_request_snapshot(&store, source_id, expected_revision, false)?
         }
-        observe_request_snapshot(&store, source_id, expected_revision, background)?
     };
     let repo = snapshot.repository.clone();
     let prior_cursor = snapshot.last_sequence;
@@ -2831,7 +2854,7 @@ pub async fn superagent_source_poll_authenticated(
     window: tauri::WebviewWindow, state: State<'_,AppState>, source_id: String,
 ) -> Result<AuthenticatedPoll> {
     require_main_window(&window)?;
-    poll_source_authenticated(&state, &source_id, false, None).await
+    poll_source_authenticated(&state, &source_id, None, None).await
 }
 
 /// Explicit, read-only Team polling shares the per-source authenticated
@@ -2859,7 +2882,7 @@ pub async fn superagent_source_poll_team_authenticated(
             skipped_check_runs += 1;
             continue;
         }
-        match poll_source_authenticated(&state, &selected.id, false, Some(selected.policy_revision)).await {
+        match poll_source_authenticated(&state, &selected.id, None, Some(selected.policy_revision)).await {
             Ok(result) => observed.push(result),
             Err(reason) => failures.push(format!("{}: {}", selected.id, reason)),
         }
@@ -3571,12 +3594,26 @@ fn commit_authenticated_linked_pr_checks(
 
 /// Background polling reuses the exact same authenticated read and native
 /// receipt commit as the operator command, never the generic Events feed.
+fn background_linked_pr_check_context(
+    store: &Store, source_id: &str, ticket_id: &str, pull_key: &str,
+    policy: BackgroundObservePolicy,
+) -> Result<LinkedPrCheckContext> {
+    let context = linked_pr_check_context_scoped(store, source_id, ticket_id, pull_key, true)?;
+    if context.source.policy_revision != policy.source_revision
+        || context.background_team_revision != Some(policy.team_revision)
+    {
+        return Err("Source or Team activation changed after background Checks selection; observation cancelled.".into());
+    }
+    Ok(context)
+}
+
 async fn poll_background_linked_pr_checks(
     state: &AppState, source_id: &str, ticket_id: &str, pull_key: &str,
+    policy: BackgroundObservePolicy,
 ) -> Result<()> {
     let context = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        linked_pr_check_context_scoped(&store, source_id, ticket_id, pull_key, true)?
+        background_linked_pr_check_context(&store, source_id, ticket_id, pull_key, policy)?
     };
     if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         return Err("SuperAgent is shutting down; background Checks observation cancelled.".into());
@@ -4967,6 +5004,80 @@ mod tests {
     }
 
     #[test]
+    fn background_selection_cannot_acquire_reactivated_source_or_team_policy() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "check-ticket", "orch");
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1
+             WHERE id='orch'", [],
+        ).unwrap();
+        let make = |kind: &str| {
+            let off = create_source(&store, "orch", "owner/repo", "trusted-bot", kind).unwrap();
+            set_mode(&store, &off.id, off.policy_revision, "observe").unwrap()
+        };
+        let events = make("issues.opened");
+        let checks = make("check_run.completed");
+        link_thread(&store, &checks.id, "check-ticket", "pull:42").unwrap();
+        let selected = next_observe_subscription_sources(&store, None).unwrap();
+        let event_policy = selected[0].2;
+        let check = next_background_linked_pr_check(&store, None).unwrap().unwrap();
+        let check_policy = check.3;
+        let reader = Store::open_read_only(&path).unwrap();
+        assert!(background_events_request_snapshot(&reader, &events.id, event_policy).is_ok());
+        assert!(background_linked_pr_check_context(
+            &reader, &checks.id, "check-ticket", "pull:42", check_policy,
+        ).is_ok());
+
+        // Policy changes can happen while an earlier source in the same
+        // background rotation is awaiting GitHub. Never acquire a newer
+        // activation from a previously selected queue item.
+        let off = set_mode(&store, &events.id, events.policy_revision, "off").unwrap();
+        let events = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let off = set_mode(&store, &checks.id, checks.policy_revision, "off").unwrap();
+        let checks = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        assert!(background_events_request_snapshot(&reader, &events.id, event_policy).is_err());
+        assert!(background_linked_pr_check_context(
+            &reader, &checks.id, "check-ticket", "pull:42", check_policy,
+        ).is_err());
+        let selected = next_observe_subscription_sources(&reader, None).unwrap();
+        let event_policy = selected[0].2;
+        let check_policy = next_background_linked_pr_check(&reader, None).unwrap().unwrap().3;
+        assert!(background_events_request_snapshot(&reader, &events.id, event_policy).is_ok());
+        assert!(background_linked_pr_check_context(
+            &reader, &checks.id, "check-ticket", "pull:42", check_policy,
+        ).is_ok());
+
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=0,policy_revision=policy_revision+1
+             WHERE id='orch'", [],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1
+             WHERE id='orch'", [],
+        ).unwrap();
+        assert!(background_events_request_snapshot(&reader, &events.id, event_policy).is_err());
+        assert!(background_linked_pr_check_context(
+            &reader, &checks.id, "check-ticket", "pull:42", check_policy,
+        ).is_err());
+        // Explicit operator Observe remains independent of a stale scheduler selection.
+        assert!(observe_request_snapshot(&reader, &events.id, None, false).is_ok());
+        assert!(linked_pr_check_context(&reader, &checks.id, "check-ticket", "pull:42").is_ok());
+        let fresh = next_observe_subscription_sources(&reader, None).unwrap()[0].2;
+        assert!(background_events_request_snapshot(&reader, &events.id, fresh).is_ok());
+        let fresh = next_background_linked_pr_check(&reader, None).unwrap().unwrap().3;
+        assert!(background_linked_pr_check_context(
+            &reader, &checks.id, "check-ticket", "pull:42", fresh,
+        ).is_ok());
+        assert!(reader.db.is_autocommit());
+        for table in ["sa_event_decisions", "sa_source_repository_identity", "sa_assignments", "sa_effect_receipts"] {
+            let count: i64 = reader.db.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
     fn periodic_observe_selection_is_bounded_rotating_and_restart_durable_without_work() {
         let (store, path) = fixture();
         store.db.execute("UPDATE sa_orchestrations SET enabled=1 WHERE id='orch'", []).unwrap();
@@ -5005,7 +5116,7 @@ mod tests {
         ).unwrap();
         assert_eq!(second.len(), enabled_ids.len() - first.len());
         let all: std::collections::BTreeSet<_> = first.iter().chain(&second)
-            .map(|(_, id)| id.as_str()).collect();
+            .map(|(_, id, _)| id.as_str()).collect();
         assert_eq!(all.len(), enabled_ids.len());
         for id in &enabled_ids {
             assert!(all.contains(id.as_str()));
@@ -6702,8 +6813,8 @@ mod tests {
         assert!(!health.background_selected);
         assert!(require_background_observe_preflight(&store, &pinned).is_err());
         let selected = next_observe_subscription_sources(&store, None).unwrap();
-        assert!(!selected.iter().any(|(_, id)| id == &blocked.id));
-        assert!(selected.iter().any(|(_, id)| id == &other.id));
+        assert!(!selected.iter().any(|(_, id, _)| id == &blocked.id));
+        assert!(selected.iter().any(|(_, id, _)| id == &other.id));
 
         // Restart must not silently resume an unverified source or starve
         // unrelated source polling. There is no task or external effect.
@@ -8350,11 +8461,13 @@ mod tests {
              WHERE id='orch'", [],
         ).unwrap();
         let first = next_background_linked_pr_check(&store, None).unwrap().unwrap();
-        assert_eq!(first, (active.id.clone(), "pull:42".to_owned(), "check-ticket".to_owned()));
+        assert_eq!((&first.0, first.1.as_str(), first.2.as_str()), (&active.id, "pull:42", "check-ticket"));
+        assert_eq!(first.3.source_revision, active.policy_revision);
         let second = next_background_linked_pr_check(
             &store, Some((first.0.as_str(),first.1.as_str())),
         ).unwrap().unwrap();
-        assert_eq!(second, (active.id.clone(), "pull:43".to_owned(), "check-ticket".to_owned()));
+        assert_eq!((&second.0, second.1.as_str(), second.2.as_str()), (&active.id, "pull:43", "check-ticket"));
+        assert_eq!(second.3, first.3);
         assert!(next_background_linked_pr_check(
             &store, Some((second.0.as_str(),second.1.as_str())),
         ).unwrap().is_none());

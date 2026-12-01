@@ -3573,9 +3573,25 @@ pub async fn superagent_source_observe_linked_pr_checks(
 /// A missing/ambiguous PR association fails closed (including fork checks).
 /// Read-only GitHub API transport shared by desktop and the local headless
 /// operator. This never uses model-supplied credentials, payloads or actions.
+/// Verify explicit one-run lookups using the same independent PR identity
+/// and current-head checks as linked PR batch observation. Previously stored
+/// historical receipts remain intact; a stale lookup is not a new receipt.
+fn verify_individual_check_pr(
+    selected: &EventSource, check_run_id: i64, raw: &serde_json::Value,
+    repository_id: u64, pull: &serde_json::Value,
+) -> Result<()> {
+    let envelope = authenticated_check_run(selected, raw, check_run_id, 1, repository_id)?;
+    let listing = serde_json::json!({"total_count":1,"check_runs":[raw]});
+    authenticated_linked_pr_checks(
+        selected, repository_id, &envelope.subject_key, pull, &listing,
+    )?;
+    Ok(())
+}
+
 fn fetch_authenticated_check_run(
-    repository: &str, check_run_id: i64,
+    selected: &EventSource, check_run_id: i64,
 ) -> Result<(String, serde_json::Value, u64)> {
+    let repository = selected.repository.as_str();
     let root = std::env::temp_dir();
     let user = crate::github::run_github_com_api_read(&root, "user", crate::github::TIMEOUT)?;
     let (signed_in, operator_id) = authenticated_operator(&crate::github::json(&user)?)?;
@@ -3589,6 +3605,14 @@ fn fetch_authenticated_check_run(
     let endpoint = format!("repos/{repository}/check-runs/{check_run_id}");
     let output = crate::github::run_github_com_api_read(&root, &endpoint, crate::github::TIMEOUT)?;
     let verified = crate::github::json(&output)?;
+    let envelope = authenticated_check_run(selected, &verified, check_run_id, 1, repository_id)?;
+    let number = envelope.subject_key.strip_prefix("pull:")
+        .ok_or("Check Run has no canonical pull request identity.")?;
+    let pull_endpoint = format!("repos/{repository}/pulls/{number}");
+    let pull = crate::github::json(&crate::github::run_github_com_api_read(
+        &root, &pull_endpoint, crate::github::TIMEOUT,
+    )?)?;
+    verify_individual_check_pr(selected, check_run_id, &verified, repository_id, &pull)?;
     recheck_authenticated_repository(&root, repository, repository_id)?;
     recheck_authenticated_operator(&root, &signed_in, operator_id)?;
     Ok((signed_in, verified, repository_id))
@@ -3610,7 +3634,7 @@ pub(crate) fn headless_observe_check_run(
         return Err("Source is Off or is not configured for Check Runs.".into());
     }
     require_observe_preflight(&store, &selected)?;
-    let (signed_in, raw, repository_id) = fetch_authenticated_check_run(&selected.repository, check_run_id)?;
+    let (signed_in, raw, repository_id) = fetch_authenticated_check_run(&selected, check_run_id)?;
     let receipt = observe_authenticated_check_run_with_repository_id(
         &store, &selected, check_run_id, &raw, &signed_in, repository_id,
     )?;
@@ -3635,9 +3659,9 @@ pub async fn superagent_source_observe_check_run(
         require_observe_preflight(&store, &selected)?;
         selected
     };
-    let repository = selected.repository.clone();
+    let request_source = selected.clone();
     let response = tokio::task::spawn_blocking(move || {
-        fetch_authenticated_check_run(&repository, check_run_id)
+        fetch_authenticated_check_run(&request_source, check_run_id)
     }).await.map_err(|e| e.to_string())??;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     observe_authenticated_check_run_with_repository_id(
@@ -8706,6 +8730,55 @@ mod tests {
         drop(store);
         let reopened = Store::open(&path).unwrap();
         assert!(list_decisions(&reopened, &on.id, 10).unwrap()[0].check_head_sha.is_none());
+    }
+
+    #[test]
+    fn individual_check_lookup_requires_independently_verified_current_pr_identity() {
+        let (store, _) = fixture();
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "check_run.completed").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let sha = "0123456789012345678901234567890123456789";
+        let run = serde_json::json!({
+            "id":390,"status":"completed","conclusion":"success",
+            "head_sha":sha,"completed_at":chrono::Utc::now().to_rfc3339(),
+            "app":{"slug":"trusted-bot","id":44},
+            "pull_requests":[{"id":99,"number":42,"head":{"sha":sha},
+                "base":{"repo":{"id":1,"url":"https://api.github.com/repos/owner/repo"}}}]
+        });
+        let pull = serde_json::json!({
+            "id":99,"number":42,"html_url":"https://github.com/owner/repo/pull/42",
+            "base":{"repo":{"id":1,"full_name":"owner/repo"}},
+            "head":{"sha":sha}
+        });
+
+        // An internally consistent Checks payload is not enough to establish
+        // that it matches the current, independently fetched PR revision.
+        assert!(authenticated_check_run(&on, &run, 390, 1, 1).is_ok());
+        for (pointer, replacement) in [
+            ("/head/sha", serde_json::json!("f".repeat(40))),
+            ("/id", serde_json::json!(100)),
+            ("/number", serde_json::json!(43)),
+            ("/base/repo/id", serde_json::json!(2)),
+            ("/base/repo/full_name", serde_json::json!("other/repo")),
+            ("/html_url", serde_json::json!("https://github.com/other/repo/pull/42")),
+        ] {
+            let mut drifted = pull.clone();
+            *drifted.pointer_mut(pointer).unwrap() = replacement;
+            assert!(verify_individual_check_pr(&on, 390, &run, 1, &drifted).is_err(),
+                "independent PR identity mismatch at {pointer}");
+        }
+        assert!(verify_individual_check_pr(&on, 391, &run, 1, &pull).is_err());
+        assert!(verify_individual_check_pr(&on, 390, &run, 1, &pull).is_ok());
+        assert_eq!(source(&store, &on.id).unwrap().last_sequence, 0);
+        assert!(list_decisions(&store, &on.id, 10).unwrap().is_empty());
+        // Once verified, the existing native settlement remains read-only
+        // and idempotent; no new admission authority is granted.
+        assert_eq!(observe_authenticated_check_run(&store, &on, 390, &run, "operator")
+            .unwrap().decision, "observed_permitted");
+        assert!(observe_authenticated_check_run(&store, &on, 390, &run, "operator")
+            .unwrap().duplicate);
+        assert_eq!(source(&store, &on.id).unwrap().last_sequence, 1);
     }
 
     #[test]

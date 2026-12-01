@@ -775,9 +775,13 @@ fn require_composed_root_reviewer_authority(
         return Ok(());
     }
     if !worker.read_only || worker.abandoned
+        || worker.created_at < team.council_since
+        || team.workers.iter().filter(|candidate|
+            candidate.id == worker.id || candidate.session_id == worker.session_id
+        ).count() != 1
         || !native_reviewer_has_exclusive_owner(store, &team.session_id, worker)
     {
-        return Err("reviewer_session_mismatch: composed reviewer has no exclusive native owner.".into());
+        return Err("reviewer_session_mismatch: composed reviewer has no exclusive current-cycle native owner.".into());
     }
     let parent = store.session(&team.session_id)?;
     let session = store.session(&worker.session_id)?;
@@ -836,6 +840,13 @@ fn native_root_reviewer_session_is_current(
 fn distinct_root_review_waves(team: &TeamSnapshot, rounds: &[usize]) -> bool {
     let mut workers = std::collections::HashSet::new();
     let mut sessions = std::collections::HashSet::new();
+    // Historical seats never contribute to the current quorum. They still
+    // reserve their worker and session identities: changing a cycle binding
+    // cannot turn an old reviewer into a fresh independent callback.
+    for worker in team.workers.iter().filter(|worker| worker.created_at < team.council_since) {
+        workers.insert(worker.id.as_str());
+        sessions.insert(worker.session_id.as_str());
+    }
     team.workers.iter().filter(|worker| {
         worker.created_at >= team.council_since && !worker.abandoned
             && worker.council.as_ref().is_some_and(|seat|
@@ -1084,8 +1095,8 @@ fn eligible_hierarchical_s3_root_challenge(store: &Store, team: &TeamSnapshot) -
     let Some(children) = child_council::verified_parent_seats(store, team).ok().flatten()
         else { return false };
     let mut first = team.clone();
-    first.workers.retain(|worker|
-        worker.council.as_ref().is_none_or(|seat| seat.round == 1));
+    first.workers.retain(|worker| worker.created_at < team.council_since
+        || worker.council.as_ref().is_none_or(|seat| seat.round == 1));
     first.config.council.as_mut().unwrap().strategy = council::CouncilExecutionStrategy::Parallel;
     council::status_for_authenticated_children(&first, &children)
         .is_some_and(|status| status.state == "passed" && !status.stale)

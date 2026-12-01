@@ -36,6 +36,21 @@ fn native_composed_root_waves_require_fresh_worker_and_session_identities() {
     assert!(!distinct_root_review_waves(&team, &[1, 2]));
     team.workers[1].id = "wave-two".into();
     assert!(distinct_root_review_waves(&team, &[1, 2]));
+    // Historical seats are not counted, but their identities cannot be
+    // reused even when a previous review had a different phase number.
+    let mut historical = seat("historical", 2, Some(9.8), SINCE - 1);
+    assert_ne!(historical.id, team.workers[0].id);
+    assert_ne!(historical.session_id, team.workers[0].session_id);
+    team.workers.push(historical.clone());
+    assert!(distinct_root_review_waves(&team, &[1, 2]));
+    historical.session_id = team.workers[0].session_id.clone();
+    team.workers[2] = historical.clone();
+    assert!(!distinct_root_review_waves(&team, &[1, 2]));
+    historical.session_id = "task-historical".into();
+    historical.id = team.workers[1].id.clone();
+    team.workers[2] = historical;
+    assert!(!distinct_root_review_waves(&team, &[1, 2]));
+    team.workers.pop();
     // A revoked, abandoned score is not an independently counted callback.
     team.workers[1].abandoned = true;
     assert!(distinct_root_review_waves(&team, &[1, 2]));
@@ -16407,6 +16422,23 @@ fn opt_in_root_review_requires_exclusive_native_authority_before_launch_and_call
             let worker = scheduled.workers.iter().find(|w| w.session_id == action.sid).unwrap();
             let binding = worker.reviewer_binding.as_ref().unwrap();
             let original = store.session(&action.sid).unwrap();
+            // A durable owner link and grant are insufficient if the snapshot
+            // reuses a reviewer from a prior cycle or contains an alias.
+            let mut historical = scheduled.clone();
+            let mut previous = worker.clone();
+            previous.created_at = scheduled.council_since - 1;
+            previous.id = "historical-root-reviewer".into();
+            previous.session_id = "historical-root-session".into();
+            historical.workers.push(previous.clone());
+            assert!(require_composed_root_reviewer_authority(&store, &historical, worker).is_ok());
+            previous.session_id = worker.session_id.clone();
+            *historical.workers.last_mut().unwrap() = previous.clone();
+            assert!(require_composed_root_reviewer_authority(&store, &historical, worker).is_err());
+            previous.session_id = "historical-root-session".into();
+            previous.id = worker.id.clone();
+            *historical.workers.last_mut().unwrap() = previous;
+            assert!(require_composed_root_reviewer_authority(&store, &historical, worker).is_err());
+            assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
             let assert_denied = || {
                 assert!(validate_admission(&store, &action.sid, Some(&action.admission)).is_err());
                 assert!(reviewer_policy(&store, &action.sid, Some(&action.admission)).is_err());

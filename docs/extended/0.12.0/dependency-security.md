@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-01 — Mobile minimatch and WebSocket security remediation
+
+Exact parent `8fbc7311e4103d575ff3ae466b73a557f05a7908` failed [mobile npm audit](https://github.com/ginmp8/pandacode-extended/actions/runs/46734735626/job/142955576125) with nine reported affected dependency nodes (eight moderate, one high), involving [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), [GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75) and [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr). Update all six minimatch records to [11.0.8](https://registry.npmjs.org/minimatch/11.0.8), and retain the two ws major lines with [7.5.14](https://registry.npmjs.org/ws/7.5.14) and [8.23.0](https://registry.npmjs.org/ws/8.23.0). Registry metadata supplies exact integrity values, unchanged dependencies, peer requirements and engines. No Expo downgrade, forced audit fix, global ws major override, audit gate or unrelated dependency change. Static manifest/lock comparison found nine pre-fix pin violations and zero candidate violations; exactly eight package records change. Existing regression expectations advance and a two-major ws lock regression is added. Package installation, runtime tests and candidate audit are unverified: local Git and npm registry DNS failed, and Cargo/GH CLI are unavailable. Source baseline `947fd10332b8f5cb9271272aee5fc18e0425edc5`, app 0.3.169, and planned Extended 0.12.0 DRAFT remain unchanged. This is remediation of reported dependency ranges, not proof of exploitation or completed runtime validation.
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 No new upstream dependency resolutions are introduced by the 16-path follow-up. Existing minimatch 11.0.7 remediation and Extended dependency pins are retained. Exact-candidate audit and runtime checks remain unverified.

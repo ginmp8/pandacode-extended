@@ -6680,19 +6680,10 @@ fn next_work_item_with_live_availability(
     // An acceptance receipt without its correlated native evidence cannot
     // authorize a child. Do not let that child monopolize the ready frontier
     // while an independent item is still safe. Propagate database errors;
-    // only an actually absent/non-finished parent result excludes the child.
+    // a missing direct or indirect accepted result excludes only its dependents.
     let mut ready = Vec::new();
     for item in planned {
-        let mut dependencies_ready = true;
-        for parent_id in item.parent_id.iter().chain(item.dependency_ids.iter()) {
-            if !items.iter().any(|parent| &parent.id == parent_id && parent.state == "accepted")
-                || accepted_work_item_evidence(store, ticket_id, parent_id)?.is_none()
-            {
-                dependencies_ready = false;
-                break;
-            }
-        }
-        if dependencies_ready {
+        if work_items::dependencies_have_evidence(store, ticket_id, &item.id)? {
             ready.push(item);
         }
     }

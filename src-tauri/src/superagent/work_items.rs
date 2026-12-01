@@ -869,6 +869,38 @@ pub(super) fn bind_attempt(
 /// WorkItem, not only the last Worker result. Independent work may still
 /// progress while earlier evidence is unavailable, but it cannot finalize
 /// the entire plan. Reuse the dependency evidence predicate.
+/// A reviewed dependency is usable only while its entire ancestor closure
+/// retains native accepted evidence. UNION deduplicates shared predecessors
+/// in a diamond and terminates even for malformed cyclic legacy data.
+/// The caller holds the same bounded plan/admission or acceptance snapshot.
+pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "WITH RECURSIVE edges(item_id,dependency_id) AS (
+            SELECT id,parent_id FROM sa_work_items WHERE ticket_id=?1 AND parent_id IS NOT NULL
+            UNION
+            SELECT w.id,j.value FROM sa_work_items w
+            JOIN sa_work_item_dependency_sets d ON d.item_id=w.id
+            CROSS JOIN json_each(d.dependencies_json) j WHERE w.ticket_id=?1
+         ), ancestors(id) AS (
+            SELECT dependency_id FROM edges WHERE item_id=?2
+            UNION
+            SELECT e.dependency_id FROM edges e JOIN ancestors p ON e.item_id=p.id
+         )
+         SELECT EXISTS(SELECT 1 FROM sa_work_items WHERE id=?2 AND ticket_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM ancestors p WHERE p.id=?2 OR NOT EXISTS(
+            SELECT 1 FROM sa_work_items w
+            JOIN sa_work_item_acceptances v ON v.item_id=w.id
+            JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id
+              AND b.item_id=w.id AND b.ticket_id=w.ticket_id
+            JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+            WHERE w.id=p.id AND w.ticket_id=?1 AND a.state='finished'
+              AND length(trim(a.result))>0
+              AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)
+         ))",
+        params![ticket_id, item_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 fn require_complete_accepted_evidence(store: &Store, ticket_id: &str) -> Result<()> {
     let (items, truncated) = list(store, ticket_id, 100)?;
     if truncated {
@@ -918,12 +950,11 @@ pub(super) fn accept_current_attempt(
     if truncated {
         return Err("Demand WorkItem plan exceeds the native acceptance limit.".into());
     }
-    let item = items.iter().find(|item| item.id == item_id)
-        .ok_or("Current Worker evidence has no matching WorkItem in this Demand.")?;
-    for dependency in item.parent_id.iter().chain(item.dependency_ids.iter()) {
-        if super::accepted_work_item_evidence(store, ticket_id, dependency)?.is_none() {
-            return Err("WorkItem dependency has no correlated native evidence; recover it before accepting dependent work.".into());
-        }
+    if !items.iter().any(|item| item.id == item_id) {
+        return Err("Current Worker evidence has no matching WorkItem in this Demand.".into());
+    }
+    if !dependencies_have_evidence(store, ticket_id, &item_id)? {
+        return Err("WorkItem dependency has no correlated native evidence; recover it before accepting dependent work.".into());
     }
     store.db.execute(
         "INSERT INTO sa_work_item_acceptances(item_id,assignment_id,accepted_revision,accepted_at)
@@ -1220,6 +1251,87 @@ mod headless_tests {
         assert_eq!(superagent::assignments(&store, &ticket.id, 100).unwrap().len(), 3);
         assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
     }
+
+    #[test]
+    fn indirect_predecessor_loss_blocks_descendant_admission_and_intermediate_acceptance() {
+        let path = std::env::temp_dir().join(format!(
+            "sa-transitive-acceptance-evidence-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-transitive-acceptance')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Transitive acceptance".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_team_attempt_limits(orchestration_id,max_worker_attempts) VALUES(?1,4)
+             ON CONFLICT(orchestration_id) DO UPDATE SET max_worker_attempts=4",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Inspect dependent components", "join-acceptance",
+            false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let items = plan_batch(&store, &ticket.id, ticket.revision, &decode_plan(
+            r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"child","summary":"Use root evidence","dependencyRequestKeys":["root"]},{"requestKey":"verify","summary":"Verify child","parentRequestKey":"child"},{"requestKey":"deliver","summary":"Deliver evidence","parentRequestKey":"verify"}]"#,
+        ).unwrap()).unwrap();
+        for _ in 0..2 {
+            let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+            superagent::retry_blocked_at_revision(&mut store, &ticket.id, revision, false).unwrap();
+            let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(superagent::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+            let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "blocked");
+        }
+        let blocked = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let roots = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(roots.iter().filter(|item| item.state == "accepted").count(), 2);
+        let root_attempt = roots.iter().find(|item| item.id == items[0].id)
+            .unwrap().assignment_id.as_deref().unwrap();
+
+        // A direct parent still has valid evidence, but its own prerequisite
+        // has disappeared. No new native assignment or Ticket revision is allowed.
+        store.db.execute("UPDATE sa_assignments SET result='' WHERE id=?1", [root_attempt]).unwrap();
+        assert!(superagent::next_work_item(&store, &ticket.id).is_err());
+        assert!(superagent::retry_blocked_at_revision(
+            &mut store, &ticket.id, blocked.revision, false,
+        ).is_err());
+        assert_eq!(superagent::assignments(&store, &ticket.id, 100).unwrap().len(), 2);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+        store.db.execute("UPDATE sa_assignments SET result='Root evidence' WHERE id=?1", [root_attempt]).unwrap();
+
+        // The same ancestor can disappear after admission. Verify is an
+        // intermediate item, so the final-demand evidence check is not enough.
+        superagent::retry_blocked_at_revision(&mut store, &ticket.id, blocked.revision, false).unwrap();
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(superagent::on_run_finished(&store, &session, true, "Verification evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        store.db.execute("UPDATE sa_assignments SET result='' WHERE id=?1", [root_attempt]).unwrap();
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("WorkItem dependency has no correlated native evidence"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        assert_eq!(list(&store, &ticket.id, 100).unwrap().0.iter()
+            .filter(|item| item.state == "accepted").count(), 2);
+        store.db.execute("UPDATE sa_assignments SET result='Root evidence' WHERE id=?1", [root_attempt]).unwrap();
+        assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "blocked");
+        assert_eq!(superagent::next_work_item(&store, &ticket.id).unwrap().unwrap().id, items[3].id);
+        assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+    }
+
 
     #[test]
     fn work_item_mutation_receipts_preserve_the_revision_observed_in_the_transaction() {

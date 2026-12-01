@@ -4,9 +4,14 @@
 
 Frozen source `3573aa763b9227365979adc3149d153b64cc1a45` (tree `6b948bbe4bbdeaacfceccdd3742244ee32dad262`), app 0.3.169; complete source baseline remains `20e428f5151bd0617fa07d1fcf0fca0097ad8fb3`, app 0.3.168. Destination parent `7f52d249a1793aaa6658fb77ea7a29aefb331ea0`. Full nontruncated inventory: 2352 source paths, 190 changed upstream paths, 28 concurrent adaptations at intake. The 49 standalone relay paths (package manifests/lock, protocol changes, server, admin approval, backpressure, pairing and all upstream relay tests) are copied byte-exact, with the source's independent relay CI job added without modifying existing audit or publishing gates. This is an internally scoped relay checkpoint, not desktop PandaOS Connect completion. Local Git DNS failed; Cargo/GH CLI unavailable; no runtime test or candidate CI claim. Parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622956956) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46622970268) passed. The release notes, app version and baseline remain unchanged until full integration. Planned Extended 0.12.0 remains DRAFT.
 
-Remaining 12 upstream paths after the frontend checkpoint. Frozen target unchanged; latest observed source HEAD `2f828a4b97f247b48c27a605f80b2873a2dca150` remains a separate follow-up. Next: workflow and documentation reconciliation followed by atomic application identity/history closure.
+Remaining 11 upstream paths after the CI checkpoint. Frozen target unchanged; latest observed source HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` remains a separate follow-up. Next: release workflow and documentation reconciliation followed by atomic application identity/history closure.
 
-- **CI and release workflow (2):** `.github/workflows/ci.yml`, `.github/workflows/release.yml`.
+### 2026-12-01 — PandaOS CI and platform regression repair
+
+Parent `414f19f409a9efd579655cae23d5ae434a0fbb8a`: reintroduced upstream PandaOS CI coverage from `947fd10332b8f5cb9271272aee5fc18e0425edc5` (pinned drift checkout, required shell tests, per-browser Chromium/WebKit jobs, live relay Rust test, Windows PowerShell 5.1 parser and runtime smoke, macOS shell coverage), retaining Extended audit, release, lock and platform gates. Four frozen-exact Rust paths adopt later-source targeted fixes: Boat chunk lint, Windows permission-test cfg, and Unix-only server setup fixtures isolated from the runner's real systemd-run. Parent CI 46722428512/46722413286 demonstrated missing workflow assertions, Windows compilation failures, Clippy lint, and five unprivileged systemd-run fixture failures. Later-source fixes are forward exceptions, not a new baseline. New high-severity mobile minimatch finding GHSA-cf2h-pxjq-68xw remains open; candidate tests and native acceptance are not executed here. Local Git DNS failed; Cargo/GH CLI unavailable. Application identity stays 0.3.168.
+
+
+- **Release workflow (1):** `.github/workflows/release.yml`.
 - **Documentation (3):** `docs/headless.md`, `docs/remote-access.md`, `docs/settings.md`.
 - **App identity, locks and release history (7):** `package-lock.json`, `package.json`, `releases/0.3.169.md`, `src-tauri/Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `website/src/data/release-dates.json`.
 

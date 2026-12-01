@@ -569,12 +569,8 @@ fn validate_profiles(profiles: &[WorkerProfile]) -> Result<()> {
 pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {
     store
         .db
-        .query_row(
-            "SELECT content FROM architect_teams WHERE session_id=?1",
-            [sid],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
+        .prepare_cached("SELECT content FROM architect_teams WHERE session_id=?1")
+        .and_then(|mut query| query.query_row([sid], |r| r.get::<_, String>(0)).optional())
         .map_err(|e| e.to_string())?
         .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid saved team: {e}")))
         .transpose()
@@ -2426,12 +2422,8 @@ pub(crate) fn side_thread_mode(store: &Store, main: Option<&str>, requested: Opt
 pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
     store
         .db
-        .query_row(
-            "SELECT parent_session_id FROM architect_workers WHERE session_id=?1",
-            [sid],
-            |r| r.get(0),
-        )
-        .optional()
+        .prepare_cached("SELECT parent_session_id FROM architect_workers WHERE session_id=?1")
+        .and_then(|mut query| query.query_row([sid], |r| r.get(0)).optional())
         .map_err(|e| e.to_string())
 }
 

@@ -443,3 +443,189 @@ mod query_tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+mod team_meta_tests {
+    use super::*;
+
+    fn team(store: &Store) -> TeamSnapshot {
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "full").unwrap().id;
+        let config: TeamConfig = serde_json::from_value(json!({"workers":[],"maxParallel":1,"maxRounds":1,"maxAssignments":1,"workspace":"shared","summaryLimit":100})).unwrap();
+        crate::architect::new_team(sid, config)
+    }
+
+    /// `(status, valid_json, needs_legacy_cutoff, skip_sync)` of a team's tracker row.
+    fn meta(store: &Store, sid: &str) -> (Option<String>, i64, i64, i64) {
+        store.db.query_row("SELECT status,valid_json,needs_legacy_cutoff,skip_sync FROM architect_team_meta WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    }
+
+    #[test]
+    fn newer_schema_uses_team_snapshots_when_metadata_is_incompatible() {
+        assert_newer_schema_team_fallback(false);
+    }
+
+    #[test]
+    fn newer_schema_team_fallback_accepts_without_rowid() {
+        assert_newer_schema_team_fallback(true);
+    }
+
+    fn assert_newer_schema_team_fallback(without_rowid: bool) {
+        let directory = std::env::temp_dir().join(format!("pandacode-newer-team-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        let mut running = team(&store);
+        running.status = "running".into();
+        running.legacy_prompt_through_id = None;
+        let prompt = store.begin_task_turn(&running.session_id, "Begin").unwrap();
+        save(&store, &mut running).unwrap();
+        let running_project = store.session(&running.session_id).unwrap().project_id;
+        let broken_project = store.add_project(&directory).unwrap();
+        let broken = store.create_session(&broken_project.id, "codex", "default", "full").unwrap();
+        let malformed = r#"{"status":"completed""#;
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![broken.id, malformed]).unwrap();
+        store.db.execute_batch(
+            "DROP TRIGGER architect_team_meta_insert;
+             DROP TRIGGER architect_team_meta_update_clear;
+             DROP TRIGGER architect_team_meta_update_sync;
+             DROP TABLE architect_team_meta;
+             CREATE TABLE architect_team_meta(session_id TEXT PRIMARY KEY, status, valid_json, needs_legacy_cutoff);",
+        ).unwrap();
+        store.db.pragma_update(None, "user_version", storage::SCHEMA_VERSION + 1).unwrap();
+        if without_rowid {
+            store.db.execute_batch("ALTER TABLE architect_teams RENAME TO old_teams;
+                CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, content TEXT NOT NULL) WITHOUT ROWID;
+                INSERT INTO architect_teams SELECT * FROM old_teams;
+                DROP TABLE old_teams;").unwrap();
+        }
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(!store.team_meta_usable());
+        let triggers: i64 = store.db.query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='architect_teams'", [], |row| row.get(0)).unwrap();
+        assert_eq!(triggers, 0);
+        let mut recovered = load(&store, &running.session_id).unwrap().unwrap();
+        assert_eq!(recovered.status, "interrupted");
+        assert_eq!(recovered.legacy_prompt_through_id, Some(prompt));
+        assert!(!crate::architect::is_active(&store, &recovered.session_id));
+        assert!(reconcile_candidates_in(&store).unwrap().is_empty());
+        let mut expected = [recovered.session_id.clone(), broken.id.clone()];
+        expected.sort();
+        assert_eq!(stale_candidates_in(&store).unwrap(), expected);
+
+        recovered.status = "waiting".into();
+        save(&store, &mut recovered).unwrap();
+        assert!(crate::architect::is_active(&store, &recovered.session_id));
+        assert!(!crate::architect::is_active(&store, &broken.id));
+        assert_eq!(crate::architect::active_team_session_ids(&store).unwrap(), HashSet::from([recovered.session_id.clone()]));
+        let runnable = crate::architect::runnable_team_rows_in(&store).unwrap();
+        assert_eq!(runnable, [(recovered.session_id.clone(), serde_json::to_string(&recovered).unwrap())]);
+        assert_eq!(reconcile_candidates_in(&store).unwrap(), std::slice::from_ref(&recovered.session_id));
+        assert_eq!(stale_candidates_in(&store).unwrap(), std::slice::from_ref(&broken.id));
+
+        assert_eq!(crate::remove_project_with_team_check(&store, &running_project).unwrap_err(), "Stop this project's architect teams first.");
+        assert!(crate::remove_project_with_team_check(&store, &broken_project.id).unwrap_err().contains("malformed JSON"));
+        for (project, sid, snapshot) in [(&running_project, &recovered.session_id, runnable[0].1.as_str()), (&broken_project.id, &broken.id, malformed)] {
+            assert!(store.project(project).is_ok());
+            assert!(store.session(sid).is_ok());
+            let content: String = store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [sid], |row| row.get(0)).unwrap();
+            assert_eq!(content, snapshot);
+        }
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn saving_keeps_the_team_tracker_in_step() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut team = team(&store);
+        team.status = "running".into();
+        team.legacy_prompt_through_id = None;
+        save(&store, &mut team).unwrap();
+        assert_eq!(meta(&store, &team.session_id), (Some("running".into()), 1, 1, 0), "a new team is tracked by its insert trigger");
+        assert!(crate::architect::is_active(&store, &team.session_id));
+        team.status = "waiting".into();
+        team.legacy_prompt_through_id = Some(7);
+        save(&store, &mut team).unwrap();
+        assert_eq!(meta(&store, &team.session_id), (Some("waiting".into()), 1, 0, 0), "an update writes the tracker itself and clears skip_sync");
+        team.status = "completed".into();
+        team.legacy_prompt_through_id = None;
+        save(&store, &mut team).unwrap();
+        assert_eq!(meta(&store, &team.session_id), (Some("completed".into()), 1, 1, 0));
+        assert!(!crate::architect::is_active(&store, &team.session_id));
+        // The tracker agrees with what the triggers would derive from the snapshot itself.
+        let derived: (Option<String>, i64) = store.db.query_row("SELECT json_extract(content,'$.status'),COALESCE(json_type(content,'$.legacyPromptThroughId'),'null')='null' FROM architect_teams WHERE session_id=?1", [&team.session_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(derived, (Some("completed".into()), 1));
+        assert!(store.db.is_autocommit(), "the savepoint is released");
+    }
+
+    #[test]
+    fn a_failed_save_rolls_its_tracker_write_back_inside_a_transaction() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut team = team(&store);
+        team.status = "running".into();
+        save(&store, &mut team).unwrap();
+        store.db.execute_batch("CREATE TEMP TRIGGER refuse_team_save BEFORE UPDATE ON main.architect_teams BEGIN SELECT RAISE(ABORT,'refused'); END;").unwrap();
+        store.db.execute_batch("BEGIN").unwrap();
+        team.status = "completed".into();
+        assert!(save(&store, &mut team).is_err());
+        assert!(!store.db.is_autocommit(), "the caller's transaction is still open");
+        assert_eq!(meta(&store, &team.session_id), (Some("running".into()), 1, 0, 0), "the savepoint rolled the tracker write back");
+        store.db.execute_batch("COMMIT").unwrap();
+        assert_eq!(meta(&store, &team.session_id), (Some("running".into()), 1, 0, 0));
+        // Standalone, too.
+        assert!(save(&store, &mut team).is_err());
+        assert!(store.db.is_autocommit());
+        assert_eq!(meta(&store, &team.session_id), (Some("running".into()), 1, 0, 0));
+    }
+
+    #[test]
+    fn a_failed_standalone_save_leaves_no_transaction_open() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut team = team(&store);
+        team.status = "running".into();
+        save(&store, &mut team).unwrap();
+        let sid = team.session_id.clone();
+        // A constraint error fails only its statement; RAISE(ROLLBACK) rolls back the whole
+        // transaction the savepoint opened. Neither may leave one open or keep skip_sync set.
+        for body in ["SELECT RAISE(ABORT,'refused')", "SELECT RAISE(ROLLBACK,'refused')", "SELECT RAISE(IGNORE)"] {
+            store.db.execute_batch(&format!("CREATE TEMP TRIGGER refuse_team_save BEFORE UPDATE ON main.architect_teams BEGIN {body}; END;")).unwrap();
+            team.status = "completed".into();
+            assert!(save(&store, &mut team).is_err(), "{body}");
+            assert!(store.db.is_autocommit(), "{body}: no transaction is left open");
+            assert_eq!(load(&store, &sid).unwrap().unwrap().status, "running", "{body}");
+            assert_eq!(meta(&store, &sid), (Some("running".into()), 1, 0, 0), "{body}: skip_sync is clear");
+            store.db.execute_batch("DROP TRIGGER temp.refuse_team_save").unwrap();
+            team.status = "paused".into();
+            save(&store, &mut team).unwrap();
+            assert!(store.db.is_autocommit(), "{body}: the next save commits");
+            assert_eq!(meta(&store, &sid), (Some("paused".into()), 1, 0, 0));
+            team.status = "running".into();
+            save(&store, &mut team).unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_team_writes_resync_the_tracker() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut team = team(&store);
+        save(&store, &mut team).unwrap();
+        let sid = team.session_id.clone();
+        let write = |content: &str| store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1", params![sid, content]).unwrap();
+        write(r#"{"status":"running"}"#);
+        assert_eq!(meta(&store, &sid), (Some("running".into()), 1, 1, 0));
+        write(r#"{"status":"paused","legacyPromptThroughId":3}"#);
+        assert_eq!(meta(&store, &sid), (Some("paused".into()), 1, 0, 0));
+        write("{bad");
+        assert_eq!(meta(&store, &sid), (None, 0, 0, 0));
+        let typed: (i64, String) = {
+            write(r#"{"status":123}"#);
+            store.db.query_row("SELECT status,typeof(status) FROM architect_team_meta WHERE session_id=?1", [&sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(typed, (123, "integer".into()), "the untyped column keeps json_extract's type");
+        store.db.execute("DELETE FROM architect_teams WHERE session_id=?1", [&sid]).unwrap();
+        let left: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_team_meta", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "deleting a team cascades to its tracker row");
+    }
+}

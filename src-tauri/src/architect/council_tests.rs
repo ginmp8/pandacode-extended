@@ -2959,6 +2959,14 @@ fn s3_phase_one_conflicts_and_untrusted_scores_cannot_admit_a_challenge_or_finis
     changed.workers[0].files.push("unexpected-write.txt".into());
     let mut out_of_range = baseline.clone();
     out_of_range.workers[0].council.as_mut().unwrap().score = Some(10.1);
+    for invalid_score in [10.1, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut invalid = baseline.clone();
+        invalid.workers[0].council.as_mut().unwrap().score = Some(invalid_score);
+        assert_eq!(council::status(&invalid).unwrap().state, "blocked");
+        assert!(finish_refusal(&invalid).unwrap().contains("invalid persisted reviewer score"));
+        assert!(council::round_for(&invalid, &config, None).is_err(),
+            "a malformed persisted score must not mint a replacement or challenge seat");
+    }
     for (case, invalid) in [
         ("unresolved contradiction", conflict),
         ("scored abandoned reviewer", abandoned),

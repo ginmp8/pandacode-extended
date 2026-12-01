@@ -2023,6 +2023,9 @@ fn s3_phase_one_preflight(team: &TeamSnapshot, config: &CouncilConfig, view: &Ro
 pub(super) fn round_for(team: &TeamSnapshot, config: &CouncilConfig, replaces: Option<&str>) -> Result<usize> {
     let view = Rounds::of(team, config);
     let latest = view.latest;
+    if s3_invalid_score_history(team, config) {
+        return Err(S3_INVALID_SCORE_HISTORY.into());
+    }
     if flat_s2_unsafe_scored_history(team, config, latest) {
         return Err(S2_REVIEWER_POLICY_VIOLATION.into());
     }
@@ -2294,6 +2297,15 @@ fn independent_review_attempts(team: &TeamSnapshot, through_round: usize) -> boo
             // even if another seat supplies a valid passing minimum.
             && seat.score.is_none_or(valid_composed_score)
     })
+}
+
+const S3_INVALID_SCORE_HISTORY: &str = "S3 two-phase Council has an invalid persisted reviewer score; start a new task cycle.";
+
+/// A malformed scored seat is not merely an unfilled slot: dispatching another
+/// reviewer cannot repair the frozen S3 history or authorize a fresh challenge.
+fn s3_invalid_score_history(team: &TeamSnapshot, config: &CouncilConfig) -> bool {
+    config.strategy == CouncilExecutionStrategy::TwoPhase
+        && seats(team).any(|(_, seat)| seat.score.is_some_and(|score| !valid_composed_score(score)))
 }
 
 const S2_REVIEWER_POLICY_VIOLATION: &str = "reviewer_policy_violation: a scored S2 reviewer violated the native read-only boundary; start a new task cycle.";
@@ -2731,6 +2743,9 @@ fn verdict_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> Opt
     let needed = required_reviewers(team, config, round);
     if round == 0 {
         return has_writer(team).then(|| (format!("No Council round yet. Once writers settle, dispatch at least {needed} reviewers in one batch with councilLens."), false));
+    }
+    if s3_invalid_score_history(team, config) {
+        return Some((S3_INVALID_SCORE_HISTORY.into(), false));
     }
     if flat_s2_unsafe_scored_history(team, config, round) {
         return Some((S2_REVIEWER_POLICY_VIOLATION.into(), false));
@@ -3438,7 +3453,8 @@ fn status_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> Coun
         "accepted"
     } else if round == 0 {
         "waiting"
-    } else if flat_s2_unsafe_scored_history(team, config, round) {
+    } else if s3_invalid_score_history(team, config)
+        || flat_s2_unsafe_scored_history(team, config, round) {
         "blocked"
     } else if asking {
         "asking"

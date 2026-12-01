@@ -2,7 +2,9 @@
 //! headless host. A request is not a grant, assignment, provider receipt, or
 //! Council verdict. Admission and consumption share the existing native
 //! Assignment transaction; a committed reservation is never automatically replayed.
-use super::{configuration, effects, get_ticket, mandate, open_headless_transition_store, Ticket};
+use super::{configuration, effects, get_ticket, open_headless_transition_store, Ticket};
+#[cfg(test)]
+use super::mandate;
 use crate::{storage::{self, Store}, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest,Sha256};
@@ -638,21 +640,10 @@ fn enqueue_in_transaction(
         return Err("Demand revision, actor or active assignment changed; dispatch request denied.".into());
     }
     let cfg = configuration(store, &ticket.orchestration_id)?;
-    let grant = mandate(store, ticket_id)?;
-    // A fresh intent must belong to the original admitted Ticket scope, not
-    // just to a Mandate that matches today's Team. Check the persisted
-    // Ticket fields in the same immediate transaction as queue insertion.
-    let ticket_scope_current: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_tickets
-         WHERE id=?1 AND policy_revision=?2 AND project_id=?3)",
-        params![ticket_id, grant.policy_revision, &grant.project_id],
-        |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
-    if !cfg.enabled || grant.revoked || grant.expires_at <= now
-        || grant.actor != ticket.actor || grant.policy_revision != cfg.policy_revision
-        || grant.project_id != cfg.project_id || !grant.allowed_tools.is_empty()
-        || grant.authorization_id.trim().is_empty() || !ticket_scope_current
-        || grant.allowed_side_effects || effects::unresolved_count(store, ticket_id)? != 0
+    // Queue admission and direct native reservation must agree on the
+    // immutable read-only authority, including the exact serialized grant.
+    if !cfg.enabled || !super::manual_dispatch_mandate_current(store, ticket_id, &cfg)?
+        || effects::unresolved_count(store, ticket_id)? != 0
     {
         return Err("Demand no longer has a current read-only native mandate.".into());
     }
@@ -1392,6 +1383,7 @@ mod stale_capacity_tests {
             ("ticket-project", "UPDATE sa_tickets SET project_id='other' WHERE id=?1"),
             ("missing-issuer", "UPDATE sa_mandates SET authorization_id='' WHERE ticket_id=?1"),
             ("blank-issuer", "UPDATE sa_mandates SET authorization_id='  ' WHERE ticket_id=?1"),
+            ("noncanonical-tools", "UPDATE sa_mandates SET allowed_tools='[ ]' WHERE ticket_id=?1"),
         ] {
             let raw = super::super::headless_queue_demand(
                 &path, &cfg.id, "Inspect source", case,

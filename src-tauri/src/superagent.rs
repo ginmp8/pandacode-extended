@@ -6947,6 +6947,31 @@ fn retry_blocked_with_request(
     retry_blocked_with_active(store, ticket_id, expected_revision, busy, dispatch_request, &[])
 }
 
+/// Check the immutable local read-only authorization before reserving a new
+/// provider attempt or durable dispatch intent. Callers hold their immediate
+/// admission transaction; a later launch guard still rechecks live authority.
+fn manual_dispatch_mandate_current(
+    store: &Store, ticket_id: &str, config: &Orchestration,
+) -> Result<bool> {
+    let issuer: Option<String> = store.db.query_row(
+        "SELECT m.authorization_id FROM sa_mandates m
+         JOIN sa_tickets t ON t.id=m.ticket_id
+         WHERE m.ticket_id=?1 AND m.revoked=0 AND m.expires_at>?2
+           AND m.policy_revision=?3 AND m.project_id=?4
+           AND t.policy_revision=m.policy_revision AND t.project_id=m.project_id
+           AND m.allowed_side_effects=0 AND m.allowed_tools='[]'
+           AND m.actor=t.actor AND t.actor='local-user'
+           AND t.active_assignment_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.ticket_id=t.id AND a.state='running')",
+        params![ticket_id, storage::now(), config.policy_revision, config.project_id],
+        |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    // SQLite trim() defaults to ASCII spaces, unlike the provider guard.
+    // Never reserve a session or spend an attempt on a whitespace-only issuer.
+    Ok(issuer.is_some_and(|value| !value.trim().is_empty()))
+}
+
 fn retry_blocked_with_active(
     store: &mut Store, ticket_id: &str, expected_revision: i64, busy: bool,
     dispatch_request: Option<&headless_dispatch::DispatchRequest>, active: &[String],
@@ -7005,15 +7030,7 @@ fn retry_blocked_with_active(
     if coordinator.paused || worker.project_id != config.project_id {
         return Err("Original worker or coordinator is unavailable or out of scope.".into());
     }
-    let mandate_ok: bool = store.db.query_row(
-        "SELECT revoked=0 AND expires_at>?2 AND policy_revision=?3
-                AND project_id=?4 AND allowed_side_effects=0 AND allowed_tools='[]'
-                AND actor=(SELECT actor FROM sa_tickets WHERE id=?1)
-         FROM sa_mandates WHERE ticket_id=?1",
-        params![ticket_id,storage::now(),config.policy_revision,config.project_id],
-        |r| r.get(0),
-    ).optional().map_err(|e| e.to_string())?.unwrap_or(false);
-    if !mandate_ok {
+    if !manual_dispatch_mandate_current(store, ticket_id, &config)? {
         return Err("Original mandate expired, was revoked or differs from current policy.".into());
     }
     if !coordinator_plan_current(store, ticket_id, &coordinator.id, &coordinator.project_id)? {
@@ -7196,15 +7213,7 @@ fn prepare_coordinated_worker_with_active(
     )? else {
         return Err("No successful coordinator evidence is available.".into());
     };
-    let mandate_ok: bool = store.db.query_row(
-        "SELECT revoked=0 AND expires_at>?2 AND policy_revision=?3
-                AND project_id=?4 AND allowed_side_effects=0 AND allowed_tools='[]'
-                AND actor=(SELECT actor FROM sa_tickets WHERE id=?1)
-         FROM sa_mandates WHERE ticket_id=?1",
-        params![ticket_id,storage::now(),config.policy_revision,config.project_id],
-        |r| r.get(0),
-    ).optional().map_err(|e| e.to_string())?.unwrap_or(false);
-    if !mandate_ok {
+    if !manual_dispatch_mandate_current(store, ticket_id, &config)? {
         return Err("Coordinator plan cannot extend an expired or revised mandate.".into());
     }
     // A running coordinator may own a different checkout from the project
@@ -7388,18 +7397,13 @@ fn prepare_initial_coordinator_at_revision(
         headless_dispatch::require_no_live_pending(store, &ticket)?;
     }
     let config = configuration(store, &ticket.orchestration_id)?;
-    let grant = mandate(store, id)?;
-    let current_scope: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_tickets WHERE id=?1 AND project_id=?2 AND policy_revision=?3)
-          AND NOT EXISTS(SELECT 1 FROM sa_demand_archives WHERE ticket_id=?1)
-          AND NOT EXISTS(SELECT 1 FROM sa_work_items WHERE ticket_id=?1)",
-        params![id,config.project_id,config.policy_revision], |r| r.get(0),
+    let no_work_items: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sa_work_items WHERE ticket_id=?1)",
+        [id], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
-    if !current_scope || !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?)
-        || grant.revoked || grant.expires_at <= now || grant.actor != ticket.actor
-        || grant.authorization_id.trim().is_empty() || grant.policy_revision != config.policy_revision
-        || grant.project_id != config.project_id || grant.allowed_side_effects
-        || !grant.allowed_tools.is_empty() || effects::unresolved_count(store,id)? != 0
+    if !no_work_items || !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?)
+        || !manual_dispatch_mandate_current(store, id, &config)?
+        || effects::unresolved_count(store,id)? != 0
     {
         return Err("Initial Coordinator mandate or Demand scope is stale, revoked or unavailable.".into());
     }
@@ -14586,6 +14590,57 @@ mod tests {
             assert!(history(&store, &ticket.id, 20).unwrap().iter()
                 .any(|event| event.kind == "callback_rejected"));
             assert!(!on_run_finished(&store, &sid, true, "Duplicate").unwrap());
+        }
+    }
+
+    #[test]
+    fn invalid_worker_mandate_never_reserves_a_native_retry_or_coordinated_attempt() {
+        for coordinated in [false, true] {
+            for (case, mutation) in [
+                ("blank-issuer", "UPDATE sa_mandates SET authorization_id='' WHERE ticket_id=?1"),
+                ("whitespace-issuer", "UPDATE sa_mandates SET authorization_id=char(9)||char(10) WHERE ticket_id=?1"),
+                ("ticket-policy", "UPDATE sa_tickets SET policy_revision=policy_revision+1 WHERE id=?1"),
+                ("archived", "INSERT INTO sa_demand_archives(ticket_id,archived_at) VALUES(?1,1)"),
+            ] {
+                let mut store = fixture();
+                let cfg = enabled(&store);
+                let (ticket, started) = admit_role(
+                    &mut store, &cfg.id, "Inspect source",
+                    &format!("worker-scope-{coordinated}-{case}"), !coordinated, coordinated,
+                ).unwrap();
+                assert_eq!(started, coordinated);
+                if coordinated {
+                    let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+                    assert!(on_run_finished(&store, &sid, true, "Inspect source read-only").unwrap());
+                }
+                let before = get_ticket(&store, &ticket.id).unwrap();
+                assert_eq!(before.state, if coordinated { "queued" } else { "blocked" });
+                let attempts_before = assignments(&store, &ticket.id, 10).unwrap().len();
+                let sessions_before: i64 = store.db.query_row(
+                    "SELECT COUNT(*) FROM sessions", [], |row| row.get(0),
+                ).unwrap();
+                let audit_before: i64 = store.db.query_row(
+                    "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1",
+                    [&ticket.id], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(store.db.execute(mutation, [&ticket.id]).unwrap(), 1);
+                let error = if coordinated {
+                    prepare_coordinated_worker(&mut store, &ticket.id, false).unwrap_err()
+                } else {
+                    retry_blocked(&mut store, &ticket.id, false).unwrap_err()
+                };
+                assert!(!error.is_empty(), "{case}");
+                let after = get_ticket(&store, &ticket.id).unwrap();
+                assert_eq!(after.revision, before.revision, "{case}");
+                assert_eq!(after.state, before.state, "{case}");
+                assert!(after.active_assignment_id.is_none(), "{case}");
+                assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), attempts_before, "{case}");
+                assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sessions", [],
+                    |row| row.get::<_, i64>(0)).unwrap(), sessions_before, "{case}");
+                assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1",
+                    [&ticket.id], |row| row.get::<_, i64>(0)).unwrap(), audit_before, "{case}");
+                assert!(headless_dispatch::enqueue(&store, &ticket.id, before.revision, "invalid-authority").is_err(), "{case}");
+            }
         }
     }
 

@@ -650,8 +650,8 @@ test('current-cycle projected records hide stale cycles and open evidence only t
   const evidence = rootFinding.getByRole('button', { name: 'src/main.ts', exact: true }).first();
   await expect(evidence).toHaveClass(/workspace-file-link/);
   await evidence.click();
-  await expect(page.locator('#inspector #file-tabs').getByRole('tab', { name: 'main.ts', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#inspector #file-view')).toBeVisible();
+  await expect(page.locator('#file-panel #file-tabs').getByRole('tab', { name: 'main.ts', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#file-panel #file-view')).toBeVisible();
 });
 
 test('legacy Council and hosts without projection fields explain why no ledger appears', async ({ page }) => {

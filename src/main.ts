@@ -3848,6 +3848,9 @@ const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
 const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
+// Ignore out-of-order native queue snapshots for the same session.
+const queueListVersion = new Map<string, number>();
+let queueClock = 0;
 function queueOf(id: string): QueuedMessage[] { return state.queues.get(id) ?? []; }
 function setQueue(id: string, entries: QueuedMessage[]): void { if (entries.length) state.queues.set(id, entries); else state.queues.delete(id); btwPanel.event(id, 'queue'); }
 function composerPayload(s: Session): { text: string; items: QueuedMessage['attachments'] } {
@@ -7957,15 +7960,19 @@ async function boot(): Promise<void> {
   }));
   // Agents can queue or remove follow-ups through their tools; an idle, unheld task sends right away.
   await subscribe('queue-changed', payload => run((async () => {
-    const id = payload?.sessionId; if (!id) return;
+    const id = payload?.sessionId; if (!id || deletedSessions.has(id)) return;
     // Bot conversations drain in Rust, not dispatchQueue. A native take
     // or restore must reconcile the UI with SQLite, including launch errors.
+    if (payload.delivery === 'failed') {
+      state.queueHolds.set(id, 'failed');
+      notify(payload.error ?? 'The bot could not send the next queued message.');
+    } else if (payload.delivery === 'started') state.queueHolds.delete(id);
+    const seq = ++queueClock;
+    queueListVersion.set(id, seq);
     const entries = await call<QueuedMessage[]>('queue_list', { sessionId: id });
-    if (payload.delivery === 'failed') state.queueHolds.set(id, 'failed');
-    else if (payload.delivery === 'started') state.queueHolds.delete(id);
+    if (queueListVersion.get(id) !== seq || deletedSessions.has(id)) return;
     setQueue(id, entries);
     if (id === state.sessionId) renderComposer();
-    if (payload.delivery === 'failed') notify(payload.error ?? 'The bot could not send the next queued message.');
     await dispatchQueue(id);
   })()));
   await subscribe('overlay-open-task', event => run((async () => {

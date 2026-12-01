@@ -24,6 +24,11 @@ test.beforeEach(async ({ page }) => {
         await invoke('queue_remove', { id: args.id });
         throw new Error('This queued message was already sent or removed.');
       }
+      if (command === 'queue_list' && args.sessionId === window.__holdQueueList) {
+        window.__holdQueueList = undefined;
+        const snapshot = structuredClone(await invoke('queue_list', args));
+        return await new Promise(resolve => { window.__releaseQueueList = () => resolve(snapshot); });
+      }
       if (command === 'get_task' && args.sessionId === window.__holdDetails) {
         window.__holdDetails = undefined;
         const snapshot = structuredClone(session(args.sessionId));
@@ -301,4 +306,31 @@ test('a queue entry claimed by another client does not hold remaining messages',
   expect((await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature']);
   await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Still queued']);
+});
+
+
+test('a delayed native queue snapshot cannot restore a removed entry', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Keep');
+  await prompt(page).press('Enter');
+  await prompt(page).fill('Remove');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep', 'Remove']);
+  await page.evaluate(() => {
+    (window as any).__holdQueueList = 'session-1';
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseQueueList)).toBe('function');
+  await page.evaluate(async () => {
+    const invoke = (window as any).__queueInvoke;
+    const entries = await invoke('queue_list', { sessionId: 'session-1' });
+    await invoke('queue_remove', { id: entries.find((entry: any) => entry.text === 'Remove').id });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+  await page.evaluate(async () => {
+    (window as any).__releaseQueueList();
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
 });

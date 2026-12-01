@@ -126,7 +126,7 @@ test('reopening an evicted text tab after undo reloads it cleanly', async () => 
       assert.equal(command, 'read_file');
       return ++reads === 1 ? original : 'updated on disk';
     },
-    canAttach: () => false, emptied() {},
+    canAttach: () => false, changed() {},
   });
   const settle = () => new Promise(setImmediate);
   files.show('one', 'workspace');

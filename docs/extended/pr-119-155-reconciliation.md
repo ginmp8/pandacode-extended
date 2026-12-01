@@ -404,3 +404,12 @@ Source #119: `f1366911ba42742b2a28734e0871e523499fc030`; original destination #1
   - `tests/notifications.spec.ts`: `8a3bee94a4895c610e5f9a6cf7a4deb416d839d3` -> `431bf399839e0366b468a23d2316975456301fdc`
   - `.github/workflows/ci.yml`: `8bbb77ec7768f08f4c84406b058ea968bff10d27` -> `a17a39b2fc103d58357695370c636f5d923fa1fe`
 - Remaining remote registry/grants, model effort, queue/Undo, editor, migration and release identity contracts are not closed by this batch. Keep draft; no merge, approval, force push, release or automation changes.
+
+
+### 2026-12-01 — Preview provider contracts and settings startup regression
+
+Parent `f2392e8f1b7f714585048d29f63a0bb8a8de271a`; frozen source `fe7ba20bf34d744d128eed874fe1e961610ad5c6`; observed source head `f18e8072b155ca8f372d8e2da650a9a78ce7a8ce`; destination `ee1369aa1b9e0319685008a57cd431f7bcf2e1c2`; merge base `dbd4e3f39685603bff21069439edf5e5201e021d`.
+
+- `src/preview.ts`: parent `0fe45af02e1fe0cf49aea0aaf06fdbba8d887d03`, source `3ed5b329fb04503c7f6cd8c7615bf0da883f188c`, candidate `1295b8b26886194b9f41cab24294f41564f27e4e`. Port the Alibaba/Cursor installed roster, Claude refresh preference, native-only Alibaba credential guard, update-family aliases and deferred version reporting. Retain destination notification and other preview handlers; remote provider path unchanged. Steering and asynchronous application boot are separate unresolved contracts.
+- `tests/settings.spec.ts`: parent `4ba906e6ffb9b9240a51108753b479fa03a3e6ca`, source `390104948e07c0a6ab5720b658aaedb72e6ad29f`, candidate `154f15c2cb7b3385c4a2d9d24a7c15cfeb02c319`. Run 46607666968 / job 142504730740: nine settings cases failed on missing composer before startup settled; all sixteen notification cases passed. Restore upstream palette readiness synchronization at six navigation boundaries; preserve composer/selection assertions and add actual deferred roster/version regression. CI must establish whether startup synchronization resolves the failures; no timeout gate or existing assertion removed.
+- Validation: 6 isolated JavaScript assertions passed on the extracted source helper (types stripped, fake clock/event sink). Full TypeScript, browser and exact-head CI pending. No remote registry activation or release identity change.

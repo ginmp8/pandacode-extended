@@ -217,6 +217,7 @@ test('settings organization selects the default provider and model without chang
   await expect(page.locator('#model-picker-trigger')).toContainText('Opus');
   await expect(page.locator('#model-picker-trigger .provider-logo[data-provider="claude"]')).toBeVisible();
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
@@ -237,6 +238,7 @@ test('settings organization disables a harness whose default model catalog faile
     `) });
   });
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
@@ -278,6 +280,7 @@ async function open(page: Page): Promise<void> {
     `) });
   });
   await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await expect(page.locator('.task-item.selected')).toHaveCount(1);
 }
@@ -361,6 +364,7 @@ for (const pending of [false, true]) {
       `) });
     });
     await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
     await expect(prompt(page)).toBeEnabled();
     await page.locator('.new-task-button').click();
     const calls = () => page.evaluate(() => (window as any).__refreshModels.calls);
@@ -471,10 +475,28 @@ test('settings organization keeps agent diagnostics collapsed and retains the de
   await back(page).click();
   await expect(dialog(page)).toBeHidden();
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
   await expect(defaultAgent).toHaveText('Kimi Code');
+});
+
+test('settings organization lists the reconciled harnesses and receives deferred preview versions', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__previewHoldVersions = true; });
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(prompt(page)).toBeEnabled();
+  await settings(page);
+  await tab(page, 'Agents').click();
+  for (const id of ['alibaba', 'cursor']) {
+    await expect(page.locator(`.provider-diagnostic[data-provider="${id}"] .settings-installed`)).toHaveText('Installed');
+  }
+  const row = page.locator('.provider-diagnostic[data-provider="cursor"]');
+  await row.locator('summary').click();
+  await expect(row.locator('.settings-provider-version')).toHaveText('Checking…');
+  await page.evaluate(() => (window as any).__previewReleaseVersions());
+  await expect(row.locator('.settings-provider-version')).toHaveText('2026.10.22-27dcf5f (sample)');
 });
 
 test('provider version reports update an open diagnostics row without replacing it', async ({ page }) => {
@@ -496,6 +518,7 @@ test('provider version reports update an open diagnostics row without replacing 
     `) });
   });
   await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await expect(page.locator('.task-item.selected')).toHaveCount(1);
   await settings(page);

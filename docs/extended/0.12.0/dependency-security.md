@@ -575,3 +575,8 @@ The candidate integrates the frozen upstream hot-query index definitions and lau
 ## 2026-11-29 — Dependency preservation in recovery follow-up
 
 Fork `d7e3782fc9bd797afe66ee436036035f400a4903` introduces no manifest or lockfile changes. Extended retains its existing X25519 remediation and dependency audit gates. Parent CI completed successfully; the new candidate still needs exact-SHA checks.
+
+
+## 2026-12-01 — cross-spawn Windows command injection remediation
+
+The mobile npm audit for reconciliation parent `102aeb84c318ec782ad495ca08c9c4600b18438b` failed on [GHSA-ghv9-86vm-4v8m / CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), rated critical (9.2). Pin `cross-spawn` 7.1.0 in mobile overrides and update its existing lock entry to the exact [registry metadata](https://registry.npmjs.org/cross-spawn/7.1.0). This release also addresses [GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh). All three existing consumers accept `^7.0.6`; the patched package retains the same dependency ranges and Node engine. No other lock entry or existing override changes. Regression coverage requires the pinned version in the manifest, all lock entries and the installed module, plus ordinary argument forwarding. The package installation, native Windows behavior and candidate audit still require execution; no gate was weakened.

@@ -74,6 +74,7 @@
     }
   },
   "overrides": {
+    "cross-spawn": "7.1.0",
     "deepmerge": "file:./vendor/extended/deepmerge",
     "glob": "14.0.6",
     "minimatch": {

@@ -73,3 +73,22 @@ test('glob lock resolves the patched ignore-pattern implementation and required 
   assert.equal(lock.packages['node_modules/@isaacs/nonrecursive-glob-match']?.version, '1.1.0');
   assert.equal(require('glob/package.json').version, manifest.overrides.glob);
 });
+
+test('cross-spawn is pinned to the patched Windows command and argument escaping release', () => {
+  const manifest = require('../package.json') as { overrides: Record<string, unknown> };
+  const lock = require('../package-lock.json') as { packages: Record<string, { version?: string }> };
+  const patched = '7.1.0';
+  assert.equal(manifest.overrides['cross-spawn'], patched);
+  const entries = Object.entries(lock.packages).filter(([path]) => path.endsWith('/cross-spawn'));
+  assert.ok(entries.length > 0);
+  for (const [path, record] of entries) {
+    assert.equal(record.version, patched, `${path} must resolve the patched version`);
+  }
+  assert.equal(require('cross-spawn/package.json').version, patched);
+  const spawn = require('cross-spawn');
+  const argument = 'PandaCode argument with spaces';
+  const result = spawn.sync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', argument], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, argument);
+});

@@ -1,5 +1,5 @@
 import { showHarness } from './model-picker-helper';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // Settings is a full page (a region over the workspace) with a vertical list of groups.
 const dialog = (page: Page) => page.getByRole('region', { name: 'Settings', exact: true });
@@ -9,6 +9,91 @@ const back = (page: Page) => dialog(page).getByRole('button', { name: 'Back to t
 const GROUPS = ['Recommended', 'General', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Connections', 'About'];
 const FIRST: Record<string,string> = { Agents: 'Harnesses', Tools: 'Add-ons', Connections: 'Cloud sandboxes' };
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
+const tokenColor = (target: Locator, token: string) => target.evaluate((node, token) => {
+  const probe = document.createElement('span');
+  probe.style.color = `var(${token})`;
+  node.append(probe);
+  const color = getComputedStyle(probe).color;
+  probe.remove();
+  return color;
+}, token);
+
+test('reading width and still sky preferences survive reloads', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const wide = appearance.getByRole('button', { name: 'Wide', exact: true });
+  const still = appearance.getByRole('checkbox', { name: 'Still sky', exact: true });
+  await wide.click();
+  await expect(wide).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('html')).toHaveAttribute('data-reading-width', 'wide');
+  await still.check();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.sky.still'))).toBe('1');
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-reading-width', 'wide');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  await expect(wide).toHaveAttribute('aria-pressed', 'true');
+  await expect(still).toBeChecked();
+  await appearance.getByRole('button', { name: 'Comfortable', exact: true }).click();
+  await still.uncheck();
+  await expect(page.locator('html')).not.toHaveAttribute('data-reading-width', /.+/);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.sky.still'))).toBeNull();
+});
+
+test('solid surfaces stops the sky, removes menu glass, and persists across reloads', async ({ page }, testInfo) => {
+  await page.goto('/');
+  const workspace = page.locator('.workspace');
+  const sky = page.locator('.main-pane > .thread-sky');
+  await expect(workspace).toHaveAttribute('data-scene', 'sky');
+  await expect(sky).toBeVisible();
+
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    initializeNativeAppearance(async ({ reducedTransparency }) => ({
+      platform: 'macos', material: reducedTransparency ? 'solid' : 'liquidGlass',
+    }));
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'liquidGlass');
+  const openAppearance = async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await tab(page, 'Appearance').click();
+  };
+  await openAppearance();
+  const solid = panel(page, 'Appearance').getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  await expect(solid).not.toBeChecked();
+  await solid.focus();
+  await page.keyboard.press('Space');
+  await expect(solid).toBeChecked();
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await expect(workspace).not.toHaveAttribute('data-scene', /.+/);
+  await expect(sky).toBeHidden();
+  await page.screenshot({ path: testInfo.outputPath('solid-surfaces.png'), animations: 'disabled' });
+  await back(page).click();
+
+  await page.getByRole('button', { name: 'Filter projects', exact: true }).click();
+  const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
+  await expect(menu).toHaveCSS('backdrop-filter', 'none');
+  await expect(menu).toHaveCSS('background-color', await tokenColor(menu, '--panel'));
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 640, height: 900 });
+  const dock = page.locator('#action-dock');
+  await expect(dock).toBeVisible();
+  await expect(dock).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await page.emulateMedia({ contrast: 'more' });
+  await expect(dock).toHaveCSS('background-color', await tokenColor(dock, '--bg'));
+  await page.emulateMedia({ contrast: null });
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.reload();
+  await expect(sky).toBeHidden();
+  await expect(workspace).not.toHaveAttribute('data-scene', /.+/);
+  await openAppearance();
+  await expect(solid).toBeChecked();
+  await solid.uncheck();
+  await expect(workspace).toHaveAttribute('data-scene', 'sky');
+});
+
 const providerCalls = (page: Page) => page.evaluate(() => (window as any).__settingsProviders.calls);
 
 for (const theme of ['dark', 'light']) for (const { width, scale } of [{ width: 460, scale: 1.4 }, { width: 540, scale: 1.6 }, { width: 1100, scale: 1 }]) {
@@ -546,6 +631,41 @@ for (const layout of [{ width: 860, scale: 1.4 }, { width: 540, scale: 1.6 }]) {
     expect(await dialog(page).locator('.settings-content').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     await back(page).click();
     await expect(dialog(page)).not.toBeVisible();
+  });
+}
+
+// `providers.rs` reports "ACP" only for the standalone server binary; an `agy` CLI that answers no
+// version reports "", so its row reads as any other installed agent.
+for (const { path, version, installed, reported } of [
+  { path: '/sample/bin/agy', version: '', installed: 'Installed', reported: 'Not reported' },
+  { path: '/sample/bin/agy_acp_server.par', version: 'ACP', installed: 'ACP installed', reported: 'ACP' },
+]) {
+  test(`settings organization lists Antigravity at ${path} as "${installed}"`, async ({ page }) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      // Model the real version-report event; this preview returns its provider list synchronously.
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'list_providers') {
+          window.__reportAntigravityVersion = () => listeners.get('provider-versions')?.forEach(callback => callback({ versions: {antigravity: ${JSON.stringify(version)}}, done: true }));
+          const index = providers.findIndex(provider => provider.id === 'antigravity');
+          providers[index] = {...providers[index], installed:true, path:${JSON.stringify(path)}, version:${JSON.stringify(version)}};
+        }
+        switch (command) {
+      `) });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await tab(page, 'Agents').click();
+    const row = dialog(page).locator('.provider-diagnostic[data-provider="antigravity"]');
+    await expect(row.locator('.settings-installed')).toHaveText(installed);
+    await expect(row.locator('summary')).toHaveAttribute('aria-label', 'Antigravity details, Installed');
+    await row.locator('summary').click();
+    await page.evaluate(() => (window as any).__reportAntigravityVersion());
+    await expect(row.locator('.settings-provider-version')).toHaveText(reported);
+    await expect(row.locator('code')).toHaveText(path);
   });
 }
 

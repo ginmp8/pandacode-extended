@@ -7,6 +7,9 @@ import { escape, icon } from './dom';
 import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
+import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
 import { mountVoiceSettings } from './voice-settings';
@@ -151,7 +154,10 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
     case 'appearance': return `<div class="settings-group">
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
+        ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels.', solidSurfacesEnabled())}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
+        ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
+        ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
@@ -232,7 +238,10 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       row.querySelector('strong')!.textContent = provider.name;
       row.querySelector('summary')!.setAttribute('aria-label', `${provider.name} details, ${provider.installed ? 'Installed' : 'Not installed'}`);
       row.querySelector('.provider-availability')!.classList.toggle('available', provider.installed);
-      row.querySelector('.settings-installed')!.textContent = provider.installed ? (provider.id === 'antigravity' ? 'ACP installed' : 'Installed') : 'Not installed';
+      // `providers.rs` reports "ACP" only for the standalone server binary; an `agy` CLI that
+      // answers no version reports "", so it reads as any other installed agent.
+      const antigravityAcpOnly = provider.id === 'antigravity' && provider.version.trim() === 'ACP';
+      row.querySelector('.settings-installed')!.textContent = provider.installed ? (antigravityAcpOnly ? 'ACP installed' : 'Installed') : 'Not installed';
       const version = row.querySelector('.settings-provider-version')!;
       const versionText = provider.version || (provider.installed && options.versionPending?.(provider.id) ? 'Checking…' : 'Not reported');
       if (version.textContent !== versionText) version.textContent = versionText;
@@ -316,6 +325,20 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(() => recommended?.dispose());
     }
     if (id === 'voice') cleanups.push(mountVoiceSettings(panel.querySelector<HTMLElement>('#voice-settings')!));
+    if (id === 'appearance') {
+      const stillSky = panel.querySelector<HTMLInputElement>('#still-sky')!;
+      const row = stillSky.closest<HTMLElement>('.setting-row')!;
+      const wallpapers = panel.querySelector<HTMLElement>('.settings-wallpapers')!;
+      const syncVisibility = () => { row.hidden = !wallpapers.hidden; };
+      const observer = new MutationObserver(syncVisibility);
+      observer.observe(wallpapers, { attributes: true, attributeFilter: ['hidden'] });
+      syncVisibility();
+      cleanups.push(() => observer.disconnect());
+      stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
+      const solidSurfaces = panel.querySelector<HTMLInputElement>('#solid-surfaces')!;
+      solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
+      cleanups.push(mountReadingWidthControl(panel));
+    }
     if (id === 'general') {
       cleanups.push(mountOverlaySettings(panel.querySelector<HTMLElement>('#launcher-settings')!));
       cleanups.push(mountAgentsDockSettings(panel.querySelector<HTMLElement>('#agents-dock-settings')!));

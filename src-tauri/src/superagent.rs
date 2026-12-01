@@ -4915,19 +4915,48 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
     if assignment != 1 {
         return Err("SuperAgent launch failure no longer owns an active assignment.".into());
     }
+    // A failed gateway reservation still consumes its immutable Worker attempt.
+    // Do not advertise a retry when admission can never authorize another one.
+    let worker_budget_exhausted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_tickets t
+           JOIN sa_orchestrations o ON o.id=t.orchestration_id
+           JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
+           JOIN sa_ticket_attempt_limits l ON l.ticket_id=t.id AND l.policy_revision=t.policy_revision
+           WHERE t.id=?1 AND a.id=?2 AND a.bot_id<>o.coordinator_bot_id
+             AND l.max_worker_attempts BETWEEN 1 AND 4
+             AND (SELECT COUNT(*) FROM sa_assignments other
+                  WHERE other.ticket_id=t.id AND other.bot_id<>o.coordinator_bot_id)>=l.max_worker_attempts)",
+        params![ticket_id,assignment_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let unresolved_effects = quarantine_assignment_effects(&tx, ticket_id, now)?;
+    let other_running: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments WHERE ticket_id=?1 AND state='running')",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let recovery_required = unresolved_effects || other_running;
     let ticket = tx.execute(
-        "UPDATE sa_tickets SET state=CASE WHEN EXISTS(
+        "UPDATE sa_tickets SET state=CASE WHEN ?4 THEN 'blocked' WHEN ?5 OR EXISTS(
              SELECT 1 FROM sa_audit retry WHERE retry.ticket_id=?1
               AND retry.kind='coordinator_retry_admitted' AND retry.detail=?3
          ) THEN 'failed' ELSE 'blocked' END,active_assignment_id=NULL,
          revision=revision+1,updated_at=?2
          WHERE id=?1 AND state='running' AND active_assignment_id=?3",
-        params![ticket_id, now, assignment_id],
+        params![ticket_id, now, assignment_id, recovery_required, worker_budget_exhausted],
     ).map_err(|e| e.to_string())?;
     if ticket != 1 {
         return Err("SuperAgent ticket changed before launch failure settlement.".into());
     }
-    quarantine_assignment_effects(&tx, ticket_id, now)?;
+    if worker_budget_exhausted {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'worker_launch_budget_exhausted',?2,?3)",
+            params![ticket_id, if recovery_required {
+                "Worker attempt budget exhausted; native recovery remains required"
+            } else {
+                "Worker attempt budget exhausted; no replay"
+            }, now],
+        ).map_err(|e| e.to_string())?;
+    }
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'launch_failed',?2,?3)",
@@ -8210,16 +8239,22 @@ mod tests {
         let sessions_before:i64=store.db.query_row(
             "SELECT COUNT(*) FROM sessions",[],|r|r.get(0),
         ).unwrap();
-        assert!(retry_blocked(&mut store,&ticket.id,false).unwrap_err().contains("limit reached"));
+        assert!(retry_blocked(&mut store,&ticket.id,false).is_err());
         let sessions_after:i64=store.db.query_row(
             "SELECT COUNT(*) FROM sessions",[],|r|r.get(0),
         ).unwrap();
         assert_eq!(sessions_before,sessions_after);
-        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"blocked");
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"failed");
+        let exhausted:i64=store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='worker_launch_budget_exhausted'",
+            [&ticket.id],|r|r.get(0),
+        ).unwrap();
+        assert_eq!(exhausted,1);
         let path=store.path.clone();
         drop(store);
         let reopened=Store::open_read_only(&path).unwrap();
         assert_eq!(roster::ticket_worker_attempt_limit(&reopened,&ticket.id).unwrap(),1);
+        assert_eq!(get_ticket(&reopened,&ticket.id).unwrap().state,"failed");
         assert_eq!(roster::read(&reopened,&disabled.id).unwrap().max_worker_attempts,1);
     }
 
@@ -18223,16 +18258,51 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_launch_preserves_uncertain_effect_recovery() {
+        let mut store=fixture();
+        let initial=enabled(&store);
+        let disabled=change_enabled(&store,&initial.id,initial.policy_revision,false).unwrap();
+        let limited=roster::set_worker_attempt_limit(&store,&disabled.id,disabled.policy_revision,1).unwrap();
+        let cfg=change_enabled(&store,&disabled.id,limited.policy_revision,true).unwrap();
+        let (ticket,started)=admit(&mut store,&cfg.id,"Inspect recovery","launch-budget-effect",false).unwrap();
+        assert!(started);
+        let session=assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let now=storage::now();
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts
+                (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'uncertain-launch',?2,'pending',?3,?3)",
+            params![&ticket.id,"a".repeat(64),now],
+        ).unwrap();
+        fail_launch(&store,&ticket,"Gateway transport failed").unwrap();
+        let blocked=get_ticket(&store,&ticket.id).unwrap();
+        assert_eq!(blocked.state,"blocked");
+        assert_eq!(effects::unresolved_count(&store,&ticket.id).unwrap(),1);
+        assert_eq!(assignments(&store,&ticket.id,10).unwrap()[0].state,"failed");
+        assert!(retry_blocked(&mut store,&ticket.id,false).is_err());
+        assert!(!on_run_finished(&store,&session,true,"late result").unwrap());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().revision,blocked.revision);
+        let path=store.path.clone();
+        drop(store);
+        let reopened=Store::open_read_only(&path).unwrap();
+        assert_eq!(get_ticket(&reopened,&ticket.id).unwrap().state,"blocked");
+        assert_eq!(effects::unresolved_count(&reopened,&ticket.id).unwrap(),1);
+    }
+
+    #[test]
     fn retry_after_launch_failure_is_bounded_and_does_not_widen_mandate() {
         let mut store=fixture();
         let cfg=enabled(&store);
         let (first,_)=admit(&mut store,&cfg.id,"Recover once","recover-1",false).unwrap();
         fail_launch(&store,&first,"provider unavailable").unwrap();
+        assert_eq!(get_ticket(&store,&first.id).unwrap().state,"blocked");
         let (retried,_,_)=retry_blocked(&mut store,&first.id,false).unwrap();
         assert_eq!(retried.state,"running");
         let sid=assignment_session(&store,&first.id).unwrap().unwrap();
         assert!(read_only_policy(&store,&sid).unwrap().is_some());
         fail_launch(&store,&retried,"provider unavailable again").unwrap();
+        assert_eq!(get_ticket(&store,&first.id).unwrap().state,"failed");
+        assert!(!on_run_finished(&store,&sid,true,"late provider result").unwrap());
         assert!(retry_blocked(&mut store,&first.id,false).is_err());
         let allowed:i64=store.db.query_row(
             "SELECT allowed_side_effects FROM sa_mandates WHERE ticket_id=?1",

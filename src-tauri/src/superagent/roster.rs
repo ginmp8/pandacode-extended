@@ -813,7 +813,7 @@ fn effective_team_in_snapshot(
             "Multi-role Team with configured Council reviewers requires native task-bound review; manual dispatch is unavailable.".into(),
         );
     }
-    if crate::feature_controls::get().bots_paused {
+    if super::headless_dispatch::globally_paused(store)? {
         manual_admission_blockers.push(
             "Bots are globally paused; native manual admission is unavailable.".into(),
         );
@@ -1251,6 +1251,35 @@ pub async fn superagent_roster_update(window:tauri::WebviewWindow,state:State<'_
 mod tests {
     use super::*;
     use crate::storage;
+
+    #[test]
+    fn effective_team_reports_durable_pause_across_connections() {
+        let path=std::env::temp_dir().join(format!("sa-roster-pause-{}.sqlite3",storage::id()));
+        let writer=Store::open(&path).unwrap();
+        writer.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('p','Team','/tmp/sa-roster-pause')",[],
+        ).unwrap();
+        for id in ["lead","worker"] {
+            writer.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'p','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg=create_with_roster(&writer,NewOrchestration {
+            name:"Pause Team".into(),coordinator_bot_id:"lead".into(),
+            worker_bot_id:"worker".into(),
+        },RosterInput {
+            worker_bot_ids:vec!["worker".into()],reviewer_bot_ids:vec![],
+        }).unwrap();
+        let reader=Store::open_read_only(&path).unwrap();
+        crate::superagent::headless_dispatch::persist_global_pause(&writer,||Ok(())).unwrap();
+        let paused=effective_team(&reader,&cfg.id,&HashMap::new()).unwrap();
+        assert!(paused.manual_admission_blockers.iter().any(|b|b.contains("globally paused")));
+        crate::superagent::headless_dispatch::resume_global_pause(&writer,||Ok(())).unwrap();
+        let resumed=effective_team(&reader,&cfg.id,&HashMap::new()).unwrap();
+        assert!(!resumed.manual_admission_blockers.iter().any(|b|b.contains("globally paused")));
+    }
 
     #[test]
     fn team_roster_and_effective_profiles_share_a_snapshot_across_detached_edits() {

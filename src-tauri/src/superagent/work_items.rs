@@ -508,15 +508,20 @@ fn plan_in_transaction(
     if pending >= budget.saturating_sub(used) {
         return Err("WorkItem plan exceeds remaining native Worker attempt budget; cancel an unexecuted item or create a new authorized Demand.".into());
     }
-    if let Some(parent)=parent_id {
+    // Every dependency is an execution prerequisite, not just the legacy
+    // parent. Never persist a new plan that can never become ready because
+    // an additional predecessor was cancelled or belongs to another Demand.
+    for dependency in parent_id.into_iter().chain(dependencies.iter().map(String::as_str)) {
         let valid:bool=tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM sa_work_items w
                 LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
                 WHERE w.id=?1 AND w.ticket_id=?2 AND c.item_id IS NULL)",
-            params![parent,ticket_id],|row|row.get(0),
+            params![dependency,ticket_id],|row|row.get(0),
         ).map_err(|e|e.to_string())?;
-        if !valid {return Err("Parent WorkItem does not belong to this Demand.".into());}
+        if !valid {
+            return Err("Dependency WorkItem is cancelled or does not belong to this Demand.".into());
+        }
     }
     let now=storage::now();
     let id=storage::id();
@@ -1674,6 +1679,19 @@ mod headless_tests {
         cancel(&store, &ticket.id, current + 1, &root.id, "cancel-root").unwrap();
         let rejected = [input("another-child", Some("root"))];
         assert!(headless_plan_batch(&path, &ticket.id, current + 2, &rejected).is_err());
+        // Additional dependency edges must obey the same cancellation fence
+        // as the legacy parent edge. A batch must roll back even its earlier
+        // independent insert when a later item references cancelled work.
+        let mut additional = input("join", None);
+        additional.dependency_request_keys = vec!["root".into()];
+        let invalid = [input("independent", None), additional];
+        let error = headless_plan_batch(&path, &ticket.id, current + 2, &invalid).unwrap_err();
+        assert!(error.to_string().contains("Dependency WorkItem"));
+        assert_eq!(list(&store, &ticket.id, 100).unwrap().0.len(), 2);
+        // Existing idempotent plan receipts remain readable after cancellation.
+        let replay = plan_batch(&store, &ticket.id, revision, &extension).unwrap();
+        assert_eq!(replay[0].id, child.id);
+        assert_eq!(replay[0].state, "cancelled");
         assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, current + 2);
         assert!(superagent::assignments(&store, &ticket.id, 100).unwrap().is_empty());
         assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);

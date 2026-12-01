@@ -1078,7 +1078,7 @@ test('SuperAgent examples only fill names and leave all authorization disabled',
 
 
 
-for (const eventKind of ['issues.opened', 'issues.reopened', 'pull_request.opened', 'pull_request.reopened'] as const) {
+for (const eventKind of ['issues.opened', 'issues.reopened', 'issues.assigned', 'pull_request.opened', 'pull_request.reopened', 'pull_request.assigned'] as const) {
 test(`explicit ${eventKind} staging confirms exact native source and Worker without launching`, async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');

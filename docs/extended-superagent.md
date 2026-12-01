@@ -211,7 +211,7 @@ must match the exact repository, typed thread and number verified by the
 native Events adapter. Contradictory metadata rejects the observation before
 receipt, cursor or Ticket context writes. This preserves explicit native
 staging of permitted issue receipts; Observe does not launch providers or
-confer Auto execution authority.
+confer Auto execution authority. The native typed intake accepts opened, reopened and assigned issue/PR receipts for explicit local staging. GitHub assignment metadata never selects a local Worker or grants permissions; unassignment and other activity remain observation-only.
 
 A staged Demand retains its immutable numeric repository and typed thread ownership
 when an operator unlinks the active subscription. Another Demand in the same Team

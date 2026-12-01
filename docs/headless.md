@@ -1308,7 +1308,7 @@ No headless provider launch or automatic scheduling is implied.
 
 ### Explicit staging from a GitHub Observe issue or PR receipt
 
-After inspecting the Team policy revision and a source's permitted, attested `issues.opened`, `issues.reopened`, `pull_request.opened` or `pull_request.reopened` decision, a local operator may explicitly stage a Demand. The existing command name is retained for compatibility; the exact receipt determines its thread type:
+After inspecting the Team policy revision and a source's permitted, attested `issues.opened`, `issues.reopened`, `issues.assigned`, `pull_request.opened`, `pull_request.reopened` or `pull_request.assigned` decision, a local operator may explicitly stage a Demand. The existing command name is retained for compatibility; the exact receipt determines its thread type:
 
 ```sh
 pandacode serve --queue-observed-issue TEAM WORKER SOURCE SOURCE_REVISION DELIVERY_ID TEAM_REVISION REQUEST_KEY objective.txt

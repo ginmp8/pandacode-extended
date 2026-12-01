@@ -492,9 +492,9 @@ pub(super) fn validate_observed_issue(
         return Err("Source is not the selected Team's current Observe policy.".into());
     }
     let subject_prefix = match src.event_kind.as_str() {
-        "issues.opened" | "issues.reopened" => "issue:",
-        "pull_request.opened" | "pull_request.reopened" => "pull:",
-        _ => return Err("Only issue or PR opened/reopened receipts support explicit Demand staging.".into()),
+        "issues.opened" | "issues.reopened" | "issues.assigned" => "issue:",
+        "pull_request.opened" | "pull_request.reopened" | "pull_request.assigned" => "pull:",
+        _ => return Err("Only issue or PR opened/reopened/assigned receipts support explicit Demand staging.".into()),
     };
     // A damaged receipt watermark cannot authorize a new Demand. Replay
     // of an already admitted request remains read-only via its original key.
@@ -2053,7 +2053,8 @@ fn github_kind(value: &serde_json::Value) -> Option<&'static str> {
         ("IssuesEvent", "closed") => Some("issues.closed"),
         ("IssuesEvent", "reopened") => Some("issues.reopened"),
         // Only exact GitHub REST Events actions are supported. These
-        // provenance-only triage events never alter Ticket authorization.
+        // Triage events never alter Ticket authorization. Assignment receipts
+        // may be selected separately for explicit local manual staging.
         ("IssuesEvent", "assigned") => Some("issues.assigned"),
         ("IssuesEvent", "unassigned") => Some("issues.unassigned"),
         ("IssuesEvent", "labeled") => Some("issues.labeled"),
@@ -4510,6 +4511,107 @@ mod tests {
         ).unwrap();
         let receipt: serde_json::Value = serde_json::from_str(&replay).unwrap();
         assert_eq!(receipt["ticketId"],original_ticket);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(count(&reopened),2);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments",[],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_effect_receipts",[],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn explicitly_stage_assigned_issue_and_pull_without_inferred_execution() {
+        let (mut store, path) = fixture();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('assignment-project','Disposable','/tmp/sa-observed-assignment')",
+            [],
+        ).unwrap();
+        for (id,name) in [("assignment-router","Router"),("assignment-worker","Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'assignment-project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let team = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Assignment intake Team".into(),
+            coordinator_bot_id:"assignment-router".into(),
+            worker_bot_id:"assignment-worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&team.id],
+        ).unwrap();
+        let count = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
+            |row| row.get::<_,i64>(0)).unwrap();
+        for (index, (kind, event_type, resource, action, prefix)) in [
+            ("issues.assigned", "IssuesEvent", "issue", "assigned", "issue"),
+            ("pull_request.assigned", "PullRequestEvent", "pull_request", "assigned", "pull"),
+            ("issues.unassigned", "IssuesEvent", "issue", "unassigned", "issue"),
+            ("pull_request.unassigned", "PullRequestEvent", "pull_request", "unassigned", "pull"),
+        ].into_iter().enumerate() {
+            let off = create_source(&store, &team.id, "owner/repo", "trusted-bot", kind).unwrap();
+            let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+            let sequence = 5_000_099_500_i64 + index as i64;
+            let mut payload = serde_json::json!({"action":action});
+            payload[resource] = serde_json::json!({"number":83,"body":"Untrusted source text"});
+            let feed = serde_json::json!([{
+                "id":sequence.to_string(),"type":event_type,"created_at":"2026-11-12T09:02:00Z",
+                "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+                "payload":payload
+            }]);
+            let before = count(&store);
+            let observed = poll_authenticated_events_with_repository_id_scoped(
+                &store, &on, 0, &feed, "operator", 1,
+                ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None },
+            ).unwrap();
+            assert_eq!(observed.recorded, 1);
+            assert_eq!(count(&store), before, "Observe alone cannot admit work");
+            let request_key = kind.replace('.', "-");
+            let selection = ObservedIssueSelection {
+                source_id:on.id.clone(), delivery_id:sequence.to_string(),
+                source_revision:on.policy_revision, team_revision:team.policy_revision+1,
+            };
+            if action == "unassigned" {
+                assert!(super::super::stage_observed_issue(
+                    &mut store,&team.id,"assignment-worker","Inspect local checkout",&request_key,&selection,false,
+                ).is_err());
+                assert_eq!(count(&store), before);
+                continue;
+            }
+            let stale = ObservedIssueSelection { source_revision:off.policy_revision, ..selection.clone() };
+            assert!(super::super::stage_observed_issue(
+                &mut store,&team.id,"assignment-worker","Inspect local checkout",&request_key,&stale,false,
+            ).is_err());
+            assert_eq!(count(&store), before);
+            let coordinated = prefix == "pull";
+            let ticket = super::super::stage_observed_issue(
+                &mut store,&team.id,"assignment-worker","Inspect local checkout",&request_key,&selection,coordinated,
+            ).unwrap();
+            assert_eq!(ticket.state,"blocked");
+            assert_eq!(ticket.objective,"Inspect local checkout");
+            let subject = format!("{prefix}:83");
+            assert_eq!(list_thread_links(&store,&ticket.id).unwrap()[0].subject_key,subject);
+            assert_eq!(count(&store), before+1);
+            let replay = super::super::headless_queue_observed_issue(
+                &path,&team.id,"assignment-worker","Inspect local checkout",&request_key,&selection,coordinated,
+            ).unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&replay).unwrap();
+            assert_eq!(receipt["ticketId"],ticket.id);
+            assert_eq!(receipt["providerDispatchedByCommand"],false);
+            assert_eq!(receipt["allowedSideEffects"],false);
+            assert!(super::super::headless_queue_observed_issue(
+                &path,&team.id,"assignment-worker","Inspect local checkout","duplicate",&selection,coordinated,
+            ).is_err());
+            unlink_thread(&store,&on.id,&ticket.id,&subject).unwrap();
+            set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
+            let replay_after_revocation = super::super::headless_queue_observed_issue(
+                &path,&team.id,"assignment-worker","Inspect local checkout",&request_key,&selection,coordinated,
+            ).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&replay_after_revocation).unwrap()["ticketId"],ticket.id);
+            assert_eq!(count(&store), before+1);
+        }
+        drop(store);
         let reopened = Store::open_read_only(&path).unwrap();
         assert_eq!(count(&reopened),2);
         assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments",[],

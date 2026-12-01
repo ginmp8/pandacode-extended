@@ -436,8 +436,8 @@ let demandArchived = false;
         ' · Completed ' + safe(activityTime(entry.checkCompletedAt))
       : ' · Check outcome unavailable (legacy receipt)';
   const isDemandIntakeKind = (kind: string): boolean =>
-    kind === 'issues.opened' || kind === 'issues.reopened' ||
-    kind === 'pull_request.opened' || kind === 'pull_request.reopened';
+    kind === 'issues.opened' || kind === 'issues.reopened' || kind === 'issues.assigned' ||
+    kind === 'pull_request.opened' || kind === 'pull_request.reopened' || kind === 'pull_request.assigned';
   // A receipt is context, never a grant. The native transaction must recheck
   // the selected Team, source policy, attested identities and request key.
   function observedIssueIntake() {
@@ -1008,7 +1008,7 @@ let demandArchived = false;
     const issueIntake = observedIssueIntake();
     const issueIntakeForm = issueIntake
       ? '<form data-sa-form="observed-issue-demand"><h5>Stage an observed ' + issueIntake.subjectLabel + ' as a manual Demand</h5>' +
-        '<p>Explicit read-only staging only. No provider starts; native retry is required later.</p>' +
+        '<p>Explicit read-only staging only. No provider starts; native retry is required later. A GitHub assignment is not a local Worker grant.</p>' +
         '<label>Observed ' + issueIntake.subjectLabel + '<select name="deliveryId" required><option value="">Select a recorded ' + issueIntake.subjectLabel + '</option>' +
         issueIntake.receipts.map(d => '<option value="' + safe(d.deliveryId) + '">' +
           safe(d.subjectKey) + ' · ' + safe(d.deliveryId) + '</option>').join('') + '</select></label>' +

@@ -21,7 +21,7 @@ test('a found update shows one action-dock prompt and Later dismisses it', async
   await open(page, 'available');
   await expect(pill(page)).toBeVisible();
   await expect(pill(page)).toHaveText('Install and restart');
-  await expect(pill(page)).toHaveAttribute('title', /PandaCode 0\.4\.0 is available/);
+  await expect(pill(page)).toHaveAttribute('data-dock-tip', /PandaCode 0\.4\.0 is available/);
   await expect(page.locator('.action-dock-group[data-group="status"] #update-status')).toHaveCount(1);
   await expect(later(page)).toBeVisible();
   await later(page).click();
@@ -39,7 +39,7 @@ test('ready offers restart and About remains independently accessible', async ({
   await open(page, 'ready');
   await expect(pill(page)).toBeVisible();
   await expect(pill(page)).toHaveText('Restart to update');
-  await expect(pill(page)).toHaveAttribute('title', /PandaCode 0\.4\.0 is ready/);
+  await expect(pill(page)).toHaveAttribute('data-dock-tip', /PandaCode 0\.4\.0 is ready/);
   await expect(later(page)).toBeHidden();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const settings = page.getByRole('region', { name: 'Settings', exact: true });

@@ -3207,7 +3207,51 @@ fn linked_pr_check_context_scoped(store: &Store, source_id: &str, ticket_id: &st
     })
 }
 
-const LINKED_PR_CHECK_LIMIT: usize = 100;
+const LINKED_PR_CHECK_PAGE_SIZE: usize = 100;
+const LINKED_PR_CHECK_MAX_PAGES: usize = 3;
+const LINKED_PR_CHECK_LIMIT: usize = LINKED_PR_CHECK_PAGE_SIZE * LINKED_PR_CHECK_MAX_PAGES;
+
+/// Collect a bounded complete count/identity window before any receipt
+/// transaction. A concurrent insert/removal can change page boundaries:
+/// reject changed totals, short pages and duplicate IDs instead of treating
+/// partial data as a complete observation. This is not a gap-free feed.
+fn collect_linked_pr_check_pages(
+    mut fetch: impl FnMut(usize) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let mut expected_total = None;
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 1..=LINKED_PR_CHECK_MAX_PAGES {
+        let listing = fetch(page)?;
+        let total = listing.get("total_count").and_then(serde_json::Value::as_u64)
+            .filter(|count| *count <= LINKED_PR_CHECK_LIMIT as u64)
+            .ok_or("Check Runs window exceeds the 300-run bound or has no valid total; inspect individual runs instead.")?
+            as usize;
+        if expected_total.is_some_and(|previous| previous != total) {
+            return Err("Check Runs total changed during pagination; retry the complete observation.".into());
+        }
+        expected_total = Some(total);
+        let runs = listing.get("check_runs").and_then(serde_json::Value::as_array)
+            .ok_or("Check Runs listing has no native result array.")?;
+        let remaining = total.checked_sub(all.len())
+            .ok_or("Check Runs count changed during pagination.")?;
+        if runs.len() != remaining.min(LINKED_PR_CHECK_PAGE_SIZE) {
+            return Err("Check Runs page is incomplete; retry the complete observation.".into());
+        }
+        for run in runs {
+            let id = run.get("id").and_then(serde_json::Value::as_i64)
+                .filter(|value| *value > 0).ok_or("Check Run has no positive identity.")?;
+            if !seen.insert(id) {
+                return Err("Check Runs pagination repeats a run identity; retry the complete observation.".into());
+            }
+            all.push(run.clone());
+        }
+        if all.len() == total {
+            return Ok(serde_json::json!({"total_count":total,"check_runs":all}));
+        }
+    }
+    Err("Check Runs pagination exceeded its native bound.".into())
+}
 
 // A complete PR Check Run batch is a single validated observation result.
 // Name its wire shape to keep the native boundary readable and Clippy-clean.
@@ -3247,7 +3291,7 @@ fn authenticated_linked_pr_checks(
     let runs = listing.get("check_runs").and_then(serde_json::Value::as_array)
         .ok_or("Check Runs listing has no native result array.")?;
     if total > LINKED_PR_CHECK_LIMIT as u64 || runs.len() != total as usize {
-        return Err("Check Runs window is incomplete or exceeds 100; inspect individual runs instead.".into());
+        return Err("Check Runs window is incomplete or exceeds 300; inspect individual runs instead.".into());
     }
     let mut selected_runs = Vec::new();
     let mut pending = 0;
@@ -3256,6 +3300,13 @@ fn authenticated_linked_pr_checks(
     // complete finite snapshot before persisting any individual receipt.
     let mut selected_app_id = None;
     for run in runs {
+        // Validate identity even for unrelated apps: duplicate unselected
+        // entries cannot conceal a missing run in the declared total.
+        let id = run.get("id").and_then(serde_json::Value::as_i64)
+            .filter(|value| *value > 0).ok_or("Check Run has no positive identity.")?;
+        if !seen_ids.insert(id) {
+            return Err("Authenticated Check Runs listing repeats the same run identity.".into());
+        }
         let Some(slug) = run.pointer("/app/slug").and_then(serde_json::Value::as_str) else {
             return Err("Authenticated Check Run has no app identity.".into());
         };
@@ -3270,11 +3321,6 @@ fn authenticated_linked_pr_checks(
             }
         } else {
             selected_app_id = Some(app_id);
-        }
-        let id = run.get("id").and_then(serde_json::Value::as_i64)
-            .filter(|value| *value > 0).ok_or("Check Run has no positive identity.")?;
-        if !seen_ids.insert(id) {
-            return Err("Authenticated Check Runs listing repeats the same run identity.".into());
         }
         // Pending runs are not receipts, but their reported count must still
         // belong to this exact PR head and base repository. Otherwise a mixed
@@ -3350,12 +3396,14 @@ fn fetch_authenticated_linked_pr_checks(repository: &str, pull_key: &str)
             policy_revision: 1, last_sequence: 0 },
         repository_id, pull_key, &pull, &empty,
     )?;
-    let endpoint = format!(
-        "repos/{repository}/commits/{head_sha}/check-runs?filter=all&per_page={LINKED_PR_CHECK_LIMIT}"
-    );
-    let listing = crate::github::json(&crate::github::run_github_com_api_read(
-        &root, &endpoint, crate::github::TIMEOUT,
-    )?)?;
+    let listing = collect_linked_pr_check_pages(|page| {
+        let endpoint = format!(
+            "repos/{repository}/commits/{head_sha}/check-runs?filter=all&per_page={LINKED_PR_CHECK_PAGE_SIZE}&page={page}"
+        );
+        crate::github::json(&crate::github::run_github_com_api_read(
+            &root, &endpoint, crate::github::TIMEOUT,
+        )?)
+    })?;
     // A PR head may move during the request. Do not attribute stale runs to
     // its newer revision; this is a read-only GET and safe to retry explicitly.
     let endpoint = format!("repos/{repository}/pulls/{number}");
@@ -7832,6 +7880,101 @@ mod tests {
             &src,900,"pull:042",&pull,&listing).is_err());
         assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_event_decisions",
             [],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn linked_pr_check_pagination_commits_complete_window_and_rejects_shifted_pages() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "paged-check-ticket", "orch");
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "check_run.completed").unwrap();
+        link_thread(&store, &off.id, "paged-check-ticket", "pull:42").unwrap();
+        let active = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let context = linked_pr_check_context(
+            &store, &active.id, "paged-check-ticket", "pull:42",
+        ).unwrap();
+        let sha = "0123456789012345678901234567890123456789";
+        let pull = serde_json::json!({
+            "id":99,"number":42,"html_url":"https://github.com/owner/repo/pull/42",
+            "base":{"repo":{"id":900,"full_name":"owner/repo"}},"head":{"sha":sha}
+        });
+        let run = serde_json::json!({
+            "id":1,"status":"completed","conclusion":"success","head_sha":sha,
+            "completed_at":(chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339(),
+            "app":{"slug":"trusted-bot","id":44},
+            "pull_requests":[{"number":42,"head":{"sha":sha},
+                "base":{"repo":{"id":900,"url":"https://api.github.com/repos/owner/repo"}}}]
+        });
+        let runs: Vec<_> = (1..=201).map(|id| {
+            let mut value = run.clone();
+            value["id"] = serde_json::json!(id);
+            if id != 1 && id != 201 {
+                value["status"] = serde_json::json!("queued");
+                value["conclusion"] = serde_json::Value::Null;
+            }
+            value
+        }).collect();
+        let pages: Vec<_> = runs.chunks(LINKED_PR_CHECK_PAGE_SIZE)
+            .map(|chunk| serde_json::json!({"total_count":201,"check_runs":chunk}))
+            .collect();
+        let fetch = |page: usize| Ok(pages[page - 1].clone());
+        let listing = collect_linked_pr_check_pages(fetch).unwrap();
+        assert_eq!(listing["check_runs"].as_array().unwrap().len(), 201);
+
+        // A changed total, a short page, a repeated ID (including an
+        // unrelated app), an oversized window, or a transport failure
+        // cannot return a batch for the native commit.
+        for failure in 0..5 {
+            let result = collect_linked_pr_check_pages(|page| {
+                let mut value = pages[page - 1].clone();
+                match (failure, page) {
+                    (0, 2) => value["total_count"] = serde_json::json!(202),
+                    (1, 2) => { value["check_runs"].as_array_mut().unwrap().pop(); }
+                    (2, 3) => {
+                        value["check_runs"][0]["id"] = serde_json::json!(1);
+                        value["check_runs"][0]["app"]["slug"] = serde_json::json!("unrelated");
+                    }
+                    (3, 1) => value["total_count"] = serde_json::json!(301),
+                    (4, 3) => return Err("transport failure".into()),
+                    _ => {}
+                }
+                Ok(value)
+            });
+            assert!(result.is_err(), "failure case {failure}");
+        }
+        assert_eq!(source(&store, &active.id).unwrap().last_sequence, 0);
+        let mut conflict = listing.clone();
+        conflict["check_runs"][200]["head_sha"] =
+            serde_json::json!("0000000000000000000000000000000000000000");
+        assert!(commit_authenticated_linked_pr_checks(
+            &store, &context, &pull, &conflict, "local-operator", 900,
+        ).is_err());
+        assert!(linked_decisions(&store, "paged-check-ticket", 10).unwrap().is_empty());
+
+        let result = commit_authenticated_linked_pr_checks(
+            &store, &context, &pull, &listing, "local-operator", 900,
+        ).unwrap();
+        assert_eq!(result["observed"], 2);
+        assert_eq!(result["pendingSkipped"], 199);
+        assert_eq!(result["authorizationIssued"], false);
+        assert_eq!(result["councilApproved"], false);
+        assert_eq!(linked_decisions(&store, "paged-check-ticket", 10).unwrap().len(), 2);
+        assert_eq!(source(&store, &active.id).unwrap().last_sequence, 2);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let context = linked_pr_check_context(
+            &reopened, &active.id, "paged-check-ticket", "pull:42",
+        ).unwrap();
+        let replay = commit_authenticated_linked_pr_checks(
+            &reopened, &context, &pull, &listing, "local-operator", 900,
+        ).unwrap();
+        assert_eq!(replay["duplicates"], 2);
+        assert_eq!(replay["observed"], 0);
+        assert_eq!(source(&reopened, &active.id).unwrap().last_sequence, 2);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates",
+            [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments",
+            [], |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

@@ -98,8 +98,14 @@ acceptance, Council approval, GitHub writes or Auto execution.
 
 The linked PR lookup requests `filter=all` rather than GitHub's default latest-only
 filter so rerun identities are not silently omitted from the bounded response.
-The entire returned window must fit the existing 100-run limit; this is not a
-gap-free subscription or a claim about runs outside GitHub's API window. Valid
+The native adapter collects up to three 100-run pages (300 runs total) before
+committing any receipt. Every page must agree on the declared total, contain the
+expected number of entries and have globally distinct positive Check Run IDs,
+including unrelated apps. A changed total, short page, duplicate, transport
+failure or over-limit window rejects the entire observation; retry explicitly or
+inspect individual runs. The exact PR head, repository and signed-in operator
+are still independently rechecked after collection. This is not a gap-free
+subscription or a claim about runs outside GitHub's API window. Valid
 unseen completed runs predating the current Observe activation are counted
 separately, not recorded, and cannot pin a source or advance its cursor. Already
 recorded IDs still use immutable replay validation. The individual Check Run

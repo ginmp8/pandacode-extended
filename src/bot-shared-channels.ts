@@ -2,7 +2,8 @@ import type { Bot } from './bots';
 import type { CouncilCriterion } from './architect-types';
 import { FILE_CHECK_FIELDS, fileCheckLens, readFileCheck } from './council-criteria-editor';
 import { botAvatarHtml } from './bot-avatars';
-import { escape, icon } from './dom';
+import { escape, icon, markdown } from './dom';
+import { bindFileLinkContext, type FileLinkContext } from './file-links';
 import { WORKING_LABELS } from './bot-thread';
 
 export interface SharedChannelSummary {
@@ -179,7 +180,7 @@ export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[
 }
 
 /** Refresh native history without detaching an unchanged Channel settings control. */
-export function replaceSharedChannelThread(transcript: HTMLElement, markup: string): void {
+export function replaceSharedChannelThread(transcript: HTMLElement, markup: string, retainMessage?: (old: HTMLElement, next: HTMLElement) => boolean): void {
   const template = document.createElement('template');
   template.innerHTML = markup;
   const current = transcript.querySelector<HTMLElement>(':scope > .bc-channel');
@@ -210,10 +211,12 @@ export function replaceSharedChannelThread(transcript: HTMLElement, markup: stri
       const oldRows = byId(currentHistory), newRows = byId(nextHistory);
       const retained = new Set<Node>();
       const desired = [...nextHistory.childNodes].map(node => {
-        if (!(node instanceof HTMLElement) || !node.matches('.bc-assigned[data-message-id]')) return node;
+        if (!(node instanceof HTMLElement) || !node.matches('[data-message-id]')) return node;
         const id = node.dataset.messageId!;
         const old = oldRows.get(id);
-        if (id && old?.length === 1 && newRows.get(id)?.length === 1 && old[0].outerHTML === node.outerHTML) {
+        if (id && old?.length === 1 && newRows.get(id)?.length === 1
+          && (node.matches('.bc-assigned') ? old[0].outerHTML === node.outerHTML
+            : node.matches('.bc-message') && old[0].matches('.bc-message') && retainMessage?.(old[0], node))) {
           retained.add(old[0]);
           return old[0];
         }
@@ -238,6 +241,33 @@ export function replaceSharedChannelThread(transcript: HTMLElement, markup: stri
     return;
   }
   transcript.replaceChildren(template.content);
+}
+
+// Scope reuse to the live Channel row, its native source and its workspace authority.
+const channelMarkdownRows = new WeakMap<HTMLElement, { key: string; shell: string }>();
+export function renderSharedChannelThread(transcript: HTMLElement, channel: SharedChannelDetail, bots: Bot[], context: FileLinkContext | undefined, onError: (error: unknown) => void): void {
+  const messages = new Map<string, SharedChannelMessage>();
+  for (const message of channel.messages) if (!messages.has(message.id)) messages.set(message.id, message);
+  const scope = JSON.stringify([channel.id, channel.memberIds, channel.leadBotId, channel.archived, context?.projectId, context?.sessionId]);
+  const keyFor = (message: SharedChannelMessage) => JSON.stringify([scope, message.kind, message.authorBotId, message.recipientIds, message.createdAt, message.status, message.text]);
+  replaceSharedChannelThread(transcript, sharedChannelThreadHtml(channel, bots), (old, next) => {
+    const previous = channelMarkdownRows.get(old);
+    const message = messages.get(next.dataset.messageId!);
+    return Boolean(previous && message && previous.key === keyFor(message) && previous.shell === next.outerHTML);
+  });
+  for (const row of transcript.querySelectorAll<HTMLElement>('.bc-history > .bc-message[data-message-id]')) {
+    if (channelMarkdownRows.has(row)) continue;
+    const message = messages.get(row.dataset.messageId!);
+    const target = row.querySelector<HTMLElement>('.bc-message-text');
+    if (!message || !target) continue;
+    const snapshot = { key: keyFor(message), shell: row.outerHTML };
+    channelMarkdownRows.set(row, snapshot);
+    bindFileLinkContext(target, context);
+    void markdown(target, message.text, transcript).catch(error => {
+      if (channelMarkdownRows.get(row) === snapshot) channelMarkdownRows.delete(row);
+      onError(error);
+    });
+  }
 }
 
 export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot[]): string {

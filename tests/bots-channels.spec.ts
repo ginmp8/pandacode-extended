@@ -192,6 +192,56 @@ test.describe('shared bot channels', () => {
     expect(result).toEqual({ unfocused: true, focused: true, revision: true, artifact: true, cycle: true, removed: true, duplicate: true, switched: true, reordered: true });
   });
 
+  test('retains rendered Channel messages only for an unchanged native message and scope', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const result = await page.evaluate(async () => {
+      const modulePath = '/src/bot-shared-channels.ts', domPath = '/src/dom.ts';
+      const { renderSharedChannelThread } = await import(modulePath);
+      const { markdownHtml } = await import(domPath);
+      // Exercise the actual formatted Markdown path without depending on parser timing.
+      await markdownHtml('**Original**');
+      await markdownHtml('**Changed**');
+      const wrapper = document.createElement('div');
+      document.body.append(wrapper);
+      const message = { id: 'message-one', kind: 'reply', authorBotId: 'scout',
+        text: '**Original**', status: 'Completed', createdAt: 1 };
+      const detail = { id: 'channel-one', name: 'launch', memberIds: ['scout'], leadBotId: 'scout',
+        archived: false, updatedAt: 1, activeBotIds: [], messages: [message] };
+      const errors: unknown[] = [];
+      const render = (channel: typeof detail, context?: { projectId: string; sessionId?: string }) =>
+        renderSharedChannelThread(wrapper, channel, [], context, (error: unknown) => errors.push(error));
+      const row = () => wrapper.querySelector<HTMLElement>('.bc-message')!;
+      try {
+        render(detail);
+        let original = row();
+        const body = original.querySelector('.bc-message-text strong');
+        render({ ...detail, updatedAt: 2, activeBotIds: ['scout'] });
+        const retained = original === row() && !!body && body.isConnected && body.textContent === 'Original';
+        const changedDetail = { ...detail, messages: [{ ...message, text: '**Changed**' }] };
+        render(changedDetail);
+        const changed = !original.isConnected && row().querySelector('.bc-message-text strong')?.textContent === 'Changed';
+        original = row();
+        const context = { projectId: 'project-one', sessionId: 'session-one' };
+        render(changedDetail, context);
+        const contextChanged = !original.isConnected;
+        original = row();
+        render({ ...changedDetail, memberIds: ['scout', 'writer'] }, context);
+        const membersChanged = !original.isConnected;
+        original = row();
+        const other = { ...changedDetail, id: 'channel-two', memberIds: ['scout', 'writer'] };
+        render(other, context);
+        const channelChanged = !original.isConnected;
+        original = row();
+        render({ ...other, messages: [other.messages[0], other.messages[0]] }, context);
+        const duplicate = !original.isConnected && wrapper.querySelectorAll('.bc-message').length === 2;
+        render({ ...other, messages: [] }, context);
+        const removed = !wrapper.querySelector('.bc-message');
+        return { retained, changed, contextChanged, membersChanged, channelChanged, duplicate, removed, errors: errors.length };
+      } finally { wrapper.remove(); }
+    });
+    expect(result).toEqual({ retained: true, changed: true, contextChanged: true, membersChanged: true, channelChanged: true, duplicate: true, removed: true, errors: 0 });
+  });
+
   test('replaces focused Council actions when the native delivery identity or acceptance revision changes', async ({ page }) => {
     await page.goto('/?bots=sample');
     const result = await page.evaluate(async () => {

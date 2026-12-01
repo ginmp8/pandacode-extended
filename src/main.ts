@@ -98,7 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, sharedChannelThreadHtml, replaceSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
@@ -1911,13 +1911,9 @@ function renderTranscript(preservePosition = false): void {
   if (state.sharedChannelId) {
     releaseTranscriptHold(transcript, false);
     const channel = state.sharedChannelDetail;
-    if (channel) replaceSharedChannelThread(transcript, sharedChannelThreadHtml(channel, sidebarBots));
+    if (channel) renderSharedChannelThread(transcript, channel, sidebarBots, state.projectId ? workspaceContext() : undefined, report);
     else transcript.innerHTML = '<p class="history-notice" role="status">Loading channel…</p>';
     if (channel) {
-      for (const node of transcript.querySelectorAll<HTMLElement>('.bc-message-text[data-message-id]')) {
-        const message = channel.messages.find(item => item.id === node.dataset.messageId);
-        if (message) void markdown(node, message.text, transcript).catch(report);
-      }
       const history = transcript.querySelector<HTMLElement>('.bc-history');
       if (history) {
         // After "Show earlier messages", the rows the user was reading stay where they were.

@@ -285,6 +285,8 @@ pub struct WorkItem {
     pub cancelled_at: Option<i64>,
     /// Latest real native attempt; an attempt is not accepted delivery.
     pub assignment_id: Option<String>,
+    /// State of the same latest native attempt, not acceptance of the plan.
+    pub assignment_state: Option<String>,
     pub worker_bot_id: Option<String>,
     pub routing_reason: Option<String>,
 }
@@ -295,6 +297,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
         parent_id:row.get(3)?,summary:row.get(4)?,state:row.get(5)?,
         created_at:row.get(6)?,cancelled_at:row.get(7)?,assignment_id:row.get(8)?,
         worker_bot_id:row.get(9)?,routing_reason:row.get(10)?,
+        assignment_state:row.get(12)?,
         dependency_ids:serde_json::from_str(&row.get::<_, String>(11)?)
             .map_err(|e|rusqlite::Error::FromSqlConversionFailure(11,rusqlite::types::Type::Text,Box::new(e)))?,
     })
@@ -310,10 +313,15 @@ pub(super) fn list(store:&Store,ticket_id:&str,limit:i64)->Result<(Vec<WorkItem>
                      WHEN EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)
                      THEN 'accepted' ELSE w.state END,w.created_at,c.cancelled_at,
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
-                 JOIN sa_assignments a ON a.id=b.assignment_id
-                 WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1),
                 r.worker_bot_id,r.routing_reason,
-                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),
+                (SELECT a.state FROM sa_work_item_attempts b
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1)
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.ticket_id=?1 ORDER BY w.created_at,w.id LIMIT ?2",
@@ -395,10 +403,15 @@ fn plan_in_transaction(
                      WHEN EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)
                      THEN 'accepted' ELSE w.state END,w.created_at,c.cancelled_at,
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
-                 JOIN sa_assignments a ON a.id=b.assignment_id
-                 WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1),
                 r.worker_bot_id,r.routing_reason,
-                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),
+                (SELECT a.state FROM sa_work_item_attempts b
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1)
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.ticket_id=?1 AND w.request_key=?2",
@@ -553,10 +566,15 @@ fn plan_in_transaction(
                      WHEN EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)
                      THEN 'accepted' ELSE w.state END,w.created_at,c.cancelled_at,
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
-                 JOIN sa_assignments a ON a.id=b.assignment_id
-                 WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1),
                 r.worker_bot_id,r.routing_reason,
-                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]')
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),
+                (SELECT a.state FROM sa_work_item_attempts b
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1)
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.id=?1",
@@ -761,15 +779,20 @@ fn cancel_with_revision(
                      WHEN EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)
                      THEN 'accepted' ELSE w.state END,w.created_at,c.cancelled_at,
                 (SELECT b.assignment_id FROM sa_work_item_attempts b
-                 JOIN sa_assignments a ON a.id=b.assignment_id
-                 WHERE b.item_id=w.id ORDER BY a.attempt DESC LIMIT 1),
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1),
                 r.worker_bot_id,r.routing_reason,
-                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),c.request_key
+                COALESCE((SELECT d.dependencies_json FROM sa_work_item_dependency_sets d WHERE d.item_id=w.id),'[]'),
+                (SELECT a.state FROM sa_work_item_attempts b
+                 JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+                 WHERE b.item_id=w.id AND b.ticket_id=w.ticket_id
+                 ORDER BY a.attempt DESC,a.id DESC LIMIT 1),c.request_key
          FROM sa_work_items w LEFT JOIN sa_work_item_cancellations c ON c.item_id=w.id
          LEFT JOIN sa_work_item_routes r ON r.item_id=w.id
          WHERE w.id=?1 AND w.ticket_id=?2",
         params![item_id,ticket_id],
-        |row|Ok((from_row(row)?,row.get(12)?)),
+        |row|Ok((from_row(row)?,row.get(13)?)),
     ).optional().map_err(|e|e.to_string())?;
     let (item,prior_key)=previous.ok_or("WorkItem does not belong to this Demand.")?;
     if item.state=="cancelled" {
@@ -1049,10 +1072,18 @@ mod headless_tests {
             &decode_plan(r#"[{"requestKey":"first","summary":"Inspect component one"},{"requestKey":"second","summary":"Inspect component two"}]"#).unwrap(),
         ).unwrap();
         assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.assignment_state.is_none()));
         let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
         superagent::retry_blocked_at_revision(&mut store, &ticket.id, revision, false).unwrap();
+        let running = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(running.iter().filter(|item| item.assignment_state.as_deref() == Some("running")).count(), 1);
+        assert_eq!(running.iter().filter(|item| item.assignment_state.is_none()).count(), 1);
+        assert!(running.iter().all(|item| item.state == "planned"));
         let first_session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
         assert!(superagent::on_run_finished(&store, &first_session, true, "First evidence").unwrap());
+        let evidence_ready = list(&store, &ticket.id, 100).unwrap().0;
+        assert_eq!(evidence_ready.iter().filter(|item| item.assignment_state.as_deref() == Some("finished")).count(), 1);
+        assert!(evidence_ready.iter().all(|item| item.state == "planned"), "Provider settlement is not human acceptance");
         let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
         let blocked = superagent::accept(&store, &ticket.id, waiting.revision).unwrap();
         assert_eq!(blocked.state, "blocked");
@@ -1078,6 +1109,7 @@ mod headless_tests {
         assert_eq!(unchanged.state, "waiting_approval");
         let persisted = list(&store, &ticket.id, 100).unwrap().0;
         assert_eq!(persisted.iter().filter(|item| item.state == "accepted").count(), 1);
+        assert!(persisted.iter().all(|item| item.assignment_state.as_deref() == Some("finished")));
         assert!(persisted.iter().any(|item| item.id == accepted_item.id && item.state == "accepted"));
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",

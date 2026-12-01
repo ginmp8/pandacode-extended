@@ -3711,7 +3711,7 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
         assignments:[{id:'asgn',botId:'worker',sessionId:'session',attempt:1,
           state:'running',workItemId:'planned-root'}],activity:[],
         workItems:[{id:'planned-root',ticketId:'ticket',requestKey:'root',parentId:null,
-          summary:'Inspect component',state:'planned',createdAt:1,cancelledAt:null,assignmentId:'asgn'}]
+          summary:'Inspect component',state:'planned',createdAt:1,cancelledAt:null,assignmentId:'asgn',assignmentState:'running'}]
       } as never;
       if(command==='superagent_graph') return {
         ticketId:'ticket',ticketRevision:4,truncatedAttempts:false,
@@ -3733,6 +3733,9 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
   const host=page.locator('#sa-run-graph-test');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
   await host.getByRole('button',{name:'View evidence'}).click();
+  const plan=host.getByRole('region',{name:'Operator-planned WorkItems'});
+  await expect(plan).toContainText('Inspect component · planned');
+  await expect(plan).toContainText('Native attempt asgn · Attempt state: running');
   const graph=host.getByRole('region',{name:'Native run graph'});
   await expect(graph).toContainText('Graph not loaded.');
   await graph.getByRole('button',{name:'Inspect graph'}).click();

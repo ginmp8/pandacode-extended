@@ -128,6 +128,7 @@ interface PlannedWorkItem {
   dependencyIds?:string[];
   summary:string; state:'planned'|'cancelled'|'accepted'; createdAt:number; cancelledAt:number|null;
   assignmentId?:string|null;
+  assignmentState?:string|null;
   workerBotId?:string|null; routingReason?:string|null;
 }
 interface PendingDispatch {
@@ -607,6 +608,8 @@ let demandArchived = false;
             typeof item.routingReason === 'string' && item.routingReason.length > 0 && item.routingReason.length <= 512)) &&
         (item.state === 'planned' || item.state === 'cancelled' || item.state === 'accepted') &&
         (item.assignmentId == null || (typeof item.assignmentId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(item.assignmentId))) &&
+        (item.assignmentState == null || (typeof item.assignmentState === 'string' &&
+          /^[a-z_]{1,32}$/.test(item.assignmentState) && !!item.assignmentId)) &&
         (item.state === 'cancelled' ? item.assignmentId == null : item.state !== 'accepted' || !!item.assignmentId) &&
         (item.state !== 'cancelled' ? item.cancelledAt === null :
           Number.isSafeInteger(item.cancelledAt) && (item.cancelledAt ?? 0) > 0) &&
@@ -808,7 +811,8 @@ let demandArchived = false;
           (item.parentId ? ' · Parent ' + safe(item.parentId) : item.dependencyIds?.length ? '' : ' · Demand root') +
           (item.dependencyIds?.length ? ' · Additional dependencies ' + safe(item.dependencyIds.join(', ')) : '') +
           (item.workerBotId ? ' · Reviewed route ' + safe(item.workerBotId) + ': ' + safe(item.routingReason ?? '') : '') +
-          (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) : '') +
+          (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) +
+            ' · Attempt state: ' + safe(item.assignmentState ?? 'unavailable') : '') +
           (item.state==='planned' && !item.assignmentId && ['blocked','queued'].includes(ticketDetails?.ticket.state ?? '')
             && !ticketDetails?.truncatedWorkItems &&
             !plannedWorkItems.some(child=>(child.parentId===item.id || child.dependencyIds?.includes(item.id)) && child.state==='planned')

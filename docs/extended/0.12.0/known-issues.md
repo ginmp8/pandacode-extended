@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Cloudflare sandbox WebSocket remediation
+
+Parent npm audits confirm mobile remediation (zero findings), but the separate Cloudflare sandbox chain reports three high-severity findings from GHSA-37g9-w4hg-h9qr. A scoped Miniflare ws 8.23.1 override is included; generated lock resolution, audit and runtime validation remain pending. See [dependency tracking](dependency-security.md).
+
 ## 2026-12-01 — Mobile security verification pending
 
 Two additional advisories in the exact-parent mobile audit are addressed by node-forge 1.4.4 and Terser 5.51.3. See [dependency tracking](dependency-security.md). Candidate npm audit, installation and runtime regression checks remain pending. Native acceptance and 0.3.169 installers are not established.

@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-01 — Cloudflare sandbox WebSocket remediation
+
+- [x] Add a scoped Miniflare ws 8.23.1 pin; local manifest regression red/green verified.
+- [ ] Verify generated worker lock resolution, npm audit at low threshold, and sandbox runtime without deploying.
+- [ ] Verify candidate CI and installer identity.
+
 ## 2026-12-01 — Mobile node-forge and Terser audit gate
 
 - [x] Verify registry metadata and update exactly two affected lock records and the existing node-forge override.

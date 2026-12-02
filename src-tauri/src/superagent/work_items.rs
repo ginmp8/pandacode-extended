@@ -3,6 +3,7 @@
 use crate::{storage::{self, Store}, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sa_work_items (
@@ -127,6 +128,27 @@ CREATE TRIGGER IF NOT EXISTS sa_work_item_completion_guard
  )
  BEGIN SELECT RAISE(ABORT,'Demand has unresolved WorkItems'); END;
 "#;
+
+/// New WorkItem acceptances must carry an exact content digest. Historical
+/// v67 receipts are retained without manufacturing retrospective evidence.
+pub(crate) const ACCEPTANCE_DIGEST_SCHEMA: &str = r#"
+CREATE TRIGGER IF NOT EXISTS sa_work_item_acceptance_digest_required
+ BEFORE INSERT ON sa_work_item_acceptances
+ WHEN NEW.evidence_sha256 IS NULL
+   OR length(NEW.evidence_sha256)<>64
+   OR NEW.evidence_sha256 GLOB '*[^0-9a-f]*'
+ BEGIN SELECT RAISE(ABORT,'New WorkItem acceptance requires a SHA-256 evidence digest'); END;
+"#;
+
+pub(super) fn evidence_digest(evidence: &str) -> String {
+    format!("{:x}", Sha256::digest(evidence.as_bytes()))
+}
+
+pub(super) fn evidence_matches(evidence: &str, expected: Option<&str>) -> bool {
+    // Legacy receipts remain readable under their original correlation
+    // contract. Only newly issued acceptances prove exact accepted bytes.
+    expected.is_none_or(|digest| evidence_digest(evidence) == digest)
+}
 
 /// Operator-reviewed routing rationale; never a grant or an autonomous reassignment.
 pub(crate) const ROUTING_SCHEMA: &str = r#"
@@ -963,7 +985,12 @@ pub(super) fn bind_attempt(
 /// in a diamond and terminates even for malformed cyclic legacy data.
 /// The caller holds the same bounded plan/admission or acceptance snapshot.
 pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id: &str) -> Result<bool> {
-    store.db.query_row(
+    let exists: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_work_items WHERE id=?1 AND ticket_id=?2)",
+        params![item_id, ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !exists { return Ok(false); }
+    let mut stmt = store.db.prepare(
         "WITH RECURSIVE edges(item_id,dependency_id) AS (
             SELECT id,parent_id FROM sa_work_items WHERE ticket_id=?1 AND parent_id IS NOT NULL
             UNION
@@ -975,19 +1002,25 @@ pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id
             UNION
             SELECT e.dependency_id FROM edges e JOIN ancestors p ON e.item_id=p.id
          )
-         SELECT EXISTS(SELECT 1 FROM sa_work_items WHERE id=?2 AND ticket_id=?1)
-           AND NOT EXISTS(SELECT 1 FROM ancestors p WHERE p.id=?2 OR NOT EXISTS(
-            SELECT 1 FROM sa_work_items w
-            JOIN sa_work_item_acceptances v ON v.item_id=w.id
-            JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id
-              AND b.item_id=w.id AND b.ticket_id=w.ticket_id
-            JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
-            WHERE w.id=p.id AND w.ticket_id=?1 AND a.state='finished'
-              AND length(trim(a.result))>0
-              AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)
-         ))",
-        params![ticket_id, item_id], |row| row.get(0),
-    ).map_err(|e| e.to_string())
+         SELECT p.id,a.result,v.evidence_sha256 FROM ancestors p
+         LEFT JOIN sa_work_items w ON w.id=p.id AND w.ticket_id=?1
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)
+         LEFT JOIN sa_work_item_acceptances v ON v.item_id=w.id
+         LEFT JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id
+           AND b.item_id=w.id AND b.ticket_id=w.ticket_id
+         LEFT JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+           AND a.state='finished' AND length(trim(a.result))>0",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![ticket_id, item_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+    }).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (ancestor, result, digest) = row.map_err(|e| e.to_string())?;
+        if ancestor == item_id || !result.as_deref().is_some_and(|evidence| evidence_matches(evidence, digest.as_deref())) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn require_complete_accepted_evidence(store: &Store, ticket_id: &str) -> Result<()> {
@@ -1017,14 +1050,14 @@ pub(super) fn accept_current_attempt(
             [ticket_id], |row| row.get(0),
         ).map_err(|e| e.to_string())
     };
-    let binding: Option<(String,String)> = store.db.query_row(
-        "SELECT b.item_id,b.assignment_id FROM sa_work_item_attempts b
+    let binding: Option<(String,String,String)> = store.db.query_row(
+        "SELECT b.item_id,b.assignment_id,a.result FROM sa_work_item_attempts b
          JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
          WHERE b.ticket_id=?1 AND a.session_id=?2 AND a.state='finished'
            AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?1)",
-        params![ticket_id,session_id], |row| Ok((row.get(0)?,row.get(1)?)),
+        params![ticket_id,session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let Some((item_id,assignment_id)) = binding else {
+    let Some((item_id,assignment_id,result)) = binding else {
         if pending()? {
             return Err("Current Worker evidence has no individual WorkItem binding; reject it and dispatch a current item.".into());
         }
@@ -1046,9 +1079,9 @@ pub(super) fn accept_current_attempt(
         return Err("WorkItem dependency has no correlated native evidence; recover it before accepting dependent work.".into());
     }
     store.db.execute(
-        "INSERT INTO sa_work_item_acceptances(item_id,assignment_id,accepted_revision,accepted_at)
-         VALUES(?1,?2,?3,?4)",
-        params![item_id,assignment_id,revision,now],
+        "INSERT INTO sa_work_item_acceptances(item_id,assignment_id,accepted_revision,accepted_at,evidence_sha256)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![item_id,assignment_id,revision,now,evidence_digest(&result)],
     ).map_err(|e| e.to_string())?;
     store.db.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'work_item_human_accepted',?2,?3)",
@@ -1225,11 +1258,17 @@ mod headless_tests {
         let accepted_item = list(&store, &ticket.id, 100).unwrap().0.into_iter()
             .find(|item| item.state == "accepted").unwrap();
 
-        // Simulate missing persisted evidence after native human acceptance.
+        // A nonempty replacement is not the result the operator accepted.
         // The immutable acceptance receipt alone must not imply final delivery.
+        assert_eq!(store.db.query_row(
+            "SELECT evidence_sha256 FROM sa_work_item_acceptances WHERE item_id=?1",
+            [&accepted_item.id], |row| row.get::<_, String>(0),
+        ).unwrap(), evidence_digest("First evidence"));
         assert_eq!(store.db.execute(
-            "UPDATE sa_assignments SET result='' WHERE session_id=?1", [&first_session],
+            "UPDATE sa_assignments SET result='Replacement evidence' WHERE session_id=?1", [&first_session],
         ).unwrap(), 1);
+        assert!(superagent::accepted_work_item_evidence(&store, &ticket.id, &accepted_item.id)
+            .unwrap().is_none());
         drop(store);
         let mut store = Store::open(&path).unwrap();
         superagent::retry_blocked_at_revision(&mut store, &ticket.id, blocked.revision, false).unwrap();
@@ -1251,6 +1290,13 @@ mod headless_tests {
             [&ticket.id], |row| row.get::<_, i64>(0),
         ).unwrap(), 0);
 
+        // Missing evidence also remains a hard failure.
+        store.db.execute(
+            "UPDATE sa_assignments SET result='' WHERE session_id=?1", [&first_session],
+        ).unwrap();
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("An accepted WorkItem has no correlated native evidence"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
         // Restoring the original evidence in this isolated fixture permits
         // the same explicit operator approval, without replaying either Worker.
         store.db.execute(
@@ -1393,7 +1439,15 @@ mod headless_tests {
             .unwrap().assignment_id.as_deref().unwrap();
 
         // A direct parent still has valid evidence, but its own prerequisite
-        // has disappeared. No new native assignment or Ticket revision is allowed.
+        // has been replaced. No new native assignment or Ticket revision is allowed.
+        store.db.execute("UPDATE sa_assignments SET result='Changed root evidence' WHERE id=?1", [root_attempt]).unwrap();
+        assert!(superagent::next_work_item(&store, &ticket.id).is_err());
+        assert!(superagent::retry_blocked_at_revision(
+            &mut store, &ticket.id, blocked.revision, false,
+        ).is_err());
+        assert_eq!(superagent::assignments(&store, &ticket.id, 100).unwrap().len(), 2);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+        // Missing native evidence must still fail the same checks.
         store.db.execute("UPDATE sa_assignments SET result='' WHERE id=?1", [root_attempt]).unwrap();
         assert!(superagent::next_work_item(&store, &ticket.id).is_err());
         assert!(superagent::retry_blocked_at_revision(
@@ -1419,6 +1473,33 @@ mod headless_tests {
         assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "blocked");
         assert_eq!(superagent::next_work_item(&store, &ticket.id).unwrap().unwrap().id, items[3].id);
         assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+    }
+
+    #[test]
+    fn legacy_acceptance_digest_schema_upgrade_is_additive_and_restart_safe() {
+        let path = std::env::temp_dir().join(format!("sa-legacy-evidence-pin-{}.sqlite3", storage::id()));
+        {
+            let store = Store::open(&path).unwrap();
+            // Simulate a v67 schema before the new evidence digest column.
+            store.db.execute_batch(
+                "DROP TRIGGER sa_work_item_acceptance_digest_required;
+                 ALTER TABLE sa_work_item_acceptances DROP COLUMN evidence_sha256;
+                 PRAGMA user_version=67;",
+            ).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let column: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_work_item_acceptances') WHERE name='evidence_sha256')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(column);
+        assert!(evidence_matches("legacy evidence", None));
+        assert!(!evidence_matches("replacement", Some(&evidence_digest("original"))));
+        assert!(evidence_matches("original", Some(&evidence_digest("original"))));
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(reopened.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            storage::SCHEMA_VERSION);
     }
 
 

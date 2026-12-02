@@ -6765,17 +6765,21 @@ fn retry_blocked(
 fn accepted_work_item_evidence(
     store: &Store, ticket_id: &str, item_id: &str,
 ) -> Result<Option<(String, i64, String)>> {
-    store.db.query_row(
-        "SELECT a.id,v.accepted_revision,a.result
+    let accepted: Option<(String, i64, String, Option<String>)> = store.db.query_row(
+        "SELECT a.id,v.accepted_revision,a.result,v.evidence_sha256
          FROM sa_work_item_acceptances v
          JOIN sa_work_items w ON w.id=v.item_id
          JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id
            AND b.item_id=w.id AND b.ticket_id=w.ticket_id
          JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
          WHERE w.id=?1 AND w.ticket_id=?2 AND a.state='finished'
-           AND length(trim(a.result))>0",
-        params![item_id,ticket_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional().map_err(|e| e.to_string())
+           AND length(trim(a.result))>0
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)",
+        params![item_id,ticket_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    Ok(accepted.and_then(|(assignment, revision, result, digest)| {
+        work_items::evidence_matches(&result, digest.as_deref()).then_some((assignment, revision, result))
+    }))
 }
 
 /// Only a bounded excerpt of explicitly accepted same-Demand evidence enters

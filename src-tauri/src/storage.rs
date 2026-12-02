@@ -161,7 +161,7 @@ pub struct Store {
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
-pub const SCHEMA_VERSION: i64 = 67;
+pub const SCHEMA_VERSION: i64 = 68;
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
 
@@ -894,6 +894,22 @@ impl Store {
                 migration.execute_batch(crate::superagent::events::PR_REVIEW_OBSERVATION_SCHEMA)
                     .map_err(|e| e.to_string())?;
                 migration.execute_batch("PRAGMA user_version=67;")
+                    .map_err(|e| e.to_string())?;
+            }
+            if version < 68 {
+                // Never backfill a digest from mutable historical result text.
+                let exists: bool = migration.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_work_item_acceptances') WHERE name='evidence_sha256')",
+                    [], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                if !exists {
+                    migration.execute_batch(
+                        "ALTER TABLE sa_work_item_acceptances ADD COLUMN evidence_sha256 TEXT;",
+                    ).map_err(|e| e.to_string())?;
+                }
+                migration.execute_batch(crate::superagent::work_items::ACCEPTANCE_DIGEST_SCHEMA)
+                    .map_err(|e| e.to_string())?;
+                migration.execute_batch("PRAGMA user_version=68;")
                     .map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;

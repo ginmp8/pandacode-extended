@@ -590,13 +590,38 @@ fn binding(db: &rusqlite::Connection, request_id: &str) -> Result<Option<String>
         [request_id],|r|r.get(0)).optional().map_err(|e|e.to_string())
 }
 
-// A plain plan digest authorizes new WorkItems only. An explicit retry digest
-// retains attempted-item priority, including requests created by older hosts.
-// Consumption still atomically checks the actual reserved Assignment.
-pub(super) fn prefers_new_work(store: &Store, request: Option<&DispatchRequest>) -> Result<bool> {
-    let Some(request) = request else { return Ok(false); };
-    let Some(digest) = binding(&store.db, &request.id)? else { return Ok(false); };
-    Ok(digest == plan_digest(&store.db, &request.ticket_id)?)
+// Resolve the immutable authorization before choosing a route. A plain digest
+// authorizes new items only; a retry digest pins one exact previous attempt,
+// not whichever attempted item happens to be first in the current frontier.
+// Consumption still checks the actual reserved Assignment in the transaction.
+pub(super) enum ReviewedDispatchScope {
+    Unbound,
+    New,
+    Retry(String),
+}
+
+pub(super) fn reviewed_dispatch_scope(
+    store: &Store, request: Option<&DispatchRequest>,
+) -> Result<ReviewedDispatchScope> {
+    let Some(request) = request else { return Ok(ReviewedDispatchScope::Unbound); };
+    let Some(digest) = binding(&store.db, &request.id)? else { return Ok(ReviewedDispatchScope::Unbound); };
+    let plan = plan_digest(&store.db, &request.ticket_id)?;
+    if digest == plan {
+        return Ok(ReviewedDispatchScope::New);
+    }
+    if request.kind == "retry" {
+        let (items, truncated) = super::work_items::list(store, &request.ticket_id, 100)?;
+        if !truncated {
+            for item in items.into_iter().filter(|item| item.state == "planned") {
+                if let Some(prior) = item.assignment_id {
+                    if digest == attempt_plan_digest(&plan, Some(&prior)) {
+                        return Ok(ReviewedDispatchScope::Retry(prior));
+                    }
+                }
+            }
+        }
+    }
+    Err("Reviewed WorkItem plan or prior attempt changed; progression authorization is stale.".into())
 }
 
 fn bind_plan(tx: &Transaction<'_>, request: &DispatchRequest, digest: &str,

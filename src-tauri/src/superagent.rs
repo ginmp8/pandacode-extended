@@ -6781,13 +6781,14 @@ fn next_work_item(store: &Store, ticket_id: &str) -> Result<Option<work_items::W
 fn next_work_item_with_preference(
     store: &Store, ticket_id: &str, prefer_new: bool,
 ) -> Result<Option<work_items::WorkItem>> {
-    next_work_item_with_live_availability(store, ticket_id, prefer_new, |_| Ok(false), RETRY_WORKER_OCCUPIED)
+    next_work_item_with_live_availability(store, ticket_id, prefer_new, &headless_dispatch::ReviewedDispatchScope::Unbound, |_| Ok(false), RETRY_WORKER_OCCUPIED)
 }
 
 // The live host can exclude a busy Worker without changing any reviewed
 // route. Ordinary one-item dispatch retains its original selection semantics.
 fn next_work_item_with_live_availability(
     store: &Store, ticket_id: &str, prefer_new: bool,
+    scope: &headless_dispatch::ReviewedDispatchScope,
     is_occupied: impl Fn(&str) -> Result<bool>, occupied_error: &str,
 ) -> Result<Option<work_items::WorkItem>> {
     let (items, truncated) = work_items::list(store, ticket_id, 100)?;
@@ -6796,6 +6797,9 @@ fn next_work_item_with_live_availability(
     }
     let planned: Vec<_> = items.iter().filter(|item| item.state == "planned").collect();
     if planned.is_empty() {
+        if !matches!(scope, headless_dispatch::ReviewedDispatchScope::Unbound) {
+            return Err("Authorized WorkItem is no longer planned; confirm a new dispatch.".into());
+        }
         // A reviewed plan is an execution scope, not merely a hint. Once
         // all of its items are cancelled or accepted, never fall back to
         // the original, broader Demand objective. Only a never-planned
@@ -6820,6 +6824,14 @@ fn next_work_item_with_live_availability(
         if work_items::dependencies_have_evidence(store, ticket_id, &item.id)? {
             ready.push(item);
         }
+    }
+    match scope {
+        headless_dispatch::ReviewedDispatchScope::Unbound => {}
+        headless_dispatch::ReviewedDispatchScope::New => ready.retain(|item| item.assignment_id.is_none()),
+        headless_dispatch::ReviewedDispatchScope::Retry(prior) => ready.retain(|item| item.assignment_id.as_deref() == Some(prior.as_str())),
+    }
+    if ready.is_empty() && !matches!(scope, headless_dispatch::ReviewedDispatchScope::Unbound) {
+        return Err("Authorized WorkItem is not dependency-ready; confirm a new dispatch when ready.".into());
     }
     // A reviewed-plan request authorizes new items across the frozen routes.
     // A paused, unsupported or profile-drifted Worker is not permission to
@@ -7142,9 +7154,10 @@ fn retry_blocked_with_active(
     if !members.reviewer_bot_ids.is_empty() {
         return Err("Configured Council reviewers require a native task-bound review.".into());
     }
-    let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
+    let scope = headless_dispatch::reviewed_dispatch_scope(store, dispatch_request)?;
+    let prefer_new = matches!(&scope, headless_dispatch::ReviewedDispatchScope::New);
     let selected_item = next_work_item_with_live_availability(
-        store, ticket_id, prefer_new,
+        store, ticket_id, prefer_new, &scope,
         |worker| active_manual_conflict(store, active, worker, &config.project_id),
         RETRY_WORKER_OCCUPIED,
     )?;
@@ -7331,9 +7344,10 @@ fn prepare_coordinated_worker_with_active(
         None => {}
     }
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
-    let prefer_new = headless_dispatch::prefers_new_work(store, dispatch_request)?;
+    let scope = headless_dispatch::reviewed_dispatch_scope(store, dispatch_request)?;
+    let prefer_new = matches!(&scope, headless_dispatch::ReviewedDispatchScope::New);
     let selected_item = next_work_item_with_live_availability(
-        store, ticket_id, prefer_new,
+        store, ticket_id, prefer_new, &scope,
         |worker| active_manual_conflict(store, active, worker, &config.project_id),
         COORDINATED_WORKER_OCCUPIED,
     )?;
@@ -20282,6 +20296,69 @@ mod tests {
                 .filter(|event| event.kind == "human_accepted").count(), 1);
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
+    }
+
+    #[test]
+    fn reviewed_retry_preserves_exact_attempt_when_earlier_dependency_recovers() {
+        let mut store = fixture();
+        let initial = enabled(&store);
+        let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+        let configured = roster::set_worker_attempt_limit(
+            &store, &disabled.id, disabled.policy_revision, 4,
+        ).unwrap();
+        let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+        let (ticket, launched) = admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect independent components", "retry-route-evidence",
+            false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let plan = work_items::decode_plan(
+            r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"child","summary":"Inspect child","parentRequestKey":"root"}]"#,
+        ).unwrap();
+        let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+        let child = items.iter().find(|item| item.request_key == "child").unwrap();
+        // Separate creation times give the dependent the earlier native queue position.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let peer_plan = work_items::decode_plan(
+            r#"[{"requestKey":"peer","summary":"Inspect peer"}]"#,
+        ).unwrap();
+        let peer = work_items::plan_batch(
+            &store, id, get_ticket(&store, id).unwrap().revision, &peer_plan,
+        ).unwrap().remove(0);
+        assert!(child.created_at < peer.created_at);
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let (_, _, _, packet) = retry_blocked_at_revision(&mut store, id, revision, false).unwrap();
+        assert!(packet.contains(items[0].id.as_str()));
+        let root_session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &root_session, true, "Root evidence").unwrap());
+        let waiting = get_ticket(&store, id).unwrap();
+        let blocked = accept(&store, id, waiting.revision).unwrap();
+        for (key, item) in [("child-attempt", child), ("peer-attempt", &peer)] {
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let request = headless_dispatch::enqueue_plan(&store, id, revision, key).unwrap();
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, revision, false, Some(&request),
+            ).unwrap();
+            assert!(packet.contains(item.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, false, "Provider failed").unwrap());
+        }
+        assert_eq!(get_ticket(&store, id).unwrap().state, blocked.state);
+        // A temporarily missing dependency excludes the earlier failed child at
+        // confirmation. Recovery before dispatch must not redirect the retry.
+        store.db.execute("UPDATE sa_assignments SET result='' WHERE session_id=?1", [&root_session]).unwrap();
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let request = headless_dispatch::enqueue_plan(&store, id, revision, "retry-peer").unwrap();
+        store.db.execute("UPDATE sa_assignments SET result='Root evidence' WHERE session_id=?1", [&root_session]).unwrap();
+        assert_eq!(next_work_item(&store, id).unwrap().unwrap().id, child.id);
+        let (_, _, _, packet) = retry_blocked_with_request(
+            &mut store, id, revision, false, Some(&request),
+        ).unwrap();
+        assert!(packet.contains(peer.id.as_str()));
+        assert!(!packet.contains(child.id.as_str()));
+        assert_eq!(assignments(&store, id, 10).unwrap().len(), 4);
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
     }
 
     #[test]

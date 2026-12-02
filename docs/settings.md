@@ -1,17 +1,19 @@
 # Settings
 
-Settings is a full page with ten sections in the left column, opening on Recommended. A section with several pages shows them in a segmented control at the top of the content. Preferences save automatically. Every page can also be opened from the command palette: search its name, such as "providers" or "skills".
+Settings is a full page with twelve sections in the left column, opening on Recommended. A section with several pages shows them in a segmented control at the top of the content. Preferences save automatically. Every page can also be opened from the command palette: search its name, such as "providers" or "skills".
 
 | Section | Pages |
 | --- | --- |
 | Recommended | Recommended |
 | General | General |
+| Notifications | Notifications |
 | Appearance | Appearance |
 | Voice | Voice |
 | Agents | Harnesses, Providers, Agent teams, Model routing |
 | Schedules | Schedules |
 | Tools | Add-ons, Skills, Rules & library |
 | Feature controls | Feature controls (Extended) |
+| Git | Commits |
 | Connections | Cloud sandboxes, Remote access, GitHub, PandaOS |
 | About | About |
 
@@ -42,7 +44,7 @@ organization policies can still affect authentication; see
 
 **Agents → Agent teams** holds named teams and the classic Team setup switch. **Agents → Model routing** holds [Panda Router](model-routing.md) and the models teams may use.
 
-**Schedules** lists every thread's [wake-ups and timed messages](schedules.md). **Tools → Add-ons** holds tools and integrations, Jev, and the [capabilities and cache](capabilities.md) fold. **Tools → Skills** [manages installed skills](skill-manager.md) across agents and projects. **Tools → Rules & library** is the [skills library](skills-library.md). **Connections** holds [cloud sandboxes](cloud-agents.md), [remote access](remote-access.md), GitHub and [PandaOS](pandaos.md) (set up and connect PandaOS boxes and `boat` servers). **About** holds the version, updates, resource usage and support details; **Third-party notices** opens the notices file bundled with the app.
+**Schedules** lists every thread's [wake-ups and timed messages](schedules.md). **Tools → Add-ons** holds tools and integrations, Jev, and the [capabilities and cache](capabilities.md) fold. **Tools → Skills** [manages installed skills](skill-manager.md) across agents and projects. **Tools → Rules & library** is the [skills library](skills-library.md). **Git → Commits** picks the agent and model that write commit messages (Claude Code, Codex, OpenCode, Antigravity and the Claude-compatible plans) and whether the agent reads the whole working tree or only the index; the preference stays in this window. The agent runs once, only when you ask for a message from the Changes view, with no tools (OpenCode with every permission denied; the Claude-compatible plans on their own endpoint and saved key), and never commits. **Connections** holds [cloud sandboxes](cloud-agents.md), [remote access](remote-access.md), GitHub and [PandaOS](pandaos.md) (set up and connect PandaOS boxes and `boat` servers). **About** holds the version, updates, resource usage and support details; **Third-party notices** opens the notices file bundled with the app.
 
 **Connections → PandaOS** sets up PandaOS boxes and self-hosted `boat` servers; start with the
 [Quick Start](pandaos.md#quick-start-which-setup-should-i-pick).

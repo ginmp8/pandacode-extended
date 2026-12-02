@@ -1,5 +1,13 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-02 — Upstream 0.3.171 reconciliation closure
+
+- [x] Reconcile all 183 source delta paths; verify all 155 exact imports, 28 reviewed adaptations and complete source inventory.
+- [x] Align six application-version fields and 215 original source release-note hashes with the source baseline.
+- [x] Run source-exact focused Node tests (12/12).
+- [ ] Verify full exact-SHA CI, release scripts, native retry/harness and Settings acceptance, and installer identity.
+- [ ] Resolve PandaOS external relay drift without weakening integrity checks. No distribution approval.
+
 ## 2026-12-02 — Upstream 0.3.170 reconciliation
 
 - [x] Reconcile all nine changed source paths and preserve existing Extended controls and dependency resolutions.

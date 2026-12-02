@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-02 — Upstream 0.3.171 reconciliation closure
+
+Live operation of the five new harnesses, retry/resume with independent-context bots, the macOS solid-surface behavior, mobile and native Settings On/Off still require acceptance. The PandaOS drift guard remains a mandatory failure on the parent; its external vendored relay must be reconciled without weakening the gate. The last previously verified installer version is 0.3.165; no 0.3.171 installer is verified.
+
 ## 2026-12-02 — Upstream 0.3.170 reconciliation
 
 A lost Claude-family session requires the user to send the message again; native harness-only state is not restored. Live refusal/recovery and fresh-context bot acceptance remain unverified. Parent PandaOS relay drift remains a mandatory CI failure. No 0.3.170 installer has been verified.

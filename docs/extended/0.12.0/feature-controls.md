@@ -1,5 +1,11 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-02 — Upstream 0.3.171 reconciliation closure
+
+Preserve the Extended bot pause, fresh-context policy, Feature controls page and tests, Connect/master and direct-route admission, MCP/cloud/credential/VM controls, schema 38 rollback compatibility and dependency pins. New ordinary bot turns still run the independent-context hook; a retry reuses the same failed turn rather than resetting it as a new turn. The gateway keeps both the existing pause/fresh-context checks and upstream busy-team admission. The internal MCP always-load change retains the loopback bearer, and upstream Full access keeps always-ask cloud actions and ambiguous lasting approvals gated. Existing web host-switch regression is stricter than the incoming port-collision retry and is retained. Native On/Off and live harness acceptance remain unverified.
+
+The new auto-settle and worktree-removal settings remain independently opt-in. Source-exact local preference and removal-policy tests passed; no worktrees or branches were removed during this reconciliation.
+
 ## 2026-12-02 — Upstream 0.3.170 reconciliation
 
 The upstream stale-resume recovery is integrated without altering existing controls; the Extended fresh-context bot opt-out in context_recovery remains in place. Native Settings On/Off acceptance remains unverified.

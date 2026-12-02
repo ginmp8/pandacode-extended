@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-02 — Upstream 0.3.171 reconciliation closure
+
+Application version-only changes in the desktop npm/Cargo manifests and lockfiles preserve the existing dependency resolutions and overrides. The earlier mobile Expo image-manipulator 58.0.16 addition remains integrated with Extended dependency pins. Parent npm and RustSec audits passed; the new candidate audits are pending. No new dependency security claim is made.
+
 ## 2026-12-02 — Upstream 0.3.170 reconciliation
 
 Upstream 0.3.170 changes only application-version fields in npm and Cargo manifests/locks; existing dependency resolutions and hardening are retained. Parent npm and RustSec audits passed; new-SHA audits remain pending.

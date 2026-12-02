@@ -1,5 +1,9 @@
 # PandaCode Extended documentation
 
+## 2026-12-02 — Upstream 0.3.171 reconciliation closure
+
+The candidate now inherits app 0.3.171 from fork `20a00a40a1ccb9a9de9806e709911d04f92cdddf`. All 183 changed source paths are structurally reconciled; original note history and six version fields advance together. [Candidate details](0.12.0/README.md) and [parity contract](upstream/parity-contract.md). Planned distribution remains 0.12.0 (DRAFT).
+
 ## 2026-12-02 — Upstream 0.3.170 reconciliation
 
 The current candidate inherits upstream application 0.3.170; the planned Extended distribution remains 0.12.0 (DRAFT). See [candidate details](0.12.0/README.md) and [parity contract](upstream/parity-contract.md).

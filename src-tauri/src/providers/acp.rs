@@ -74,9 +74,16 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         }
         "cline" => super::cline::configure(command, config),
         "kilo" => super::kilo::configure(command),
+        "goose" => super::goose::configure(command),
+        "qwen" => super::qwen::configure(command),
+        "letta" => super::letta::configure(command),
+        "fx" => super::fx::configure(command),
         "devin" => super::devin::configure(command),
         "cursor" => super::cursor::configure(command),
         "hermes" => super::hermes::configure(command, config),
+        "vibe" => {
+            super::vibe::configure(command);
+        }
         "antigravity" => {
             configure_antigravity_base(command, config);
             antigravity_gemini_dir(command);
@@ -339,11 +346,20 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "commandcode"
             | "cline"
             | "kilo"
+            | "goose"
+            | "qwen"
+            | "letta"
+            | "fx"
             | "github-copilot"
             | "devin"
             | "hermes"
             | "cursor"
+            | "vibe"
     )
+}
+
+pub(super) fn stop_before_prompt_returns(provider: &str, phase: u8) -> bool {
+    phase == 0 && is_acp_provider(provider)
 }
 
 fn session_capability(capabilities: &Value, name: &str) -> bool {
@@ -509,6 +525,11 @@ pub(super) fn options<'a>(config: &'a Value, category: &str) -> Option<&'a Value
         .find(|option| option["id"] == category)
         .or_else(|| selects().find(|option| option["category"] == category))
 }
+fn effort_option<'a>(provider: &str, config: &'a Value) -> Option<&'a Value> {
+    options(config, "thought_level")
+        .or_else(|| options(config, "effort"))
+        .or_else(|| (provider == "vibe").then(|| options(config, "thinking")).flatten())
+}
 pub(super) fn choices(option: &Value) -> Vec<&Value> {
     option["options"]
         .as_array()
@@ -604,6 +625,14 @@ impl Protocol {
                     return Err("Hermes Agent is not configured with a default model. Run `hermes model` or `hermes acp --setup` in a terminal (or set model.default in ~/.hermes/config.yaml), then retry.".into());
                 }
             }
+            // fx refuses initialize itself while signed out, with the
+            // gateway sign-in guidance in a plain -32600 error.
+            if self.config.provider == "fx"
+                && value["error"]["code"] == -32600
+                && value["error"]["message"].as_str().is_some_and(|m| m.contains("AI Gateway"))
+            {
+                return Err(super::fx::SIGN_IN.into());
+            }
             // Antigravity answers -32000 for sign-in and for an exhausted quota
             // or rate limit. Reporting a limit surfaces the quota/reset notice
             // instead of asking for a login (and rotates any pooled account if
@@ -659,6 +688,10 @@ impl Protocol {
                         "commandcode" => super::commandcode::SIGN_IN.into(),
                         "cline" => super::cline::SIGN_IN.into(),
                         "kilo" => super::kilo::SIGN_IN.into(),
+                        "goose" => super::goose::SIGN_IN.into(),
+                        "qwen" => super::qwen::SIGN_IN.into(),
+                        "letta" => super::letta::SIGN_IN.into(),
+                        "fx" => super::fx::SIGN_IN.into(),
                         "devin" => super::devin::SIGN_IN.into(),
                         "cursor" => super::cursor::SIGN_IN.into(),
                         other => format!("{other} requires authentication. Sign in using its own CLI or official extension, then retry."),
@@ -760,7 +793,12 @@ impl Protocol {
                             "This harness does not advertise image input. Remove the images or update the harness.".into()
                         });
                     }
-                    if self.mcp_server.is_some() && capabilities["mcpCapabilities"]["http"] != true
+                    if self.mcp_server.is_some()
+                        && capabilities["mcpCapabilities"]["http"] != true
+                        && !super::vibe::supports_unadvertised_http_mcp(
+                            self.config.provider.as_str(),
+                            result,
+                        )
                     {
                         if self.mcp_required {
                             return Err("This harness does not advertise HTTP MCP support required for PandaCode tools. Update its ACP server.".into());
@@ -957,6 +995,10 @@ impl Protocol {
             let copilot = self.config.provider == "github-copilot";
             let policy: Option<fn(&str, &str) -> Option<&'static str>> = match self.config.provider.as_str() {
                 "kilo" => Some(super::kilo::permission),
+                "goose" => Some(super::goose::permission),
+                "qwen" => Some(super::qwen::permission),
+                "letta" => Some(super::letta::permission),
+                "fx" => Some(super::fx::permission),
                 "cursor" => Some(super::cursor::permission),
                 _ => None,
             };
@@ -1093,6 +1135,8 @@ impl Protocol {
                     && self.tools.get(field(&value["params"]["toolCall"], "toolCallId"))
                         .is_some_and(|tool| DEEPSEEK_EDIT_TOOLS.contains(&tool.name.as_str())));
             let auto = self.config.mode == "full" || (self.config.mode == "auto" && edit);
+            // More than one one-time allow reads as a question in every mode, Full
+            // access included: never guess between grants.
             if auto && one_allow && !structured_question {
                 let selected = options
                     .unwrap()
@@ -1281,10 +1325,21 @@ impl Protocol {
             &[super::commandcode::mode_id(&self.config.mode)]
         } else if self.config.provider == "kilo" {
             &[super::kilo::mode_id(&self.config.mode)]
+        } else if self.config.provider == "goose" {
+            &[super::goose::mode_id(&self.config.mode)]
+        } else if self.config.provider == "qwen" {
+            &[super::qwen::mode_id(&self.config.mode)]
+        } else if self.config.provider == "letta" {
+            &[super::letta::mode_id(&self.config.mode)]
+        } else if self.config.provider == "fx" {
+            &[super::fx::mode_id(&self.config.mode)]
         } else if self.config.provider == "devin" {
             &[super::devin::mode_id(&self.config.mode)]
         } else if self.config.provider == "cursor" {
             &[super::cursor::mode_id(&self.config.mode)]
+        } else if self.config.provider == "vibe" {
+            &[super::vibe::mode_id(&self.config.mode)
+                .ok_or("Mistral Vibe does not yet support this task mode in PandaCode.")?]
         } else if self.config.provider == "hermes" {
             match self.config.mode.as_str() {
                 "auto" => &["accept_edits", "default"],
@@ -1350,7 +1405,7 @@ impl Protocol {
         // one must fail the run rather than silently widen access.
         let permission_modes = matches!(
             self.config.provider.as_str(),
-            "opencode" | "kilo" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
+            "opencode" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity" | "vibe"
         );
         if let Some(option) = options(&self.acp_config, "mode") {
             let found = candidates
@@ -1383,14 +1438,14 @@ impl Protocol {
         } else if self.config.mode == "plan"
             || matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "kilo" | "goose" | "qwen" | "letta" | "fx" | "devin" | "cursor" | "antigravity" | "vibe"
             )
         {
             // With no mode information at all (a bare resumed session, for
             // instance) the run still fails rather than guess.
             return Err(if matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "kilo" | "goose" | "qwen" | "letta" | "fx" | "devin" | "cursor" | "antigravity" | "vibe"
             ) {
                 mode_unadvertised(&self.config.provider)
             } else {
@@ -1441,7 +1496,12 @@ impl Protocol {
     /// treats more than one allow as a question) does not apply.
     fn devin_permission(&mut self, value: Value, mut step: Step) -> Result<Step, String> {
         let plan_exit = super::devin::is_plan_exit(&value);
-        let one_allow = value["params"]["options"].as_array().is_some_and(|options| options.iter().any(|option| option["optionId"] == "allow_once"));
+        // Full access answers only an unambiguous request: an `allow_once` option and no
+        // other one-time allow to choose between (several read as a question, as elsewhere).
+        let one_allow = value["params"]["options"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["optionId"] == "allow_once")
+                && options.iter().filter(|option| option["kind"] == "allow_once").count() == 1
+        });
         if self.config.mode == "full" && one_allow && !plan_exit {
             step.write.push(super::devin::decision(&value, true));
             return Ok(step);
@@ -1542,7 +1602,7 @@ impl Protocol {
             let option = if self.config.provider == "cursor" {
                 super::cursor::effort_option(&self.acp_config, Some(effort))
             } else {
-                options(&self.acp_config, "thought_level").or_else(|| options(&self.acp_config, "effort"))
+                effort_option(&self.config.provider, &self.acp_config)
             };
             match option {
                 Some(option) if self.unchanged(option, effort) => self.kimi_prompt(step),
@@ -1759,7 +1819,21 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
     let current = options(metadata, "model")
         .map(|option| field(option, "currentValue"))
         .unwrap_or_else(|| field(&metadata["models"], "currentModelId"));
-    let effort_option = options(metadata, "thought_level").or_else(|| options(metadata, "effort"));
+    // A harness may report no model list but a current model (Qwen Code with
+    // OpenAI-compatible auth); still offer that model so it can be picked
+    // explicitly and carry its reported effort choices.
+    if models.len() == 1 && valid_model_id(current) && current != "default" {
+        models.push(ModelInfo {
+            speed_tiers: Vec::new(),
+            id: current.into(),
+            name: model_text(None, current, 160),
+            description: String::new(),
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            context_window: None,
+        });
+    }
+    let effort_option = effort_option(provider, metadata);
     let mut advertised_effort_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     if let Some(effort) = effort_option {
         for choice in choices(effort) {
@@ -1777,7 +1851,9 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
             }
         }
         for model in models.iter_mut().filter(|model| {
-            model.id == current || (provider == "deepseek" && model.id != "default")
+            model.id == current
+                || (provider == "vibe" && model.id == "default" && !current.is_empty())
+                || (provider == "deepseek" && model.id != "default")
         }) {
             model.reasoning_efforts = choices(effort)
                 .into_iter()
@@ -2887,6 +2963,47 @@ mod tests {
     }
 
     #[test]
+    fn vibe_thinking_is_discovered_for_the_current_model_and_default() {
+        let metadata = json!({"configOptions":[
+            {"id":"model","category":"model","type":"select","currentValue":"glm",
+             "options":[{"value":"glm","name":"GLM"},{"value":"mistral","name":"Mistral"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high",
+             "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"max","name":"Max"}]}
+        ]});
+        let models = parse_models_for("vibe", &metadata);
+        for id in ["default", "glm"] {
+            let model = models.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.reasoning_efforts.iter().map(|effort| effort.id.as_str()).collect::<Vec<_>>(), ["low", "high", "max"]);
+            assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+        }
+        assert!(models.iter().find(|model| model.id == "mistral").unwrap().reasoning_efforts.is_empty());
+        assert!(parse_models_for("kilo", &metadata).iter().all(|model| model.reasoning_efforts.is_empty()));
+    }
+
+    #[test]
+    fn vibe_applies_the_selected_models_advertised_thinking_before_prompting() {
+        let mut cfg = config("vibe");
+        cfg.model = "mistral".into();
+        cfg.reasoning_effort = Some("medium".into());
+        let mut p = Protocol::new(cfg);
+        p.receive(capabilities()).unwrap();
+        let session = json!({"sessionId":"remote","configOptions":[
+            {"id":"mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"}]},
+            {"id":"model","category":"model","type":"select","currentValue":"glm","options":[{"value":"glm"},{"value":"mistral"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"high"},{"value":"max"}]}
+        ]});
+        assert_eq!(p.receive(response(2, session)).unwrap().write[0]["params"]["configId"], "mode");
+        assert_eq!(p.receive(response(4, json!({}))).unwrap().write[0]["params"]["value"], "mistral");
+        let settings = json!({"configOptions":[
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+        ]});
+        let thinking = p.receive(response(5, settings)).unwrap();
+        assert_eq!(thinking.write[0]["params"]["configId"], "thinking");
+        assert_eq!(thinking.write[0]["params"]["value"], "medium");
+        assert_eq!(p.receive(response(6, json!({}))).unwrap().write[0]["method"], "session/prompt");
+    }
+
+    #[test]
     fn opencode_selects_later_models_from_large_flat_and_grouped_catalogs() {
         for grouped in [false, true] {
             for effort in [None, Some("max")] {
@@ -3384,6 +3501,52 @@ mod tests {
     }
 
     #[test]
+    fn vibe_http_mcp_is_accepted_when_capability_advertisement_is_missing() {
+        let bridge = json!({
+            "type": "http",
+            "name": "pandacode_architect",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer test"}]
+        });
+        let mut p = Protocol::new(config("vibe"));
+        p.mcp_server = Some(bridge.clone());
+        let step = p
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": {"image": true}
+                    },
+                    "agentInfo": {
+                        "name": "@mistralai/mistral-vibe",
+                        "title": "Mistral Vibe",
+                        "version": "3.1.5"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(step.write[0]["method"], "session/new");
+        assert_eq!(step.write[0]["params"]["mcpServers"], json!([bridge]));
+
+        let mut explicit_unsupported = Protocol::new(config("vibe"));
+        explicit_unsupported.mcp_server = Some(json!({"type":"http","name":"pandacode_architect"}));
+        let error = explicit_unsupported
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"mcpCapabilities": {"http": false}},
+                    "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.1.5"}
+                }
+            }))
+            .err()
+            .unwrap();
+        assert!(error.contains("HTTP MCP"));
+    }
+
+    #[test]
     fn a_generic_harness_without_the_selected_mode_runs_in_its_own_mode() {
         // A generic harness whose own modes lack a plan choice (#269) keeps the session
         // alive and PandaCode enforces the read-only plan rules instead.
@@ -3556,11 +3719,14 @@ mod tests {
         }
     }
     #[test]
-    fn full_acp_permissions_do_not_answer_questions_or_guess_between_grants() {
+    fn full_acp_permissions_take_a_single_grant_but_never_guess_between_grants() {
         for provider in ["opencode", "antigravity"] {
-            for options in [
-                json!([{"optionId":"q0_opt_0","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]),
-                json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]),
+            for (options, selected) in [
+                (json!([{"optionId":"q0_opt_0","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]), false),
+                (json!([{"optionId":"q12_opt_0","kind":"allow_once"},{"optionId":"q12_opt_1","kind":"allow_once"}]), false),
+                // Two one-time allows read as a question, as before Full access answered itself.
+                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]), false),
+                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]), true),
             ] {
                 let mut cfg = config(provider);
                 cfg.mode = "full".into();
@@ -3569,14 +3735,52 @@ mod tests {
                 let mut request = permission();
                 request["params"]["options"] = options;
                 let step = p.receive(request).unwrap();
-                assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
-                assert!(step.events.iter().any(|event| event.kind == "status"));
+                if selected {
+                    assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "selected");
+                    assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "one");
+                    assert!(!step.events.iter().any(|event| event.kind == "approval"));
+                } else {
+                    assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+                    assert!(step.events.iter().any(|event| event.kind == "status"));
+                }
             }
         }
         let full: Value = serde_json::from_str(&configuration("full")).unwrap();
         assert_eq!(full["permission"]["*"], "allow");
         assert_eq!(full["agent"]["build"]["permission"]["*"], "allow");
         assert_eq!(full["agent"]["plan"]["permission"]["*"], "allow");
+    }
+
+    #[test]
+    fn full_acp_permissions_keep_lasting_only_grants_interactive() {
+        for provider in ["opencode", "antigravity"] {
+            let mut cfg = config(provider);
+            cfg.mode = "full".into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            let mut request = permission();
+            request["params"]["options"] = json!([{"optionId":"always","kind":"allow_always"}]);
+            let step = p.receive(request).unwrap();
+            assert!(step.write.is_empty());
+            assert!(step.events.iter().any(|event| event.kind == "approval"));
+        }
+    }
+
+    #[test]
+    fn auto_edit_acp_permissions_do_not_select_between_multiple_grants() {
+        for provider in ["opencode", "antigravity"] {
+            let mut cfg = config(provider);
+            cfg.mode = "auto".into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            let mut request = permission();
+            request["params"]["toolCall"]["kind"] = json!("edit");
+            request["params"]["options"] = json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]);
+            let step = p.receive(request).unwrap();
+            assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+            assert!(step.events.iter().any(|event| event.kind == "status"));
+            assert!(!step.events.iter().any(|event| event.kind == "approval"));
+        }
     }
 
     #[test]
@@ -3607,6 +3811,64 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn vibe_requires_the_selected_advertised_approval_policy() {
+        let session = json!({
+            "configOptions": [{
+                "id": "mode", "category": "mode", "type": "select",
+                "currentValue": "accept-edits",
+                "options": [
+                    {"value": "ask", "name": "Ask"},
+                    {"value": "accept-edits", "name": "Accept Edits"},
+                    {"value": "auto-approve", "name": "Auto Approve"}
+                ]
+            }]
+        });
+        for (mode, expected) in [("ask", "ask"), ("auto", "accept-edits"), ("full", "auto-approve")] {
+            let mut cfg = config("vibe");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            p.acp_config = session.clone();
+            let mut step = Step::default();
+            p.acp_mode(&mut step).unwrap();
+            assert_eq!(step.write[0]["method"], "session/set_config_option");
+            assert_eq!(step.write[0]["params"]["value"], expected);
+        }
+        for mode in ["ask", "auto", "full", "plan"] {
+            let mut cfg = config("vibe");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            p.acp_config = json!({});
+            assert!(p.acp_mode(&mut Step::default()).is_err(), "{mode}");
+        }
+        let mut p = Protocol::new(config("vibe"));
+        p.acp_config = json!({
+            "configOptions": [{
+                "id": "mode", "category": "mode", "type": "select",
+                "currentValue": "accept-edits",
+                "options": [{"value": "accept-edits", "name": "Accept Edits"}]
+            }]
+        });
+        assert!(p.acp_mode(&mut Step::default()).is_err());
+        let mut cfg = config("vibe");
+        cfg.mode = "plan".into();
+        let mut p = Protocol::new(cfg);
+        p.acp_config = session;
+        assert!(p.acp_mode(&mut Step::default()).is_err());
+    }
+
+    #[test]
+    fn vibe_starts_without_arguments_and_disables_telemetry() {
+        let mut command = Command::new("vibe-acp");
+        configure(&mut command, &config("vibe"));
+        assert!(command.as_std().get_args().next().is_none());
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "VIBE_ENABLE_TELEMETRY" && value.is_some_and(|value| value == "false")
+        }));
+    }
+
     #[test]
     fn commands_use_supported_binary_args_and_permissions_are_process_local() {
         let mut c = Command::new("opencode");
@@ -4634,6 +4896,14 @@ mod tests {
         assert!(p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"cancelled"}})));
         assert!(!p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":2000,"method":"session/update"})));
         assert!(!p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":2001,"result":{}})));
+    }
+
+    #[test]
+    fn vibe_uses_acp_cancel_settlement() {
+        assert!(stop_before_prompt_returns("vibe", 0));
+        assert!(!stop_before_prompt_returns("vibe", 1));
+        let vibe = Protocol::new(config("vibe"));
+        assert!(vibe.acp_stop_settled(&json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}})));
     }
 
     #[test]

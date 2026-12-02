@@ -145,10 +145,15 @@ pub fn update_config(changes: &Value) -> Result<ColabConfig> {
         if !is_connected() {
             return Err(SIGN_IN_FIRST.into());
         }
-        let mut settings = super::super::settings();
-        let next = apply_options(&options(), changes)?;
-        settings.providers.insert(PROVIDER.into(), next);
-        super::super::save_settings(&settings)?;
+        super::super::update_settings(|settings| {
+            if !settings.providers.contains_key(PROVIDER) || super::super::secret(SECRET).is_none() {
+                return Err(SIGN_IN_FIRST.into());
+            }
+            let current = settings.providers.get(PROVIDER).cloned().unwrap_or_default();
+            let next = apply_options(&current, changes)?;
+            settings.providers.insert(PROVIDER.into(), next);
+            Ok(())
+        })?;
     }
     Ok(config())
 }
@@ -168,12 +173,13 @@ pub(crate) fn signed_in_options(current: &BTreeMap<String, String>, email: &str,
 pub(crate) fn persist(email: &str, mode: &str, secret: &OAuthSecret) -> Result<String> {
     let _saving = saving();
     secret.save()?;
-    let mut settings = super::super::settings();
-    let next = signed_in_options(&options(), email, mode)?;
-    let line = next.get("detail").cloned().unwrap_or_default();
-    settings.providers.insert(PROVIDER.into(), next);
-    super::super::save_settings(&settings)?;
-    Ok(line)
+    super::super::update_settings(|settings| {
+        let current = settings.providers.get(PROVIDER).cloned().unwrap_or_default();
+        let next = signed_in_options(&current, email, mode)?;
+        let line = next.get("detail").cloned().unwrap_or_default();
+        settings.providers.insert(PROVIDER.into(), next);
+        Ok(line)
+    })
 }
 
 /// `cloud_connect` for Colab: `authMode: "adc"` connects with gcloud's existing login;
@@ -211,9 +217,10 @@ pub fn disconnect() -> Result<()> {
         block(oauth::revoke(&Urls::default(), &token));
     }
     super::super::remove_secret(SECRET);
-    let mut settings = super::super::settings();
-    settings.providers.remove(PROVIDER);
-    super::super::save_settings(&settings)?;
+    super::super::update_settings(|settings| {
+        settings.providers.remove(PROVIDER);
+        Ok(())
+    })?;
     if let Ok(path) = store::path() {
         let _ = std::fs::remove_file(path);
     }

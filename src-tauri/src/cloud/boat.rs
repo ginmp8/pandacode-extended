@@ -175,17 +175,19 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     }
     let login = http::block(Boat::new(api.clone(), key.to_string()).login())?;
     super::set_secret(KEY, key)?;
-    let mut settings = super::settings();
-    let mut saved = BTreeMap::from([("detail".to_string(), login)]);
-    saved.extend(api.map(|url| ("apiUrl".to_string(), url)));
-    settings.providers.insert("boat".into(), saved);
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        let mut saved = BTreeMap::from([("detail".to_string(), login)]);
+        saved.extend(api.map(|url| ("apiUrl".to_string(), url)));
+        settings.providers.insert("boat".into(), saved);
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret(KEY);
-    let mut settings = super::settings();
-    settings.providers.remove("boat");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("boat");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Boat::connected()?))

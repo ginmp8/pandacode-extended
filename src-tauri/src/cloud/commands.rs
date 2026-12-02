@@ -61,16 +61,17 @@ pub async fn cloud_set_inherit_environment(provider: String, inherit: bool) -> R
         if matches!(provider.as_str(), "railway" | "netlify" | "agentcore") {
             return Err("This provider cannot host cloud agents, so there is no environment to inherit.".into());
         }
-        let mut settings = super::settings();
-        if inherit {
-            settings.providers.entry(provider.clone()).or_default().insert("inheritEnvironment".into(), "true".into());
-        } else if let Some(options) = settings.providers.get_mut(&provider) {
-            options.remove("inheritEnvironment");
-            if options.is_empty() {
-                settings.providers.remove(&provider);
+        super::update_settings(|settings| {
+            if inherit {
+                settings.providers.entry(provider.clone()).or_default().insert("inheritEnvironment".into(), "true".into());
+            } else if let Some(options) = settings.providers.get_mut(&provider) {
+                options.remove("inheritEnvironment");
+                if options.is_empty() {
+                    settings.providers.remove(&provider);
+                }
             }
-        }
-        super::save_settings(&settings)?;
+            Ok(())
+        })?;
         Ok(connections())
     })
     .await
@@ -95,10 +96,11 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 let daytona = Daytona::new(api.clone(), key.trim().to_string(), text("organization"));
                 block(daytona.list())?;
                 super::set_secret("daytona_key", key.trim())?;
-                let mut settings = super::settings();
-                settings.daytona_api_url = api;
-                settings.daytona_organization = text("organization");
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.daytona_api_url = api;
+                    settings.daytona_organization = text("organization");
+                    Ok(())
+                })?;
             }
             "cloudflare" => {
                 let account = text("account").ok_or("Enter your Cloudflare account ID.")?;
@@ -108,36 +110,40 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 block(super::cloudflare::verify_token(key.trim(), &account))?;
                 let _mutation = CLOUDFLARE_LIST.mutation();
                 super::set_secret("cloudflare_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.cloudflare_account = Some(account);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.cloudflare_account = Some(account);
+                    Ok(())
+                })?;
             }
             "vercel" => {
                 let team = text("team");
                 let (project_id, team_id) = vercel_ids(text("projectId"), text("teamId"))?;
                 block(verify_vercel(key.trim(), team_id.as_deref().or(team.as_deref())))?;
                 super::set_secret("vercel_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.vercel_team = team;
-                set_option(&mut settings, "vercel", "projectId", project_id);
-                set_option(&mut settings, "vercel", "teamId", team_id);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.vercel_team = team;
+                    set_option(settings, "vercel", "projectId", project_id);
+                    set_option(settings, "vercel", "teamId", team_id);
+                    Ok(())
+                })?;
             }
             "railway" => {
                 let workspace = text("workspace");
                 block(verify_railway(RAILWAY_API, key.trim(), workspace.as_deref()))?;
                 super::set_secret("railway_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.railway_workspace = workspace;
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.railway_workspace = workspace;
+                    Ok(())
+                })?;
             }
             "netlify" => {
                 let site = netlify_site_id(text("siteId"))?;
                 block(verify_netlify(NETLIFY_API, key.trim(), site.as_deref()))?;
                 super::set_secret("netlify_token", key.trim())?;
-                let mut settings = super::settings();
-                set_option(&mut settings, "netlify", "siteId", site);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    set_option(settings, "netlify", "siteId", site);
+                    Ok(())
+                })?;
             }
             // Google Cloud uses gcloud's own login; PandaCode stores only the project and region.
             "gcloud" => {
@@ -154,11 +160,12 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                     return Err("That does not look like a Google Cloud zone (for example us-central1-a).".into());
                 }
                 super::deploy::gcloud_verify(&project, region.as_deref())?;
-                let mut settings = super::settings();
-                settings.gcloud_project = Some(project);
-                settings.gcloud_region = region;
-                set_option(&mut settings, "gcloud", "zone", zone);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.gcloud_project = Some(project);
+                    settings.gcloud_region = region;
+                    set_option(settings, "gcloud", "zone", zone);
+                    Ok(())
+                })?;
             }
             // AWS uses the CLI's own login; PandaCode stores only the profile and region.
             "aws" => {
@@ -172,10 +179,11 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 }
                 Aws { profile: profile.clone(), region: region.clone() }.identity()?;
                 let _mutation = AWS_LIST.mutation();
-                let mut settings = super::settings();
-                settings.aws_profile = profile;
-                settings.aws_region = Some(region);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.aws_profile = profile;
+                    settings.aws_region = Some(region);
+                    Ok(())
+                })?;
             }
             // Docker uses the local (or configured remote) engine; PandaCode stores no credentials.
             "docker" => super::docker::connect(&options)?,
@@ -274,9 +282,10 @@ pub async fn cloud_setup_sandboxes(app: AppHandle) -> Result<Vec<Connection>> {
         ready.map_err(|e| format!("The Worker deployed but did not answer yet ({e}). Try again in a minute."))?;
         let mutation = CLOUDFLARE_LIST.mutation();
         super::set_secret("cloudflare_worker_token", &secret)?;
-        let mut settings = super::settings();
-        settings.cloudflare_worker_url = Some(url);
-        super::save_settings(&settings)?;
+        super::update_settings(|settings| {
+            settings.cloudflare_worker_url = Some(url);
+            Ok(())
+        })?;
         drop(mutation);
         let _ = app.emit("vm-changed", serde_json::json!({}));
         Ok(connections())
@@ -290,57 +299,64 @@ pub async fn cloud_disconnect(app: AppHandle, provider: String) -> Result<Vec<Co
         match provider.as_str() {
             "daytona" => {
                 super::remove_secret("daytona_key");
-                let mut settings = super::settings();
-                settings.daytona_api_url = None;
-                settings.daytona_organization = None;
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.daytona_api_url = None;
+                    settings.daytona_organization = None;
+                    Ok(())
+                })?;
             }
             // The Worker stays in the account; Settings says how to remove it.
             "cloudflare" => {
                 let _mutation = CLOUDFLARE_LIST.mutation();
                 super::remove_secret("cloudflare_worker_token");
                 super::remove_secret("cloudflare_token");
-                let mut settings = super::settings();
-                settings.cloudflare_worker_url = None;
-                settings.cloudflare_account = None;
-                settings.cloudflare_sandboxes.clear();
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.cloudflare_worker_url = None;
+                    settings.cloudflare_account = None;
+                    settings.cloudflare_sandboxes.clear();
+                    Ok(())
+                })?;
             }
             "vercel" => {
                 super::remove_secret("vercel_token");
-                let mut settings = super::settings();
-                settings.vercel_team = None;
-                settings.providers.remove("vercel");
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.vercel_team = None;
+                    settings.providers.remove("vercel");
+                    Ok(())
+                })?;
             }
             "railway" => {
                 super::remove_secret("railway_token");
-                let mut settings = super::settings();
-                settings.railway_workspace = None;
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.railway_workspace = None;
+                    Ok(())
+                })?;
             }
             "netlify" => {
                 super::remove_secret("netlify_token");
-                let mut settings = super::settings();
-                settings.providers.remove("netlify");
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.providers.remove("netlify");
+                    Ok(())
+                })?;
             }
             "gcloud" => {
-                let mut settings = super::settings();
-                settings.gcloud_project = None;
-                settings.gcloud_region = None;
-                settings.providers.remove("gcloud");
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.gcloud_project = None;
+                    settings.gcloud_region = None;
+                    settings.providers.remove("gcloud");
+                    Ok(())
+                })?;
             }
             "docker" => super::docker::disconnect()?,
             "colab" => super::colab::disconnect()?,
             "aws" => {
                 let _mutation = AWS_LIST.mutation();
                 aws_screen::close(None);
-                let mut settings = super::settings();
-                settings.aws_profile = None;
-                settings.aws_region = None;
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.aws_profile = None;
+                    settings.aws_region = None;
+                    Ok(())
+                })?;
             }
             other if super::sandbox::KEYED.contains(&other) => super::sandbox::disconnect(other)?,
             _ => return Err("Unknown cloud provider.".into()),
@@ -792,11 +808,12 @@ pub fn create(provider: &str, name: &str) -> Result<Machine> {
         "cloudflare" => {
             let _mutation = CLOUDFLARE_LIST.mutation();
             let machine = block(Cloudflare::connected()?.create(name))?;
-            let mut settings = super::settings();
-            if !settings.cloudflare_sandboxes.iter().any(|n| n == name) {
-                settings.cloudflare_sandboxes.push(name.to_string());
-                super::save_settings(&settings)?;
-            }
+            super::update_settings(|settings| {
+                if !settings.cloudflare_sandboxes.iter().any(|n| n == name) {
+                    settings.cloudflare_sandboxes.push(name.to_string());
+                }
+                Ok(())
+            })?;
             Ok(machine)
         }
         "aws-linux" | "aws-windows" => {
@@ -824,9 +841,10 @@ pub fn power(id: &str, action: &str) -> Result<()> {
             let _mutation = CLOUDFLARE_LIST.mutation();
             block(Cloudflare::connected()?.power(native, action))?;
             if action == "delete" {
-                let mut settings = super::settings();
-                settings.cloudflare_sandboxes.retain(|n| n != native);
-                super::save_settings(&settings)?;
+                super::update_settings(|settings| {
+                    settings.cloudflare_sandboxes.retain(|n| n != native);
+                    Ok(())
+                })?;
             }
             Ok(())
         }

@@ -532,9 +532,10 @@ mod tests {
         let token = "netlify-test-token";
         let site = "12345678-1234-4234-8234-123456789abc";
         super::super::set_secret("netlify_token", token).unwrap();
-        let mut settings = super::super::settings();
-        settings.providers.entry("netlify".into()).or_default().insert("siteId".into(), site.into());
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.entry("netlify".into()).or_default().insert("siteId".into(), site.into());
+            Ok(())
+        }).unwrap();
         let (command, secrets) = prepare("netlify", &["deploy".into()]).unwrap();
         assert!(!command.get_args().any(|arg| arg.to_string_lossy().contains(token)));
         let env = |key: &str| command.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
@@ -544,8 +545,10 @@ mod tests {
         assert_eq!(env("DO_NOT_TRACK"), Some(Some("1".into())));
         assert_eq!(env("DEBUG"), Some(None));
         assert_eq!(scrub(token, &secrets), "[redacted]");
-        settings.providers.remove("netlify");
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.remove("netlify");
+            Ok(())
+        }).unwrap();
         let (command, _) = prepare("netlify", &["deploy".into()]).unwrap();
         assert!(command.get_envs().any(|(key, value)| key == "NETLIFY_SITE_ID" && value.is_none()));
     }
@@ -608,9 +611,10 @@ mod tests {
     #[test]
     fn wrangler_gets_the_token_in_its_environment_only() {
         super::super::set_secret("cloudflare_token", "cf_token_for_tests").unwrap();
-        let mut settings = super::super::settings();
-        settings.cloudflare_account = Some("0123456789abcdef0123456789abcdef".into());
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.cloudflare_account = Some("0123456789abcdef0123456789abcdef".into());
+            Ok(())
+        }).unwrap();
         let Ok((command, secrets)) = prepare("wrangler", &["deploy".into()]) else { return };
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("cf_token_for_tests")), "{args:?}");

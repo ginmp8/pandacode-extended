@@ -98,10 +98,37 @@ pub struct Settings {
     pub providers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 pub fn settings() -> Settings {
-    secret_store::get(SERVICE, "settings").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+    load_settings().unwrap_or_default()
 }
-pub fn save_settings(settings: &Settings) -> crate::Result<()> {
+
+fn load_settings() -> Option<Settings> {
+    secret_store::get(SERVICE, "settings").and_then(|json| serde_json::from_str(&json).ok())
+}
+
+fn save_settings(settings: &Settings) -> crate::Result<()> {
     secret_store::set(SERVICE, "settings", &serde_json::to_string(settings).map_err(|e| e.to_string())?)
+}
+
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialize read-modify-write of the whole settings record across threads and app instances.
+pub(super) fn update_settings<R>(change: impl FnOnce(&mut Settings) -> crate::Result<R>) -> crate::Result<R> {
+    let _local = SETTINGS_LOCK.lock().map_err(|_| "Could not lock cloud settings.")?;
+    // Tests use the process-local secret store, not an application data directory.
+    #[cfg(not(test))]
+    let _file = {
+        let dir = secret_store::dir().ok_or("Cloud settings storage is not available yet.")?;
+        let path = dir.join("cloud-settings.lock");
+        secret_store::file_guard::lock_file(&path, &path, std::time::Duration::from_secs(3))
+            .map_err(|error| format!("Could not lock cloud settings: {error}"))?
+    };
+    let mut settings = settings();
+    let previous = settings.clone();
+    let result = change(&mut settings)?;
+    if settings != previous {
+        save_settings(&settings)?;
+    }
+    Ok(result)
 }
 pub fn secret(name: &str) -> Option<String> {
     secret_store::get(SERVICE, name)
@@ -140,9 +167,41 @@ mod tests {
         assert_eq!(shell_quote("echo 'hi' && ls"), r"'echo '\''hi'\'' && ls'");
     }
     #[test]
+    fn concurrent_settings_updates_preserve_unrelated_providers() {
+        let first = "__settings_regression_first";
+        let second = "__settings_regression_second";
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for provider in [first, second] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    update_settings(|settings| {
+                        settings.providers.entry(provider.into()).or_default()
+                            .insert("detail".into(), provider.into());
+                        Ok(())
+                    }).unwrap();
+                });
+            }
+        });
+        let saved = settings();
+        update_settings(|settings| {
+            settings.providers.remove(first);
+            settings.providers.remove(second);
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.providers[first]["detail"], first);
+        assert_eq!(saved.providers[second]["detail"], second);
+    }
+
+    #[test]
     fn settings_round_trip_through_the_secure_store() {
         let saved = Settings { daytona_api_url: Some("https://example.test/api".into()), cloudflare_sandboxes: vec!["a".into()], ..Settings::default() };
+        let _guard = SETTINGS_LOCK.lock().unwrap();
+        let previous = settings();
         save_settings(&saved).unwrap();
-        assert_eq!(settings(), saved);
+        let actual = settings();
+        save_settings(&previous).unwrap();
+        assert_eq!(actual, saved);
     }
 }

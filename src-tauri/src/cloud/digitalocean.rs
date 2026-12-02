@@ -341,17 +341,18 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     }
     block(DigitalOcean::new(None, key.into()).verify())?;
     super::set_secret("digitalocean_key", key)?;
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("digitalocean".into()).or_default();
-    if let Some(region) = region {
-        entry.insert("region".into(), region.into());
-    }
-    if let Some(size) = size {
-        entry.insert("size".into(), size.into());
-    }
-    let detail = detail(entry);
-    entry.insert("detail".into(), detail);
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("digitalocean".into()).or_default();
+        if let Some(region) = region {
+            entry.insert("region".into(), region.into());
+        }
+        if let Some(size) = size {
+            entry.insert("size".into(), size.into());
+        }
+        let detail = detail(entry);
+        entry.insert("detail".into(), detail);
+        Ok(())
+    })
 }
 /// Save the region and size new droplets use, from Settings → Cloud. Empty means "not set":
 /// the create-time defaults apply.
@@ -367,29 +368,31 @@ pub fn set_options(region: Option<String>, size: Option<String>) -> Result<()> {
     if let Some(size) = size {
         check_slug(size, "machine size", "s-2vcpu-4gb or c-2")?;
     }
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("digitalocean".into()).or_default();
-    match region {
-        Some(region) => { entry.insert("region".into(), region.into()); }
-        None => { entry.remove("region"); }
-    }
-    match size {
-        Some(size) => { entry.insert("size".into(), size.into()); }
-        None => { entry.remove("size"); }
-    }
-    let detail = detail(entry);
-    entry.insert("detail".into(), detail);
-    // A disconnect that raced this save removed the key; do not resurrect the entry.
-    if super::secret("digitalocean_key").is_none() {
-        return Err("Connect DigitalOcean in Settings → Cloud first.".into());
-    }
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("digitalocean".into()).or_default();
+        match region {
+            Some(region) => { entry.insert("region".into(), region.into()); }
+            None => { entry.remove("region"); }
+        }
+        match size {
+            Some(size) => { entry.insert("size".into(), size.into()); }
+            None => { entry.remove("size"); }
+        }
+        let detail = detail(entry);
+        entry.insert("detail".into(), detail);
+        // A disconnect that raced this save removed the key; do not resurrect the entry.
+        if super::secret("digitalocean_key").is_none() {
+            return Err("Connect DigitalOcean in Settings → Cloud first.".into());
+        }
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("digitalocean_key");
-    let mut settings = super::settings();
-    settings.providers.remove("digitalocean");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("digitalocean");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(DigitalOcean::connected()?))
@@ -605,9 +608,10 @@ mod tests {
     /// stay clear of the parallel suite's writes to the same store.
     #[tokio::test]
     async fn the_catalog_and_set_options_round_trip() {
-        let mut settings = super::super::settings();
-        settings.providers.remove("digitalocean");
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.remove("digitalocean");
+            Ok(())
+        }).unwrap();
         let (api, seen) = api();
         let page = api.catalog().await.unwrap();
         assert_eq!(page["regions"].as_array().unwrap().iter().map(|r| (r["value"].as_str().unwrap(), r["label"].as_str().unwrap())).collect::<Vec<_>>(), vec![("nyc1", "New York 1 (nyc1)"), ("fra1", "Frankfurt 1 (fra1)")]);

@@ -10982,10 +10982,14 @@ fn native_host_check_executes_real_manifest_and_binds_exact_checkout() {
     store.relink_project(&project, &checkout).unwrap();
     let root = store.workspace_root(&project, Some(&sid)).unwrap();
     let artifact = "b".repeat(64);
+    // Simulate an ordinary check queued before the task request was admitted.
+    crate::checks::validate_ordinary_turn_check_scope(&store, &sid, &project, &root).unwrap();
     let request = council_requests::admit_native_task(
         &store, &sid, &project, "real-host-check-task", &artifact,
     ).unwrap();
     assert_eq!(council_requests::active_native_task_for_checks(&store, &sid).unwrap(), Some(request.clone()));
+    assert!(crate::checks::validate_ordinary_turn_check_scope(&store, &sid, &project, &root)
+        .unwrap_err().contains("native Council task was admitted"));
     // Both checkouts have identical contents. Evidence from the other one
     // must not be accepted merely because its manifest and source hashes match.
     let binding = council_requests::prepare_native_host_check(&store, &request).unwrap();

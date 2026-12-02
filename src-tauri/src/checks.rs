@@ -180,6 +180,21 @@ pub(crate) fn validate_native_check_workspace(
     Ok(())
 }
 
+/// A queued ordinary check must not become a task-owned reviewer command or
+/// silently run against a newly admitted native Council task. Revalidate the
+/// same session and checkout immediately before launch and before returning
+/// the ordinary observation. Native task checks have their own stricter pin.
+pub(crate) fn validate_ordinary_turn_check_scope(
+    store: &crate::storage::Store, session_id: &str, project_id: &str,
+    expected_root: &Path,
+) -> crate::Result<()> {
+    validate_native_check_workspace(store, session_id, project_id, expected_root)?;
+    if crate::architect::council_requests::active_native_task_for_checks(store, session_id)?.is_some() {
+        return Err("council_task_stale: a native Council task was admitted after ordinary check preparation.".into());
+    }
+    Ok(())
+}
+
 /// One fast check a checkout declares through its own manifests.
 pub(crate) struct Plan {
     pub name: String,
@@ -748,6 +763,8 @@ mod tests {
         let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
         let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
         let ordinary = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let queued_root = store.workspace_root(&project.id, Some(&child.id)).unwrap();
+        validate_ordinary_turn_check_scope(&store, &child.id, &project.id, &queued_root).unwrap();
         store.db.execute(
             "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
              VALUES(?1,'native-council-child:123:bot','council_child','{}',?2)",
@@ -755,6 +772,8 @@ mod tests {
         ).unwrap();
         // A missing scheduler owner cannot make a reserved child a user task.
         assert!(crate::architect::parent_of(&store, &child.id).unwrap().is_none());
+        assert!(validate_ordinary_turn_check_scope(&store, &child.id, &project.id, &queued_root)
+            .unwrap_err().contains("reviewer_policy_denied"));
         let denied = eligible_turn_check_project(&store, &child.id).unwrap_err();
         assert!(denied.contains("reviewer_policy_denied"), "{denied}");
         store.db.execute(
@@ -795,6 +814,8 @@ mod tests {
         let error = validate_native_check_workspace(&store, &root.id, &project.id, &checked_root)
             .unwrap_err();
         assert!(error.contains("council_task_stale"), "{error}");
+        assert!(validate_ordinary_turn_check_scope(&store, &root.id, &project.id, &checked_root)
+            .unwrap_err().contains("council_task_stale"));
 
         // A fresh observation can still target the newly resolved workspace.
         let fresh = store.workspace_root(&project.id, Some(&root.id)).unwrap();

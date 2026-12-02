@@ -10038,6 +10038,41 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
         save(&store, &mut root).unwrap();
     }
     let (started, _) = start_state(&state, &sid, "Review the frozen artifact", None, None).unwrap();
+    // A completed TeamSnapshot worker is not proof that its native process
+    // has stopped writing. Exercise both tracked and untracked ownership.
+    let writer_session = {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let native = store.create_session(&project, "codex", "default", "full").unwrap();
+        let mut root = load(&store, &sid).unwrap().unwrap();
+        let mut writer = worker("artifact-pin-writer", "completed", &[], &[]);
+        writer.session_id = native.id.clone();
+        root.workers.push(writer);
+        store.db.execute(
+            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'artifact-pin-writer',?2)",
+            rusqlite::params![&sid, &native.id],
+        ).unwrap();
+        save(&store, &mut root).unwrap();
+        for status in ["running", "waiting"] {
+            store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+                rusqlite::params![&native.id, status]).unwrap();
+            for owner in ["artifact-pin-writer", "untracked-writer"] {
+                store.db.execute("UPDATE architect_workers SET worker_id=?2 WHERE session_id=?1",
+                    rusqlite::params![&native.id, owner]).unwrap();
+                let before: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
+                    [], |row| row.get(0)).unwrap();
+                let error = child_council::admit_leaves(&store, &root).unwrap_err();
+                assert!(error.contains("native root writer or untracked worker remains active"), "{error}");
+                let after: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
+                    [], |row| row.get(0)).unwrap();
+                assert_eq!(before, after, "active writer cannot establish the artifact pin or grant authority");
+            }
+        }
+        store.db.execute("UPDATE architect_workers SET worker_id='artifact-pin-writer' WHERE session_id=?1",
+            [&native.id]).unwrap();
+        store.db.execute("UPDATE sessions SET status='idle' WHERE id=?1", [&native.id]).unwrap();
+        native.id
+    };
     dispatch_state(
         &state, &sid, started.generation, "pandacode_finish_team",
         json!({"summary":"Begin child review."}),
@@ -10081,6 +10116,22 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
         "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id) VALUES(?1,?2,?3,?4,?5)",
         rusqlite::params![sid, pin_key, pin.0, pin.1, pin.2],
     ).unwrap();
+    child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+
+    // Reactivating an independently owned writer after the pin must revoke
+    // both queued launches and callbacks before a new write is recorded.
+    for status in ["running", "waiting"] {
+        store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+            rusqlite::params![&writer_session, status]).unwrap();
+        for owner in ["artifact-pin-writer", "untracked-writer"] {
+            store.db.execute("UPDATE architect_workers SET worker_id=?2 WHERE session_id=?1",
+                rusqlite::params![&writer_session, owner]).unwrap();
+            assert_denied();
+        }
+    }
+    store.db.execute("UPDATE architect_workers SET worker_id='artifact-pin-writer' WHERE session_id=?1",
+        [&writer_session]).unwrap();
+    store.db.execute("UPDATE sessions SET status='idle' WHERE id=?1", [&writer_session]).unwrap();
     child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
 
     // A later attributed root write must also revoke dispatch and callbacks,

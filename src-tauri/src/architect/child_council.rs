@@ -1432,6 +1432,26 @@ pub(super) fn require_unstarted_child_review(store: &Store, root: &TeamSnapshot)
 fn root_artifact_revision(
     store: &Store, root: &TeamSnapshot, persist: bool,
 ) -> Result<bool> {
+    // The persisted native process may still be running after its worker
+    // snapshot settled or was lost. Never pin or certify a revision while
+    // an independently owned writer (or an unknown active worker) can edit it.
+    // Known read-only root workers may run concurrently with the child review.
+    let mut active_workers = store.db.prepare(
+        "SELECT owned.worker_id, native.id FROM architect_workers AS owned
+         JOIN sessions AS native ON native.id=owned.session_id
+         WHERE owned.parent_session_id=?1 AND native.status IN ('running','waiting')"
+    ).map_err(|error| error.to_string())?;
+    let active_workers = active_workers.query_map([&root.session_id], |row|
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    ).map_err(|error| error.to_string())?;
+    for active in active_workers {
+        let (worker_id, session_id) = active.map_err(|error| error.to_string())?;
+        if !root.workers.iter().any(|worker|
+            worker.id == worker_id && worker.session_id == session_id && worker.read_only)
+        {
+            return Err("child_council_revoked: native root writer or untracked worker remains active.".into());
+        }
+    }
     let mut writers = root.workers.iter()
         .filter(|worker| worker.wrote_at > 0)
         .map(|worker| (worker.id.as_str(), worker.wrote_at))

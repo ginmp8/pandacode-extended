@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 import type { ProviderId } from '../src/types';
 
 declare global {
@@ -17,6 +17,20 @@ const calls = (page: Page, command: string): Promise<any[]> => page.evaluate(com
 const settings = (page: Page) => page.getByRole('region', { name: 'Settings', exact: true });
 const picker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
 const modelButton = (page: Page) => page.getByRole('button', { name: /^Model: / });
+
+// Preview startup includes loading the application and selecting a task. Give that
+// bounded setup its own budget; the scenario and its immediate-feedback checks
+// keep their original deadlines.
+const test = base.extend<{ teamPreview: void; coldTeamPreview: void }>({
+  teamPreview: [async ({ page }, use) => {
+    await install(page);
+    await use();
+  }, { timeout: 30_000 }],
+  coldTeamPreview: [async ({ page }, use) => {
+    await install(page, '/?teams', true);
+    await use();
+  }, { timeout: 30_000 }],
+});
 
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 
@@ -92,8 +106,7 @@ const gateProviderModels = (page: Page, provider: ProviderId) => page.evaluate(p
   gates[provider] = new Promise(resolve => { releases[provider] = resolve; });
 }, provider);
 
-test('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page }) => {
-  await install(page);
+test('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page), prompt = page.locator('#prompt');
   await prompt.fill('Review this project');
   const idleBackground = await team.evaluate(el => getComputedStyle(el).backgroundColor);
@@ -134,8 +147,7 @@ test('Team gives immediate feedback while cold model discovery and saving are pe
   await expect(team).toHaveAttribute('aria-busy', 'false');
 });
 
-test('cold team edit stays usable while another provider catalog is pending', async ({ page }) => {
-  await install(page, '/?teams', true);
+test('cold team edit stays usable while another provider catalog is pending', async ({ page, coldTeamPreview: _coldTeamPreview }) => {
   await gateProviderModels(page, 'deepseek');
   await gateProviderModels(page, 'mimo');
   await openAgents(page);
@@ -175,8 +187,7 @@ test('cold team edit stays usable while another provider catalog is pending', as
   }
 });
 
-test('Team recovers from a failed save without changing its state or losing the prompt', async ({ page }) => {
-  await install(page);
+test('Team recovers from a failed save without changing its state or losing the prompt', async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
   await page.locator('#prompt').fill('Keep this draft');
   const expectOn = (on: boolean) => on ? expect(team).toHaveAttribute('data-on', '') : expect(team).not.toHaveAttribute('data-on');
@@ -197,8 +208,7 @@ test('Team recovers from a failed save without changing its state or losing the 
   }
 });
 
-test('Team pending feedback belongs to its task and leaving cancels unsaved setup', async ({ page }) => {
-  await install(page);
+test('Team pending feedback belongs to its task and leaving cancels unsaved setup', async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
   await page.locator('#prompt').fill('Draft for the first task');
   await gateModels(page);
@@ -225,8 +235,7 @@ test('Team pending feedback belongs to its task and leaving cancels unsaved setu
   await expect(team).not.toHaveAttribute('data-on');
 });
 
-test('choosing a bot cannot release the pending Team lock', async ({ page }) => {
-  await install(page);
+test('choosing a bot cannot release the pending Team lock', async ({ page, teamPreview: _teamPreview }) => {
   await page.evaluate(() => (window as any).__teamInvoke('bot_create', { input: {
     name: 'Test bot', role: 'Reviewer', instructions: 'Review code', provider: 'codex', model: '', mode: 'ask', heartbeatMinutes: 0,
   } }));
@@ -249,8 +258,7 @@ test('choosing a bot cannot release the pending Team lock', async ({ page }) => 
   await expect(team).toHaveAttribute('aria-busy', 'false');
 });
 
-test('Team releases queued follow-ups that arrived during setup', async ({ page }) => {
-  await install(page);
+test('Team releases queued follow-ups that arrived during setup', async ({ page, teamPreview: _teamPreview }) => {
   await gateModels(page);
   const team = teamTrigger(page);
   await chooseTeam(page, 'Balanced team');
@@ -268,8 +276,7 @@ test('Team releases queued follow-ups that arrived during setup', async ({ page 
   expect(await calls(page, 'send_message')).toHaveLength(0);
 });
 
-test('the classic team setup switch brings back Architect & workers', async ({ page }) => {
-  await install(page);
+test('the classic team setup switch brings back Architect & workers', async ({ page, teamPreview: _teamPreview }) => {
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
   await openAgents(page);
   await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
@@ -289,8 +296,7 @@ test('the classic team setup switch brings back Architect & workers', async ({ p
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
 });
 
-test('a named agent team is a choice in the model picker and lists only its models', async ({ page }) => {
-  await install(page);
+test('a named agent team is a choice in the model picker and lists only its models', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   const { lead, other } = await createTeam(page, 'Reviewers');
   await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
@@ -354,8 +360,7 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(modelButton(page)).not.toContainText('Reviewers');
 });
 
-test('agent teams can be renamed, rechosen and deleted, and need a name and a model', async ({ page }) => {
-  await install(page);
+test('agent teams can be renamed, rechosen and deleted, and need a name and a model', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('button', { name: 'Save team', exact: true }).click();
@@ -384,8 +389,7 @@ test('agent teams can be renamed, rechosen and deleted, and need a name and a mo
   await expect(picker(page).getByRole('button', { name: /^Agent team/ })).toHaveCount(0);
 });
 
-test('an agent team sets the lead effort apart from its workers', async ({ page }) => {
-  await install(page);
+test('an agent team sets the lead effort apart from its workers', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('textbox', { name: 'Team name', exact: true }).fill('Deep');
@@ -409,8 +413,7 @@ test('an agent team sets the lead effort apart from its workers', async ({ page 
   await expect(models.getByRole('combobox', { name: 'Worker effort for DeepSeek V4 Pro · DeepSeek', exact: true })).toHaveValue('low');
 });
 
-test('team model names keep space beside lead and effort controls', async ({ page }) => {
-  await install(page);
+test('team model names keep space beside lead and effort controls', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('searchbox', { name: 'Filter models' }).fill('Codex');
@@ -425,8 +428,7 @@ test('team model names keep space beside lead and effort controls', async ({ pag
   }
 });
 
-test('the model filter is a full-height field, not a collapsed line', async ({ page }) => {
-  await install(page);
+test('the model filter is a full-height field, not a collapsed line', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   const nameField = settings(page).getByRole('textbox', { name: 'Team name', exact: true });

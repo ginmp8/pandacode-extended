@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Locator } from '@playwright/test';
+import { expect, test as base, type Page, type Locator } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
 import { replaceEditor } from './file-editor-helper';
 
@@ -30,10 +30,14 @@ async function disk(page: Page, command: string, args: Record<string, unknown>) 
     return preview.invoke(command, args);
   }, { command, args: { ...workspace, ...args } });
 }
-test.beforeEach(async ({ page }) => {
-  await page.goto('/');
-  await showExplorer(page);
-  await expect(item(page, 'README.md')).toBeVisible();
+const test = base.extend<{ explorerReady: void }>({
+  // Isolate preview startup from the polling scenario's existing deadline.
+  explorerReady: [async ({ page }, use) => {
+    await page.goto('/');
+    await showExplorer(page);
+    await expect(item(page, 'README.md')).toBeVisible();
+    await use(undefined);
+  }, { auto: true, timeout: 30_000 }],
 });
 
 test('file explorer: right panel keeps the current project available with mouse and keyboard disclosure', async ({ page }) => {

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — Relay approval and backdrop cancellation CI
+
+Parent Chromium CI failed on valid request IDs beginning with a hyphen. The CLI parsing correction retains strict unknown-option validation and adds deterministic regressions. The backdrop regression waits for the queued close event rather than racing the cancellation call. Exact-candidate relay and browser CI remain pending. Parent Cloudflare, mobile, relay, desktop and website npm audits passed; native Settings acceptance and 0.3.169 installers remain unverified.
+
 ## 2026-12-01 — Cloudflare sandbox WebSocket remediation
 
 Parent npm audits confirm mobile remediation (zero findings), but the separate Cloudflare sandbox chain reports three high-severity findings from GHSA-37g9-w4hg-h9qr. A scoped Miniflare ws 8.23.1 override is included; generated lock resolution, audit and runtime validation remain pending. See [dependency tracking](dependency-security.md).

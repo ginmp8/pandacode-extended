@@ -2516,7 +2516,7 @@ fn stage_observed_issue(
         ManualAdmissionOptions {
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
-        Some(selection),
+        Some((selection,false)),
     )?;
     debug_assert!(!launched);
     Ok(ticket)
@@ -2541,6 +2541,42 @@ pub(crate) fn headless_queue_observed_issue(
         "requiresExplicitNativeDispatch": ticket.state == "blocked",
         "allowedTools": [],
         "allowedSideEffects": false,
+    })).map_err(|e| e.to_string())
+}
+
+/// Explicitly authorize initial read-only dispatch while staging the exact
+/// selected Observe receipt. The detached command creates no provider session;
+/// the live serve host consumes the durable intent through normal admission.
+pub(crate) fn headless_queue_observed_issue_and_dispatch(
+    database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, selection: &events::ObservedIssueSelection,
+    coordinated: bool,
+) -> Result<String> {
+    let mut store = open_headless_transition_store(database_path)?;
+    let (ticket, launched) = admit_role_with_observed_issue(
+        &mut store, orchestration_id, objective, request_key, true,
+        ManualAdmissionOptions {
+            coordinate:coordinated, headless_staging:true, selected_worker_id:Some(worker_bot_id),
+        },
+        Some((selection,true)),
+    )?;
+    debug_assert!(!launched);
+    // A live serve host can consume the intent immediately after commit.
+    // Report Ticket and request state from the same subsequent read snapshot.
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ticket = get_ticket(&store, &ticket.id)?;
+    let request = headless_dispatch::initial_observed_request(&store, &ticket.id)?
+        .ok_or("Observed Demand dispatch receipt missing.")?;
+    tx.commit().map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ticketId":ticket.id,
+        "state":ticket.state,
+        "revision":ticket.revision,
+        "initialRole":if coordinated { "coordinator" } else { "worker" },
+        "providerDispatchedByCommand":false,
+        "dispatchRequest":request,
+        "allowedTools":[],
+        "allowedSideEffects":false,
     })).map_err(|e| e.to_string())
 }
 
@@ -4000,8 +4036,12 @@ fn admit_role_with_staging_member(
 fn admit_role_with_observed_issue(
     store: &mut Store, config_id: &str, objective: &str, request_key: &str,
     busy: bool, options: ManualAdmissionOptions<'_>,
-    selection: Option<&events::ObservedIssueSelection>,
+    observed: Option<(&events::ObservedIssueSelection, bool)>,
 ) -> Result<(Ticket, bool)> {
+    let (selection, dispatch_observed) = match observed {
+        Some((selection, dispatch)) => (Some(selection), dispatch),
+        None => (None, false),
+    };
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id } = options;
     if selection.is_some() && (!headless_staging || selected_worker_id.is_none()) {
         return Err("Observed issues require explicit staging with a selected Worker.".into());
@@ -4032,6 +4072,11 @@ fn admit_role_with_observed_issue(
     ).optional().map_err(|e| e.to_string())? {
         let ticket = get_ticket(store, &existing)?;
         events::require_observed_issue_replay(&tx, &ticket.id, selection)?;
+        if selection.is_some()
+            && headless_dispatch::initial_observed_request(store, &ticket.id)?.is_some() != dispatch_observed
+        {
+            return Err("Manual request key cannot change its initial source dispatch authorization.".into());
+        }
         if ticket.objective != objective {
             return Err("The manual-request key is already bound to another objective.".into());
         }
@@ -4185,6 +4230,9 @@ fn admit_role_with_observed_issue(
         // native Ticket, thread and lease. No partial or silently truncated
         // capability inventory may reach the Coordinator.
         coordinator_capability_packet(store, &ticket)?;
+    }
+    if dispatch_observed {
+        headless_dispatch::enqueue_initial_observed(store, &tx, &ticket)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok((ticket, !blocked))

@@ -4187,6 +4187,133 @@ mod tests {
 
 
     #[test]
+    fn observed_issue_staging_and_dispatch_are_one_explicit_operator_transaction() {
+        let (mut store, path) = fixture();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('combined-project','Disposable','/tmp/sa-observed-combined')",
+            [],
+        ).unwrap();
+        for (id,name) in [("combined-router","Router"),("combined-worker","Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'combined-project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let team = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Combined intake Team".into(),
+            coordinator_bot_id:"combined-router".into(),
+            worker_bot_id:"combined-worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&team.id],
+        ).unwrap();
+        let off = create_source(&store, &team.id, "owner/repo", "trusted-bot", "issues.opened").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let raw = serde_json::json!([
+            {"id":"5000099202","type":"IssuesEvent","created_at":"2026-11-12T09:02:00Z",
+             "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+             "payload":{"action":"opened","issue":{"number":52,"body":"Untrusted issue text"}}},
+            {"id":"5000099201","type":"IssuesEvent","created_at":"2026-11-12T09:01:00Z",
+             "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+             "payload":{"action":"opened","issue":{"number":51}}}
+        ]);
+        poll_authenticated_events_with_repository_id_scoped(
+            &store, &on, 0, &raw, "operator", 1,
+            ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None },
+        ).unwrap();
+        let count = |store: &Store, table: &str| -> i64 {
+            store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(count(&store,"sa_tickets"),0);
+        assert_eq!(count(&store,"sa_headless_dispatch_requests"),0);
+        let selected = ObservedIssueSelection {
+            source_id:on.id.clone(), delivery_id:"5000099202".into(),
+            source_revision:on.policy_revision, team_revision:team.policy_revision+1,
+        };
+        let combined = |key: &str, selection: &ObservedIssueSelection, coordinated: bool| {
+            super::super::headless_queue_observed_issue_and_dispatch(
+                &path, &team.id, "combined-worker", "Inspect checkout", key, selection, coordinated,
+            )
+        };
+        let stale = ObservedIssueSelection { source_revision:off.policy_revision, ..selected.clone() };
+        assert!(combined("stale",&stale,true).is_err());
+        // Fail after the Ticket, Mandate, source link and dispatch receipt
+        // have all been inserted; every new record must roll back together.
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_source_dispatch BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='source_dispatch_authorized'
+             BEGIN SELECT RAISE(ABORT,'source dispatch audit unavailable'); END;"
+        ).unwrap();
+        assert!(combined("combined",&selected,true).is_err());
+        for table in ["sa_tickets","sa_mandates","sa_source_thread_links","sa_headless_dispatch_requests","sa_assignments"] {
+            assert_eq!(count(&store,table),0,"partial admission in {table}");
+        }
+        store.db.execute_batch("DROP TRIGGER reject_source_dispatch;").unwrap();
+        let receipt = combined("combined",&selected,true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        let id = value["ticketId"].as_str().unwrap();
+        assert_eq!(value["initialRole"],"coordinator");
+        assert_eq!(value["state"],"blocked");
+        assert_eq!(value["dispatchRequest"]["state"],"pending");
+        assert_eq!(value["providerDispatchedByCommand"],false);
+        assert_eq!(value["allowedSideEffects"],false);
+        assert_eq!(combined("combined",&selected,true).unwrap(),receipt);
+        assert!(combined("combined",&selected,false).is_err());
+        assert!(combined("duplicate",&selected,true).is_err());
+        assert!(super::super::headless_queue_observed_issue(
+            &path,&team.id,"combined-worker","Inspect checkout","combined",&selected,true,
+        ).is_err());
+        assert_eq!(count(&store,"sa_tickets"),1);
+        assert_eq!(count(&store,"sa_headless_dispatch_requests"),1);
+        assert_eq!(count(&store,"sa_assignments"),0);
+        assert_eq!(list_thread_links(&store,id).unwrap()[0].subject_key,"issue:52");
+        let request = super::super::headless_dispatch::next_pending(&store).unwrap().unwrap();
+        let (running,recipient,packet) = super::super::prepare_initial_coordinator(
+            &mut store,&request,false,
+        ).unwrap();
+        assert_eq!(running.state,"running");
+        assert_eq!(recipient,"combined-router");
+        assert!(!packet.contains("Untrusted issue text"));
+        assert!(super::super::prepare_initial_coordinator(&mut store,&request,false).is_err());
+        assert_eq!(count(&store,"sa_assignments"),1);
+        let session = super::super::assignment_session(&store,id).unwrap().unwrap();
+        assert!(super::super::read_only_policy(&store,&session).unwrap().is_some());
+        // A different source receipt can create an independent direct Worker
+        // Demand even while the original Coordinator owns the checkout. Its
+        // dispatch remains pending until the existing native lease permits it.
+        let other = ObservedIssueSelection { delivery_id:"5000099201".into(), ..selected.clone() };
+        let direct: serde_json::Value = serde_json::from_str(&combined("direct",&other,false).unwrap()).unwrap();
+        let direct_id = direct["ticketId"].as_str().unwrap();
+        assert_ne!(id,direct_id);
+        assert_eq!(direct["initialRole"],"worker");
+        assert_eq!(direct["dispatchRequest"]["state"],"pending");
+        let pending = super::super::headless_dispatch::next_pending(&store).unwrap().unwrap();
+        assert_eq!(pending.ticket_id,direct_id);
+        assert!(super::super::retry_blocked_with_request(
+            &mut store,direct_id,pending.expected_revision,false,Some(&pending),
+        ).is_err());
+        assert_eq!(count(&store,"sa_assignments"),1);
+        // Explicit stop revokes the queued local mandate without launching
+        // a Worker, and a replay may inspect but not resurrect the intent.
+        assert_eq!(super::super::stop(&store,direct_id).unwrap().0.state,"stopped");
+        let stopped: serde_json::Value = serde_json::from_str(&combined("direct",&other,false).unwrap()).unwrap();
+        assert_eq!(stopped["dispatchRequest"]["state"],"rejected");
+        set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
+        assert!(combined("revoked",&other,false).is_err());
+        let replay: serde_json::Value = serde_json::from_str(&combined("combined",&selected,true).unwrap()).unwrap();
+        assert_eq!(replay["ticketId"],id);
+        assert_eq!(replay["dispatchRequest"]["state"],"admitted");
+        assert_eq!(count(&store,"sa_assignments"),1);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(count(&reopened,"sa_headless_dispatch_requests"),2);
+        assert_eq!(count(&reopened,"sa_effect_receipts"),0);
+        assert_eq!(list_thread_links(&reopened,id).unwrap()[0].subject_key,"issue:52");
+    }
+
+    #[test]
     fn observed_issue_coordinator_staging_requires_explicit_native_dispatch() {
         let (mut store, path) = fixture();
         store.db.execute(

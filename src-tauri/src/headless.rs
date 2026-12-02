@@ -89,7 +89,7 @@ enum Command {
     DispatchPlan { ticket_id: String, expected_revision: i64, request_key: String },
     CancelDispatchTicket { ticket_id: String, expected_revision: i64, request_key: String },
     QueueObservedIssue { orchestration_id: String, worker_bot_id: String,
-        request_key: String, objective_file: PathBuf, coordinated: bool,
+        request_key: String, objective_file: PathBuf, coordinated: bool, dispatch: bool,
         selection: crate::superagent::events::ObservedIssueSelection },
     PlanWorkItem { ticket_id: String, expected_revision: i64, request_key: String,
         summary_file: PathBuf, parent_id: Option<String> },
@@ -967,15 +967,22 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 }
             }
             if let Command::QueueObservedIssue {
-                orchestration_id, worker_bot_id, request_key, objective_file, selection, coordinated,
+                orchestration_id, worker_bot_id, request_key, objective_file, selection, coordinated, dispatch,
             } = &command {
                 let result = (|| -> Result<String, String> {
                     let objective = read_bounded_objective(objective_file)?;
                     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-                    crate::superagent::headless_queue_observed_issue(
-                        &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
-                        &objective, request_key, selection, *coordinated,
-                    )
+                    if *dispatch {
+                        crate::superagent::headless_queue_observed_issue_and_dispatch(
+                            &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
+                            &objective, request_key, selection, *coordinated,
+                        )
+                    } else {
+                        crate::superagent::headless_queue_observed_issue(
+                            &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
+                            &objective, request_key, selection, *coordinated,
+                        )
+                    }
                 })();
                 match result {
                     Ok(status) => { println!("{status}"); std::process::exit(0) }
@@ -2197,8 +2204,12 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 ops += 1;
                 index += 3;
             }
-            "--queue-observed-issue" | "--queue-coordinated-observed-issue" => {
-                let coordinated = args[index] == "--queue-coordinated-observed-issue";
+            "--queue-observed-issue" | "--queue-coordinated-observed-issue"
+            | "--queue-and-dispatch-observed-issue" | "--queue-and-dispatch-coordinated-observed-issue" => {
+                let coordinated = matches!(args[index].as_str(),
+                    "--queue-coordinated-observed-issue" | "--queue-and-dispatch-coordinated-observed-issue");
+                let dispatch = matches!(args[index].as_str(),
+                    "--queue-and-dispatch-observed-issue" | "--queue-and-dispatch-coordinated-observed-issue");
                 let arg = |offset: usize| args.get(index + offset)
                     .ok_or("Observed issue staging needs Team, Worker, source, source revision, delivery, Team revision, request key and objective file.");
                 let orchestration_id = arg(1)?;
@@ -2219,7 +2230,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 }
                 command = Command::QueueObservedIssue {
                     orchestration_id: orchestration_id.clone(), worker_bot_id: worker_bot_id.clone(),
-                    request_key: request_key.clone(), objective_file: PathBuf::from(path), coordinated,
+                    request_key: request_key.clone(), objective_file: PathBuf::from(path), coordinated, dispatch,
                     selection: crate::superagent::events::ObservedIssueSelection {
                         source_id: source_id.clone(), delivery_id: delivery_id.clone(),
                         source_revision, team_revision,
@@ -3129,8 +3140,12 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Incomplete/ambiguous windows fail; this never approves work.
   --queue-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
   --queue-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
+  --queue-and-dispatch-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
+  --queue-and-dispatch-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
                          Explicitly stage a read-only Demand from an attested Observe
-                         issue/PR opened, reopened or assigned receipt and a local objective. No automatic launch.
+                         issue/PR opened, reopened or assigned receipt and a local objective.
+                         The and-dispatch variants also persist an explicit initial
+                         dispatch intent for the live serve host. No automatic Observe launch.
   --queue-demand <team-id> <request-key> <objective-file>
                          Persist a blocked, read-only manual Ticket from a local UTF-8 file
                          (max 16 KiB). Does not grant tools or dispatch a provider.
@@ -4009,7 +4024,7 @@ mod tests {
             Ok(Command::QueueObservedIssue {
                 orchestration_id:"team".into(), worker_bot_id:"worker".into(),
                 request_key:"key".into(), objective_file:PathBuf::from("/tmp/objective.txt"),
-                coordinated:false,
+                coordinated:false, dispatch:false,
                 selection:crate::superagent::events::ObservedIssueSelection {
                     source_id:"source".into(), delivery_id:"12345".into(),
                     source_revision:2, team_revision:3,
@@ -4019,12 +4034,27 @@ mod tests {
             Ok(Command::QueueObservedIssue {
                 orchestration_id:"team".into(), worker_bot_id:"worker".into(),
                 request_key:"key".into(), objective_file:PathBuf::from("/tmp/objective.txt"),
-                coordinated:true,
+                coordinated:true, dispatch:false,
                 selection:crate::superagent::events::ObservedIssueSelection {
                     source_id:"source".into(), delivery_id:"12345".into(),
                     source_revision:2, team_revision:3,
                 },
             }));
+        for (flag,coordinated) in [
+            ("--queue-and-dispatch-observed-issue",false),
+            ("--queue-and-dispatch-coordinated-observed-issue",true),
+        ] {
+            assert_eq!(parsed(&format!("{flag} team worker source 2 12345 3 key /tmp/objective.txt")),
+                Ok(Command::QueueObservedIssue {
+                    orchestration_id:"team".into(), worker_bot_id:"worker".into(),
+                    request_key:"key".into(), objective_file:PathBuf::from("/tmp/objective.txt"),
+                    coordinated, dispatch:true,
+                    selection:crate::superagent::events::ObservedIssueSelection {
+                        source_id:"source".into(), delivery_id:"12345".into(),
+                        source_revision:2, team_revision:3,
+                    },
+                }));
+        }
         for invalid in [
             "--queue-coordinated-observed-issue team worker source 2 12345 3 key",
             "--queue-coordinated-observed-issue team worker source 2 12345 0 key /tmp/objective.txt",
@@ -4032,6 +4062,8 @@ mod tests {
             "--queue-observed-issue team worker source 0 12345 3 key /tmp/objective.txt",
             "--queue-observed-issue team worker source 2 ../other 3 key /tmp/objective.txt",
             "--queue-observed-issue team worker source 2 12345 3 key --stop-ticket",
+            "--queue-and-dispatch-observed-issue team worker source 2 12345 3 key",
+            "--queue-and-dispatch-coordinated-observed-issue team worker source 0 12345 3 key /tmp/objective.txt",
         ] {
             assert!(parsed(invalid).is_err(), "{invalid}");
         }

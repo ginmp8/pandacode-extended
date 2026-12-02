@@ -10,6 +10,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest,Sha256};
 
 const MAX_REQUEST_AGE_MS: i64 = 5 * 60 * 1000;
+const OBSERVED_INITIAL_KEY: &str = "source-create.initial";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sa_headless_dispatch_requests (
@@ -151,6 +152,43 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRequest> {
 fn by_key(store: &Store, ticket_id: &str, key: &str) -> Result<Option<DispatchRequest>> {
     store.db.query_row(&format!("{SELECT} WHERE ticket_id=?1 AND request_key=?2"),
         params![ticket_id,key], row).optional().map_err(|e| e.to_string())
+}
+
+/// The combined intake marker binds one original native queue receipt. A
+/// stage-only or historical manual request cannot acquire this authorization
+/// by replaying its admission key.
+pub(super) fn initial_observed_request(store: &Store, ticket_id: &str) -> Result<Option<DispatchRequest>> {
+    let marker: Option<String> = store.db.query_row(
+        "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='source_dispatch_authorized'
+         ORDER BY id LIMIT 1",
+        [ticket_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some(id) = marker else { return Ok(None); };
+    let request = by_key(store, ticket_id, OBSERVED_INITIAL_KEY)?
+        .ok_or("Observed Demand dispatch receipt missing.")?;
+    if request.id != id {
+        return Err("Observed Demand dispatch receipt identity changed.".into());
+    }
+    Ok(Some(request))
+}
+
+/// Only the fresh native observed-receipt admission may call this inside
+/// its Ticket transaction. No queue request or marker can commit alone.
+pub(super) fn enqueue_initial_observed(
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+) -> Result<()> {
+    if by_key(store, &ticket.id, OBSERVED_INITIAL_KEY)?.is_some() {
+        return Err("Observed Demand initial dispatch already exists.".into());
+    }
+    let now = storage::now();
+    let request = enqueue_in_transaction(
+        store, tx, &ticket.id, ticket.revision, OBSERVED_INITIAL_KEY, now, None,
+    )?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'source_dispatch_authorized',?2,?3)",
+        params![&ticket.id,&request.id,now],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Read the single pending intent inside the Ticket snapshot transaction.
@@ -561,6 +599,9 @@ fn enqueue_mode(
         .map_err(|e| e.to_string())?;
     if key.starts_with("plan-next.") || (key.starts_with("plan-create.") && by_key(store,ticket_id,key)?.is_none()) {
         return Err("This request key namespace is reserved for native plan operations.".into());
+    }
+    if key == OBSERVED_INITIAL_KEY && by_key(store,ticket_id,key)?.is_none() {
+        return Err("This request key is reserved for native observed Demand intake.".into());
     }
     let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, plan, desktop)?;
     tx.commit().map_err(|e|e.to_string())?;

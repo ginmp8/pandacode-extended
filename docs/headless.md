@@ -1325,6 +1325,15 @@ pandacode serve --queue-coordinated-observed-issue TEAM WORKER SOURCE SOURCE_REV
 
 This uses the same receipt, source/Team revision and typed thread-identity checks. The resulting manual Demand has `initialRole: "coordinator"`. A live serve host must consume a separate explicit `--dispatch-ticket` intent before any Coordinator session exists; Worker admission and plan dispatch cannot bypass this initial step. Replaying the request key cannot switch the initial role, and the same attested thread cannot create another Demand by switching modes. Native Coordinator planning remains read-only, and any Worker plan still requires explicit review. Revoking the source prevents fresh source-linked staging; previously staged manual Demands have their own local-user Mandate and must be stopped or revoked independently. Observe alone never launches or stages work. This is **not** GitHub Auto and does not authorize external effects.
 
+For a single explicit local-operator action that stages a selected receipt and also authorizes its initial read-only dispatch, use one of:
+
+```sh
+pandacode serve --queue-and-dispatch-observed-issue TEAM WORKER SOURCE SOURCE_REVISION DELIVERY_ID TEAM_REVISION REQUEST_KEY objective.txt
+pandacode serve --queue-and-dispatch-coordinated-observed-issue TEAM WORKER SOURCE SOURCE_REVISION DELIVERY_ID TEAM_REVISION REQUEST_KEY objective.txt
+```
+
+The same native transaction persists the Ticket, Mandate, typed source provenance and bounded dispatch intent; a failure rolls back the entire intake. The JSON response contains the actual `dispatchRequest` receipt, which a live serve host may consume through existing native admission. No provider is started by the detached command. Repeating the original key returns the existing receipt (including admitted or rejected status); it never refreshes its lifetime, changes its initial role, or converts a stage-only request into dispatch authority. Observe polling remains decision-only. As with separate manual staging and dispatch, this is an explicit local-user Mandate, not a GitHub-issued grant; stop or revoke the Demand to withdraw that local authorization. All Worker plan review, scope checks and human result acceptance still apply.
+
 ### Explicit live headless Worker dispatch (schema v57)
 
 After staging a manual Demand and optionally planning WorkItems, inspect the exact Ticket revision. On the same local installation as a running `pandacode serve` host, submit:

@@ -4888,6 +4888,13 @@ test('creating a distinct Team after a delayed native ACK clears the previous De
   await expect.poll(()=>page.evaluate(()=>
     (window as unknown as {saCreateScope:{writes:()=>number}}).saCreateScope.writes())).toBe(1);
   await expect(host).toHaveAttribute('aria-busy','true');
+  // The acknowledged payload is already in flight. Editing these inputs while
+  // native creation is pending would silently discard a second Team draft.
+  await expect(host.getByRole('textbox',{name:'Name',exact:true})).toBeDisabled();
+  await expect(host.getByRole('combobox',{name:'Coordinator'})).toBeDisabled();
+  await expect(host.getByRole('group',{name:'Workers'}).getByRole('checkbox',{name:'Worker'})).toBeDisabled();
+  await expect(host.getByRole('combobox',{name:'Example preset'})).toBeDisabled();
+  await expect(host.getByRole('button',{name:'Create disabled preset'})).toBeDisabled();
   await page.evaluate(()=>
     (window as unknown as {saCreateScope:{release:()=>void}}).saCreateScope.release());
   await expect(host.getByRole('region',{name:'Selected orchestration'})).toContainText('New Team');

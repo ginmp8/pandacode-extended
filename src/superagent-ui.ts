@@ -225,6 +225,8 @@ let demandArchived = false;
   let globalAcceptance: {id:string; teamId:string; revision:number; evidence:string; filter:string} | null = null;
   let globalDemandLayout: 'board' | 'list' = 'board';
   let selected = '', busy = false, loading = true, error = '', feedback = '', importText = '';
+  // Freeze the submitted Team draft until its native mutation settles.
+  let creatingTeam = false;
   let workspaceView: 'teams' | 'runs' | 'review' | 'sources' | 'portable' = 'teams';
   let preview: Preview | null = null, inspected: unknown = null;
   let confirm: { message: string; action: () => Promise<void>; returnFocus?: () => HTMLElement | null } | null = null;
@@ -1821,14 +1823,14 @@ let demandArchived = false;
     // Native reloads replace the entire workspace. Block stateful actions
     // until the snapshot arrives, but preserve the local-only new-Team draft
     // (example template and name) without granting any native authority.
-    if (loading) {
+    if (loading || creatingTeam) {
       host.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
         'button, input, select, textarea',
       ).forEach(control => {
         const localDraft = control.matches(
           'form[data-sa-form="create"] [data-sa-template], form[data-sa-form="create"] input[name="name"], form[data-sa-form="create"] select[name="maxWorkerAttempts"], form[data-sa-form="create"] textarea[name="purpose"], form[data-sa-form="create"] select[name="strategy"]',
         );
-        control.disabled = !localDraft;
+        control.disabled = creatingTeam || !localDraft;
       });
     }
     host.setAttribute('aria-busy', String(busy || loading));
@@ -2019,15 +2021,18 @@ let demandArchived = false;
     } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
     finally { loading = false; if (!busy) render(); }
   }
-  async function work(action: () => Promise<void>): Promise<void> {
+  async function work(action: () => Promise<void>, freezeTeamDraft = false): Promise<void> {
     if (busy) return;
-    busy = true; error = ''; feedback = '';
+    busy = true; creatingTeam = freezeTeamDraft; error = ''; feedback = '';
     host.setAttribute('aria-busy', 'true');
-    // Preserve any form fields while the native operation is in flight,
-    // but prevent a second click from being silently discarded.
-    host.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = true; });
+    // A native create owns the submitted draft until its ACK and identity
+    // checks finish. Other operations (e.g. portable preview) still permit
+    // local draft editing where their handlers explicitly support it.
+    host.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      creatingTeam ? 'button, input, select, textarea' : 'button',
+    ).forEach(control => { control.disabled = true; });
     try { await action(); } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
-    finally { busy = false; render(); }
+    finally { busy = false; creatingTeam = false; render(); }
   }
   function ask(message: string, action: () => Promise<void>, returnFocus?: () => HTMLElement | null): void {
     confirm = { message, action, returnFocus }; render();
@@ -2035,6 +2040,7 @@ let demandArchived = false;
   }
   // Templates suggest only a name and retry cap, never a bot, tool or task.
   host.addEventListener('change', event => {
+    if (creatingTeam) return;
     const target = event.target;
     if (target instanceof HTMLInputElement && target.type === 'checkbox' &&
         ['workers', 'reviewers'].includes(target.name)) {
@@ -2242,6 +2248,7 @@ let demandArchived = false;
     if (strategy) strategy.value = draftPresetStrategy;
   });
   host.addEventListener('input', event => {
+    if (creatingTeam) return;
     const target = event.target;
     if (target instanceof HTMLInputElement && target.hasAttribute('data-sa-demand-search')) {
       demandSearchDraft = target.value;
@@ -4261,7 +4268,7 @@ let demandArchived = false;
         teamWizardStep = null;
         selectedDemandWorkerId = ''; demandPreflight = null;
         workspaceView = 'runs'; await reloadCreatedTeam(created,roster);
-      });
+      }, true);
     }
     if (form.dataset.saForm === 'reject') {
       const ticket = tickets.find(item => item.id === rejectingTicket);

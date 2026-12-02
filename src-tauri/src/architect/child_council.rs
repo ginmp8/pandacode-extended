@@ -1304,6 +1304,28 @@ pub struct VerifiedChildCriterion {
     pub native_evidence_verified: bool,
 }
 
+/// Exact native assistant report behind one authenticated leaf callback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedChildReportPin {
+    pub worker_id: String,
+    pub session_id: String,
+    pub message_id: i64,
+    pub report_sha256: String,
+}
+
+fn child_report_pin(store: &Store, leaf: &Worker) -> Option<VerifiedChildReportPin> {
+    let seat = leaf.council.as_ref()?;
+    let (message_id, report) =
+        super::council::bounded_s3_report(store, &leaf.session_id, seat).ok()?;
+    Some(VerifiedChildReportPin {
+        worker_id: leaf.id.clone(),
+        session_id: leaf.session_id.clone(),
+        message_id,
+        report_sha256: digest(report.as_bytes()),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerifiedChildReceipt {
@@ -1315,6 +1337,10 @@ pub struct VerifiedChildReceipt {
     pub child_config_sha256: String,
     pub lowest_score: f64,
     pub leaf_worker_ids: Vec<String>,
+    /// Older composed receipts without these pins deserialize but cannot
+    /// revalidate as current evidence. A fresh native cycle is required.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_pins: Vec<VerifiedChildReportPin>,
     /// Omitted for legacy Councils without named required criteria.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub criterion_evidence: Vec<VerifiedChildCriterion>,
@@ -1511,6 +1537,9 @@ fn verified_receipt(
             native_evidence_verified,
         });
     }
+    let Some(report_pins) = first.workers.iter()
+        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+    else { return Ok(None) };
     Ok(Some(VerifiedChildReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
         child_session_id: record.child_session_id.clone(),
@@ -1518,7 +1547,7 @@ fn verified_receipt(
         objective_sha256: record.objective_sha256.clone(),
         policy_sha256: record.policy_sha256.clone(),
         child_config_sha256: record.child_config_sha256.clone(),
-        lowest_score, leaf_worker_ids, criterion_evidence,
+        lowest_score, leaf_worker_ids, report_pins, criterion_evidence,
     }))
 }
 
@@ -1593,6 +1622,31 @@ fn escalation_receipt_key(root: &TeamSnapshot, bot_id: &str) -> String {
     format!("native-council-child-s2-receipt:{}:{bot_id}", root.council_since)
 }
 
+/// Freeze authenticated first-wave reports in the scheduler transaction.
+/// Reentry, launch/callback and settlement may only read the original pin.
+fn bind_s2_trigger_reports(
+    store: &Store, root: &TeamSnapshot, record: &FrozenChildReservation,
+    child: &TeamSnapshot, allow_create: bool,
+) -> Result<()> {
+    let key = format!("native-council-child-s2-trigger:{}:{}", root.council_since, record.bot_id);
+    let pins = child.workers.iter().filter(|leaf|
+        leaf.council.as_ref().is_some_and(|seat| seat.round == 1)
+    ).map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+        .filter(|pins| !pins.is_empty())
+        .ok_or("child_council_stale: S2 trigger report pin cannot be derived.")?;
+    let payload = serde_json::to_string(&pins).map_err(|err| err.to_string())?;
+    match read_bound_receipt(store, root, &key, "council_child_s2_trigger", &record.child_session_id)? {
+        Some(existing) if existing == payload => Ok(()),
+        Some(_) => Err("child_council_stale: S2 trigger report pin changed.".into()),
+        None if allow_create => {
+            super::record_request(store, &root.session_id, &key, "council_child_s2_trigger",
+                &payload, &record.child_session_id)?;
+            Ok(())
+        }
+        None => Err("child_council_stale: S2 trigger report pin is missing.".into()),
+    }
+}
+
 /// Independently rederive second-wave evidence from actual native leaf
 /// callbacks and recorded grants. No model-authored claim or first-wave score
 /// is allowed to become a second-wave receipt.
@@ -1646,6 +1700,9 @@ fn escalation_receipt(
         || child.workers.len() != previous.len() + fresh.len()
     {
         return Ok(None);
+    }
+    if !root_config.force_escalation {
+        bind_s2_trigger_reports(store, root, record, child, false)?;
     }
     let original_ids: HashSet<&str> = first.as_ref()
         .map(|receipt| receipt.leaf_worker_ids.iter()
@@ -1715,6 +1772,9 @@ fn escalation_receipt(
             native_evidence_verified,
         });
     }
+    let Some(report_pins) = fresh.iter()
+        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+    else { return Ok(None) };
     Ok(Some(VerifiedChildReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
         child_session_id: record.child_session_id.clone(),
@@ -1724,6 +1784,7 @@ fn escalation_receipt(
         child_config_sha256: record.child_config_sha256.clone(),
         lowest_score,
         leaf_worker_ids: fresh.iter().map(|leaf| leaf.id.clone()).collect(),
+        report_pins,
         criterion_evidence,
     }))
 }
@@ -1891,6 +1952,9 @@ fn challenge_receipt(
             native_evidence_verified,
         });
     }
+    let Some(report_pins) = challengers.iter()
+        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+    else { return Ok(None) };
     Ok(Some(VerifiedChildChallengeReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
         child_session_id: record.child_session_id.clone(),
@@ -1905,6 +1969,7 @@ fn challenge_receipt(
             child_config_sha256: record.child_config_sha256.clone(),
             lowest_score,
             leaf_worker_ids: challengers.iter().map(|leaf| leaf.id.clone()).collect(),
+            report_pins,
             criterion_evidence,
         },
     }))
@@ -2215,6 +2280,13 @@ pub(super) fn verified_triggered_s2_parent_seats(
         let triggers = authenticated_first_wave_s2_triggers(
             store, root, &record, &child, choice,
         )?;
+        // A previously admitted second wave still needs its original trigger
+        // reports even before its terminal receipt is present.
+        if child.workers.iter().any(|leaf|
+            leaf.council.as_ref().is_some_and(|seat| seat.round == 2))
+        {
+            bind_s2_trigger_reports(store, root, &record, &child, false)?;
+        }
         // Inspect both receipt slots even when the earlier sibling or wave
         // is pending. An invalid slot must not fall through to the clean S2
         // first-wave approval path in authenticated_hierarchical_status.
@@ -3027,6 +3099,7 @@ fn admit_triggered_s2_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool>
         // Reentrant scheduler calls must reauthenticate already-admitted second
         // waves, including queued leaves. A stored worker count is not authority.
         if second > 0 {
+            bind_s2_trigger_reports(store, root, &record, &child, false)?;
             if first != choice.child_reviewers || second != choice.child_reviewers
                 || child.workers.len() != first + second
             {
@@ -3063,6 +3136,7 @@ fn admit_triggered_s2_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool>
             continue;
         }
         require_total_attempt_capacity(store, root, choice.child_reviewers)?;
+        bind_s2_trigger_reports(store, root, &record, &child, true)?;
         issue_leaf_wave(store, root, choice, &record, &mut child, 2)?;
         super::save(store, &mut child)?;
         // Revalidate all recorded reviewer sessions and grants before launch.
@@ -3119,16 +3193,19 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
     // Revalidate at the provider/callback boundary, not only at reservation.
     crate::bots::shared_channels::validate_delivery_council(store, &root_sid, config)?;
     require_current_child_reservation_roster(store, &root, config.nested_bot_reviewers.len())?;
-    let mut authorized = false;
+    let mut authorized = None;
     for choice in &config.nested_bot_reviewers {
         let Some(record) = read(store, &root, choice)? else {
             return Err("child_council_stale: child reservation is missing.".into());
         };
         if record.child_session_id == admission.parent {
-            authorized = true;
+            authorized = Some(record);
         }
     }
-    if !authorized || super::parent_of(store, sid)?.as_deref() != Some(admission.parent.as_str()) {
+    let Some(record) = authorized else {
+        return Err("child_council_denied: only admitted leaf sessions may run.".into());
+    };
+    if super::parent_of(store, sid)?.as_deref() != Some(admission.parent.as_str()) {
         return Err("child_council_denied: only admitted leaf sessions may run.".into());
     }
     let child = super::load(store, &admission.parent)?
@@ -3140,6 +3217,13 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
         return Err("child_council_revoked: native leaf run is no longer scheduled.".into());
     }
     require_pinned_root_artifact(store, &root)?;
+    if config.strategy == super::council::CouncilExecutionStrategy::Escalated
+        && !config.force_escalation
+        && child.workers.iter().any(|leaf| leaf.session_id == sid
+            && leaf.council.as_ref().is_some_and(|seat| seat.round == 2))
+    {
+        bind_s2_trigger_reports(store, &root, &record, &child, false)?;
+    }
     Ok(())
 }
 

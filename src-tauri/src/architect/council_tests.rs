@@ -16919,6 +16919,23 @@ fn nested_m4_triggered_s2_requires_authenticated_evidence_before_terminal_pass()
         assert_eq!(launch.admission.parent, security_id);
         {
             let store = state.store.lock().unwrap();
+            let child = load(&store, &security_id).unwrap().unwrap();
+            let first = child.workers.iter().find(|leaf|
+                leaf.council.as_ref().is_some_and(|seat| seat.round == 1)
+            ).unwrap();
+            let (message_id, original): (i64, String) = store.db.query_row(
+                "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant'
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![first.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, "Changed trigger report.\nCouncil score: 8.5/10"]).unwrap();
+            assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+                .unwrap_err().contains("trigger report pin"),
+                "a matching numeric score cannot authorize a changed first-wave report");
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, original]).unwrap();
+            child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
             store.message(&launch.sid, "assistant",
                 "Native fresh S2 callback.\nCouncil score: 9.8/10").unwrap();
         }
@@ -16980,6 +16997,31 @@ fn nested_m4_triggered_s2_requires_authenticated_evidence_before_terminal_pass()
         rusqlite::params![sid, held_key, first_key],
     ).unwrap();
     assert!(verified_council_pass(&store, &root));
+
+    // Replacing an authenticated report without changing its score cannot
+    // preserve its original trigger, second-wave or clean sibling receipt.
+    for (child_id, round, score) in [
+        (security_id.as_str(), 1, 8.5),
+        (security_id.as_str(), 2, 9.8),
+        (architecture.child_session_id.as_str(), 1, 9.7),
+    ] {
+        let child = load(&store, child_id).unwrap().unwrap();
+        let leaf = child.workers.iter().find(|leaf|
+            leaf.council.as_ref().is_some_and(|seat| seat.round == round)
+        ).unwrap();
+        let (message_id, original): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant'
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![leaf.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message_id, format!("Substituted report.\nCouncil score: {score}/10")]).unwrap();
+        assert!(!verified_council_pass(&store, &root));
+        assert!(child_council::inspect(&store, &root).is_err());
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message_id, original]).unwrap();
+        assert!(verified_council_pass(&store, &root));
+    }
 
     let mut altered = load(&store, &security_id).unwrap().unwrap();
     let leaf = altered.workers.iter_mut()

@@ -1472,6 +1472,12 @@ test.describe('shared bot channels', () => {
           childSessionId: 'channel-child-one', botId: 'security-child',
           objectiveSha256: 'objective', policySha256: 'policy', childConfigSha256: 'config',
           lowestScore: 9.7, leafWorkerIds: ['leaf-a', 'leaf-b'] },
+        authenticatedParentSeat: {
+          rootSessionId: 'channel-root', rootCycleId: 'channel-root:1000',
+          childSessionId: 'channel-child-one', botId: 'security-child',
+          parentWorkerId: 'channel-composite-security', objectiveSha256: 'objective',
+          policySha256: 'policy', childReceiptSha256: 'a'.repeat(64), lowestScore: 9.7,
+        },
       }] };
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, accepted);
     await refresh.click();

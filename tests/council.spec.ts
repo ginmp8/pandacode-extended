@@ -557,6 +557,11 @@ test('Council inspector rejects ambiguous child identities and self-referencing 
   const child = (botId: string, childSessionId: string, leafPrefix: string) => ({
     botId, childSessionId, rootCycleId: 'session-1:1000',
     requiredLeafReviewers: 2, status: 'child_evidence_ready_root_pending',
+    authenticatedParentSeat: {
+      rootSessionId: 'session-1', rootCycleId: 'session-1:1000', botId, childSessionId,
+      parentWorkerId: 'parent-' + childSessionId, objectiveSha256: 'frozen-objective',
+      policySha256: 'frozen-policy', childReceiptSha256: 'a'.repeat(64), lowestScore: 9.6,
+    },
     verifiedChildReceipt: {
       botId, childSessionId, rootCycleId: 'session-1:1000',
       objectiveSha256: 'frozen-objective', policySha256: 'frozen-policy',
@@ -1447,11 +1452,17 @@ for (const strategy of ['parallel', 'escalated'] as const) {
     await expect(inspector).toContainText('Required child phase receipts are pending');
     await expect(inspector).not.toContainText('Verified native pass');
     await expect(inspector.locator('.council-verified-completion')).toHaveCount(0);
-    // A genuinely correlated child receipt makes the same native terminal
-    // projection displayable. This is display consistency, not native approval.
+    // A leaf receipt alone cannot stand in for an authenticated parent seat.
+    // Both are required for display consistency, not native approval.
     await open(page, '/?council', {}, 0, '', {}, undefined, {
       ...snapshot, reservedChildren: [{ ...child, status: 'child_evidence_ready_root_pending',
-        verifiedChildReceipt: receipt }],
+        verifiedChildReceipt: receipt,
+        authenticatedParentSeat: {
+          rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId,
+          botId: receipt.botId, childSessionId: receipt.childSessionId,
+          parentWorkerId: 'composite-security', objectiveSha256: receipt.objectiveSha256,
+          policySha256: receipt.policySha256, childReceiptSha256: 'a'.repeat(64), lowestScore: receipt.lowestScore,
+        } }],
     });
     await button(page).click();
     await inspector.getByText('Review evidence and usage').click();
@@ -1479,6 +1490,12 @@ test('verified M4 S2 inspector distinguishes authenticated root completion from 
       requiredLeafReviewers: 2, status: 'child_escalation_evidence_ready_root_pending',
       automaticEscalationTriggers: ['below_target'],
       verifiedEscalationReceipt: nativeReceipt,
+      authenticatedParentSeat: {
+        rootSessionId: 'session-1', rootCycleId: nativeReceipt.rootCycleId,
+        botId: nativeReceipt.botId, childSessionId: nativeReceipt.childSessionId,
+        parentWorkerId: 'composite-security', objectiveSha256: nativeReceipt.objectiveSha256,
+        policySha256: nativeReceipt.policySha256, childReceiptSha256: 'a'.repeat(64), lowestScore: nativeReceipt.lowestScore,
+      },
       leafAttempts: [
         { workerId: 'first-a', round: 1 },
         { workerId: 'first-b', round: 1 },
@@ -1532,6 +1549,12 @@ function m4S3ChildChallengeFixture() {
         queueWaitMs: 12, observedSpanMs: 120,
       })),
       verifiedChildReceipt: receipt,
+      authenticatedParentSeat: {
+        rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId,
+        botId: receipt.botId, childSessionId: receipt.childSessionId,
+        parentWorkerId: 'composite-child', objectiveSha256: receipt.objectiveSha256,
+        policySha256: receipt.policySha256, childReceiptSha256: 'b'.repeat(64), lowestScore: receipt.lowestScore,
+      },
       verifiedChallengeReceipt: {
         rootCycleId: 'session-1:1000', childSessionId: 'task-owned-child',
         botId: 'child-reviewer', phaseOneReceiptSha256: 'a'.repeat(64),
@@ -1618,7 +1641,7 @@ test('native M4 S3 child challenge inspector rejects conflicts and refreshes emb
       childSessionId: 'pending-child-task', status: 'child_challenge_reviewing',
       verifiedChildReceipt: { ...receipt, botId: 'pending-child',
         childSessionId: 'pending-child-task', leafWorkerIds: ['pending-a', 'pending-b'] },
-      verifiedChallengeReceipt: null, leafAttempts: [],
+      authenticatedParentSeat: null, verifiedChallengeReceipt: null, leafAttempts: [],
     }],
   };
   await page.evaluate(snapshot => { (window as any).__conflictingCouncilSnapshot = snapshot; }, pendingSibling);
@@ -1638,7 +1661,7 @@ test('native M4 S3 child challenge inspector denies root pass when a sibling rec
       childSessionId: 'pending-child-task', status: 'child_challenge_reviewing',
       verifiedChildReceipt: { ...receipt, botId: 'pending-child',
         childSessionId: 'pending-child-task', leafWorkerIds: ['pending-a', 'pending-b'] },
-      verifiedChallengeReceipt: null, leafAttempts: [],
+      authenticatedParentSeat: null, verifiedChallengeReceipt: null, leafAttempts: [],
     }],
   };
   await open(page, '/?council', {}, 0, '', {}, undefined, pendingSibling);
@@ -2052,6 +2075,66 @@ test('hierarchical Council inspector requires child reservations in every strate
     expect(verified, name).toBe(expected);
     expect(completion, name).toBe(expected ? 1 : 0);
     expect(pending, name).toBe(!expected);
+  }
+});
+
+test('hierarchical Council inspector requires distinct authenticated composite seats in every strategy', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const rootCycleId = 'session-1:1000';
+    const child = (n: string, strategy: string) => {
+      const receipt = {
+        rootCycleId, botId: 'bot-' + n, childSessionId: 'child-' + n,
+        objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+        childConfigSha256: 'c'.repeat(64), lowestScore: 9.6,
+        leafWorkerIds: [n + '-leaf-1', n + '-leaf-2'],
+      };
+      return {
+        botId: receipt.botId, childSessionId: receipt.childSessionId, rootCycleId,
+        requiredLeafReviewers: 2, status: 'parent_composite_ready_root_pending',
+        verifiedChildReceipt: receipt,
+        verifiedChallengeReceipt: strategy === 'two_phase' ? {
+          rootCycleId, botId: receipt.botId, childSessionId: receipt.childSessionId,
+          phaseOneReceiptSha256: 'd'.repeat(64),
+          phaseTwo: { ...receipt, leafWorkerIds: [n + '-fresh-1', n + '-fresh-2'] },
+        } : null,
+        authenticatedParentSeat: {
+          rootSessionId: 'session-1', rootCycleId, botId: receipt.botId,
+          childSessionId: receipt.childSessionId, parentWorkerId: 'parent-' + n,
+          objectiveSha256: receipt.objectiveSha256, policySha256: receipt.policySha256,
+          childReceiptSha256: 'e'.repeat(64), lowestScore: receipt.lowestScore,
+        },
+      };
+    };
+    return ['m4', 'm5', 'm6', 'm7'].flatMap(mode =>
+      ['parallel', 'escalated', 'two_phase'].flatMap(strategy => {
+        const a = child('a', strategy), b = child('b', strategy);
+        const base = {
+          mode, strategy, sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 17,
+          status: { state: 'passed', round: 2, lowest: 9.6, target: 9, stale: false },
+          verifiedPass: true, verifiedCompletion: {
+            sessionId: 'session-1', cycleId: rootCycleId, teamRevision: 17, round: 2, lowest: 9.6,
+          }, criteria: [], attempts: [],
+        };
+        return [
+          { name: 'valid', children: [a, b], expected: true },
+          { name: 'missing', children: [a, { ...b, authenticatedParentSeat: null }], expected: false },
+          { name: 'duplicate', children: [a, { ...b, authenticatedParentSeat: {
+            ...b.authenticatedParentSeat, parentWorkerId: a.authenticatedParentSeat.parentWorkerId,
+          } }], expected: false },
+        ].map(({ name, children, expected }) => {
+          const html = councilInspectionHtml({ ...base, reservedChildren: children } as any);
+          return { name: mode + '/' + strategy + '/' + name, expected,
+            verified: html.includes('Verified native pass'),
+            completion: html.includes('council-verified-completion') };
+        });
+      }));
+  });
+  expect(results).toHaveLength(36);
+  for (const result of results) {
+    expect(result.verified, result.name).toBe(result.expected);
+    expect(result.completion, result.name).toBe(result.expected);
   }
 });
 

@@ -474,6 +474,8 @@ fn two_channel_council_messages_to_one_bot_use_separate_native_tasks() {
     binding.reviewer_bot_id = Some("selected-reviewer".into());
     binding.snapshot.bot_context = Some(crate::architect::reviewer_security::ReviewerBotContext {
         name: "Selected reviewer".into(),role: "QA".into(),
+        // Historical projection fixture: no live persistent reviewer identity.
+        bot_created_at: None,
         instructions: String::new(),goals: String::new(),soul: String::new(),
         reasoning_effort: String::new(),skill_ids: vec!["required-provenance".into()],
     });

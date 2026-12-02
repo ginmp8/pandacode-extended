@@ -171,7 +171,17 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
       composite, compositeCorrelated };
   });
-  const conflictingChildEvidence = childEvidence.some(evidence =>
+  // The native hierarchical gate authenticates distinct composite worker IDs
+  // across all children and root reviewers. A leaf receipt is not that seat.
+  const parentWorkerIds = new Set(inspection.attempts.map(attempt => attempt.workerId));
+  let duplicateParentSeat = false;
+  for (const evidence of childEvidence) {
+    if (!evidence.compositeCorrelated || !evidence.composite) continue;
+    const id = evidence.composite.parentWorkerId;
+    if (parentWorkerIds.has(id)) duplicateParentSeat = true;
+    parentWorkerIds.add(id);
+  }
+  const conflictingChildEvidence = duplicateParentSeat || childEvidence.some(evidence =>
     (evidence.receipt != null && !evidence.correlated)
     || (evidence.escalationReceipt != null && !evidence.escalationCorrelated)
     || (evidence.challengeReceipt != null && !evidence.challengeCorrelated)
@@ -184,6 +194,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   const requiresChild = inspection.mode === 'm4' || inspection.mode === 'm5'
     || inspection.mode === 'm6' || inspection.mode === 'm7';
   const pendingChildPhase = (requiresChild && childEvidence.length === 0) || childEvidence.some(evidence => {
+    if (evidence.composite == null) return true;
     if (inspection.strategy === 'two_phase') return evidence.receipt == null || evidence.challengeReceipt == null;
     if (inspection.strategy !== 'escalated') return evidence.receipt == null;
     const child = evidence.child;

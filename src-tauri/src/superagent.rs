@@ -5219,10 +5219,24 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // A failed, individually bound reviewed WorkItem is a recoverable plan
     // interruption only while its exact admission and finite budget survive.
     // No provider failure constitutes acceptance or consent to continue.
-    let recoverable_plan_failure = authorized && !successful && !coordinator
-        && headless_dispatch::reviewed_failure_can_recover(
+    let recovery = if authorized && !successful && !coordinator {
+        headless_dispatch::reviewed_failure_can_recover(
             store, &ticket, &assignment_id, &cfg.coordinator_bot_id,
-        )?;
+        )
+    } else {
+        Ok(false)
+    };
+    // Recovery eligibility is not a prerequisite for settling a known failed
+    // provider. Invalid admission metadata must not leave a dead attempt
+    // running or grant a retry. Revoke and record a bounded native diagnostic
+    // in the same transaction; actual settlement/storage errors still roll back.
+    let recovery_invalid = recovery.is_err();
+    let recoverable_plan_failure = recovery.unwrap_or(false);
+    if recovery_invalid {
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&task_id])
+            .map_err(|e| e.to_string())?;
+    }
+    let authorized = authorized && !recovery_invalid;
     let next = if !authorized || recoverable_plan_failure { "blocked" }
         else if !successful { "failed" }
         else if trimmed.is_empty() { "inconclusive" }
@@ -5259,11 +5273,13 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
          VALUES(?1,?2,?3,?4)",
         params![task_id,if unresolved_effects { "callback_effect_unresolved" }
             else if !within_budget { "assignment_timed_out" }
+            else if recovery_invalid { "reviewed_recovery_invalid" }
             else if !authorized { "callback_rejected" }
             else if recoverable_plan_failure { "reviewed_work_item_failed" }
             else if coordinator && next == "queued" { "coordinator_planned" }
             else if coordinator { "coordinator_settled" } else { "turn_settled" },
             if !unique_running { "blocked: conflicting running Assignments require native recovery" }
+            else if recovery_invalid { "Worker failed; reviewed recovery metadata could not be verified; Mandate revoked" }
             else if recoverable_plan_failure { "Worker failed; inspect the attempt and explicitly confirm independent work or bounded repair" }
             else { next },now],
     ).map_err(|e| e.to_string())?;
@@ -20489,6 +20505,64 @@ mod tests {
             assert_eq!(history(&store, id, 100).unwrap().iter()
                 .filter(|event| event.kind == "human_accepted").count(), 1);
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn invalid_reviewed_recovery_budget_settles_and_revokes_failed_worker() {
+        for desktop in [false, true] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect independent components", "invalid-recovery-budget",
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"}]"#,
+            ).unwrap();
+            work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let request = if desktop {
+                headless_dispatch::enqueue_desktop_plan(&store, id, revision, "first")
+            } else {
+                headless_dispatch::enqueue_plan(&store, id, revision, "first")
+            }.unwrap();
+            let (running, _, _, _) = retry_blocked_with_request(
+                &mut store, id, revision, false, Some(&request),
+            ).unwrap();
+            let assignment_id = running.active_assignment_id.as_deref().unwrap();
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(headless_dispatch::reviewed_failure_can_recover(
+                &store, &running, assignment_id, &cfg.coordinator_bot_id,
+            ).unwrap());
+            // Simulate a missing durable admission budget, not a new grant.
+            assert_eq!(store.db.execute(
+                "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1", [id],
+            ).unwrap(), 1);
+            assert!(headless_dispatch::reviewed_failure_can_recover(
+                &store, &running, assignment_id, &cfg.coordinator_bot_id,
+            ).is_err());
+            assert!(on_run_finished(&store, &session, false, "Untrusted failure output").unwrap());
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert_eq!(blocked.revision, running.revision + 1);
+            assert!(blocked.active_assignment_id.is_none());
+            assert!(blocked.evidence.is_none());
+            assert!(mandate(&store, id).unwrap().revoked);
+            let attempts = assignments(&store, id, 10).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].state, "failed");
+            assert!(attempts[0].result.is_none());
+            assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert!(headless_dispatch::enqueue_plan(&store, id, blocked.revision, "retry").is_err());
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            assert_eq!(get_ticket(&reopened, id).unwrap().state, "blocked");
+            assert!(mandate(&reopened, id).unwrap().revoked);
+            assert_eq!(history(&reopened, id, 100).unwrap().iter()
+                .filter(|event| event.kind == "reviewed_recovery_invalid").count(), 1);
         }
     }
 

@@ -136,9 +136,19 @@ function socketOptions(values: Record<string, unknown>, env: NodeJS.ProcessEnv):
   return { tunnelSocket, tunnelGroup, proxySocket, proxyGroup, hostSocket, hostGroup, idFile, secretFile };
 }
 
+/** A request ID is 32 random bytes encoded as base64url and may start with "-" or "--".
+ * Keep that opaque argument positional in the documented command-first syntax; strict flag parsing still applies
+ * to all other arguments. The explicit "--" form remains supported. */
+function normalizeRequestId(argv: string[]): string[] {
+  const [command, id, ...rest] = argv;
+  if (!["approve", "approve-code", "deny"].includes(command) || !/^-[A-Za-z0-9_-]{42}$/.test(id ?? "")) return argv;
+  const separator = rest.indexOf("--");
+  return separator === -1 ? [command, ...rest, "--", id] : [command, ...rest.slice(0, separator + 1), id, ...rest.slice(separator + 1)];
+}
+
 export function parseOptions(argv: string[], env: NodeJS.ProcessEnv): Options {
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: normalizeRequestId(argv),
     allowPositionals: true,
     options: {
       listen: { type: "string" },

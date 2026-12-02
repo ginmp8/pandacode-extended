@@ -4721,6 +4721,31 @@ fn guard_prepared_provider_launch_with_skill(
     store: &Store, config: &crate::providers::RunConfig,
     resolve_skill: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<()> {
+    with_prepared_provider_authority(
+        store, config, rusqlite::TransactionBehavior::Deferred,
+        resolve_skill, || Ok(()),
+    )
+}
+
+/// Serialize the last native admission check and synchronous process spawn
+/// with detached SQLite writers. The earlier preflight is advisory; only
+/// this boundary holds an immediate transaction until spawn returns.
+pub(crate) fn with_prepared_provider_launch<T>(
+    store: &Store, config: &crate::providers::RunConfig,
+    launch: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_prepared_provider_authority(
+        store, config, rusqlite::TransactionBehavior::Immediate,
+        || roster::worker_skill_suffix(store, &config.session_id), launch,
+    )
+}
+
+fn with_prepared_provider_authority<T>(
+    store: &Store, config: &crate::providers::RunConfig,
+    behavior: rusqlite::TransactionBehavior,
+    resolve_skill: impl FnOnce() -> Result<Option<String>>,
+    launch: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     use crate::architect::reviewer_security::ReviewerToolPolicy;
     if !config.reviewer_boundary
         || config.reviewer_policy.as_ref() != Some(&ReviewerToolPolicy::NativeReadOnly)
@@ -4734,7 +4759,8 @@ fn guard_prepared_provider_launch_with_skill(
     // pinning the final SQLite authority snapshot: a detached operator may
     // revoke the Mandate while the package is being verified.
     let suffix = resolve_skill()?;
-    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = rusqlite::Transaction::new_unchecked(&store.db, behavior)
+        .map_err(|e| e.to_string())?;
     if read_only_policy(store, &config.session_id)? != Some(ReviewerToolPolicy::NativeReadOnly) {
         return Err("policy_unsupported: prepared SuperAgent provider authority changed.".into());
     }
@@ -4770,8 +4796,12 @@ fn guard_prepared_provider_launch_with_skill(
             return Err("policy_unsupported: SuperAgent provider history has no exclusive task attribution.".into());
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    // The transaction contains only reads. Keep its writer reservation
+    // through the synchronous spawn, then release it on either outcome.
+    // Do not report a post-spawn commit failure as a failed process launch.
+    let result = launch();
+    drop(tx);
+    result
 }
 
 /// Cloud reattachment skips the normal native provider policy preparation.
@@ -15959,6 +15989,76 @@ mod tests {
         stop(&store, &ticket.id).unwrap();
         assert!(guard_prepared_provider_launch(&store, &config).is_err(),
             "A prepared provider launch must not survive native Stop");
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn native_provider_spawn_serializes_detached_mandate_revocation() {
+        let mut store = fixture();
+        let root = std::env::temp_dir().join(format!("sa-provider-spawn-fence-{}", storage::id()));
+        std::fs::create_dir(&root).unwrap();
+        store.db.execute(
+            "UPDATE projects SET path=?1 WHERE id='project'",
+            [root.to_string_lossy().into_owned()],
+        ).unwrap();
+        store.db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let team = enabled(&store);
+        let (ticket, started) = admit(
+            &mut store, &team.id, "Inspect disposable checkout",
+            "provider-spawn-fence", false,
+        ).unwrap();
+        assert!(started);
+        let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let session = store.session(&sid).unwrap();
+        let config = crate::providers::RunConfig {
+            session_id: sid.clone(),
+            provider: session.provider,
+            model: session.model,
+            reasoning_effort: session.reasoning_effort,
+            mode: "plan".into(),
+            reviewer_boundary: true,
+            reviewer_policy: read_only_policy(&store, &sid).unwrap(),
+            cwd: store.workspace_root(&session.project_id, Some(&sid)).unwrap(),
+            resume_id: None,
+            prompt: "Inspect".into(),
+            instructions: String::new(),
+            skill: None,
+            goal: None,
+            codex_settings: None,
+            images: Vec::new(),
+        };
+        let detached = rusqlite::Connection::open(&store.path).unwrap();
+        detached.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(guard_prepared_provider_launch(&store, &config).is_ok());
+        let mut launched = false;
+        with_prepared_provider_launch(&store, &config, || {
+            // This is the synchronous native spawn boundary. A separate
+            // Store must not commit Stop/revocation between admission and it.
+            let error = detached.execute(
+                "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",
+                [&ticket.id],
+            ).unwrap_err();
+            assert!(matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::DatabaseBusy));
+            launched = true;
+            Ok(())
+        }).unwrap();
+        assert!(launched);
+        assert!(store.db.is_autocommit());
+        let failed: Result<()> = with_prepared_provider_launch(&store, &config, || {
+            Err("fixture spawn failure".into())
+        });
+        assert!(failed.unwrap_err().contains("fixture spawn failure"));
+        assert!(store.db.is_autocommit());
+        assert_eq!(detached.execute(
+            "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",
+            [&ticket.id],
+        ).unwrap(), 1);
+        let denied: Result<()> = with_prepared_provider_launch(&store, &config, || {
+            panic!("revoked authority must never reach provider spawn")
+        });
+        assert!(denied.unwrap_err().contains("mandate is inactive or stale"));
+        assert!(store.db.is_autocommit());
         std::fs::remove_dir(&root).unwrap();
     }
 

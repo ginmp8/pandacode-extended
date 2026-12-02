@@ -2566,14 +2566,15 @@ async fn launch_operation_admitted(
                 // the already verified path back to the native Store form.
                 let mut actual = actual.clone();
                 actual.cwd = original_cwd;
-                superagent::guard_prepared_provider_launch(&db, &actual)?;
-                if launch_stopped.load(Ordering::SeqCst) {
-                    return Err("policy_unsupported: native SuperAgent launch was stopped.".into());
-                }
-                // Keep local Store ownership through the synchronous spawn.
-                // Detached Store writers are still checked by the native
-                // authority snapshot immediately before this boundary.
-                providers::spawn_provider_process(command, &actual.provider)
+                // Keep both local Store ownership and the SQLite writer
+                // reservation through the synchronous spawn. Detached
+                // revocation must linearize before admission or after spawn.
+                superagent::with_prepared_provider_launch(&db, &actual, || {
+                    if launch_stopped.load(Ordering::SeqCst) {
+                        return Err("policy_unsupported: native SuperAgent launch was stopped.".into());
+                    }
+                    providers::spawn_provider_process(command, &actual.provider)
+                })
             });
             providers::run_with_tools_guarded(
                 config, sink, rx, host, reached_harness.clone(), Some(guard),

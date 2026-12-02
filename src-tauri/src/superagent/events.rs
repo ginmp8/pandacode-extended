@@ -2704,11 +2704,13 @@ pub(crate) struct TeamObserveBatch {
 }
 
 const TEAM_LINKED_CHECK_LIMIT: usize = 12;
+const TEAM_LINKED_CHECK_OVERFLOW: &str =
+    "Team Observe exceeds 12 linked PRs; use individual linked PR Checks.";
 
 /// Freeze the exact explicit links and source revisions in one read snapshot.
 /// Never silently truncate the batch or discover new PRs from remote data.
 fn team_observe_plan(store: &Store, team: &str)
-    -> Result<(Vec<EventSource>, Vec<LinkedPrCheckContext>)>
+    -> Result<(Vec<EventSource>, Vec<LinkedPrCheckContext>, bool)>
 {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let sources = list_sources(store, team)?;
@@ -2729,7 +2731,11 @@ fn team_observe_plan(store: &Store, team: &str)
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
     if links.len() > TEAM_LINKED_CHECK_LIMIT {
-        return Err("Team Observe exceeds 12 linked PRs; use individual linked PR Checks.".into());
+        // The entire Checks group is over capacity. Do not select an
+        // arbitrary prefix or block the independent authenticated Events
+        // sources; both callers report this group as an incomplete batch.
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok((sources, Vec::new(), true));
     }
     let mut checks = Vec::with_capacity(links.len());
     for (source_id,ticket_id,pull_key) in links {
@@ -2742,7 +2748,7 @@ fn team_observe_plan(store: &Store, team: &str)
         });
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok((sources,checks))
+    Ok((sources,checks,false))
 }
 
 fn preflight_team_linked_pr_check(store: &Store, context: &LinkedPrCheckContext) -> Result<()> {
@@ -2754,7 +2760,8 @@ fn preflight_team_linked_pr_check(store: &Store, context: &LinkedPrCheckContext)
 
 /// An operator may inspect several enabled event classes with one bounded
 /// headless command. Each source retains its own durable transaction/cursor:
-/// an error stops the batch, but previously committed receipts remain valid.
+/// an error marks the batch incomplete, but independent sources still run
+/// and previously committed receipts remain valid.
 /// Retry is safe through the existing immutable delivery-id deduplication.
 #[cfg(test)]
 fn observe_team_sources_with<F>(
@@ -2774,11 +2781,14 @@ where
     F: FnMut(&EventSource, i64) -> Result<(String, serde_json::Value, usize, u64, u64)>,
     C: FnMut(&str, &str) -> Result<(String, serde_json::Value, serde_json::Value, u64)>,
 {
-    let (sources,checks) = team_observe_plan(store, orchestration_id)?;
+    let (sources,checks,checks_overflow) = team_observe_plan(store, orchestration_id)?;
     let mut observed = Vec::new();
     let mut skipped_off = 0;
     let mut skipped_check_runs = 0;
     let mut failures = Vec::new();
+    if checks_overflow {
+        failures.push(TEAM_LINKED_CHECK_OVERFLOW.to_owned());
+    }
     for selected in sources {
         if selected.mode != "observe" {
             skipped_off += 1;
@@ -3052,7 +3062,7 @@ pub async fn superagent_source_poll_team_authenticated(
     window: tauri::WebviewWindow, state: State<'_,AppState>, orchestration_id: String,
 ) -> Result<TeamObserveBatch> {
     require_main_window(&window)?;
-    let (sources,checks) = {
+    let (sources,checks,checks_overflow) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         team_observe_plan(&store, &orchestration_id)?
     };
@@ -3060,6 +3070,9 @@ pub async fn superagent_source_poll_team_authenticated(
     let mut skipped_off = 0;
     let mut skipped_check_runs = 0;
     let mut failures = Vec::new();
+    if checks_overflow {
+        failures.push(TEAM_LINKED_CHECK_OVERFLOW.to_owned());
+    }
     for selected in sources {
         if selected.mode != "observe" {
             skipped_off += 1;
@@ -9958,23 +9971,79 @@ mod tests {
             "check_run.completed").unwrap();
         link_thread(&store,&off.id,"check-ticket","pull:42").unwrap();
         let on = set_mode(&store,&off.id,off.policy_revision,"observe").unwrap();
-        let (_,checks) = team_observe_plan(&store,"orch").unwrap();
+        let (_,checks,overflow) = team_observe_plan(&store,"orch").unwrap();
+        assert!(!overflow);
         assert_eq!(checks.len(),1);
         let disabled = set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
         set_mode(&store,&disabled.id,disabled.policy_revision,"observe").unwrap();
         assert!(preflight_team_linked_pr_check(&store,&checks[0]).is_err());
-        let (_,fresh) = team_observe_plan(&store,"orch").unwrap();
+        let (_,fresh,overflow) = team_observe_plan(&store,"orch").unwrap();
+        assert!(!overflow);
         assert!(preflight_team_linked_pr_check(&store,&fresh[0]).is_ok());
         for number in 100..111 {
             link_thread(&store,&on.id,"check-ticket",&format!("pull:{number}")).unwrap();
         }
-        let (_, at_limit) = team_observe_plan(&store, "orch").unwrap();
+        let (_, at_limit, overflow) = team_observe_plan(&store, "orch").unwrap();
+        assert!(!overflow);
         assert_eq!(at_limit.len(), TEAM_LINKED_CHECK_LIMIT);
         link_thread(&store, &on.id, "check-ticket", "pull:111").unwrap();
+        let (_, over_limit, overflow) = team_observe_plan(&store, "orch").unwrap();
+        assert!(overflow);
+        assert!(over_limit.is_empty());
         let error = observe_team_sources_with_checks(&store,"orch",
-            |_,_| panic!("Overflow must precede network IO"),
+            |_,_| panic!("Checks-only overflow must precede network IO"),
             |_,_| panic!("Overflow must precede network IO")).unwrap_err();
         assert!(error.contains("exceeds 12 linked PRs"));
+    }
+
+    #[test]
+    fn team_observe_check_overflow_preserves_independent_event_progress() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "check-ticket", "orch");
+        let checks = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "check_run.completed").unwrap();
+        for number in 1..=13 {
+            link_thread(&store, &checks.id, "check-ticket", &format!("pull:{number}")).unwrap();
+        }
+        let checks = set_mode(&store, &checks.id, checks.policy_revision, "observe").unwrap();
+        let events = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "issues.opened").unwrap();
+        let events = set_mode(&store, &events.id, events.policy_revision, "observe").unwrap();
+        let occurred_at = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let delivery = serde_json::json!([{
+            "id":"5000098003", "created_at":occurred_at, "type":"IssuesEvent",
+            "repo":{"name":"test/fixture","id":101},
+            "actor":{"login":"trusted-bot","id":202},
+            "payload":{"action":"opened","issue":{"number":42}}
+        }]);
+        let mut requests = 0;
+        let mut fetch_events = |selected: &EventSource, _since: i64| {
+            assert_eq!(selected.id, events.id);
+            requests += 1;
+            Ok(("operator".into(), delivery.clone(), 1, 101, 999))
+        };
+        let error = observe_team_sources_with_checks(&store, "orch", &mut fetch_events,
+            |_,_| panic!("Over-limit Checks group must not make network requests")).unwrap_err();
+        assert!(error.contains("exceeds 12 linked PRs"));
+        assert!(error.contains("1 source(s)/PR link(s) succeeded"));
+        assert_eq!(list_decisions(&store, &events.id, 10).unwrap().len(), 1);
+        assert_eq!(source(&store, &events.id).unwrap().last_sequence, 5000098003);
+        assert!(list_decisions(&store, &checks.id, 10).unwrap().is_empty());
+        assert_eq!(source(&store, &checks.id).unwrap().last_sequence, 0);
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let error = observe_team_sources_with_checks(&reopened, "orch", &mut fetch_events,
+            |_,_| panic!("Restart cannot bypass the Checks group limit")).unwrap_err();
+        assert!(error.contains("1 source(s)/PR link(s) succeeded"));
+        assert_eq!(requests, 2);
+        assert_eq!(list_decisions(&reopened, &events.id, 10).unwrap().len(), 1);
+        assert_eq!(source(&reopened, &events.id).unwrap().last_sequence, 5000098003);
+        assert!(list_decisions(&reopened, &checks.id, 10).unwrap().is_empty());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
+            |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |r| r.get::<_,i64>(0)).unwrap(), 0);
     }
 
     #[test]

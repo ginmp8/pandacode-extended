@@ -523,6 +523,36 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     ? '<p role="status">' + escape(String(malformedRoundCount)) +
       ' malformed native reviewer attempt(s) omitted: invalid round identifier.</p>'
     : '';
+  const logInputs = Array.isArray(inspection.localLogObservations) ? inspection.localLogObservations : null;
+  const logSeats = [
+    ...validAttempts.map(attempt => ({ attempt, location: 'Root' })),
+    ...childReservations.flatMap(child => (Array.isArray(child.leafAttempts) ? child.leafAttempts : [])
+      .map(attempt => ({ attempt, location: 'Child ' + child.botId }))),
+  ];
+  const logCounts = new Map<string, number>();
+  for (const sample of logInputs ?? []) {
+    if (typeof sample?.workerId === 'string')
+      logCounts.set(sample.workerId, (logCounts.get(sample.workerId) ?? 0) + 1);
+  }
+  const logRows = (logInputs ?? []).flatMap(sample => {
+    if (!sample || sample.source !== 'local_harness_log'
+      || !['claude', 'codex'].includes(sample.provider)
+      || !Number.isSafeInteger(sample.tokenCount) || sample.tokenCount <= 0
+      || typeof sample.workerId !== 'string' || !sample.workerId
+      || logCounts.get(sample.workerId) !== 1) return [];
+    const matches = logSeats.filter(({ attempt }) => attempt?.workerId === sample.workerId);
+    if (matches.length !== 1) return [];
+    const { attempt, location } = matches[0];
+    if (attempt.provider !== sample.provider || !['completed', 'failed', 'stopped'].includes(attempt.status)
+      || !Number.isSafeInteger(attempt.round) || attempt.round < 1) return [];
+    return ['<li>' + escape(location + ' · Round ' + attempt.round + ' · ' + attempt.name
+      + ' · ' + sample.provider + ' · ' + sample.tokenCount + ' observed tokens') + '</li>'];
+  });
+  const localUsageHtml = logInputs === null ? '' :
+    '<section aria-label="Local reviewer usage logs"><h4>Local harness log token observations (not provider billing or approval)</h4>'
+    + '<p>Partial current-cycle coverage; hourly log records, not authenticated receipts. Missing or ambiguous usage stays unknown.</p>'
+    + (logRows.length ? '<ul>' + logRows.slice(0, 128).join('') + '</ul>'
+      : '<p>Local usage unavailable for current reviewers.</p>') + '</section>';
   const usage = inspection.usage;
   const usageHtml = usage
     ? '<p class="council-usage-totals">Native attempts: ' + escape(nonNegativeCount(usage.uniqueAttempts)) +
@@ -603,12 +633,12 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     '</strong> · ' + (inspection.status.stale ? 'Stale revision' : 'Status at last native inspection') +
     ': ' + escape(inspection.status.state) + ' · Revision ' + escape(String(inspection.teamRevision)) +
     '</p>' + criteriaHtml + observedCriteriaHtml +
-    passWarning + conflictWarning + pendingPhaseWarning + completion + sourceBreakdown + strategyHtml + usageHtml + composedHtml + groupHtml + allGroupsHtml + (hidden ? '<p>' + hidden + ' older attempts are not shown.</p>' : '') +
+    passWarning + conflictWarning + pendingPhaseWarning + completion + sourceBreakdown + strategyHtml + usageHtml + composedHtml + localUsageHtml + groupHtml + allGroupsHtml + (hidden ? '<p>' + hidden + ' older attempts are not shown.</p>' : '') +
     (attempts || '<p>No valid-round reviewer attempts are available.</p>') + malformedRoundsHtml + childScopeWarning + childHtml + findingScopeWarning + findingTriageHtml + findingsHtml + historicalHtml + '</div>';
 }
 
 /** Native lookup on demand; closing and reopening always retrieves fresh evidence. */
-export function createCouncilInspector(read: () => Promise<CouncilInspection | null>, expectedSessionId: string): HTMLElement {
+export function createCouncilInspector(read: (includeLocalUsage?: boolean) => Promise<CouncilInspection | null>, expectedSessionId: string): HTMLElement {
   const details = document.createElement('details');
   details.className = 'council-inspection';
   details.setAttribute('aria-label', 'Council results');
@@ -656,7 +686,7 @@ export function createCouncilInspector(read: () => Promise<CouncilInspection | n
   // A newer native invalidation may supersede an in-flight read after the
   // original body has been erased. Retain only its scoped disclosure state.
   let pendingDisclosure: ReturnType<typeof captureDisclosure> | null = null;
-  const load = () => {
+  const load = (includeLocalUsage = false) => {
     if (!canRender()) return;
     const current = ++serial;
     loading = true;
@@ -668,7 +698,7 @@ export function createCouncilInspector(read: () => Promise<CouncilInspection | n
     const { priorScope, focusedChildKey, focusedReviewerKey, expandedChildren, expandedReviewers } = pendingDisclosure ??= captureDisclosure();
     body.textContent = 'Loading native Council result…';
     // A synchronous read failure must also fail closed and release the button.
-    void Promise.resolve().then(() => boundSessionId ? read() : null).then(result => {
+    void Promise.resolve().then(() => boundSessionId ? read(includeLocalUsage) : null).then(result => {
       if (serial !== current || !canRender()) return;
       const nextScope = scopeOf(result);
       if (!boundSessionId || (result && (nextScope === null || result.sessionId !== boundSessionId))) {
@@ -758,7 +788,7 @@ export function createCouncilInspector(read: () => Promise<CouncilInspection | n
     }
   });
   refresh.addEventListener('click', () => {
-    if (canRender() && !loading) load();
+    if (canRender() && !loading) load(true);
   });
   return details;
 }

@@ -7335,9 +7335,9 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const dialog = modal('Council inspection',
         '<div class="bc-council-inspector-host" role="region" aria-label="Native Council evidence"></div>',
         'bc-council-inspector-dialog');
-      const inspector = createCouncilInspector(() =>
+      const inspector = createCouncilInspector(includeLocalUsage =>
         call<import('./architect-types').CouncilInspection>('bot_shared_channel_council_inspect',
-          { channelId, deliveryId }), expectedSessionId);
+          { channelId, deliveryId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) }), expectedSessionId);
       const host = dialog.querySelector<HTMLElement>('.bc-council-inspector-host');
       if (host) { host.dataset.channelId = channelId; host.append(inspector); }
       const summary = inspector.querySelector<HTMLElement>('summary');

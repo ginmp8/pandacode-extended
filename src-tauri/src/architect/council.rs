@@ -618,6 +618,9 @@ pub struct CouncilInspection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserved_children: Vec<super::child_council::ChildReservationView>,
     pub attempts: Vec<CouncilInspectionAttempt>,
+    /// Optional local log observations are not provider receipts or approval evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_log_observations: Option<Vec<crate::usage_ledger::CouncilLogObservation>>,
     /// Summed native observations, not wall-clock elapsed time or a provider billing receipt.
     pub usage: CouncilUsageTotals,
     /// Root and task-owned current/retired child leaf attempts counted once;
@@ -1299,11 +1302,75 @@ pub(super) fn inspection(team: &TeamSnapshot, verified_pass: bool) -> Option<Cou
         usage_by_round_source: usage_by_round_source(&attempts),
         composed_usage_by_round_source: Vec::new(),
         usage: usage_totals(&attempts), attempts, composed_usage: None,
-        retired_child_attempts: None,
+        retired_child_attempts: None, local_log_observations: None,
         reserved_children: Vec::new(), reported_findings: Vec::new(),
         historical_reported_findings: Vec::new(),
         finding_triage: CouncilFindingTriage::default(),
     })
+}
+
+/// Derive log access from the already authorized root and child projection.
+/// Require one fresh local harness link exclusive to its native reviewer.
+/// Unknown, resumed, reused and retired scopes stay unknown.
+pub(super) fn local_log_scopes(
+    store: &storage::Store, inspection: &CouncilInspection,
+) -> Result<Vec<crate::usage_ledger::CouncilLogScope>> {
+    use crate::usage_ledger::{Agent, CouncilLogScope};
+    use std::collections::HashSet;
+    let Some(root) = super::load(store, &inspection.session_id)? else { return Ok(Vec::new()) };
+    if root.council_since != inspection.cycle_started_at || root.revision != inspection.team_revision {
+        return Ok(Vec::new());
+    }
+    let mut teams = vec![root];
+    for child in &inspection.reserved_children {
+        let Some(team) = super::load(store, &child.child_session_id)? else { return Ok(Vec::new()) };
+        teams.push(team);
+    }
+    let mut scopes = Vec::new();
+    let mut worker_ids = HashSet::new();
+    let mut session_ids = HashSet::new();
+    let mut links = HashSet::new();
+    for team in &teams {
+        for (worker, seat) in seats(team) {
+            if !worker_ids.insert(&worker.id) || !session_ids.insert(&worker.session_id) {
+                return Ok(Vec::new());
+            }
+            if seat.round == 0 || worker.attempt != 1
+                || !matches!(worker.status.as_str(), "completed" | "failed" | "stopped")
+                || seat.started_at <= 0 || seat.started_at < worker.created_at
+                || worker.updated_at < seat.started_at
+                || !current_finding_origin_is_authorized(store, team, worker) { continue; }
+            let agent = match worker.provider.as_str() {
+                "claude" => Agent::Claude,
+                "codex" => Agent::Codex,
+                _ => continue,
+            };
+            let link: Option<String> = store.db.query_row(
+                "SELECT l.harness_id FROM task_usage_links AS l JOIN sessions AS s ON s.id=l.session_id
+                 WHERE l.session_id=?1 AND s.resume_id=l.harness_id AND s.created_at>=?2
+                   AND l.created_at>=?3 AND s.provider=?4 AND s.model=?5
+                   AND s.remote_device IS NULL AND s.cloud IS NULL
+                   AND l.created_at<=?6 AND s.status NOT IN ('running','waiting')
+                   AND (SELECT COUNT(*) FROM task_usage_links WHERE session_id=?1)=1
+                   AND NOT EXISTS (SELECT 1 FROM task_usage_links WHERE harness_id=l.harness_id AND session_id<>?1)
+                   AND NOT EXISTS (SELECT 1 FROM sessions WHERE resume_id=l.harness_id AND id<>?1)",
+                params![worker.session_id, team.council_since, worker.created_at,
+                    worker.provider, worker.model, worker.updated_at], |row| row.get(0),
+            ).optional().map_err(|e| e.to_string())?;
+            let Some(link) = link else { continue };
+            if uuid::Uuid::parse_str(&link).map(|id| id.to_string()).ok().as_deref() != Some(link.as_str()) {
+                continue;
+            }
+            if !links.insert(link.clone()) { return Ok(Vec::new()); }
+            scopes.push(CouncilLogScope {
+                worker_id: worker.id.clone(), session_id: worker.session_id.clone(),
+                agent, link, started_at: seat.started_at, ended_at: worker.updated_at,
+            });
+            if scopes.len() > 128 { return Ok(Vec::new()); }
+        }
+    }
+    scopes.sort_by(|a,b| a.worker_id.cmp(&b.worker_id));
+    Ok(scopes)
 }
 
 /// The lead's setting on a task's team; takes effect at once. It starts a lead turn only when it ends

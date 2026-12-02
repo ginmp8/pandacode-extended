@@ -572,9 +572,9 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
 /// Read one channel-owned Council projection through its durable delivery identity.
 /// This is a read-only view, not a new Council verdict or an approval capability.
 /// An unrelated task id, changed review policy or superseded cycle is never inspected.
-pub(crate) fn inspect_channel_delivery(
+fn inspect_channel_delivery_native(
     store: &Store, channel_id: &str, delivery_id: &str,
-) -> Result<serde_json::Value> {
+) -> Result<crate::architect::CouncilInspection> {
     // The local user may inspect an archived channel's historical Council,
     // but its delivery must have originated in this exact channel.
     shared_channel(store, channel_id)?;
@@ -622,7 +622,14 @@ pub(crate) fn inspect_channel_delivery(
     if inspection.session_id != session_id || inspection.cycle_started_at != team.council_since {
         return Err("channel_council_inspection_stale: native Council identity changed.".into());
     }
-    serde_json::to_value(inspection).map_err(|e| e.to_string())
+    Ok(inspection)
+}
+
+pub(crate) fn inspect_channel_delivery(
+    store: &Store, channel_id: &str, delivery_id: &str,
+) -> Result<serde_json::Value> {
+    serde_json::to_value(inspect_channel_delivery_native(store, channel_id, delivery_id)?)
+        .map_err(|e| e.to_string())
 }
 
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
@@ -1453,10 +1460,16 @@ pub async fn bot_shared_channel_detail(state: State<'_,AppState>, channel_id:Str
 /// No arbitrary task id is accepted from webview markup or message content.
 #[tauri::command]
 pub async fn bot_shared_channel_council_inspect(
-    state: State<'_,AppState>, channel_id: String, delivery_id: String,
+    state: State<'_,AppState>, window: tauri::WebviewWindow, channel_id: String, delivery_id: String,
+    include_local_usage: Option<bool>,
 ) -> Result<serde_json::Value> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    inspect_channel_delivery(&store, &channel_id, &delivery_id)
+    if !include_local_usage.unwrap_or(false) || window.label() != "main" {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        return inspect_channel_delivery(&store, &channel_id, &delivery_id);
+    }
+    let inspection = crate::architect::inspect_with_local_usage(&state, true, |store|
+        inspect_channel_delivery_native(store, &channel_id, &delivery_id).map(Some)).await?;
+    serde_json::to_value(inspection).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

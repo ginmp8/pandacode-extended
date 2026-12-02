@@ -13,6 +13,7 @@ mod routing;
 pub(crate) mod watchdog;
 
 pub use council::{CouncilConfig, CouncilSeat, CouncilStatus};
+pub(crate) use council::CouncilInspection;
 #[cfg(test)]
 pub(crate) use council::PostAcceptanceIssue;
 
@@ -1695,11 +1696,35 @@ pub async fn architect_council_native_task(
 /// Optional cycle/revision selectors reject stale evidence without changing legacy reads.
 #[tauri::command]
 pub async fn architect_council_inspect(
-    state: State<'_, AppState>, session_id: String,
-    cycle_id: Option<String>, team_revision: Option<u64>,
-) -> Result<Option<council::CouncilInspection>> {
+    state: State<'_, AppState>, window: tauri::WebviewWindow, session_id: String,
+    cycle_id: Option<String>, team_revision: Option<u64>, include_local_usage: Option<bool>,
+) -> Result<Option<CouncilInspection>> {
+    let include = include_local_usage.unwrap_or(false) && window.label() == "main";
+    inspect_with_local_usage(&state, include, |store|
+        council_inspection_select_state(store, &session_id, cycle_id.as_deref(), team_revision)).await
+}
+
+/// Optional local observations cannot authorize a task or survive scope drift.
+/// Never hold the store lock while scanning filesystem logs.
+pub(crate) async fn inspect_with_local_usage(
+    state: &AppState, include: bool, read: impl Fn(&Store) -> Result<Option<CouncilInspection>>,
+) -> Result<Option<CouncilInspection>> {
+    let (initial, scopes) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let Some(initial) = read(&store)? else { return Ok(None) };
+        if !include { return Ok(Some(initial)); }
+        let scopes = council::local_log_scopes(&store, &initial).unwrap_or_default();
+        (initial, scopes)
+    };
+    let observations = crate::usage_ledger::council_log_usage(scopes.clone()).await.unwrap_or_default();
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    council_inspection_select_state(&store, &session_id, cycle_id.as_deref(), team_revision)
+    let Some(mut fresh) = read(&store)? else { return Ok(None) };
+    let same = fresh.session_id == initial.session_id
+        && fresh.cycle_started_at == initial.cycle_started_at
+        && fresh.team_revision == initial.team_revision
+        && council::local_log_scopes(&store, &fresh).is_ok_and(|current| current == scopes);
+    fresh.local_log_observations = Some(if same { observations } else { Vec::new() });
+    Ok(Some(fresh))
 }
 
 #[tauri::command]

@@ -17589,3 +17589,39 @@ fn nested_escalation_policy_is_compatible_and_unavailable_preliminary_admission_
     assert!(child_council::admit_leaves(&store, &root).unwrap_err().contains("on-trigger preliminary review"));
     assert_eq!(count(), before, "unsupported preliminary review must not mint reservations or authority");
 }
+
+#[test]
+fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
+    let (state, sid) = council_state(on(9.0, 3, 2));
+    let store = state.store.lock().unwrap();
+    let root = store.session(&sid).unwrap();
+    let session = store.create_session(&root.project_id, "codex", "", "full").unwrap();
+    let foreign = store.create_session(&root.project_id, "codex", "", "full").unwrap();
+    let mut team = load(&store, &sid).unwrap().unwrap();
+    let created = team.council_since + 1;
+    let mut reviewer = seat("local-log-reviewer", 1, Some(9.5), created);
+    reviewer.session_id = session.id.clone();
+    reviewer.provider = "codex".into();
+    reviewer.model = session.model.clone();
+    reviewer.attempt = 1;
+    reviewer.updated_at = created + 3;
+    reviewer.council.as_mut().unwrap().started_at = created + 1;
+    store.db.execute("UPDATE sessions SET created_at=?1,resume_id=?2 WHERE id=?3",
+        rusqlite::params![created, "8f0e7c5a-1111-4222-8333-444455556666", session.id]).unwrap();
+    store.db.execute("INSERT INTO task_usage_links(session_id,harness_id,created_at) VALUES(?1,?2,?3)",
+        rusqlite::params![session.id, "8f0e7c5a-1111-4222-8333-444455556666", created+2]).unwrap();
+    link_native_root_reviewers(&store, &sid, &[reviewer.clone()]);
+    team.workers.push(reviewer);
+    save(&store, &mut team).unwrap();
+    let inspection = council_inspection_state(&store, &sid).unwrap().unwrap();
+    let scopes = council::local_log_scopes(&store, &inspection).unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].worker_id, "local-log-reviewer");
+    store.db.execute("UPDATE sessions SET resume_id=?1 WHERE id=?2",
+        rusqlite::params![scopes[0].link, foreign.id]).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+    store.db.execute("UPDATE sessions SET resume_id=NULL WHERE id=?1", [&foreign.id]).unwrap();
+    store.db.execute("UPDATE task_usage_links SET created_at=?1 WHERE session_id=?2",
+        rusqlite::params![created-1, session.id]).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+}

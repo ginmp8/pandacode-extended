@@ -527,3 +527,127 @@ pub(crate) async fn task_usage(dir: PathBuf, links: Vec<String>, since_ms: Optio
     })
     .await
 }
+
+/// An isolated, single-harness native reviewer session. Never serialized to the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CouncilLogScope {
+    pub worker_id: String,
+    pub session_id: String,
+    pub agent: Agent,
+    pub link: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+}
+
+/// Observed local log tokens, not an authenticated provider receipt or billing total.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLogObservation {
+    pub worker_id: String,
+    pub provider: Agent,
+    pub token_count: u64,
+    pub source: &'static str,
+}
+
+fn council_log_sample(scope: &CouncilLogScope, records: &[Record]) -> Option<(CouncilLogObservation, HashSet<u64>)> {
+    if records.is_empty() || records.len() > 16_384 { return None; }
+    let mut replies = HashMap::new();
+    let mut total = 0u64;
+    for record in records {
+        // The shared parser retains hourly buckets. Omit the whole session when
+        // any recorded usage is outside the native attempt's hours.
+        if record.hour < scope.started_at.div_euclid(3_600_000)
+            || record.hour > scope.ended_at.div_euclid(3_600_000) { return None; }
+        if scope.agent == Agent::Claude {
+            let key = record.key?;
+            if let Some(previous) = replies.insert(key, record) {
+                if previous != record { return None; }
+                continue;
+            }
+        }
+        for count in [record.input, record.cache_read, record.cache_write,
+            record.cache_write_1h, record.output] {
+            total = total.checked_add(count)?;
+        }
+    }
+    if total == 0 || total > 9_007_199_254_740_991 { return None; }
+    Some((CouncilLogObservation {
+        worker_id: scope.worker_id.clone(), provider: scope.agent,
+        token_count: total, source: "local_harness_log",
+    }, replies.into_keys().collect()))
+}
+
+// Explicit inspector refresh only. Reuse provider log discovery and parsers
+// without reading unrelated sessions or publishing paths or text.
+pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Result<Vec<CouncilLogObservation>> {
+    if scopes.is_empty() || scopes.len() > 128
+        || scopes.iter().map(|s| s.session_id.as_str()).collect::<HashSet<_>>().len() != scopes.len() {
+        return Ok(Vec::new());
+    }
+    // A timed-out blocking scan can continue until its filesystem work ends.
+    // Keep the permit in that worker, not in the cancellable UI future.
+    static SCAN: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(permit) = SCAN.get_or_init(|| tokio::sync::Semaphore::new(1)).try_acquire() else {
+        return Ok(Vec::new());
+    };
+    tokio::time::timeout(Duration::from_secs(30), tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        const MAX_FILE: u64 = 4 * 1024 * 1024;
+        const MAX_TOTAL: u64 = 32 * 1024 * 1024;
+        let mut matching = Vec::new();
+        let since = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+        for (agent, roots) in agent_roots() {
+            for root in roots {
+                let mut files = Vec::new();
+                log_files(&root, since, &|path| scopes.iter().any(|s|
+                    s.agent == agent && file_belongs_to(&s.link, agent, path)
+                    && !path.components().any(|p| p.as_os_str() == "subagents")), &mut files);
+                matching.extend(files.into_iter().map(|(path, metadata)| (agent, path, metadata)));
+            }
+        }
+        let mut remaining = MAX_TOTAL;
+        let mut samples = Vec::new();
+        for scope in &scopes {
+            let mut files = matching.iter().filter(|(agent, path, _)|
+                *agent == scope.agent && file_belongs_to(&scope.link, *agent, path));
+            let Some((_, path, metadata)) = files.next() else { continue };
+            if files.next().is_some() || metadata.len() > MAX_FILE || metadata.len() > remaining { continue; }
+            remaining -= metadata.len();
+            // Fresh bounded read; ambiguous or changed files are unavailable.
+            let Ok(before) = std::fs::symlink_metadata(path) else { continue };
+            if !before.is_file() || before.len() != metadata.len()
+                || modified_ms(&before) != modified_ms(metadata) { continue; }
+            let Ok(file) = File::open(path) else { continue };
+            let Ok(opened) = file.metadata() else { continue };
+            if !opened.is_file() || opened.len() != metadata.len()
+                || modified_ms(&opened) != modified_ms(metadata) { continue; }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if file.take(MAX_FILE + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 != metadata.len() || bytes.last() != Some(&b'\n') { continue; }
+            let Ok(after) = std::fs::symlink_metadata(path) else { continue };
+            if !after.is_file() || after.len() != metadata.len()
+                || modified_ms(&after) != modified_ms(metadata) { continue; }
+            let Ok(content) = std::str::from_utf8(&bytes) else { continue };
+            let mut records = Vec::new();
+            let mut codex = CodexState::default();
+            for line in content.lines() {
+                let record = match scope.agent {
+                    Agent::Claude => parse::claude_line(line),
+                    Agent::Codex => parse::codex_line(line, &mut codex),
+                };
+                if let Some(record) = record { records.push(record); }
+                if records.len() > 16_384 { break; }
+            }
+            if let Some(sample) = council_log_sample(scope, &records) { samples.push(sample); }
+        }
+        // A copied Claude reply shared by two reviewers is ambiguous.
+        let mut counts = HashMap::new();
+        for (_, keys) in &samples {
+            for key in keys { *counts.entry(*key).or_insert(0usize) += 1; }
+        }
+        samples.into_iter().filter(|(_, keys)| keys.iter().all(|key| counts.get(key) == Some(&1)))
+            .map(|(sample, _)| sample).collect::<Vec<_>>()
+    })).await.map_err(|_| "Reading Council usage logs took too long.".to_string())?
+        .map_err(|_| "Reading Council usage logs failed.".to_string())
+}

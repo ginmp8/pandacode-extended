@@ -257,7 +257,7 @@ export function createCouncil(host: CouncilHost) {
       return;
     }
     if (current) return;
-    const inspection = createCouncilInspector(() => host.call('architect_council_inspect', { sessionId }), sessionId);
+    const inspection = createCouncilInspector(includeLocalUsage => host.call('architect_council_inspect', { sessionId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) }), sessionId);
     panel.querySelector<HTMLElement>('.council-recovery, .council-foot')!.before(inspection);
     inspection.addEventListener('toggle', () => requestAnimationFrame(() => placeNow?.()));
   }

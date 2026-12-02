@@ -317,3 +317,32 @@ fn live_local_logs() {
     let ledger_bytes = serde_json::to_vec(&ledger).unwrap().len();
     println!("first scan {first:?}, rescan {again:?}, rows {}, cache {cache_bytes} B, payload {ledger_bytes} B, unpriced {unpriced:?}", ledger.rows.len());
 }
+
+#[test]
+fn council_log_observation_requires_exclusive_window_and_deduplicates_identical_replies() {
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_600_000, ended_at: 7_200_000,
+    };
+    let record = Record { key: Some(7), hour: 1, input: 10, output: 5, ..Record::default() };
+    let sample = council_log_sample(&scope, &[record.clone(), record.clone()]).unwrap();
+    assert_eq!(sample.0.token_count, 15);
+    assert_eq!(sample.0.source, "local_harness_log");
+    let mut conflicting = record.clone();
+    conflicting.output = 8;
+    assert!(council_log_sample(&scope, &[record.clone(), conflicting]).is_none());
+    let mut outside = record.clone();
+    outside.hour = 0;
+    assert!(council_log_sample(&scope, &[record.clone(), outside]).is_none());
+    let mut missing = record.clone();
+    missing.key = None;
+    assert!(council_log_sample(&scope, &[missing]).is_none());
+    let mut overflow = record.clone();
+    overflow.input = u64::MAX;
+    assert!(council_log_sample(&scope, &[overflow]).is_none());
+    assert!(council_log_sample(&scope, &[]).is_none());
+    let codex = CouncilLogScope { agent: Agent::Codex, ..scope.clone() };
+    let codex_record = Record { key: None, ..record };
+    assert_eq!(council_log_sample(&codex, &[codex_record.clone(), codex_record]).unwrap().0.token_count, 30);
+}

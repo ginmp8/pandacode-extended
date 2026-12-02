@@ -109,6 +109,10 @@ test('native Council inspector displays unknown usage and never trusts a display
     usage: { uniqueAttempts: 1, queueMeasuredAttempts: 1, spanMeasuredAttempts: 1,
       cumulativeQueueWaitMs: 1000, cumulativeObservedSpanMs: 8000, settledReviewWindowMs: 6400,
       tokenCount: null, costAmount: null, costCurrency: null, usageProvenance: 'unknown' },
+    localLogObservations: [
+      { workerId: 'a', provider: 'codex', tokenCount: 123, source: 'local_harness_log' },
+      { workerId: 'foreign-worker', provider: 'codex', tokenCount: 99999, source: 'local_harness_log' },
+    ],
     criteria: [{ id: 'security', lens: 'Security', target: 9, required: true }],
     attempts: [{ workerId: 'a', name: '<img src=x onerror=alert(1)>', lens: 'Security',
       round: 1, reviewerSource: 'direct_bot', status: 'completed', score: 9.8,
@@ -121,6 +125,10 @@ test('native Council inspector displays unknown usage and never trusts a display
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   await expect(panel(page).getByText('Native pass not verified', { exact: false })).toBeVisible();
+  const localUsage = panel(page).getByRole('region', { name: 'Local reviewer usage logs' });
+  await expect(localUsage).toContainText('123 observed tokens');
+  await expect(localUsage).not.toContainText('99999');
+  await expect(localUsage).toContainText('not provider billing or approval');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Provider tokens unknown');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Cost unknown');
   await expect(panel(page).getByText('Native attempts: 1', { exact: false })).toBeVisible();

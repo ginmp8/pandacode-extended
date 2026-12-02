@@ -4287,7 +4287,7 @@ mod tests {
         assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
         // Desktop host provenance must roll back with the initial reservation.
         store.db.execute_batch(
-            "CREATE TRIGGER reject_desktop_intake BEFORE INSERT ON sa_desktop_plan_dispatch
+            "CREATE TRIGGER reject_desktop_intake BEFORE INSERT ON sa_desktop_source_dispatch
              BEGIN SELECT RAISE(ABORT,'desktop authorization unavailable'); END;"
         ).unwrap();
         assert!(super::super::stage_observed_issue_with_mode(
@@ -4309,6 +4309,13 @@ mod tests {
         let desktop = super::super::headless_dispatch::pending_for_host(&store,true).unwrap();
         assert_eq!(desktop.len(),1);
         assert_eq!(desktop[0].ticket_id,direct_id);
+        assert_eq!(count(&store,"sa_desktop_source_dispatch"),1);
+        assert_eq!(count(&store,"sa_desktop_plan_dispatch"),0,
+            "initial dispatch must not acquire reviewed plan authority");
+        assert!(store.db.execute(
+            "DELETE FROM sa_desktop_source_dispatch WHERE request_id=?1",
+            [&desktop[0].id],
+        ).is_err(), "explicit host provenance is immutable");
         // The same admission key is not authority to change hosts.
         assert!(combined("direct",&other,false).is_err());
         assert!(super::super::stage_observed_issue_with_mode(
@@ -4344,6 +4351,8 @@ mod tests {
         drop(store);
         let reopened = Store::open_read_only(&path).unwrap();
         assert_eq!(count(&reopened,"sa_headless_dispatch_requests"),2);
+        assert_eq!(count(&reopened,"sa_desktop_source_dispatch"),1);
+        assert_eq!(count(&reopened,"sa_desktop_plan_dispatch"),0);
         assert_eq!(count(&reopened,"sa_effect_receipts"),0);
         assert_eq!(list_thread_links(&reopened,id).unwrap()[0].subject_key,"issue:52");
     }

@@ -65,6 +65,30 @@ CREATE TRIGGER IF NOT EXISTS sa_desktop_plan_dispatch_immutable_delete
  BEGIN SELECT RAISE(ABORT,'Desktop plan authorization is immutable'); END;
 ";
 
+/// Initial observed Demand authorization is not a reviewed WorkItem plan.
+/// Keep its immutable host marker separate from the legacy plan-only FK.
+pub(crate) const DESKTOP_SOURCE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sa_desktop_source_dispatch (
+ request_id TEXT PRIMARY KEY REFERENCES sa_headless_dispatch_requests(id) ON DELETE RESTRICT
+);
+CREATE TRIGGER IF NOT EXISTS sa_desktop_source_dispatch_validate
+ BEFORE INSERT ON sa_desktop_source_dispatch
+ WHEN NOT EXISTS(
+   SELECT 1 FROM sa_headless_dispatch_requests r
+   JOIN sa_audit a ON a.ticket_id=r.ticket_id
+     AND a.kind='source_dispatch_authorized' AND a.detail=r.id
+   WHERE r.id=NEW.request_id AND r.request_key='source-create.initial'
+     AND r.state='pending'
+ )
+ BEGIN SELECT RAISE(ABORT,'Desktop source authorization requires its initial receipt'); END;
+CREATE TRIGGER IF NOT EXISTS sa_desktop_source_dispatch_immutable_update
+ BEFORE UPDATE ON sa_desktop_source_dispatch
+ BEGIN SELECT RAISE(ABORT,'Desktop source authorization is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_desktop_source_dispatch_immutable_delete
+ BEFORE DELETE ON sa_desktop_source_dispatch
+ BEGIN SELECT RAISE(ABORT,'Desktop source authorization is immutable'); END;
+";
+
 /// Database-local pause authority shared by Desktop and detached hosts.
 /// NULL is the legacy state: use the existing local feature control until
 /// the first explicit pause/resume operation records a durable decision.
@@ -184,11 +208,14 @@ pub(super) fn enqueue_initial_observed(
     let request = enqueue_in_transaction(
         store, tx, &ticket.id, ticket.revision, OBSERVED_INITIAL_KEY, now, None,
     )?;
-    if desktop { mark_desktop(tx, &request.id)?; }
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'source_dispatch_authorized',?2,?3)",
         params![&ticket.id,&request.id,now],
     ).map_err(|e| e.to_string())?;
+    if desktop {
+        tx.execute("INSERT INTO sa_desktop_source_dispatch(request_id) VALUES(?1)",
+            [&request.id]).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -453,7 +480,8 @@ pub(super) fn enqueue_desktop_plan(
 
 pub(super) fn desktop_authorized(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch WHERE request_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch WHERE request_id=?1)
+            OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch WHERE request_id=?1)",
         [request_id], |r| r.get(0),
     ).map_err(|e| e.to_string())
 }
@@ -1016,9 +1044,11 @@ pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<
     if globally_paused(store)? { return Ok(Vec::new()); }
     if !desktop_only { return pending_batch(store); }
     let mut stmt = store.db.prepare(&format!(
-        "{SELECT} WHERE state='pending' AND EXISTS(
-            SELECT 1 FROM sa_desktop_plan_dispatch d
-            WHERE d.request_id=sa_headless_dispatch_requests.id)
+        "{SELECT} WHERE state='pending' AND (
+            EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch d
+                   WHERE d.request_id=sa_headless_dispatch_requests.id)
+            OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch d
+                      WHERE d.request_id=sa_headless_dispatch_requests.id))
          ORDER BY created_at,id LIMIT 200"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], row).map_err(|e| e.to_string())?;

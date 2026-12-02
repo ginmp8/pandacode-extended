@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-02 — Headless queue admission regression
+
+On Extended parent `a6aff25a9e4e50c605a4429a5bb7e4bddb451571`, both [PR Linux CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46877983432/job/143449431524) and [push Linux CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46877969133/job/143458165702) report 4,722 passed, one failed, and 118 ignored. The Extended queue ordering regression detects the removal of the direct lead-agent guard when the upstream 0.3.171 team-aware `busy_task` check is introduced. Keep the upstream check and restore the pre-existing lead lock across the queue claim (agent lock before store lock); all original Rust tests are unchanged. An independent static replay of the existing assertion conditions plus the upstream guard check reproduces one failure on the parent and passes all 17 on the candidate. This is not native Rust execution. GitHub DNS prevents local checkout; Cargo is unavailable. Candidate CI, native acceptance and the external PandaOS relay drift remain pending. No version, baseline, permissions or dependency change.
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 Live operation of the five new harnesses, retry/resume with independent-context bots, the macOS solid-surface behavior, mobile and native Settings On/Off still require acceptance. The PandaOS drift guard remains a mandatory failure on the parent; its external vendored relay must be reconciled without weakening the gate. The last previously verified installer version is 0.3.165; no 0.3.171 installer is verified.

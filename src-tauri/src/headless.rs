@@ -510,6 +510,12 @@ fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue
     if crate::architect::busy_task(state, session_id).ok()? {
         return None;
     }
+    // busy_task releases its guards. Recheck the lead under the original lock
+    // order and keep that guard until the queued entry has been claimed.
+    let agents = crate::run_requests::lock_agents(&state.agents).ok()?;
+    if agents.contains_key(session_id) {
+        return None;
+    }
     let store = state.store.lock().ok()?;
     // Bot conversations drain through the bot gateway.
     if crate::bots::owner_of(&store, session_id).ok().flatten().is_some() {

@@ -3748,6 +3748,9 @@ let demandArchived = false;
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !host.contains(form)) return;
     event.preventDefault();
+    // This workspace owns its async form lifecycle. The document-level form
+    // dispatcher would otherwise re-enable our submitter before native settlement.
+    event.stopPropagation();
     // Enter/submit events must not bypass disabled native-backed controls
     // while hydration or a previous native operation remains unresolved.
     if (loading || busy) return;

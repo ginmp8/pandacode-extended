@@ -6983,11 +6983,18 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
   } catch (error) { if (request === state.sharedChannelRequest && channelId === state.sharedChannelId) notify(error instanceof Error ? error.message : String(error)); }
 }
 function activateSharedChannel(channelId: string): void {
+  // Reselecting the active Channel is a refresh, not a new task. Removing
+  // its live composer would discard the unsubmitted task-scoped Council.
+  if (channelId === state.sharedChannelId) {
+    void refreshSharedChannel(channelId);
+    return;
+  }
   sharedChannelSettingsIntent++;
   voiceDictation.detach();
   state.sharedChannelId = channelId;
   setBackgroundDiffsPaused(true);
   state.sharedChannelDetail = null;
+  state.sharedChannelFromBottom = null;
   state.sharedChannelScrollTop = 0;
   state.sharedChannelAtBottom = true;
   state.view = 'conversation'; state.boardPanel = false;
@@ -7001,6 +7008,7 @@ function leaveSharedChannel(): void {
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
   if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
+  state.sharedChannelFromBottom = null;
   setBackgroundDiffsPaused(false);
   preloadDiffsAfterPaint();
   state.sharedChannelRequest++;
@@ -7452,7 +7460,12 @@ async function action(name: string, element: HTMLElement): Promise<void> {
 mountExternalLinks(document, url => call('open_external_url', { url }), report);
 document.addEventListener('click', event => {
   const button = (event.target as Element | null)?.closest<HTMLButtonElement>('[data-shared-action]');
-  if (!button || !state.sharedChannelId) return;
+  if (!button || !button.isConnected || button.disabled || !state.sharedChannelId) return;
+  // Activity buttons belong to their rendered Channel, not whichever
+  // Channel happens to be active when a stale click reaches this listener.
+  const scope = button.closest<HTMLElement>('.bc-channel, .bc-channel-actions')?.dataset.channelId;
+  if (scope !== state.sharedChannelId || state.sharedChannelDetail?.id !== scope
+    || state.sharedChannelDetail.archived) return;
   const action = button.dataset.sharedAction;
   if (action === 'reassign-toggle') { const menu = button.nextElementSibling as HTMLElement | null; if (menu) { menu.hidden = !menu.hidden; button.setAttribute('aria-expanded', String(!menu.hidden)); } return; }
   const channelId = state.sharedChannelId, messageId = button.dataset.message;

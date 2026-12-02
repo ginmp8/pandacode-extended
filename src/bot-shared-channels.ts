@@ -271,7 +271,7 @@ export function renderSharedChannelThread(transcript: HTMLElement, channel: Shar
 }
 
 export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot[]): string {
-  if (channel.archived) return '<div class="bc-channel-actions"><span role="status">Deleted channel · preview only</span></div>';
+  if (channel.archived) return `<div class="bc-channel-actions" data-channel-id="${escape(channel.id)}"><span role="status">Deleted channel · preview only</span></div>`;
   // A stopped or failed post can run again; the thread above already says who is working.
   const stopped = [...channel.messages].reverse().find(message => (message.status === 'Stopped' || message.status === 'Failed') && message.kind === 'user');
   const members = channel.memberIds.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
@@ -280,7 +280,7 @@ export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot
   const busy = busyIds.map(id => bots.find(bot => bot.id === id)?.name ?? 'bot');
   const stop = busy.length ? `<button type="button" class="secondary-button" data-shared-action="stop" data-stop-bots="${escape(JSON.stringify(busyIds))}">${escape(`Stop ${busy.length > 1 ? `${busy.slice(0, -1).join(', ')} and ${busy.at(-1)}` : busy[0]}`)}</button>` : '';
   const stoppedRow = stopped && members.length ? `<span>${stopped.status === 'Failed' ? 'This message failed.' : 'This message stopped.'}</span><button type="button" class="secondary-button" data-shared-action="continue" data-message="${escape(stopped.id)}">Continue</button><button type="button" class="secondary-button" data-shared-action="reassign-toggle" aria-expanded="false">Reassign ${icon('down')}</button><div class="bc-reassign-menu" hidden>${members.map(bot => `<button type="button" data-shared-action="reassign" data-message="${escape(stopped.id)}" data-bot="${escape(bot.id)}">${botAvatarHtml(bot.avatar, bot.name, 'bc-pick-face', bot.color)}${escape(bot.name)}</button>`).join('')}</div>` : '';
-  return stop || stoppedRow ? `<div class="bc-channel-actions" role="group" aria-label="Channel activity">${stop}${stoppedRow}</div>` : '';
+  return stop || stoppedRow ? `<div class="bc-channel-actions" data-channel-id="${escape(channel.id)}" role="group" aria-label="Channel activity">${stop}${stoppedRow}</div>` : '';
 }
 
 

@@ -622,6 +622,73 @@ test.describe('shared bot channels', () => {
     expect(await page.evaluate(() => (window as any).__lateLaunchReads ?? 0)).toBe(0);
   });
 
+  test('reselecting the active Channel preserves its unsubmitted Council roster and draft', async ({ page }) => {
+    test.setTimeout(60_000);
+    await showBots(page);
+    const launch = sidebar(page).getByRole('button', { name: '#launch' });
+    await launch.click();
+    const composer = page.locator('#shared-channel-composer');
+    const prompt = composer.getByRole('textbox', { name: 'Message channel' });
+    await prompt.fill('Keep this task-scoped Council draft.');
+    await composer.getByRole('button', { name: 'Council: off' }).click();
+    const panel = composer.getByRole('dialog', { name: 'Council' });
+    await panel.getByRole('switch', { name: 'Council' }).check();
+    await panel.getByRole('radio', { name: 'Bots' }).check();
+    await panel.getByRole('checkbox', { name: 'Writer', exact: true }).check();
+    await panel.getByRole('checkbox', { name: 'Ledger', exact: true }).check();
+    await panel.getByRole('combobox', { name: 'Review strategy' }).selectOption('two_phase');
+    await page.keyboard.press('Escape');
+    const original = await composer.elementHandle();
+    expect(original).not.toBeNull();
+    await page.evaluate(() => {
+      const marker = document.createElement('span');
+      marker.hidden = true;
+      marker.dataset.channelRefreshMarker = 'true';
+      document.querySelector('.bc-history')!.append(marker);
+    });
+    await launch.click();
+    await expect(page.locator('[data-channel-refresh-marker]')).toHaveCount(0);
+    await expect(composer).toBeVisible();
+    expect(await page.evaluate(old => document.querySelector('#shared-channel-composer') === old && old?.isConnected, original)).toBe(true);
+    await expect(prompt).toHaveValue('Keep this task-scoped Council draft.');
+    await composer.getByRole('button', { name: 'Council: on' }).click();
+    await expect(panel.getByRole('checkbox', { name: 'Writer', exact: true })).toBeChecked();
+    await expect(panel.getByRole('checkbox', { name: 'Ledger', exact: true })).toBeChecked();
+    await expect(panel.getByRole('combobox', { name: 'Review strategy' })).toHaveValue('two_phase');
+  });
+
+  test('Channel activity controls cannot act on a different native Channel scope', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_stop') window.__scopeStopCalls = (window.__scopeStopCalls ?? 0) + 1;\n" + match,
+      );
+      if (body === source) throw new Error('Channel Stop interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const prompt = page.getByRole('textbox', { name: 'Message channel' });
+    await prompt.fill('@Writer draft the post.');
+    await prompt.press('Enter');
+    const actions = page.locator('#composer-area .bc-channel-actions');
+    const stop = actions.getByRole('button', { name: 'Stop Writer' });
+    await expect(stop).toBeVisible();
+    // Simulate an obsolete activity control left in the DOM by a different
+    // Channel. The active Channel must not become the implicit Stop target.
+    await actions.evaluate(element => { element.setAttribute('data-channel-id', 'foreign-channel'); });
+    await stop.click();
+    expect(await page.evaluate(() => (window as any).__scopeStopCalls ?? 0)).toBe(0);
+    await expect(page.locator('.bc-working-status')).toHaveText('Writer is working');
+    await actions.evaluate(element => { element.setAttribute('data-channel-id', 'sample-launch'); });
+    await stop.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__scopeStopCalls ?? 0)).toBe(1);
+    await expect(actions).toContainText('This message stopped.');
+  });
+
   test('channel Council keeps keyboard focus within the popover at narrow widths', async ({ page }) => {
     test.setTimeout(60_000);
     await page.setViewportSize({ width: 320, height: 460 });

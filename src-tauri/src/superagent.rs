@@ -3795,6 +3795,27 @@ fn native_provider_scope(store: &Store, session_id: &str) -> Result<Option<(Stri
     ).optional().map_err(|e| e.to_string())
 }
 
+/// The mutable project path is not the working directory of an already
+/// launched native provider. Retain admission-time roots for the task's
+/// project and the actual assigned member until durable and live leases end.
+fn pinned_native_checkout_paths(store: &Store, session_id: &str) -> Result<Vec<String>> {
+    let scope: Option<(String, String, String)> = store.db.query_row(
+        "SELECT t.id,a.bot_id,t.project_id FROM sa_assignments a
+         JOIN sa_tickets t ON t.id=a.ticket_id WHERE a.session_id=?1",
+        [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((ticket_id, bot_id, project_id)) = scope else { return Ok(Vec::new()); };
+    let Some(profile) = roster::ticket_profile(store, &ticket_id)? else { return Ok(Vec::new()); };
+    let mut paths = Vec::new();
+    for member in profile.members {
+        if member.bot_id == bot_id || member.project_id == project_id {
+            paths.extend(member.project_path);
+            paths.extend(member.resolved_project_path);
+        }
+    }
+    Ok(paths)
+}
+
 /// A session's provider can run from an attached worktree rather than its
 /// project root. Preserve the existing conservative project lease and also
 /// fence the actual worktree, including cross-project aliases.
@@ -3824,7 +3845,8 @@ fn active_manual_conflict(
         if let Some((assigned_bot, ticket_project)) = native_provider_scope(store, session_id)? {
             if assigned_bot == candidate_id || checkout_paths_overlap(
                 &checkout_path(store, &ticket_project)?, &requested_path,
-            ) {
+            ) || pinned_native_checkout_paths(store, session_id)?.iter()
+                .any(|path| checkout_paths_overlap(path, &requested_path)) {
                 return Ok(true);
             }
         } else if bots::owner_of(store, session_id)?
@@ -3870,17 +3892,22 @@ fn manual_candidate_occupied_except(
     // SQL equality cannot detect different stored paths for one real checkout.
     // Resolve only live native assignments; a missing origin fails closed.
     let mut statement=store.db.prepare(
-        "SELECT previous.project_id, active_session.project_id
+        "SELECT previous.project_id, active_session.project_id, a.session_id
          FROM sa_assignments a
          JOIN sa_tickets previous ON previous.id=a.ticket_id
          LEFT JOIN sessions active_session ON active_session.id=a.session_id
          WHERE a.state='running' AND (?1 IS NULL OR a.session_id<>?1)",
     ).map_err(|e|e.to_string())?;
     let active=statement.query_map([excluded_session],|r|Ok((
-        r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,
+        r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,
     ))).map_err(|e|e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
-    for (original,session_project) in active {
+    for (original,session_project,session_id) in active {
+        if pinned_native_checkout_paths(store, &session_id)?.iter().any(|path|
+            checkout_paths_overlap(path, &team_path) || checkout_paths_overlap(path, &candidate_path))
+        {
+            return Ok(true);
+        }
         for id in std::iter::once(original.as_str()).chain(session_project.as_deref()) {
             let path=checkout_path(store,id)?;
             if checkout_paths_overlap(&path,&team_path)
@@ -4866,18 +4893,23 @@ pub(crate) fn guard_run_admission(
     // Keep ordinary chats unchanged when there is no competing native lease.
     // With a lease, compare physical checkouts as well as persisted path text.
     let mut statement=store.db.prepare(
-        "SELECT t.project_id, assigned.project_id
+        "SELECT t.project_id, assigned.project_id, a.session_id
          FROM sa_assignments a
          JOIN sa_tickets t ON t.id=a.ticket_id
          LEFT JOIN sessions assigned ON assigned.id=a.session_id
          WHERE a.state='running' AND a.session_id<>?1",
     ).map_err(|e|e.to_string())?;
     let leased=statement.query_map([session_id],|r|Ok((
-        r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,
+        r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,
     ))).map_err(|e|e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
     if !leased.is_empty() {
-        for (ticket_project,assigned_project) in leased {
+        for (ticket_project,assigned_project,assigned_session_id) in leased {
+            for path in pinned_native_checkout_paths(store, &assigned_session_id)? {
+                if session_checkout_overlaps(store, &session, &path)? {
+                    return Err("Original checkout is reserved by another native SuperAgent assignment.".into());
+                }
+            }
             for id in std::iter::once(ticket_project.as_str()).chain(assigned_project.as_deref()) {
                 if session_checkout_overlaps(store, &session, &checkout_path(store,id)?)? {
                     return Err("Physical checkout is reserved by another native SuperAgent assignment.".into());
@@ -4902,6 +4934,11 @@ pub(crate) fn guard_run_admission(
             )? {
                 return Err("Native SuperAgent provider is still running on this bot or checkout.".into());
             }
+            for path in pinned_native_checkout_paths(store, other_id)? {
+                if session_checkout_overlaps(store, &session, &path)? {
+                    return Err("Native SuperAgent provider is still running on its original checkout.".into());
+                }
+            }
         }
     }
     if superagent_run {
@@ -4919,6 +4956,8 @@ pub(crate) fn guard_run_admission(
                 let other_task_path=checkout_path(store, &ticket_project)?;
                 if checkout_paths_overlap(&other_task_path, &session_path)
                     || checkout_paths_overlap(&other_task_path, &task_path)
+                    || pinned_native_checkout_paths(store, other_id)?.iter().any(|path|
+                        checkout_paths_overlap(path, &session_path) || checkout_paths_overlap(path, &task_path))
                 {
                     return Err("Project has another active agent; SuperAgent dispatch denied.".into());
                 }
@@ -22080,6 +22119,55 @@ mod tests {
             [second_root.to_string_lossy().into_owned()]).unwrap();
         let ordinary = store.create_session("project", "codex", "default", "plan").unwrap();
         assert!(read_only_policy(&store, &ordinary.id).unwrap().is_none());
+        assert!(guard_run_admission(&store, &ordinary.id, &[]).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn native_checkout_lease_retains_original_root_until_provider_settles() {
+        let mut store = fixture();
+        let root = std::env::temp_dir().join(format!("sa-original-lease-{}", storage::id()));
+        let original = root.join("original");
+        let moved = root.join("moved");
+        let independent = root.join("independent");
+        for dir in [&original, &moved, &independent] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [original.to_string_lossy().into_owned()]).unwrap();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit(&mut store, &cfg.id, "Inspect the original checkout",
+            "original-lease", false).unwrap();
+        assert!(started);
+        let native = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &native).unwrap().is_some());
+
+        // A mutable project now points somewhere else, but the already
+        // launched provider may still be using its original working directory.
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [moved.to_string_lossy().into_owned()]).unwrap();
+        for (id, dir) in [("original-project", &original), ("independent-project", &independent)] {
+            store.db.execute("INSERT INTO projects(id,name,path) VALUES(?1,?1,?2)",
+                params![id, dir.to_string_lossy().into_owned()]).unwrap();
+        }
+        let ordinary = store.create_session("original-project", "codex", "default", "plan").unwrap();
+        let unrelated = store.create_session("independent-project", "codex", "default", "plan").unwrap();
+        assert!(read_only_policy(&store, &native).is_err());
+        assert!(manual_candidate_occupied(&store, "other-worker", "original-project",
+            "original-project").unwrap());
+        assert!(active_manual_conflict(&store, std::slice::from_ref(&native),
+            "other-worker", "original-project").unwrap());
+        assert!(guard_run_admission(&store, &ordinary.id, &[]).is_err(),
+            "Durable assignment must reserve its original root after project relocation");
+        assert!(guard_run_admission(&store, &unrelated.id, &[]).is_ok());
+        assert!(on_run_finished(&store, &native, true, "Stale result").unwrap());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "blocked");
+        // Even after durable settlement, a still-registered provider must
+        // fence its old cwd until the runtime handle actually disappears.
+        assert!(guard_run_admission(&store, &ordinary.id,
+            std::slice::from_ref(&native)).is_err());
+        assert!(guard_run_admission(&store, &unrelated.id,
+            std::slice::from_ref(&native)).is_ok());
         assert!(guard_run_admission(&store, &ordinary.id, &[]).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }

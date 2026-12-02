@@ -1017,7 +1017,7 @@ let demandArchived = false;
     const issueIntake = observedIssueIntake();
     const issueIntakeForm = issueIntake
       ? '<form data-sa-form="observed-issue-demand"><h5>Stage an observed ' + issueIntake.subjectLabel + ' as a manual Demand</h5>' +
-        '<p>Explicit read-only staging only. No provider starts; native retry is required later. A GitHub assignment is not a local Worker grant.</p>' +
+        '<p>Stage a read-only Demand or explicitly authorize its initial dispatch. A GitHub assignment is not a local Worker grant.</p>' +
         '<label>Observed ' + issueIntake.subjectLabel + '<select name="deliveryId" required><option value="">Select a recorded ' + issueIntake.subjectLabel + '</option>' +
         issueIntake.receipts.map(d => '<option value="' + safe(d.deliveryId) + '">' +
           safe(d.subjectKey) + ' · ' + safe(d.deliveryId) + '</option>').join('') + '</select></label>' +
@@ -1027,6 +1027,7 @@ let demandArchived = false;
         '<label>Initial role<select name="initialRole"><option value="worker">Worker directly</option>' +
         '<option value="coordinator">Coordinator first (review plan before Worker)</option></select></label>' +
         '<label>' + issueIntake.titleLabel + ' Demand objective<textarea name="objective" rows="3" maxlength="16000" required></textarea></label>' +
+        '<label><input type="checkbox" name="authorizeDispatch"> Authorize initial read-only dispatch</label>' +
         '<button type="submit">Review ' + issueIntake.subjectLabel + ' Demand</button></form>' : '';
     const sourcePanel = '<section class="sa-event-sources" aria-label="GitHub event sources">' +
       '<h4>GitHub event sources</h4><p>Off/Observe only. Authenticated GitHub Events polling is bounded; Checks API requires an explicit Check Run ID or an explicitly linked PR and a unique matching PR head. Neither is a gap-free subscription or an authorization to launch tasks or external writes.</p>' +
@@ -4128,6 +4129,7 @@ let demandArchived = false;
       const input = {
         orchestrationId:intake.team.id, workerBotId, objective,
         coordinated:initialRole === 'coordinator',
+        authorizeDispatch:data.get('authorizeDispatch') === 'on',
         sourceId:intake.source.id, deliveryId,
         sourceRevision:intake.source.policyRevision, teamRevision:intake.team.policyRevision,
       };
@@ -4136,11 +4138,13 @@ let demandArchived = false;
         pendingObservedIssue = {identity,key:crypto.randomUUID()};
       }
       const request = pendingObservedIssue;
-      ask('Stage ' + intake.source.repository + ' ' + receipt.subjectKey +
+      ask((input.authorizeDispatch ? 'Stage and authorize dispatch for ' : 'Stage ') + intake.source.repository + ' ' + receipt.subjectKey +
         ' for Team ' + intake.team.name + ' and Worker ' + botName(workerBotId) +
         (input.coordinated ? ' with Coordinator-first planning' : ' with direct Worker execution') +
         ' at Team revision ' + input.teamRevision + ' and source revision ' + input.sourceRevision +
-        '? This creates a manual read-only Demand without starting a provider or granting writes.', async () => {
+        (input.authorizeDispatch
+          ? '? This authorizes the native host to start the initial read-only assignment when eligible. It does not grant writes or approve a plan or result.'
+          : '? This creates a manual read-only Demand without starting a provider or granting writes.'), async () => {
         const fresh = observedIssueIntake();
         if (!fresh || fresh.team.id !== input.orchestrationId ||
             fresh.team.policyRevision !== input.teamRevision || fresh.source.id !== input.sourceId ||
@@ -4168,7 +4172,9 @@ let demandArchived = false;
         await reload();
         pendingObservedIssue = null;
         feedback = 'Native ' + intake.subjectLabel + ' Demand ' + verified.id + ' recorded (' + verified.state +
-          '). No provider or external effect was started by staging.';
+          (input.authorizeDispatch
+            ? '). Initial read-only dispatch authorized; inspect native Demand activity for admission and execution.'
+            : '). No provider or external effect was started by staging.');
       });
       return;
     }

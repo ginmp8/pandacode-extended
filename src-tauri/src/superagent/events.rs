@@ -4284,11 +4284,41 @@ mod tests {
         // Demand even while the original Coordinator owns the checkout. Its
         // dispatch remains pending until the existing native lease permits it.
         let other = ObservedIssueSelection { delivery_id:"5000099201".into(), ..selected.clone() };
-        let direct: serde_json::Value = serde_json::from_str(&combined("direct",&other,false).unwrap()).unwrap();
-        let direct_id = direct["ticketId"].as_str().unwrap();
+        assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
+        // Desktop host provenance must roll back with the initial reservation.
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_desktop_intake BEFORE INSERT ON sa_desktop_plan_dispatch
+             BEGIN SELECT RAISE(ABORT,'desktop authorization unavailable'); END;"
+        ).unwrap();
+        assert!(super::super::stage_observed_issue_with_mode(
+            &mut store,&team.id,"combined-worker","Inspect checkout","direct",
+            (&other,super::super::ObservedDispatch::Desktop),false,
+        ).is_err());
+        assert_eq!(count(&store,"sa_tickets"),1);
+        assert_eq!(count(&store,"sa_mandates"),1);
+        assert_eq!(count(&store,"sa_source_thread_links"),1);
+        assert_eq!(count(&store,"sa_headless_dispatch_requests"),1);
+        store.db.execute_batch("DROP TRIGGER reject_desktop_intake;").unwrap();
+        let direct = super::super::stage_observed_issue_with_mode(
+            &mut store,&team.id,"combined-worker","Inspect checkout","direct",(&other,super::super::ObservedDispatch::Desktop),false,
+        ).unwrap();
+        let direct_id = direct.id.as_str();
         assert_ne!(id,direct_id);
-        assert_eq!(direct["initialRole"],"worker");
-        assert_eq!(direct["dispatchRequest"]["state"],"pending");
+        assert_eq!(direct.state,"blocked");
+        assert_eq!(count(&store,"sa_assignments"),1);
+        let desktop = super::super::headless_dispatch::pending_for_host(&store,true).unwrap();
+        assert_eq!(desktop.len(),1);
+        assert_eq!(desktop[0].ticket_id,direct_id);
+        // The same admission key is not authority to change hosts.
+        assert!(combined("direct",&other,false).is_err());
+        assert!(super::super::stage_observed_issue_with_mode(
+            &mut store,&team.id,"combined-worker","Inspect checkout","combined",(&selected,super::super::ObservedDispatch::Desktop),true,
+        ).is_err());
+        let repeated = super::super::stage_observed_issue_with_mode(
+            &mut store,&team.id,"combined-worker","Inspect checkout","direct",(&other,super::super::ObservedDispatch::Desktop),false,
+        ).unwrap();
+        assert_eq!(repeated.id,direct_id);
+        assert_eq!(count(&store,"sa_headless_dispatch_requests"),2);
         let pending = super::super::headless_dispatch::next_pending(&store).unwrap().unwrap();
         assert_eq!(pending.ticket_id,direct_id);
         assert!(super::super::retry_blocked_with_request(
@@ -4298,8 +4328,13 @@ mod tests {
         // Explicit stop revokes the queued local mandate without launching
         // a Worker, and a replay may inspect but not resurrect the intent.
         assert_eq!(super::super::stop(&store,direct_id).unwrap().0.state,"stopped");
-        let stopped: serde_json::Value = serde_json::from_str(&combined("direct",&other,false).unwrap()).unwrap();
-        assert_eq!(stopped["dispatchRequest"]["state"],"rejected");
+        let stopped = super::super::stage_observed_issue_with_mode(
+            &mut store,&team.id,"combined-worker","Inspect checkout","direct",(&other,super::super::ObservedDispatch::Desktop),false,
+        ).unwrap();
+        assert_eq!(stopped.state,"stopped");
+        let receipt = super::super::headless_dispatch::initial_observed_request(&store,direct_id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap()["state"],"rejected");
+        assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
         set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
         assert!(combined("revoked",&other,false).is_err());
         let replay: serde_json::Value = serde_json::from_str(&combined("combined",&selected,true).unwrap()).unwrap();

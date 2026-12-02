@@ -1079,7 +1079,7 @@ test('SuperAgent examples only fill names and leave all authorization disabled',
 
 
 for (const eventKind of ['issues.opened', 'issues.reopened', 'issues.assigned', 'pull_request.opened', 'pull_request.reopened', 'pull_request.assigned'] as const) {
-test(`explicit ${eventKind} staging confirms exact native source and Worker without launching`, async ({page}) => {
+test(`explicit ${eventKind} intake confirms exact native source, Worker and dispatch choice`, async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
   await page.evaluate(async (eventKind) => {
@@ -1155,6 +1155,7 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   const label = pull ? 'pull request' : 'issue';
   const titleLabel = pull ? 'Pull request' : 'Issue';
   const coordinated = eventKind.endsWith('.reopened');
+  const authorizeDispatch = coordinated || eventKind.endsWith('.assigned');
   const issues=host.getByRole('combobox',{name:'Observed '+label});
   await expect(issues.locator('option')).toHaveCount(2);
   await expect(issues.locator('option[value="6"]')).toHaveCount(0);
@@ -1172,14 +1173,17 @@ test(`explicit ${eventKind} staging confirms exact native source and Worker with
   await host.getByRole('combobox',{name:titleLabel+' Worker'}).selectOption('worker');
   await host.getByRole('combobox',{name:'Initial role'}).selectOption(coordinated?'coordinator':'worker');
   await host.getByRole('textbox',{name:titleLabel+' Demand objective'}).fill('Inspect issue');
+  const dispatch = host.getByRole('checkbox',{name:'Authorize initial read-only dispatch'});
+  await expect(dispatch).not.toBeChecked();
+  if (authorizeDispatch) await dispatch.check();
   await host.getByRole('button',{name:'Review '+label+' Demand'}).click();
-  await expect(host.getByText('Stage owner/repo '+(pull?'pull':'issue')+':42',{exact:false})).toBeVisible();
+  await expect(host.getByText((authorizeDispatch?'Stage and authorize dispatch for ':'Stage ')+'owner/repo '+(pull?'pull':'issue')+':42',{exact:false})).toBeVisible();
   await expect(host).not.toHaveAttribute('data-requests',/./);
   await host.getByRole('button',{name:'Confirm',exact:true}).click();
   await expect(host.getByText('Native '+label+' Demand native-issue-demand recorded',{exact:false})).toBeVisible();
   const requests=JSON.parse((await host.getAttribute('data-requests'))!);
   expect(requests).toEqual([{orchestrationId:'team',workerBotId:'worker',objective:'Inspect issue',
-    coordinated,
+    coordinated,authorizeDispatch,
     sourceId:'source',deliveryId:'5',sourceRevision:2,teamRevision:3,requestKey:expect.any(String)}]);
 });
 }

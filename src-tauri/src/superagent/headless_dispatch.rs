@@ -175,7 +175,7 @@ pub(super) fn initial_observed_request(store: &Store, ticket_id: &str) -> Result
 /// Only the fresh native observed-receipt admission may call this inside
 /// its Ticket transaction. No queue request or marker can commit alone.
 pub(super) fn enqueue_initial_observed(
-    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket, desktop: bool,
 ) -> Result<()> {
     if by_key(store, &ticket.id, OBSERVED_INITIAL_KEY)?.is_some() {
         return Err("Observed Demand initial dispatch already exists.".into());
@@ -184,6 +184,7 @@ pub(super) fn enqueue_initial_observed(
     let request = enqueue_in_transaction(
         store, tx, &ticket.id, ticket.revision, OBSERVED_INITIAL_KEY, now, None,
     )?;
+    if desktop { mark_desktop(tx, &request.id)?; }
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'source_dispatch_authorized',?2,?3)",
         params![&ticket.id,&request.id,now],
@@ -450,7 +451,7 @@ pub(super) fn enqueue_desktop_plan(
     enqueue_mode(store,ticket_id,revision,key,true,true)
 }
 
-fn desktop_authorized(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
+pub(super) fn desktop_authorized(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch WHERE request_id=?1)",
         [request_id], |r| r.get(0),
@@ -1008,9 +1009,9 @@ pub(super) fn pending_batch(store: &Store) -> Result<Vec<DispatchRequest>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
-/// Desktop consumes only plans explicitly authorized on Desktop. The CLI
+/// Desktop consumes only dispatches explicitly authorized on Desktop. The CLI
 /// retains its existing serve-only semantics. A later serve host may continue
-/// an explicitly authorized Desktop plan through the same native CAS.
+/// an explicitly authorized Desktop dispatch through the same native CAS.
 pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<DispatchRequest>> {
     if globally_paused(store)? { return Ok(Vec::new()); }
     if !desktop_only { return pending_batch(store); }

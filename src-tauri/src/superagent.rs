@@ -2511,12 +2511,24 @@ fn stage_observed_issue(
     objective: &str, request_key: &str, selection: &events::ObservedIssueSelection,
     coordinated: bool,
 ) -> Result<Ticket> {
+    stage_observed_issue_with_mode(store, orchestration_id, worker_bot_id, objective,
+        request_key, (selection, ObservedDispatch::StageOnly), coordinated)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservedDispatch { StageOnly, Serve, Desktop }
+
+fn stage_observed_issue_with_mode(
+    store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, observed: (&events::ObservedIssueSelection, ObservedDispatch),
+    coordinated: bool,
+) -> Result<Ticket> {
     let (ticket, launched) = admit_role_with_observed_issue(
         store, orchestration_id, objective, request_key, true,
         ManualAdmissionOptions {
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
-        Some((selection,false)),
+        Some(observed),
     )?;
     debug_assert!(!launched);
     Ok(ticket)
@@ -2553,14 +2565,10 @@ pub(crate) fn headless_queue_observed_issue_and_dispatch(
     coordinated: bool,
 ) -> Result<String> {
     let mut store = open_headless_transition_store(database_path)?;
-    let (ticket, launched) = admit_role_with_observed_issue(
-        &mut store, orchestration_id, objective, request_key, true,
-        ManualAdmissionOptions {
-            coordinate:coordinated, headless_staging:true, selected_worker_id:Some(worker_bot_id),
-        },
-        Some((selection,true)),
+    let ticket = stage_observed_issue_with_mode(
+        &mut store, orchestration_id, worker_bot_id, objective, request_key,
+        (selection, ObservedDispatch::Serve), coordinated,
     )?;
-    debug_assert!(!launched);
     // A live serve host can consume the intent immediately after commit.
     // Report Ticket and request state from the same subsequent read snapshot.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -4036,11 +4044,11 @@ fn admit_role_with_staging_member(
 fn admit_role_with_observed_issue(
     store: &mut Store, config_id: &str, objective: &str, request_key: &str,
     busy: bool, options: ManualAdmissionOptions<'_>,
-    observed: Option<(&events::ObservedIssueSelection, bool)>,
+    observed: Option<(&events::ObservedIssueSelection, ObservedDispatch)>,
 ) -> Result<(Ticket, bool)> {
     let (selection, dispatch_observed) = match observed {
         Some((selection, dispatch)) => (Some(selection), dispatch),
-        None => (None, false),
+        None => (None, ObservedDispatch::StageOnly),
     };
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id } = options;
     if selection.is_some() && (!headless_staging || selected_worker_id.is_none()) {
@@ -4072,10 +4080,15 @@ fn admit_role_with_observed_issue(
     ).optional().map_err(|e| e.to_string())? {
         let ticket = get_ticket(store, &existing)?;
         events::require_observed_issue_replay(&tx, &ticket.id, selection)?;
-        if selection.is_some()
-            && headless_dispatch::initial_observed_request(store, &ticket.id)?.is_some() != dispatch_observed
-        {
-            return Err("Manual request key cannot change its initial source dispatch authorization.".into());
+        if selection.is_some() {
+            let original = match headless_dispatch::initial_observed_request(store, &ticket.id)? {
+                Some(request) if headless_dispatch::desktop_authorized(&tx, &request.id)? => ObservedDispatch::Desktop,
+                Some(_) => ObservedDispatch::Serve,
+                None => ObservedDispatch::StageOnly,
+            };
+            if original != dispatch_observed {
+                return Err("Manual request key cannot change its initial source dispatch authorization or host.".into());
+            }
         }
         if ticket.objective != objective {
             return Err("The manual-request key is already bound to another objective.".into());
@@ -4231,8 +4244,9 @@ fn admit_role_with_observed_issue(
         // capability inventory may reach the Coordinator.
         coordinator_capability_packet(store, &ticket)?;
     }
-    if dispatch_observed {
-        headless_dispatch::enqueue_initial_observed(store, &tx, &ticket)?;
+    if dispatch_observed != ObservedDispatch::StageOnly {
+        headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
+            dispatch_observed == ObservedDispatch::Desktop)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok((ticket, !blocked))
@@ -6563,9 +6577,12 @@ pub struct ObservedIssueDemandInput {
     team_revision: i64,
     #[serde(default)]
     coordinated: bool,
+    #[serde(default)]
+    authorize_dispatch: bool,
 }
 
-/// Stage only: no provider session, external effect or implicit Auto grant.
+/// Explicit desktop intake. Stage by default; optionally reserve read-only
+/// dispatch for the existing desktop queue, without an implicit Auto grant.
 #[tauri::command]
 pub async fn superagent_stage_observed_issue(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
@@ -6577,9 +6594,11 @@ pub async fn superagent_stage_observed_issue(
         source_id: input.source_id, delivery_id: input.delivery_id,
         source_revision: input.source_revision, team_revision: input.team_revision,
     };
-    stage_observed_issue(
+    stage_observed_issue_with_mode(
         &mut store, &input.orchestration_id, &input.worker_bot_id,
-        &input.objective, &input.request_key, &selection, input.coordinated,
+        &input.objective, &input.request_key,
+        (&selection, if input.authorize_dispatch { ObservedDispatch::Desktop } else { ObservedDispatch::StageOnly }),
+        input.coordinated,
     )
 }
 

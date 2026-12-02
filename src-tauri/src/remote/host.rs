@@ -404,7 +404,7 @@ fn path_param(params: &Value, key: &str) -> Result<Option<String>> {
         Some(value) => {
             let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= MAX_PATH && !path.contains('\0')).ok_or_else(|| format!("Invalid {key}."))?;
             if !Path::new(path).components().all(|part| match part {
-                Component::Normal(name) => name != ".git",
+                Component::Normal(name) => !names_git_dir(&name.to_string_lossy()),
                 Component::CurDir => true,
                 _ => false,
             }) {
@@ -413,6 +413,12 @@ fn path_param(params: &Value, key: &str) -> Result<Option<String>> {
             Ok(Some(path.to_owned()))
         }
     }
+}
+
+/// Recognize Git metadata aliases on case-insensitive and Windows filesystems.
+pub(super) fn names_git_dir(name: &str) -> bool {
+    let name = name.split(':').next().unwrap_or_default().trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
 fn staged_param(params: &Value) -> Result<bool> {
@@ -947,7 +953,7 @@ async fn task_root(state: &AppState, session_id: &str) -> Result<PathBuf> {
     let session_id = session_id.to_owned();
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
+        let task = workspace_session_from(&store, &session_id)?;
         store.workspace_root(&task.project_id, Some(&session_id))
     })
     .await
@@ -963,7 +969,7 @@ async fn optional_pull(state: &AppState, session_id: &str) -> Result<Option<(Pat
     crate::blocking(move || {
         let (root, link) = {
             let store = store.lock().map_err(|e| e.to_string())?;
-            let task = local_session_from(&store, &session_id)?;
+            let task = workspace_session_from(&store, &session_id)?;
             let Some(link) = task.pull_request else { return Ok(None) };
             let root = store.workspace_root(&task.project_id, Some(&session_id))?;
             (root, link)
@@ -2555,7 +2561,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let session_id_owned = session_id.to_owned();
     let context = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id_owned)?;
+        let task = workspace_session_from(&store, &session_id_owned)?;
         if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
             return Ok(None);
         }
@@ -2622,7 +2628,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let saved_link = link.clone();
     let saved = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id_owned)?.pull_request.map(|current| current.url) != existing_url {
+        if workspace_session_from(&store, &session_id_owned)?.pull_request.map(|current| current.url) != existing_url {
             return Ok(false);
         }
         store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
@@ -3937,6 +3943,56 @@ fn cut_to(message: &mut Value, max: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_refuse_windows_spellings_of_the_git_folder() {
+        for bad in [".git", ".GIT/config", ".git./config", ".git ", ".git. . /HEAD", "GIT~1/config", "a/git~1", ".git::$INDEX_ALLOCATION/config", "Git~1."] {
+            assert!(path_param(&json!({"path": bad}), "path").is_err(), "{bad}");
+        }
+        for good in ["src/.gitignore", "git~10", ".github/x.yml", "a.git/b", "git/x", "notes/git~1x"] {
+            assert_eq!(path_param(&json!({"path": good}), "path").unwrap().as_deref(), Some(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn paths_never_reach_into_git_in_any_case() {
+        for path in [".git/config", "a/.GIT/hooks/pre-commit", ".Git", "x/.gIt/HEAD", "../x", "/etc/passwd"] {
+            assert!(path_param(&json!({"path": path}), "path").is_err(), "{path}");
+        }
+        assert_eq!(path_param(&json!({"path": "src/.gitignore"}), "path").unwrap().as_deref(), Some("src/.gitignore"));
+    }
+
+    #[test]
+    fn remote_workspace_paths_use_the_non_bot_guard() {
+        let source = include_str!("host.rs");
+        for name in ["task_root", "optional_pull", "detect_pull"] {
+            let start = source.find(&format!("async fn {name}(")).unwrap();
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("workspace_session_from(&store"), "{name}");
+            assert!(!body.contains("local_session_from("), "{name}");
+        }
+        let start = source.find("async fn linked_pull(").unwrap();
+        let body = &source[start..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("optional_pull(state, session_id)"));
+    }
+
+    #[test]
+    fn bot_conversations_remain_available_but_their_workspaces_are_refused() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-workspace-{}", crate::storage::id()));
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let (desktop, _) = crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, "Scout").unwrap();
+        assert!(local_session_from(&store, &desktop).is_ok());
+        assert_eq!(workspace_session_from(&store, &desktop).err().as_deref(), Some(BOT_WORKSPACE_REFUSED));
+        let project = store.add_project(&plain).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        assert!(workspace_session_from(&store, &session.id).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
 
     #[test]
     fn remote_diff_filter_hides_secret_names_and_rename_sources() {

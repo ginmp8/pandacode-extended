@@ -157,7 +157,7 @@ fn open_checked(root: &Path, path: &str, full: bool, not_regular: &str) -> Resul
     let base = root.canonicalize().map_err(|e| e.to_string())?;
     let target = root.join(path).canonicalize().map_err(|e| e.to_string())?;
     let inside = target.strip_prefix(&base).map_err(|_| "Symlink points outside the project")?;
-    if inside.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git"))) {
+    if inside.components().any(|part| part.as_os_str().to_str().is_some_and(super::host::names_git_dir)) {
         return Err("That file is not available.".into());
     }
     if !full && (is_secret_path(Path::new(path)) || is_secret_path(&target)) {
@@ -265,6 +265,9 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(dir.join(".env"), "TOKEN=secret").unwrap();
         std::fs::write(dir.join(".git/config"), "[remote]").unwrap();
+        std::fs::create_dir_all(dir.join(".git.")).unwrap();
+        std::fs::write(dir.join(".git./sample.png"), "metadata").unwrap();
+        std::os::unix::fs::symlink(".git./sample.png", dir.join("alias.png")).unwrap();
         std::fs::write(dir.join("plain.png"), "png-bytes").unwrap();
         std::fs::write(outside.join("id_rsa"), "PRIVATE KEY").unwrap();
         std::os::unix::fs::symlink(".env", dir.join("logo.png")).unwrap();
@@ -273,6 +276,7 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
         assert_eq!(checked_image_data_url(&dir, "logo.png", false).unwrap_err(), SECRET_REFUSED);
         assert_eq!(checked_image_data_url(&dir, "git.png", true).unwrap_err(), "That file is not available.");
+        assert_eq!(checked_image_data_url(&dir, "alias.png", true).unwrap_err(), "That file is not available.");
         assert_eq!(checked_image_data_url(&dir, "key.png", true).unwrap_err(), HARD_LINK_REFUSED);
         assert!(checked_image_data_url(&dir, "plain.png", false).unwrap().starts_with("data:image/png;base64,"));
         let _ = std::fs::remove_dir_all(dir);

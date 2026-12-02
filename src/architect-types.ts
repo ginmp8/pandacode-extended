@@ -107,6 +107,12 @@ export interface CouncilVerifiedChildChallengeReceipt {
   rootCycleId: string; childSessionId: string; botId: string;
   phaseOneReceiptSha256: string; phaseTwo: CouncilVerifiedChildReceipt;
 }
+/** Native composite parent identity, separate from the leaf receipts and root verdict. */
+export interface CouncilAuthenticatedParentSeat {
+  rootSessionId: string; rootCycleId: string; parentWorkerId: string;
+  childSessionId: string; botId: string; objectiveSha256: string;
+  policySha256: string; childReceiptSha256: string; lowestScore: number;
+}
 /** Read-only task-owned native reservation, never authorization to approve the root. */
 export interface CouncilChildReservation {
   botId: string; childSessionId: string; rootCycleId: string;
@@ -124,6 +130,8 @@ export interface CouncilChildReservation {
   verifiedEscalationReceipt?: CouncilVerifiedChildReceipt | null;
   /** Independently authenticated S3 phase-two receipt, not a terminal approval. */
   verifiedChallengeReceipt?: CouncilVerifiedChildChallengeReceipt | null;
+  /** Native-authenticated composite seat; it is not another leaf or a terminal root approval. */
+  authenticatedParentSeat?: CouncilAuthenticatedParentSeat | null;
 }
 export interface CouncilInspection {
   /** Native root task identity. Older builds may omit it; that disables verified-pass display. */

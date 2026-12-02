@@ -3518,7 +3518,7 @@ pub(super) fn inspect(store: &Store, root: &TeamSnapshot) -> Result<Vec<ChildRes
     let _ = verified_parent_seats(store, root)?;
     // Use the same native unforced-S2 cycle-wide receipt validation as the
     // terminal gate. A phantom second-wave slot is not a pending child review.
-    let _ = verified_triggered_s2_parent_seats(store, root)?;
+    let triggered_seats = verified_triggered_s2_parent_seats(store, root)?;
     // The forced escalation and adversarial gates also authenticate the
     // complete occupied receipt namespace, even while a sibling is pending.
     // Never project a clean roster when the corresponding native gate rejects it.
@@ -3532,7 +3532,13 @@ pub(super) fn inspect(store: &Store, root: &TeamSnapshot) -> Result<Vec<ChildRes
         let verified_child_receipt = read_verified_receipt(store, root, &record, &team)?;
         let verified_escalation_receipt = read_escalation_receipt(store, root, &record, &team, child)?;
         let verified_challenge_receipt = read_challenge_receipt(store, root, &record, &team, child)?;
-        let authenticated_parent_seat = parent_seat(store, root, &record, &team, false)?;
+        // The unforced S2 gate can authenticate a composite from a fresh
+        // second wave even when the first wave failed. Project that same
+        // cycle-wide verified seat; do not manufacture or persist a second vote.
+        let first_wave_seat = parent_seat(store, root, &record, &team, false)?;
+        let authenticated_parent_seat = triggered_seats.as_ref()
+            .and_then(|seats| seats.iter().find(|seat| seat.bot_id == record.bot_id))
+            .cloned().or(first_wave_seat);
         let automatic_escalation_triggers =
             authenticated_first_wave_s2_triggers(store, root, &record, &team, child)?;
         let active = team.status == "running";

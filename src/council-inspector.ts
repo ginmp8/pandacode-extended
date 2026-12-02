@@ -155,13 +155,27 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && challengeIds.length >= 2 && challengeIds.length <= 8
       && new Set(challengeIds).size === challengeIds.length
       && challengeIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id));
+    const composite = child.authenticatedParentSeat;
+    const compositeReceipt = receipt ?? escalationReceipt;
+    const compositeCorrelated = composite != null && compositeReceipt != null
+      && (receipt ? correlated : escalationCorrelated)
+      && composite.rootSessionId === sessionId && composite.rootCycleId === child.rootCycleId
+      && composite.childSessionId === child.childSessionId && composite.botId === child.botId
+      && typeof composite.parentWorkerId === 'string' && composite.parentWorkerId.trim().length > 0
+      && composite.objectiveSha256 === compositeReceipt.objectiveSha256
+      && composite.policySha256 === compositeReceipt.policySha256
+      && typeof composite.childReceiptSha256 === 'string'
+      && /^[a-f0-9]{64}$/.test(composite.childReceiptSha256)
+      && composite.lowestScore === compositeReceipt.lowestScore;
     return { child, receipt, ids, correlated, escalationReceipt, freshIds,
-      escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated };
+      escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
+      composite, compositeCorrelated };
   });
   const conflictingChildEvidence = childEvidence.some(evidence =>
     (evidence.receipt != null && !evidence.correlated)
     || (evidence.escalationReceipt != null && !evidence.escalationCorrelated)
-    || (evidence.challengeReceipt != null && !evidence.challengeCorrelated));
+    || (evidence.challengeReceipt != null && !evidence.challengeCorrelated)
+    || (evidence.composite != null && !evidence.compositeCorrelated));
   // Missing required phases are pending, not conflicting receipts. Check
   // every child independently; a completed sibling cannot cover a missing wave.
   // A hierarchical mode cannot be verified without any child reservation.
@@ -359,7 +373,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       '<h4>Task-owned child Councils (not approvals)</h4>' +
       '<p>Reservations are not executed reviews or parent Council votes.</p><ul>' +
       children.map(({ child, receipt, ids, correlated, escalationReceipt, freshIds,
-        escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated }) => {
+        escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
+        composite, compositeCorrelated }) => {
         const measured = child.observedLeafUsage;
         const childUsageHtml = measured
           ? '<p>Child-observed native leaf attempts: ' + escape(nonNegativeCount(measured.uniqueAttempts)) +
@@ -459,14 +474,21 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
             '<ul aria-label="Child reviewer evidence identifiers">' +
             ids.map(id => '<li>' + escape(id) + '</li>').join('') + '</ul>'
           : '<p role="alert">Child evidence receipt correlation or reviewer count mismatch; no approval.</p>')
-          : '<p>No verified child receipt is available; no parent vote.</p>';
+          : compositeCorrelated
+            ? '<p>No verified first-wave child receipt is available; the authenticated second wave supplies the composite seat.</p>'
+            : '<p>No verified child receipt is available; no parent vote.</p>';
+        const compositeHtml = composite == null ? '' : compositeCorrelated
+          ? '<p class="council-composite-parent-seat">Authenticated composite parent seat: ' +
+            escape(composite.parentWorkerId) + ' · ' + escape(composite.lowestScore.toFixed(1)) +
+            '/10 · One root seat, not an additional leaf or independent root approval.</p>'
+          : '<p role="alert">Composite parent seat does not match the child receipt; no composite proof displayed.</p>';
         return '<li><details data-council-child-key="' + escape(child.rootCycleId + ':' + child.childSessionId) + '"><summary>' + escape(child.botId) +
           ' · ' + escape(child.status.replaceAll('_', ' ')) + '</summary>' +
           '<p>Configured leaf reviewers: ' + escape(String(child.requiredLeafReviewers)) +
           ' · Task session: ' + escape(child.childSessionId) +
           ' · Parent cycle: ' + escape(child.rootCycleId) +
           '</p>' + childUsageHtml + leafHtml + automaticTriggerHtml + escalationHtml + challengeHtml +
-          receiptHtml + escalationReceiptHtml + challengeReceiptHtml + '</details></li>';
+          receiptHtml + escalationReceiptHtml + challengeReceiptHtml + compositeHtml + '</details></li>';
       }).join('') + '</ul></section>'
     : '';
   const hidden = validAttempts.length - shown.length;

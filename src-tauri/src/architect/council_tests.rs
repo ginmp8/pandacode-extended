@@ -15595,6 +15595,10 @@ fn nested_m4_triggered_s2_passes_only_after_fresh_native_child_callbacks() {
         let root = load(&store, &sid).unwrap().unwrap();
         assert!(!verified_council_pass(&store, &root),
             "a below-target child first wave cannot count as a parent pass");
+        let child = child_council::inspect(&store, &root).unwrap()
+            .into_iter().find(|child| child.bot_id == "security-child").unwrap();
+        assert!(child.authenticated_parent_seat.is_none(),
+            "a triggered but unfinished child must not project a composite seat");
     }
     for _ in 0..2 {
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
@@ -15621,7 +15625,17 @@ fn nested_m4_triggered_s2_passes_only_after_fresh_native_child_callbacks() {
         "terminal status must reauthenticate genuine receipts after completion");
     let child = child_council::inspect(&store, &saved).unwrap()
         .into_iter().find(|child| child.bot_id == "security-child").unwrap();
-    assert!(child.verified_escalation_receipt.is_some());
+    let receipt = child.verified_escalation_receipt.as_ref().unwrap();
+    assert!(child.verified_child_receipt.is_none());
+    let composite = child.authenticated_parent_seat.as_ref()
+        .expect("the authenticated second wave must be visible as one composite root seat");
+    assert_eq!(composite.root_session_id, sid);
+    assert_eq!(composite.root_cycle_id, child.root_cycle_id);
+    assert_eq!(composite.child_session_id, child.child_session_id);
+    assert_eq!(composite.bot_id, child.bot_id);
+    assert_eq!(composite.lowest_score, receipt.lowest_score);
+    assert_eq!(child_council::verified_triggered_s2_parent_seats(&store, &saved)
+        .unwrap().unwrap().iter().find(|seat| seat.bot_id == child.bot_id), Some(composite));
     assert_s2_child_reports_are_bounded(&store, &saved);
     store.db.execute(
         "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",

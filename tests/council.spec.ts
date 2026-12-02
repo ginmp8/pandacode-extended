@@ -2094,6 +2094,24 @@ for (const consumer of ['direct', 'embedded'] as const) {
       verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000',
         teamRevision: 17, round: 1, lowest: 9.4 },
       criteria: [], attempts: [],
+      reservedChildren: [{
+        botId: 'security-child', childSessionId: 'child-s2', rootCycleId: 'session-1:1000',
+        requiredLeafReviewers: 2, status: 'child_escalation_evidence_ready_root_pending',
+        automaticEscalationTriggers: ['below_target'],
+        verifiedChildReceipt: null,
+        verifiedEscalationReceipt: {
+          rootCycleId: 'session-1:1000', childSessionId: 'child-s2', botId: 'security-child',
+          objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+          childConfigSha256: 'c'.repeat(64), lowestScore: 9.6,
+          leafWorkerIds: ['fresh-a', 'fresh-b'],
+        },
+        authenticatedParentSeat: {
+          rootSessionId: 'session-1', rootCycleId: 'session-1:1000',
+          childSessionId: 'child-s2', botId: 'security-child', parentWorkerId: 'composite-security',
+          objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+          childReceiptSha256: 'd'.repeat(64), lowestScore: 9.6,
+        },
+      }],
     };
     await page.setViewportSize({ width: 360, height: 640 });
     await open(page, '/?council', {}, 0, '', {}, undefined, snapshot);
@@ -2118,6 +2136,8 @@ for (const consumer of ['direct', 'embedded'] as const) {
       }, snapshot);
     }
     await expect(view).toContainText('Verified native pass');
+    await expect(view.locator('.council-composite-parent-seat')).toContainText(
+      'Authenticated composite parent seat: composite-security');
     const refresh = view.getByRole('button', { name: 'Refresh native evidence' });
     await page.evaluate(() => { (window as any).__councilInspectionError =
       'child_council_stale: unexpected triggered S2 receipt /private/child-scope'; });
@@ -2127,12 +2147,41 @@ for (const consumer of ['direct', 'embedded'] as const) {
     await expect(view).not.toContainText('/private/child-scope');
     await expect(view).not.toContainText('Verified native pass');
     await expect(view).not.toContainText('Required child phase receipts are pending');
+    await expect(view.locator('.council-composite-parent-seat')).toHaveCount(0);
     await expect(view.locator('.council-verified-completion')).toHaveCount(0);
     await expect(refresh).toBeEnabled();
     await page.evaluate(() => { delete (window as any).__councilInspectionError; });
     await refresh.click();
     await expect(view).toContainText('Verified native pass');
+    await expect(view.locator('.council-composite-parent-seat')).toHaveCount(1);
     await expect(view.getByRole('alert')).toHaveCount(0);
+    const projectionChecks = await page.evaluate(async inspection => {
+      const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+      const [child] = inspection.reservedChildren;
+      const cases = [
+        { rootSessionId: 'foreign-root' }, { rootCycleId: 'session-1:999' },
+        { childSessionId: 'foreign-child' }, { botId: 'foreign-bot' },
+        { parentWorkerId: ' ' }, { childReceiptSha256: 'invalid' },
+        { policySha256: 'f'.repeat(64) }, { lowestScore: 8.5 },
+      ];
+      return cases.map(fields => {
+        const html = councilInspectionHtml({
+          ...inspection, reservedChildren: [{
+            ...child, authenticatedParentSeat: { ...child.authenticatedParentSeat, ...fields },
+          }],
+        } as any);
+        return {
+          fields, pass: html.includes('Verified native pass'),
+          composite: html.includes('Authenticated composite parent seat:'),
+          denied: html.includes('Composite parent seat does not match the child receipt'),
+        };
+      });
+    }, snapshot);
+    for (const check of projectionChecks) {
+      expect(check.pass, JSON.stringify(check.fields)).toBe(false);
+      expect(check.composite).toBe(false);
+      expect(check.denied).toBe(true);
+    }
   });
 }
 

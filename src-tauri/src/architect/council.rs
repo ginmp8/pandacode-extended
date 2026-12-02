@@ -951,7 +951,8 @@ pub(super) fn current_finding_origin_is_authorized(
     // Only the original automatic M1 Council retains the legacy grant
     // fallback. A native-shaped binding does not prove that a composed,
     // criteria-bound or multi-phase reviewer was actually admitted.
-    let legacy_automatic = team.config.council.as_ref().is_some_and(|config|
+    let Ok(parent) = super::parent_of(store, &team.session_id) else { return false };
+    let legacy_automatic = parent.is_none() && team.config.council.as_ref().is_some_and(|config|
         config.mode() == "m1"
             && config.strategy == CouncilExecutionStrategy::Parallel
             && config.criteria_source == CouncilCriteriaSource::Architect
@@ -964,7 +965,11 @@ pub(super) fn current_finding_origin_is_authorized(
         if binding.validate(team, worker).is_err() {
             return false;
         }
-        let authority = if legacy_automatic {
+        let authority = if parent.is_some() {
+            super::reviewer_security::validate_recorded_child_authority(
+                store, &team.session_id, binding, &worker.assignment,
+            )
+        } else if legacy_automatic {
             super::reviewer_security::validate_issued_authority(store, &team.session_id, binding)
         } else {
             super::reviewer_security::validate_recorded_authority(store, &team.session_id, binding)
@@ -1024,9 +1029,16 @@ fn matching_report_findings(
 /// user/coordination turn (or S2/S3 tool event) invalidates the live projection.
 /// Durable message IDs keep read-only finding IDs stable across restart.
 pub(super) fn reported_findings(store: &storage::Store, team: &TeamSnapshot) -> Vec<CouncilReportedFinding> {
+    reported_findings_for_boundary(store, team, team.config.council.as_ref().is_some_and(|config|
+        config.requires_bounded_report()))
+}
+
+/// A child uses the root strategy's report boundary, even though its own native
+/// Council config is automatic and parallel. Claims remain display-only.
+pub(super) fn reported_findings_for_boundary(
+    store: &storage::Store, team: &TeamSnapshot, strict: bool,
+) -> Vec<CouncilReportedFinding> {
     let mut findings = Vec::new();
-    let strict = team.config.council.as_ref().is_some_and(|config|
-        config.requires_bounded_report());
     for (worker, seat) in seats(team) {
         if worker.status != "completed" || !counts(worker, seat) || seat.score.is_none()
             || !current_finding_origin_is_authorized(store, team, worker)
@@ -1082,6 +1094,13 @@ pub(super) fn reported_findings(store: &storage::Store, team: &TeamSnapshot) -> 
 pub(super) fn historical_reported_findings(
     store: &storage::Store, team: &TeamSnapshot,
 ) -> Vec<CouncilReportedFinding> {
+    historical_reported_findings_for_boundary(store, team,
+        team.config.council.as_ref().is_some_and(|config| config.requires_bounded_report()))
+}
+
+pub(super) fn historical_reported_findings_for_boundary(
+    store: &storage::Store, team: &TeamSnapshot, strict_current: bool,
+) -> Vec<CouncilReportedFinding> {
     const MAX_HISTORY: usize = 64;
     let current_cycle = format!("{}:{}", team.session_id, team.council_since);
     let cycle_prefix = format!("{}:", team.session_id);
@@ -1131,8 +1150,7 @@ pub(super) fn historical_reported_findings(
         };
         // The current cycle has a known strategy. A retired cycle may have
         // different settings; retain its existing explicitly unverified history.
-        let strict = !prior_cycle && team.config.council.as_ref().is_some_and(|config|
-            config.requires_bounded_report());
+        let strict = !prior_cycle && strict_current;
         let latest = store.db.query_row(
             "SELECT m.id, CASE WHEN ?2 AND length(CAST(m.content AS BLOB)) > 8192
                     THEN NULL ELSE substr(m.content,-8192) END,

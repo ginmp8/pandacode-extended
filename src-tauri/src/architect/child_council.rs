@@ -52,6 +52,12 @@ pub struct ChildReservationView {
     /// A score is an observed reviewer report, never an additional parent vote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leaf_attempts: Vec<super::council::CouncilInspectionAttempt>,
+    /// Read-only claims from this exact root-authorized child and its native leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_findings: Vec<super::council::CouncilReportedFinding>,
+    /// Earlier claims in the same child task, never a verified fix or a root vote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_reported_findings: Vec<super::council::CouncilReportedFinding>,
     /// Native verified leaf result, not a verified composite parent vote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_child_receipt: Option<VerifiedChildReceipt>,
@@ -3590,6 +3596,15 @@ pub(super) fn inspect(store: &Store, root: &TeamSnapshot) -> Result<Vec<ChildRes
             automatic_escalation_triggers: automatic_escalation_triggers.clone(),
             observed_leaf_usage,
             leaf_attempts,
+            // read() authenticated the isolated reservation and every admitted leaf.
+            // Enforce the root strategy boundary; child-local parallel defaults
+            // must not weaken S2/S3 report completeness or turn correlation.
+            reported_findings: super::council::reported_findings_for_boundary(
+                store, &team, council.requires_bounded_report(),
+            ),
+            historical_reported_findings: super::council::historical_reported_findings_for_boundary(
+                store, &team, council.requires_bounded_report(),
+            ),
             status: if verified_challenge_receipt.is_some() {
                 "child_challenge_evidence_ready_root_pending"
             } else if verified_escalation_receipt.is_some() {

@@ -394,6 +394,30 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
         // Show both; a first-wave receipt cannot certify the second wave.
         const leafAttempts = (child.leafAttempts ?? []).slice(-16);
         const freshLeafCount = leafAttempts.filter(attempt => attempt.round === 2).length;
+        // A child claim must match this exact child cycle and one native leaf.
+        // A sibling claim or a root claim cannot become part of this drill-down.
+        const childCurrent = Array.isArray(child.reportedFindings) ? child.reportedFindings : [];
+        const childHistory = Array.isArray(child.historicalReportedFindings) ? child.historicalReportedFindings : [];
+        const findingIds = new Map<string, number>();
+        for (const f of [...childCurrent, ...childHistory]) {
+          if (typeof f?.id === 'string') findingIds.set(f.id, (findingIds.get(f.id) ?? 0) + 1);
+        }
+        const validChildFinding = (f: CouncilReportedFinding): boolean =>
+          validTaskFinding(f, child.childSessionId, inspection.cycleStartedAt, false)
+          && findingIds.get(f.id) === 1 && f.evidenceVerified === false && f.locationVerified === false
+          && leafAttempts.filter(a => a.workerId === f.workerId && a.round === f.round && a.lens === f.lens).length === 1;
+        const childFindings = childCurrent.filter(validChildFinding);
+        const earlierChildFindings = childHistory.filter(validChildFinding);
+        const omittedChildFindings = childCurrent.length + childHistory.length - childFindings.length - earlierChildFindings.length;
+        const childFindingsHtml = (childFindings.length
+          ? '<section aria-label="Child reviewer-reported findings"><h5>Child reviewer reports (unverified)</h5><ul>' +
+            childFindings.slice(-32).map(findingRow).join('') + '</ul></section>' : '') +
+          (earlierChildFindings.length
+            ? '<section aria-label="Earlier child reviewer findings"><h5>Earlier child reports (unverified history)</h5>' +
+              '<p>No automatic resolution or root approval is inferred.</p><ul>' +
+              earlierChildFindings.slice(-32).map(findingRow).join('') + '</ul></section>' : '') +
+          (omittedChildFindings > 0 ? '<p role="alert">' + escape(String(omittedChildFindings)) +
+            ' malformed or unlinked child reviewer finding(s) omitted; no approval inferred.</p>' : '');
         const s3 = inspection.strategy === 'two_phase';
         const validTriggers = new Set(['below_target', 'high_severity_finding', 'conflicting_verdict',
           'required_criterion', 'required_evidence']);
@@ -490,7 +514,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
           '<p>Configured leaf reviewers: ' + escape(String(child.requiredLeafReviewers)) +
           ' · Task session: ' + escape(child.childSessionId) +
           ' · Parent cycle: ' + escape(child.rootCycleId) +
-          '</p>' + childUsageHtml + leafHtml + automaticTriggerHtml + escalationHtml + challengeHtml +
+          '</p>' + childUsageHtml + leafHtml + childFindingsHtml + automaticTriggerHtml + escalationHtml + challengeHtml +
           receiptHtml + escalationReceiptHtml + challengeReceiptHtml + compositeHtml + '</details></li>';
       }).join('') + '</ul></section>'
     : '';

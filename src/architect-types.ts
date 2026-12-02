@@ -124,6 +124,9 @@ export interface CouncilChildReservation {
   observedLeafUsage?: CouncilUsageTotals | null;
   /** Actual native child leaves, scoped to this task; never additional root votes. */
   leafAttempts?: CouncilInspectionAttempt[];
+  /** Claims scoped to native child leaf sessions; never independent evidence or root votes. */
+  reportedFindings?: CouncilReportedFinding[];
+  historicalReportedFindings?: CouncilReportedFinding[];
   /** Absent for unadmitted, incomplete, failed, or legacy child reviews. */
   verifiedChildReceipt?: CouncilVerifiedChildReceipt | null;
   /** Fresh child S2 native receipt; does not authorize a terminal parent vote. */

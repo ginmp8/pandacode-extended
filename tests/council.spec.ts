@@ -1290,11 +1290,29 @@ test('child Council drill-down shows actual native leaves without root votes or 
       observedLeafUsage: { uniqueAttempts: 2, queueMeasuredAttempts: 1, spanMeasuredAttempts: 1,
         cumulativeQueueWaitMs: 250, cumulativeObservedSpanMs: 800,
         tokenCount: null, costAmount: null, costCurrency: null, usageProvenance: 'unknown' },
+      reportedFindings: [
+        { schemaVersion: 1, id: 'child-note', cycleId: 'child-session:1000', round: 1,
+          workerId: 'leaf-one', reportMessageId: 3, lens: 'Authorization', severity: 'low',
+          category: 'tests', title: '<img src=x onerror=alert(2)>', explanation: 'Native child note',
+          artifactRevision: 'child-revision', verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false },
+        { schemaVersion: 1, id: 'foreign-note', cycleId: 'other-child:1000', round: 1,
+          workerId: 'leaf-one', reportMessageId: 4, lens: 'Authorization', severity: 'high',
+          category: 'security', title: 'Foreign private finding', explanation: 'Must not be exposed',
+          artifactRevision: null, verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false },
+        { schemaVersion: 1, id: 'wrong-leaf', cycleId: 'child-session:1000', round: 1,
+          workerId: 'foreign-leaf', reportMessageId: 5, lens: 'Authorization', severity: 'high',
+          category: 'security', title: 'Unlinked private finding', explanation: 'Must not be exposed',
+          artifactRevision: null, verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false },
+      ],
+      historicalReportedFindings: [{ schemaVersion: 1, id: 'old-child-note', cycleId: 'child-session:1000', round: 1,
+        workerId: 'leaf-one', reportMessageId: 2, lens: 'Authorization', severity: 'low',
+        category: 'tests', title: 'Earlier child claim', explanation: 'Not a verified fix',
+        artifactRevision: 'child-revision', verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false }],
       leafAttempts: [
-        { workerId: 'leaf-one', name: '<img src=x onerror=alert(1)>', lens: 'Authorization',
+        { round: 1, workerId: 'leaf-one', name: '<img src=x onerror=alert(1)>', lens: 'Authorization',
           reviewerSource: 'automatic', status: 'completed', score: 9.5, provider: 'codex',
           model: 'model-a', queueWaitMs: 250, observedSpanMs: 800 },
-        { workerId: 'leaf-two', name: 'Security leaf', lens: 'Injection',
+        { round: 1, workerId: 'leaf-two', name: 'Security leaf', lens: 'Injection',
           reviewerSource: 'automatic', status: 'running', score: null, provider: 'codex',
           model: 'model-a', queueWaitMs: null, observedSpanMs: null },
       ],
@@ -1315,6 +1333,15 @@ test('child Council drill-down shows actual native leaves without root votes or 
   await expect(leaves).toContainText('Tokens unknown');
   await expect(leaves.getByText('<img src=x onerror=alert(1)>', { exact: false })).toBeVisible();
   await expect(leaves.locator('img')).toHaveCount(0);
+  const childFindings = children.getByRole('region', { name: 'Child reviewer-reported findings' });
+  await expect(childFindings).toContainText('Native child note');
+  await expect(childFindings).toContainText('independent evidence unverified');
+  await expect(childFindings).toContainText('<img src=x onerror=alert(2)>');
+  await expect(childFindings.locator('img')).toHaveCount(0);
+  await expect(children).not.toContainText('Foreign private finding');
+  await expect(children).not.toContainText('Unlinked private finding');
+  await expect(children).toContainText('2 malformed or unlinked child reviewer finding(s) omitted');
+  await expect(children.getByRole('region', { name: 'Earlier child reviewer findings' })).toContainText('Earlier child claim');
   const combined = panel(page).locator('.council-composed-usage');
   await expect(combined).toContainText('Root + child native attempts: 4');
   const breakdown = panel(page).locator('.council-composed-usage-breakdown');

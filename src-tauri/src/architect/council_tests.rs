@@ -12656,18 +12656,28 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
         ).unwrap();
     }
     // A single scored leaf is not a child receipt or a parent vote.
-    for _ in 0..4 {
+    for completed in 1..=4 {
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         {
             let store = state.store.lock().unwrap();
-            store.message(&launch.sid, "assistant", "Independent evidence.\nCouncil score: 9.5/10").unwrap();
+            store.message(&launch.sid, "assistant",
+                "Council findings JSON: [{\"severity\":\"low\",\"category\":\"tests\",\"title\":\"Leaf review note\",\"explanation\":\"Independent review observation\"}]\nCouncil score: 9.5/10").unwrap();
         }
         completed_state(&state, &launch.sid, Some(&launch.admission), true, false, &mut |_| {});
         let store = state.store.lock().unwrap();
         let root = load(&store, &sid).unwrap().unwrap();
-        assert!(child_council::inspect(&store, &root).unwrap()
-            .iter().all(|view| view.verified_child_receipt.is_none()
+        let views = child_council::inspect(&store, &root).unwrap();
+        assert!(views.iter().all(|view| view.verified_child_receipt.is_none()
                 && view.authenticated_parent_seat.is_none()));
+        assert_eq!(views.iter().map(|view| view.reported_findings.len()).sum::<usize>(), completed,
+            "each settled native leaf contributes its own finding before any parent receipt");
+        assert!(views.iter().all(|view| view.reported_findings.iter().all(|finding|
+            finding.cycle_id == format!("{}:{}", view.child_session_id, root.council_since)
+                && !finding.evidence_verified && !finding.location_verified
+                && view.leaf_attempts.iter().any(|attempt|
+                    attempt.worker_id == finding.worker_id && attempt.round == finding.round))));
+        assert!(council::reported_findings(&store, &root).is_empty(),
+            "child claims must not become additional root reviewer reports");
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='council_child_receipt'",
             [&sid], |row| row.get::<_, i64>(0),
@@ -12679,6 +12689,13 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
     assert!(child_council::admit_leaves(&store, &root).unwrap());
     let inspected = child_council::inspect(&store, &root).unwrap();
     assert_eq!(inspected.len(), 2);
+    assert!(inspected.iter().all(|view| view.reported_findings.len() == 2
+        && view.historical_reported_findings.is_empty()));
+    let again = child_council::inspect(&store, &root).unwrap();
+    for (first, second) in inspected.iter().zip(&again) {
+        assert_eq!(first.reported_findings.iter().map(|f| &f.id).collect::<Vec<_>>(),
+            second.reported_findings.iter().map(|f| &f.id).collect::<Vec<_>>());
+    }
     let complete_roster = child_council::verified_parent_seats(&store, &root).unwrap().unwrap();
     assert_eq!(complete_roster.len(), 2, "two children yield two root seats, not four leaf votes");
     let composite = council::status_for_authenticated_children(&root, &complete_roster)

@@ -828,7 +828,7 @@ async fn dispatch(
             }
             // Read before the store lock: the remote state is never locked while the store is.
             let (hosting, remote_full_access) = (crate::remote::hosting(&app), crate::remote::full_access_for_remote_tasks(&app));
-            allow_cross_thread_team(&*crate::run_requests::lock_store(&state.store)?, sid, &target.id, hosting, remote_full_access)?;
+            allow_cross_thread_team(&*crate::registry_locks::lock_store(&state.store)?, sid, &target.id, hosting, remote_full_access)?;
             let text = if name.ends_with("send_message") {
                 Some(string(&args, "text"))
             } else {
@@ -878,7 +878,7 @@ async fn dispatch(
         "pandacode_queue_message" => {
             // Read before the store lock: the remote state is never locked while the store is.
             let (hosting, remote_full_access) = (crate::remote::hosting(&app), crate::remote::full_access_for_remote_tasks(&app));
-            let store = crate::run_requests::lock_store(&state.store)?;
+            let store = crate::registry_locks::lock_store(&state.store)?;
             allow_cross_thread_team(&store, sid, &target.id, hosting, remote_full_access)?;
             let entry = crate::message_queue::add(&store, &target.id, &string(&args, "text"), &json!([]))?;
             drop(store);
@@ -905,7 +905,7 @@ async fn dispatch(
             }
             if name == "pandacode_steer_task" {
                 let (hosting, remote_full_access) = (crate::remote::hosting(&app), crate::remote::full_access_for_remote_tasks(&app));
-                allow_cross_thread_team(&*crate::run_requests::lock_store(&state.store)?, sid, &target.id, hosting, remote_full_access)?;
+                allow_cross_thread_team(&*crate::registry_locks::lock_store(&state.store)?, sid, &target.id, hosting, remote_full_access)?;
                 let reply = crate::message_queue::steer_task(app.clone(), state, target.id.clone(), string(&args, "text")).await.map_err(|error| crate::message_queue::steer_refusal(&error, "Use queue_message."))?;
                 let _ = app.emit("sessions-changed", ());
                 reply
@@ -1083,7 +1083,7 @@ mod tests {
         assert!(start.find("allow_cross_thread_team(").unwrap() < start.find("launch_task_in_project(").unwrap());
         // The remote flags are read before the store is locked (remote code locks remote, then store).
         for path in [queue, steer, start] {
-            let lock = path.find("lock_store(").unwrap();
+            let lock = path.find("crate::registry_locks::lock_store(").unwrap();
             assert!(path.find("remote::hosting(").unwrap() < lock && path.find("remote::full_access_for_remote_tasks(").unwrap() < lock);
         }
         let _ = std::fs::remove_dir_all(&root);

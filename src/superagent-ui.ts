@@ -179,6 +179,7 @@ interface SourceDecision {
   sourceId: string; deliveryId: string; eventKind: string; subjectKey: string;
   decision: string; sequence: number; policyRevision: number; at: number;
   occurredAt?: number; checkConclusion?: string; checkHeadSha?: string; checkCompletedAt?: number;
+  reviewId?: number; reviewState?: string; reviewCommitSha?: string;
 }
 interface LinkedActivityCursor { at: number; sourceId: string; deliveryId: string }
 interface LinkedActivityPage { decisions: SourceDecision[]; nextCursor?: LinkedActivityCursor | null }
@@ -435,7 +436,14 @@ let demandArchived = false;
     'Received ' + safe(activityTime(entry.at)) +
     (entry.eventKind === 'check_run.completed' ? '' :
       ' · Occurred ' + safe(activityTime(entry.occurredAt)));
-  const observedCheck = (entry: SourceDecision): string =>
+  const observedOutcome = (entry: SourceDecision): string =>
+    entry.eventKind.startsWith('pull_request_review.') ?
+      entry.reviewId && entry.reviewState && entry.reviewCommitSha
+        ? ' · Observed GitHub review: ' + safe(entry.reviewState) +
+          ' · Review #' + safe(String(entry.reviewId)) +
+          ' · Reviewed commit ' + safe(entry.reviewCommitSha.slice(0, 12)) +
+          ' · Context only, not Council approval'
+        : ' · Review outcome unavailable (incomplete or legacy receipt)' :
     entry.eventKind !== 'check_run.completed' ? '' :
     entry.checkConclusion && entry.checkHeadSha && entry.checkCompletedAt
       ? ' · Observed Check: ' + safe(entry.checkConclusion) +
@@ -961,7 +969,7 @@ let demandArchived = false;
         (linkedDecisionsLoaded ? '<ol>' +
           (linkedDecisions.map(entry => '<li>' + observedEventTime(entry) + ' · ' +
             safe(entry.eventKind) + ' · ' + safe(entry.subjectKey) + ' · ' +
-            safe(entry.decision) + observedCheck(entry) +
+            safe(entry.decision) + observedOutcome(entry) +
             ' · Delivery ' + safe(entry.deliveryId) + '</li>').join('') || '<li>No authenticated Observe decisions match linked threads.</li>') +
           '</ol>' : '') +
          (linkedDecisionsLoaded && linkedDecisionsHasMore
@@ -1110,7 +1118,7 @@ let demandArchived = false;
             '<h5>Recorded decisions</h5><ol>' +
             (decisions.map(d => '<li>' + observedEventTime(d) + ' · ' +
               safe(d.decision) + ' · ' + safe(d.eventKind) + ' · ' +
-              safe(d.subjectKey) + observedCheck(d) +
+              safe(d.subjectKey) + observedOutcome(d) +
               ' · Delivery ' + safe(d.deliveryId) +
               ' · Revision ' + d.policyRevision + '</li>').join('') ||
               '<li>No recorded events.</li>') + '</ol>' + issueIntakeForm + '</div>' : '')) + '</section>';

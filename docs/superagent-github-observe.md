@@ -206,3 +206,7 @@ New authenticated Events API decisions persist the provider's verified `created_
 ### Explicit desktop intake and initial dispatch
 
 The Sources view offers an unchecked **Authorize initial read-only dispatch** option when staging a current permitted issue or pull request. Confirming it binds the selected receipt, Team/source revisions, objective, Worker and initial role to one native admission transaction. The existing desktop queue may start the initial assignment when eligible; the confirmation does not grant writes, approve a plan/result, or enable Auto. Leaving it unchecked preserves stage-only behavior. CLI-only initial dispatch requests remain invisible to the desktop poll; replay cannot change the original dispatch authorization or host. Inspect native Demand activity to distinguish queued, admitted, failed and stopped work.
+
+### Observed pull request review provenance
+
+New authenticated, permitted PR review Events receipts preserve the numeric review ID, reported review state and exact reviewed commit SHA when all three are available. The source and linked Ticket history display this as **observed GitHub review context**, never a native Council verdict, current PR approval or task permission. Missing historical metadata remains unavailable; replay does not backfill it or replace an original observation. Review text is not stored. Schema v67 is additive and preserves existing receipts.

@@ -55,6 +55,22 @@ CREATE TABLE IF NOT EXISTS sa_event_occurrences (
 );
 "#;
 
+/// Immutable observation metadata, never a Council verdict or permission.
+pub(crate) const PR_REVIEW_OBSERVATION_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sa_pr_review_observations (
+  source_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  review_id INTEGER NOT NULL CHECK(review_id>0),
+  review_state TEXT NOT NULL CHECK(review_state IN (
+    'approved','changes_requested','commented','dismissed','pending'
+  )),
+  commit_sha TEXT NOT NULL CHECK(length(commit_sha)=40),
+  PRIMARY KEY(source_id,delivery_id),
+  FOREIGN KEY(source_id,delivery_id)
+    REFERENCES sa_event_decisions(source_id,delivery_id) ON DELETE RESTRICT
+);
+"#;
+
 /// A separate additive v42 migration, leaving v41 receipt histories untouched.
 /// Links are local-user references to source threads, never event authority.
 pub(crate) const THREAD_LINK_SCHEMA: &str = r#"
@@ -234,6 +250,12 @@ pub struct EventDecisionRecord {
     pub check_head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_completed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_commit_sha: Option<String>,
 }
 
 
@@ -2335,6 +2357,60 @@ fn record_authenticated_event_occurrence(
     Ok(())
 }
 
+/// A complete review tuple is optional in GitHub Events. Never infer it
+/// from a PR's current head, review body, action name or another delivery.
+type ReviewObservation = (i64, String, String);
+
+fn review_observation(event: &EventEnvelope, raw: &serde_json::Value)
+    -> Result<Option<ReviewObservation>>
+{
+    if !event.event_kind.starts_with("pull_request_review.") {
+        return Ok(None);
+    }
+    let Some(review) = raw.pointer("/payload/review") else { return Ok(None); };
+    let (Some(id), Some(state), Some(commit)) =
+        (review.get("id"), review.get("state"), review.get("commit_id"))
+    else { return Ok(None); };
+    if id.is_null() || state.is_null() || commit.is_null() { return Ok(None); }
+    let id = id.as_i64().filter(|id| *id > 0)
+        .ok_or("Authenticated review has an invalid identity.")?;
+    let state = state.as_str().filter(|state| state.len() <= 32)
+        .ok_or("Authenticated review has an invalid state.")?.to_ascii_lowercase();
+    if !matches!(state.as_str(), "approved" | "changes_requested" | "commented" | "dismissed" | "pending") {
+        return Err("Authenticated review has an unsupported state.".into());
+    }
+    let commit = commit.as_str().filter(|sha| sha.len() == 40
+        && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("Authenticated review has an invalid commit identity.")?.to_ascii_lowercase();
+    Ok(Some((id, state, commit)))
+}
+
+fn record_review_observation(
+    tx: &rusqlite::Transaction<'_>, event: &EventEnvelope,
+    review: &ReviewObservation, duplicate: bool,
+) -> Result<()> {
+    if duplicate {
+        let previous: Option<ReviewObservation> = tx.query_row(
+            "SELECT review_id,review_state,commit_sha FROM sa_pr_review_observations
+             WHERE source_id=?1 AND delivery_id=?2",
+            params![&event.source_id,&event.delivery_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        if previous.as_ref().is_some_and(|old| old != review) {
+            return Err("Authenticated review replay conflicts with its original observation.".into());
+        }
+        // A replay cannot retroactively attest missing legacy metadata.
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO sa_pr_review_observations
+         (source_id,delivery_id,review_id,review_state,commit_sha)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![&event.source_id,&event.delivery_id,review.0,&review.1,&review.2],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Background selection captures the Team's policy revision. A change of
 /// enabled state, even Off followed quickly by On, revokes the in-flight poll.
 /// Explicit local-operator Observe remains independent of Team activation.
@@ -2380,11 +2456,14 @@ fn poll_authenticated_events_with_repository_id_scoped(
             if at < since {
                 skipped_before_activation += 1;
             } else {
-                parsed.push((event, at));
+                let review = if operator_id.is_some() {
+                    review_observation(&event, raw_event)?
+                } else { None };
+                parsed.push((event, at, review));
             }
         }
     }
-    parsed.sort_by_key(|(event, _)| event.sequence);
+    parsed.sort_by_key(|(event, _, _)| event.sequence);
     // A multi-page poll is one authoritative observation batch: either every
     // eligible receipt and the cursor survive, or none do. A later conflicting
     // delivery or storage failure must not strand earlier partial decisions.
@@ -2442,11 +2521,16 @@ fn poll_authenticated_events_with_repository_id_scoped(
     let mut recorded = 0;
     let mut duplicates = 0;
     let mut self_ignored = 0;
-    for (event, occurred_at) in &parsed {
+    for (event, occurred_at, review) in &parsed {
         let result = observe_authenticated_in_tx(
             &tx, &current_policy, event, signed_in, verified_self_actor,
         )?;
         record_authenticated_event_occurrence(&tx, event, *occurred_at, result.duplicate)?;
+        if result.decision == "observed_permitted" {
+            if let Some(review) = review {
+                record_review_observation(&tx, event, review, result.duplicate)?;
+            }
+        }
         if result.duplicate { duplicates += 1; }
         else {
             recorded += 1;
@@ -2940,11 +3024,14 @@ fn list_decisions_page(
         "SELECT d.source_id,d.delivery_id,d.actor,d.event_kind,d.subject_key,d.sequence,
                 d.decision,d.policy_revision,d.at,
                 checks.conclusion,checks.head_sha,checks.completed_at,
-                COALESCE(occurrences.occurred_at,checks.completed_at)
+                COALESCE(occurrences.occurred_at,checks.completed_at),
+                review.review_id,review.review_state,review.commit_sha
          FROM sa_event_decisions d LEFT JOIN sa_check_run_results checks
            ON checks.source_id=d.source_id AND checks.delivery_id=d.delivery_id
          LEFT JOIN sa_event_occurrences occurrences
            ON occurrences.source_id=d.source_id AND occurrences.delivery_id=d.delivery_id
+         LEFT JOIN sa_pr_review_observations review
+           ON review.source_id=d.source_id AND review.delivery_id=d.delivery_id
          WHERE d.source_id=?1
            AND (?3 IS NULL OR d.sequence<?3
              OR (d.sequence=?3 AND d.delivery_id<?4))
@@ -2960,6 +3047,7 @@ fn list_decisions_page(
             check_conclusion:row.get(9)?, check_head_sha:row.get(10)?,
             check_completed_at:row.get(11)?,
             occurred_at:row.get(12)?,
+            review_id:row.get(13)?, review_state:row.get(14)?, review_commit_sha:row.get(15)?,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -3944,13 +4032,16 @@ fn linked_decisions_page_in_tx(
         "SELECT d.source_id,d.delivery_id,d.actor,d.event_kind,d.subject_key,
                 d.sequence,d.decision,d.policy_revision,d.at,
                 checks.conclusion,checks.head_sha,checks.completed_at,
-                COALESCE(occurrences.occurred_at,checks.completed_at)
+                COALESCE(occurrences.occurred_at,checks.completed_at),
+                review.review_id,review.review_state,review.commit_sha
          FROM sa_event_decisions d
          JOIN sa_event_sources observed ON observed.id=d.source_id
          LEFT JOIN sa_check_run_results checks
            ON checks.source_id=d.source_id AND checks.delivery_id=d.delivery_id
          LEFT JOIN sa_event_occurrences occurrences
            ON occurrences.source_id=d.source_id AND occurrences.delivery_id=d.delivery_id
+         LEFT JOIN sa_pr_review_observations review
+           ON review.source_id=d.source_id AND review.delivery_id=d.delivery_id
          WHERE observed.orchestration_id=?2
            AND d.decision='observed_permitted'
            AND (?4 IS NULL OR d.at<?4
@@ -3985,6 +4076,7 @@ fn linked_decisions_page_in_tx(
             check_conclusion:row.get(9)?, check_head_sha:row.get(10)?,
             check_completed_at:row.get(11)?,
             occurred_at:row.get(12)?,
+            review_id:row.get(13)?, review_state:row.get(14)?, review_commit_sha:row.get(15)?,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -7665,6 +7757,74 @@ mod tests {
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(receipts, 2);
+    }
+
+
+    #[test]
+    fn authenticated_review_metadata_is_revision_bound_private_and_durable() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "review-ticket", "orch");
+        let off = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "pull_request_review.submitted").unwrap();
+        let src = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let identity = ObserveFeedContext {
+            repository_id:73, operator_id:Some(101), background_team_revision:None,
+        };
+        let sha = "1234567890abcdef1234567890abcdef12345678";
+        let event = serde_json::json!([{
+            "id":"5000189991","created_at":"2026-11-12T09:00:00Z",
+            "type":"PullRequestReviewEvent","repo":{"name":"test/fixture","id":73},
+            "actor":{"login":"trusted-bot","id":202},
+            "payload":{"action":"created","pull_request":{"number":88},
+                "review":{"id":77,"state":"changes_requested","commit_id":sha,
+                    "body":"private review text must not be retained"}}
+        }]);
+        let poll = |raw: &serde_json::Value| poll_authenticated_events_with_repository_id_scoped(
+            &store, &src, 0, raw, "operator", 1, identity,
+        );
+        // Failed sidecar insertion must roll back the native receipt/cursor.
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_review_metadata BEFORE INSERT ON sa_pr_review_observations
+             BEGIN SELECT RAISE(ABORT,'test review storage failure'); END;",
+        ).unwrap();
+        assert!(poll(&event).is_err());
+        assert_eq!(source(&store, &src.id).unwrap().last_sequence, 0);
+        assert!(list_decisions(&store, &src.id, 10).unwrap().is_empty());
+        store.db.execute_batch("DROP TRIGGER reject_review_metadata;").unwrap();
+
+        assert_eq!(poll(&event).unwrap().recorded, 1);
+        assert_eq!(poll(&event).unwrap().duplicates, 1);
+        let json = serde_json::to_value(list_decisions(&store, &src.id, 10).unwrap()).unwrap();
+        assert_eq!(json[0]["reviewId"], 77);
+        assert_eq!(json[0]["reviewState"], "changes_requested");
+        assert_eq!(json[0]["reviewCommitSha"], sha);
+        assert!(!json.to_string().contains("private review text"));
+        let mut conflict = event.clone();
+        conflict[0]["payload"]["review"]["commit_id"] = serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(poll(&conflict).is_err());
+        assert_eq!(source(&store, &src.id).unwrap().last_sequence, 5_000_189_991);
+        // A legacy receipt without a complete review identity remains unknown.
+        let mut legacy = event.clone();
+        legacy[0]["id"] = serde_json::json!("5000189992");
+        legacy[0]["payload"]["review"] = serde_json::json!({"body":"legacy"});
+        let window = serde_json::json!([legacy[0].clone(), event[0].clone()]);
+        assert_eq!(poll(&window).unwrap().recorded, 1);
+        let mut enriched = legacy.clone();
+        enriched[0]["payload"]["review"] = event[0]["payload"]["review"].clone();
+        assert_eq!(poll(&enriched).unwrap().duplicates, 1);
+        let history = serde_json::to_value(list_decisions(&store, &src.id, 10).unwrap()).unwrap();
+        assert!(history[0].get("reviewId").is_none());
+        assert_eq!(history[1]["reviewCommitSha"], sha);
+        link_thread(&store, &src.id, "review-ticket", "pull:88").unwrap();
+        let linked = serde_json::to_value(linked_decisions(&store, "review-ticket", 10).unwrap()).unwrap();
+        assert!(linked.as_array().unwrap().iter().any(|row| row["reviewCommitSha"] == sha));
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(super::super::get_ticket(&store, "review-ticket").unwrap().state, "queued");
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let linked = serde_json::to_value(linked_decisions(&reopened, "review-ticket", 10).unwrap()).unwrap();
+        assert!(linked.as_array().unwrap().iter().any(|row| row["reviewState"] == "changes_requested"));
     }
 
     #[test]

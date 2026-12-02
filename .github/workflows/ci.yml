@@ -142,6 +142,7 @@ jobs:
       # variable PANDAOS_RELAY_REF overrides it (to check a PandaOS branch before the pin moves). The step never skips:
       # a missing or malformed pin, a fetch failure or a revision without the drift test fails it.
       - name: PandaOS relay drift guard (PandaOS tests/panda-relay/drift.test.mjs)
+        id: pandaos_relay_drift
         env:
           PANDACODE_CHECKOUT: ${{ github.workspace }}
           PANDAOS_RELAY_REF: ${{ vars.PANDAOS_RELAY_REF }}
@@ -165,6 +166,8 @@ jobs:
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
       - name: PandaOS specs (${{ matrix.browser }})
+        # A failed drift guard still fails the job; collect independent browser evidence.
+        if: ${{ !cancelled() && (success() || steps.pandaos_relay_drift.outcome == 'failure') }}
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
         run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1

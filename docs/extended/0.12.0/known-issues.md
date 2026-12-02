@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-01 — PandaOS external vendored bundle mismatch
+
+Both browser CI jobs for `eb19c1b926dc1526d2ac9a0baeaf134ce3d1bda7` stop at the mandatory PandaOS drift guard (28/29 assertions pass; rebuilt and vendored relay SHA-256 differ). The read-only external PandaOS main is still at the committed pin. The request-ID correction is retained, and the drift gate remains a hard failure. Browser validation is scheduled independently after a failed guard so its results can be collected without declaring the job green. External bundle reconciliation and fresh exact-SHA CI are pending; see [parity contract](../upstream/parity-contract.md). No release readiness claim.
+
 ## 2026-12-01 — Relay approval and backdrop cancellation CI
 
 Parent Chromium CI failed on valid request IDs beginning with a hyphen. The CLI parsing correction retains strict unknown-option validation and adds deterministic regressions. The backdrop regression waits for the queued close event rather than racing the cancellation call. Exact-candidate relay and browser CI remain pending. Parent Cloudflare, mobile, relay, desktop and website npm audits passed; native Settings acceptance and 0.3.169 installers remain unverified.

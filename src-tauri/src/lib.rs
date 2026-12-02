@@ -81,6 +81,7 @@ mod session_titles;
 mod slash_commands;
 mod recipes;
 mod schedules;
+mod stale_resume;
 mod storage;
 mod subagent_state;
 mod debug_bundle;
@@ -2610,6 +2611,11 @@ async fn launch_operation_admitted(
         };
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let coalescer_sink = coalescer.clone();
+        // Capture the refused resume ID and any session ID reported by this run.
+        let resumed = (config.provider.clone(), config.resume_id.clone());
+        let resumed_sink = resumed.clone();
+        let reported_session = Arc::new(Mutex::new(None::<String>));
+        let reported_sink = reported_session.clone();
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
@@ -2623,6 +2629,12 @@ async fn launch_operation_admitted(
                     eprintln!("Could not save the reported model for this turn.");
                 }
                 return;
+            }
+            if e.kind == "session" {
+                *reported_sink.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(e.text.clone());
+            } else if e.kind == "error" && stale_resume::refused(&resumed_sink.0, resumed_sink.1.as_deref(), &e.text) {
+                eprintln!("Claude Code refused the saved session.");
+                e.text = stale_resume::MESSAGE.into();
             }
             let usage = if e.kind == "usage" {
                 let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {
@@ -2986,14 +2998,25 @@ async fn launch_operation_admitted(
         // Only the harness's own outcome counts for model health (Settings → Model routing): a stop
         // says nothing, and PandaCode's own failures before the harness (validation, attachments,
         // connections, team tools) are not the model's.
+        // A refused saved session is stale local state, not a model failure.
+        let refused_resume = !was_stopped
+            && reached_harness.load(Ordering::SeqCst)
+            && result.as_ref().err().is_some_and(|error| stale_resume::refused(&resumed.0, resumed.1.as_deref(), error));
         let provider_error = match &result {
-            Err(error) if !was_stopped && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
+            Err(error) if !was_stopped && !refused_resume && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
             _ => None,
         };
         if let Some(error) = &provider_error {
             model_health::record_failure(&ran.0, &ran.1, error);
         } else if successful {
             model_health::record_success(&ran.0, &ran.1);
+        }
+        if refused_resume {
+            let reported = reported_session.lock().ok().and_then(|id| id.clone());
+            let ids: Vec<&str> = resumed.1.as_deref().into_iter().chain(reported.as_deref()).collect();
+            if let Err(error) = store.lock().map_err(|e| e.to_string()).and_then(|db| stale_resume::recover(&db, &session_id, &ids)) {
+                eprintln!("Could not clear a refused saved session: {error}");
+            }
         }
         let mut children = subagents.lock().ok();
         if let Ok(db) = store.lock() {
@@ -3166,6 +3189,9 @@ async fn launch_operation_admitted(
         if let Some(registry) = registry.as_ref() {
             if let Some(reason) = &unresolved {
                 architect::completed_after_request_failure(&app, &session_id, team.as_ref(), reason, registry);
+            } else if refused_resume {
+                // Keep the existing Extended callback admission and unresolved outcome path.
+                architect::completed_after_request_failure(&app, &session_id, team.as_ref(), stale_resume::MESSAGE, registry);
             } else {
                 architect::completed(&app, &session_id, team.as_ref(), successful, was_stopped, provider_error.as_deref(), registry);
             }

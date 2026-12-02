@@ -1438,7 +1438,12 @@ impl Protocol {
     /// treats more than one allow as a question) does not apply.
     fn devin_permission(&mut self, value: Value, mut step: Step) -> Result<Step, String> {
         let plan_exit = super::devin::is_plan_exit(&value);
-        let one_allow = value["params"]["options"].as_array().is_some_and(|options| options.iter().any(|option| option["optionId"] == "allow_once"));
+        // Full access answers only an unambiguous request: an `allow_once` option and no
+        // other one-time allow to choose between (several read as a question, as elsewhere).
+        let one_allow = value["params"]["options"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["optionId"] == "allow_once")
+                && options.iter().filter(|option| option["kind"] == "allow_once").count() == 1
+        });
         if self.config.mode == "full" && one_allow && !plan_exit {
             step.write.push(super::devin::decision(&value, true));
             return Ok(step);

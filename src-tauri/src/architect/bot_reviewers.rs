@@ -47,6 +47,15 @@ fn valid_bot(bot: &bots::Bot, executors: &HashSet<String>, check_executable: boo
     Ok(())
 }
 
+fn require_frozen_bot_identity(
+    bot: &bots::Bot, context: &super::reviewer_security::ReviewerBotContext,
+) -> Result<()> {
+    if context.bot_created_at.is_some_and(|created_at| created_at != bot.created_at) {
+        return Err("reviewer_unavailable: selected reviewer bot identity was replaced.".into());
+    }
+    Ok(())
+}
+
 /// Revalidate a persisted reviewer after restart/resume without reading mutable
 /// persona or skill assignments into the in-flight seat. Deleting or pausing the
 /// selected bot revokes further work; editing the bot leaves frozen inputs intact.
@@ -61,6 +70,9 @@ pub(super) fn validate_frozen_seat(
         .map_err(|_| format!("reviewer_unavailable: selected bot {bot_id} was removed."))?;
     if current.paused {
         return Err("reviewer_unavailable: selected reviewer bot is paused.".into());
+    }
+    if let Some(context) = &binding.snapshot.bot_context {
+        require_frozen_bot_identity(&current, context)?;
     }
     let provider = &binding.snapshot.provider;
     let model = &binding.snapshot.model;
@@ -310,6 +322,7 @@ fn seat_bot_with_skills(store: &Store, team: &TeamSnapshot, round: usize, replac
     let frozen = reviewers.iter().find(|bot| bot.id == selected)
         .ok_or("reviewer_session_mismatch: replacement bot is absent from the frozen round.")?;
     let mut available = bots::get(store, selected).map_err(|_| format!("reviewer_unavailable: selected bot {selected} was removed."))?;
+    require_frozen_bot_identity(&available, &frozen.context)?;
     available.provider = frozen.profile.provider.clone();
     available.model = frozen.profile.model.clone();
     available.reasoning_effort = frozen.context.reasoning_effort.clone();

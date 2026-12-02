@@ -445,6 +445,10 @@ pub(crate) struct ReviewerSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReviewerBotContext {
+    /// Creation identity of the selected persistent bot. Old snapshots without
+    /// this pin retain their serialized shape and do not acquire a new grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_created_at: Option<i64>,
     pub name: String,
     pub role: String,
     pub instructions: String,
@@ -459,6 +463,7 @@ pub(crate) struct ReviewerBotContext {
 impl ReviewerBotContext {
     pub fn from_bot(bot: &crate::bots::Bot) -> Self {
         Self {
+            bot_created_at: Some(bot.created_at),
             name: bot.name.clone(), role: bot.role.clone(), instructions: bot.instructions.clone(),
             goals: bot.goals.clone(), soul: bot.soul.clone(), reasoning_effort: bot.reasoning_effort.clone(),
             skill_ids: bot.skills.clone(),

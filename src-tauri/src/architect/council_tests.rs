@@ -3579,6 +3579,7 @@ Council score: 9.4/10"#),
         binding.reviewer_bot_id = Some((*bot_id).into());
         binding.roster_bot_ids = vec!["security".into(), "quality".into()];
         binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: (*bot_id).into(), role: String::new(),
             instructions: String::new(), goals: String::new(),
             soul: String::new(), reasoning_effort: String::new(),
@@ -3863,6 +3864,7 @@ fn m3_root_never_admits_forged_partial_sources_in_any_strategy() {
         binding.roster_bot_ids = vec!["selected-reviewer".into()];
         binding.required_reviewers = Some(2);
         binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: "Selected reviewer".into(), role: "Security".into(),
             instructions: String::new(), goals: String::new(), soul: String::new(),
             reasoning_effort: String::new(), skill_ids: vec![],
@@ -3974,6 +3976,7 @@ fn m7_partial_root_roster_rejects_foreign_and_duplicate_sources_before_new_dispa
         binding.roster_bot_ids = vec!["selected-reviewer".into()];
         binding.required_reviewers = Some(3);
         binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: "Selected reviewer".into(), role: "Security".into(),
             instructions: String::new(), goals: String::new(), soul: String::new(),
             reasoning_effort: String::new(), skill_ids: vec![],
@@ -4089,6 +4092,7 @@ fn nested_m5_m6_root_source_integrity_gates_all_strategies() {
                 binding.roster_bot_ids = vec!["direct-reviewer".into()];
                 binding.required_reviewers = Some(2);
                 binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+                    bot_created_at: None,
                     name: "Direct reviewer".into(), role: "Security".into(),
                     instructions: String::new(), goals: String::new(),
                     soul: String::new(), reasoning_effort: String::new(),
@@ -4116,6 +4120,7 @@ fn nested_m5_m6_root_source_integrity_gates_all_strategies() {
                         } else {
                             grant.reviewer_bot_id = Some("unknown-reviewer".into());
                             grant.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+                                bot_created_at: None,
                                 name: "Unknown".into(), role: "Review".into(),
                                 instructions: String::new(), goals: String::new(),
                                 soul: String::new(), reasoning_effort: String::new(),
@@ -4155,6 +4160,7 @@ fn nested_m5_m6_root_source_integrity_gates_all_strategies() {
                 extra_binding.roster_bot_ids = vec!["direct-reviewer".into()];
                 extra_binding.required_reviewers = Some(2);
                 extra_binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+                    bot_created_at: None,
                     name: "Duplicate".into(), role: "Security".into(),
                     instructions: String::new(), goals: String::new(),
                     soul: String::new(), reasoning_effort: String::new(),
@@ -4420,6 +4426,7 @@ fn composed_council_rejects_forged_failed_and_duplicate_native_seats_at_limit() 
     binding.roster_bot_ids = config.reviewer_bot_ids.clone();
     binding.required_reviewers = Some(8);
     binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Selected reviewer".into(), role: "Security".into(),
         instructions: String::new(), goals: String::new(), soul: String::new(),
         reasoning_effort: String::new(), skill_ids: vec![],
@@ -4472,6 +4479,11 @@ fn mixed_root_terminal_gate_requires_recorded_native_reviewer_authority() {
     let mut team = team_with(config, Vec::new());
     team.session_id = sid.clone();
     let project = store.session(&sid).unwrap().project_id;
+    store.db.execute(
+        "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('selected-reviewer','Selected reviewer','Security',?1,'codex','default','plan',1,1)",
+        [&project],
+    ).unwrap();
 
     let mut direct = seat("direct-auth", 1, Some(9.8), SINCE + 1);
     let direct_session = store.create_session(&project, &direct.provider, &direct.model, "plan").unwrap();
@@ -4485,6 +4497,7 @@ fn mixed_root_terminal_gate_requires_recorded_native_reviewer_authority() {
     direct_binding.roster_bot_ids = vec!["selected-reviewer".into()];
     direct_binding.required_reviewers = Some(2);
     direct_binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Selected reviewer".into(), role: "Security".into(),
         instructions: String::new(), goals: String::new(), soul: String::new(),
         reasoning_effort: String::new(), skill_ids: vec![],
@@ -4746,6 +4759,11 @@ fn forced_m3_root_rechecks_both_authenticated_native_rounds() {
     let mut team = team_with(config, Vec::new());
     team.session_id = sid.clone();
     let project = store.session(&sid).unwrap().project_id;
+    store.db.execute(
+        "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('selected-reviewer','Selected reviewer','Security',?1,'codex','default','plan',1,1)",
+        [&project],
+    ).unwrap();
     team.changed_at = 0;
     for round in 1..=2 {
         let mut direct = seat(&format!("s2-{round}-direct"), round, Some(9.8),
@@ -4768,6 +4786,7 @@ fn forced_m3_root_rechecks_both_authenticated_native_rounds() {
         binding.roster_bot_ids = vec!["selected-reviewer".into()];
         binding.required_reviewers = Some(2);
         binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: "Selected reviewer".into(), role: "Security".into(),
             instructions: String::new(), goals: String::new(), soul: String::new(),
             reasoning_effort: String::new(), skill_ids: vec![],
@@ -4837,6 +4856,7 @@ fn m3_on_demand_s2_rechecks_first_wave_sources_before_native_terminal_approval()
                 binding.roster_bot_ids = vec!["selected-reviewer".into()];
                 binding.required_reviewers = Some(2);
                 binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+                    bot_created_at: None,
                     name: "Selected reviewer".into(), role: "Security".into(),
                     instructions: String::new(), goals: String::new(),
                     soul: String::new(), reasoning_effort: String::new(),
@@ -4872,6 +4892,11 @@ fn mixed_two_phase_revalidates_both_native_reviewer_rounds_before_approval() {
     let mut team = team_with(config, Vec::new());
     team.session_id = sid.clone();
     let project = store.session(&sid).unwrap().project_id;
+    store.db.execute(
+        "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('selected-reviewer','Selected reviewer','Security',?1,'codex','default','plan',1,1)",
+        [&project],
+    ).unwrap();
 
     for round in 1..=2 {
         let mut direct = seat(&format!("phase-{round}-direct"), round, Some(9.8),
@@ -4896,6 +4921,7 @@ fn mixed_two_phase_revalidates_both_native_reviewer_rounds_before_approval() {
         direct_binding.roster_bot_ids = vec!["selected-reviewer".into()];
         direct_binding.required_reviewers = Some(2);
         direct_binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: "Selected reviewer".into(), role: "Security".into(),
             instructions: String::new(), goals: String::new(), soul: String::new(),
             reasoning_effort: String::new(), skill_ids: vec![],
@@ -5026,6 +5052,7 @@ fn mixed_council_admission_gates_each_real_source_and_preserves_its_score() {
     binding.roster_bot_ids = config.reviewer_bot_ids.clone();
     binding.required_reviewers = Some(2);
     binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Security".into(), role: "QA".into(), instructions: String::new(),
         goals: String::new(), soul: String::new(), reasoning_effort: String::new(), skill_ids: vec![],
     });
@@ -5071,6 +5098,7 @@ fn mixed_council_never_substitutes_duplicate_bot_or_automatic_scores_for_require
     direct_binding.roster_bot_ids = config.reviewer_bot_ids.clone();
     direct_binding.required_reviewers = Some(config.needed());
     direct_binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Security".into(), role: "Reviewer".into(), instructions: String::new(),
         goals: String::new(), soul: String::new(), reasoning_effort: String::new(),
         skill_ids: vec![],
@@ -5113,6 +5141,7 @@ fn selected_bot_quorum_is_frozen_when_later_round_chooses_more_bots() {
         binding.reviewer_bot_id = Some(original.reviewer_bot_ids[index].clone());
         binding.roster_bot_ids = original.reviewer_bot_ids.clone();
         binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+            bot_created_at: None,
             name: format!("Reviewer {}", index + 1), role: "QA".into(),
             instructions: String::new(), goals: String::new(), soul: String::new(),
             reasoning_effort: String::new(), skill_ids: vec![],
@@ -5264,6 +5293,13 @@ fn resumed_selected_seat_fails_closed_if_bot_was_paused_or_removed() {
     store.db.execute("DELETE FROM bots WHERE id='bot-a'", []).unwrap();
     assert!(bot_reviewers::validate_frozen_seat(&store, &binding, false)
         .unwrap_err().contains("removed"));
+    store.db.execute(
+        "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('bot-a','Replacement','QA',?1,'codex','frozen-model','full',2,2)",
+        [&project],
+    ).unwrap();
+    assert!(bot_reviewers::validate_frozen_seat(&store, &binding, false)
+        .unwrap_err().contains("identity was replaced"));
 }
 
 // A durable delivery without an isolated Council thread or opt-in is still
@@ -5378,6 +5414,7 @@ fn selected_council_failover_never_changes_its_frozen_provider_or_permissions() 
     );
     binding.reviewer_bot_id = Some("selected-bot".into());
     binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Selected".into(), role: "QA".into(), instructions: "Review".into(),
         goals: String::new(), soul: String::new(), reasoning_effort: String::new(),
         skill_ids: Vec::new(),
@@ -5450,6 +5487,13 @@ fn selected_round_freezes_all_profiles_before_split_dispatch_and_replacement() {
     let fresh = bot_reviewers::seat_bot_inner(&store, &team, 2, None, false).unwrap().unwrap();
     assert_eq!(fresh.profile.model, "edited-model", "a fresh round may adopt profile edits");
     assert_eq!(fresh.tool_policy, reviewer_security::ReviewerToolPolicy::NativeReadOnly);
+    // The second bot has a frozen round profile even before its first worker
+    // is admitted. Reusing its ID must not inherit that profile or grant.
+    store.db.execute("UPDATE bots SET created_at=2 WHERE id='bot-b'", []).unwrap();
+    assert!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+        .unwrap_err().contains("identity was replaced"));
+    store.db.execute("UPDATE bots SET created_at=1 WHERE id='bot-b'", []).unwrap();
+    assert_eq!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false).unwrap().unwrap(), second);
     store.db.execute("UPDATE bots SET paused=1 WHERE id='bot-b'", []).unwrap();
     assert!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false).unwrap_err().contains("paused"));
     store.db.execute("DELETE FROM bots WHERE id='bot-b'", []).unwrap();
@@ -5643,6 +5687,7 @@ fn selected_bot_authority_cannot_be_forged_in_a_legacy_reviewer() {
     let binding = team.workers[0].reviewer_binding.as_mut().unwrap();
     binding.reviewer_bot_id = Some("forged-bot".into());
     binding.snapshot.bot_context = Some(reviewer_security::ReviewerBotContext {
+        bot_created_at: None,
         name: "Forged".into(), role: "Reviewer".into(), instructions: String::new(),
         goals: String::new(), soul: String::new(), reasoning_effort: String::new(), skill_ids: vec![],
     });
@@ -17196,6 +17241,34 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                             &artifact, &request.request_id,
                         ).unwrap(), receipt, "{mode}/{strategy:?}: receipt must be idempotent");
 
+
+                        // A selected bot's live identity is part of the native
+                        // authority, not just its persistent ID or cached score.
+                        let snapshot = load(&store, &sid).unwrap().unwrap();
+                        for index in 0..direct_count {
+                            let bot_id = format!("direct-{index}");
+                            let created_at = crate::bots::get(&store, &bot_id).unwrap().created_at;
+                            for (replacement_created_at, paused) in [(created_at + 1, 0), (created_at, 1)] {
+                                store.db.execute(
+                                    "UPDATE bots SET created_at=?2,paused=?3 WHERE id=?1",
+                                    rusqlite::params![bot_id, replacement_created_at, paused],
+                                ).unwrap();
+                                assert!(!verified_council_pass(&store, &snapshot),
+                                    "{mode}/{strategy:?}: replaced or paused direct bot must revoke approval");
+                                assert!(council_requests::read_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).is_err(), "{mode}/{strategy:?}: revoked bot cannot authorize terminal receipt");
+                                store.db.execute(
+                                    "UPDATE bots SET created_at=?2,paused=0 WHERE id=?1",
+                                    rusqlite::params![bot_id, created_at],
+                                ).unwrap();
+                                assert_eq!(council_requests::read_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).unwrap(), receipt, "restoring the original identity retains the same receipt");
+                            }
+                        }
 
                         // Only original M1/S1 retains its legacy completion
                         // gate. Every opt-in automatic wave, including phase

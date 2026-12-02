@@ -939,8 +939,11 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
             {
                 return false;
             }
-            if mode != "m3" && binding.reviewer_bot_id.is_some()
-                && bot_reviewers::validate_frozen_seat(store, binding, true).is_err()
+            // M3 is subject to the same selected-bot revocation boundary.
+            // A settled M3 report does not require a currently installed
+            // executable; its live bot identity must still be valid.
+            if binding.reviewer_bot_id.is_some()
+                && bot_reviewers::validate_frozen_seat(store, binding, mode != "m3").is_err()
             {
                 return false;
             }

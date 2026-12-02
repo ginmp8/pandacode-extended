@@ -4,6 +4,24 @@
 // mounting, so every viewer derives the same pool cache keys.
 
 let preloaded: Promise<unknown> | undefined;
+let backgroundPaused: Promise<void> | undefined;
+let resumeBackground: (() => void) | undefined;
+
+/** Shared Channels have no project checkout; do not warm unrelated diff grammars there. */
+export function setBackgroundDiffsPaused(paused: boolean): void {
+  if (paused) {
+    backgroundPaused ??= new Promise<void>(resolve => { resumeBackground = resolve; });
+  } else {
+    const resume = resumeBackground;
+    backgroundPaused = undefined;
+    resumeBackground = undefined;
+    resume?.();
+  }
+}
+
+export async function waitForBackgroundDiffs(): Promise<void> {
+  while (backgroundPaused) await backgroundPaused;
+}
 /** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once. */
 export function preloadDiffs(): Promise<unknown> {
   preloaded ??= import('./diff-viewer').then(viewer => viewer.preloadDiffViewer()).catch(() => { preloaded = undefined; });
@@ -12,8 +30,8 @@ export function preloadDiffs(): Promise<unknown> {
 
 /** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
 export function preloadDiffsAfterPaint(): void {
-  if (preloaded) return;
-  requestAnimationFrame(() => setTimeout(() => void preloadDiffs(), 0));
+  if (preloaded || backgroundPaused) return;
+  requestAnimationFrame(() => setTimeout(() => { if (!backgroundPaused) void preloadDiffs(); }, 0));
 }
 
 let changedNames: string[] = [];

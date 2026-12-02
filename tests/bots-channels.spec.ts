@@ -79,6 +79,20 @@ test.describe('shared bot channels', () => {
     expect(iconModules, 'unused SVG URL modules must not compete with Channel rendering').toEqual([]);
   });
 
+  test('does not mount project Changes behind a Channel and restores Changes on return', async ({ page }) => {
+    test.setTimeout(60_000);
+    await showBots(page);
+    const changes = page.locator('#inspector-content .changes-view');
+    await expect(changes).toBeVisible();
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(page.locator('.bc-channel')).toHaveAttribute('data-channel-id', 'sample-launch');
+    await expect(changes).toHaveCount(0);
+    await refreshUnchangedChannel(page, 'sample-launch');
+    await expect(changes).toHaveCount(0);
+    await page.getByRole('button', { name: 'Back to conversation' }).click();
+    await expect(changes).toBeVisible();
+  });
+
   test('retains the Channel Back control through a native detail refresh', async ({ page }) => {
     test.setTimeout(60_000);
     await showBots(page);

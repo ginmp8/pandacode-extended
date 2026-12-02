@@ -133,7 +133,7 @@ import { mountAgentsDock } from './agents-dock';
 import { mountChangesView, type ChangesView } from './changes-view';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
 import { TailText } from './tail-text';
-import { noteChangedPaths, preloadDiffsAfterPaint } from './diff-prefetch';
+import { noteChangedPaths, preloadDiffsAfterPaint, setBackgroundDiffsPaused } from './diff-prefetch';
 import { applyRestoredDraft, createCommittedDrafts } from './composer-restore';
 
 /* Visual thesis: calm surfaces, system typography, yellow selection, and bamboo details.
@@ -5212,12 +5212,14 @@ function renderInspector(): void {
   $('#inspector-title').textContent = state.inspectorTab === 'file' ? 'Open files' : INSPECTOR_TITLES[state.inspectorTab];
   $('#changes-count').textContent = state.git?.files.length ? String(state.git.files.length) : '';
   const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}`;
-  const keepChanges = state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
+  const keepChanges = !state.sharedChannelId && state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
   if (!keepChanges) disposeChangesView();
   syncBrowserPanel();
   syncSimulatorPanel();
   syncVmPanel();
   syncDesignPanel();
+  // A Channel has no project checkout: do not mount a hidden project diff viewer.
+  if (state.sharedChannelId) { pullView.dispose(); btwPanel.dispose(); return; }
   const showFiles = state.inspectorTab === 'file';
   $('#file-panel').hidden = !showFiles;
   if (showFiles) { $('#inspector-content').hidden = true; $('#inspector-refresh').hidden = true; }
@@ -6984,6 +6986,7 @@ function activateSharedChannel(channelId: string): void {
   sharedChannelSettingsIntent++;
   voiceDictation.detach();
   state.sharedChannelId = channelId;
+  setBackgroundDiffsPaused(true);
   state.sharedChannelDetail = null;
   state.sharedChannelScrollTop = 0;
   state.sharedChannelAtBottom = true;
@@ -6998,6 +7001,8 @@ function leaveSharedChannel(): void {
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
   if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
+  setBackgroundDiffsPaused(false);
+  preloadDiffsAfterPaint();
   state.sharedChannelRequest++;
   syncChannelWorkingLabel();
 }

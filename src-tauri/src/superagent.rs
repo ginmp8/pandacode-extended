@@ -4636,6 +4636,9 @@ pub(crate) fn read_only_policy(
             || scope.mandate_project != scope.project_id
             || scope.mandate_actor != scope.ticket_actor
             || scope.authorization_id.trim().is_empty()
+            // Provider admission and settlement must agree on the original
+            // local actor, archive fence and required admission snapshots.
+            || !read_only_mandate_scope_current(store, &scope.ticket_id, storage::now())?
             || !execution_permitted(scope.enabled, headless_dispatch::globally_paused(store)?)
         {
             return Err("policy_unsupported: SuperAgent mandate is inactive or stale.".into());
@@ -7100,9 +7103,15 @@ fn read_only_mandate_scope_current(store: &Store, ticket_id: &str, now: i64) -> 
            AND m.project_id=t.project_id AND t.project_id=o.project_id
            AND o.enabled=1 AND m.allowed_side_effects=0 AND m.allowed_tools='[]'
            AND m.actor=t.actor AND t.actor='local-user'
-           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)",
+           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
+           AND (NOT EXISTS(SELECT 1 FROM sa_ticket_strategies strategy WHERE strategy.ticket_id=t.id)
+                OR EXISTS(SELECT 1 FROM sa_ticket_profiles profile WHERE profile.ticket_id=t.id))",
         params![ticket_id, now], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
+    // v50 strategy and v46 profile snapshots are captured together on new
+    // admission; v50 migration does not backfill historical strategies.
+    // A strategy without its profile is missing native authority, not a
+    // historical read-only Ticket eligible for the compatibility fallback.
     // SQLite trim() defaults to ASCII spaces. Match the native provider's
     // Rust whitespace semantics at every boundary, including late callbacks.
     Ok(issuer.is_some_and(|value| !value.trim().is_empty()))
@@ -14992,6 +15001,87 @@ mod tests {
             assert!(!history(&store, &ticket.id, 10).unwrap().iter()
                 .any(|entry| entry.kind == "human_accepted"));
         }
+    }
+
+    #[test]
+    fn native_authority_fence_rejects_correlated_foreign_actor_archive_and_missing_modern_profile() {
+        for fault in ["foreign-actor", "archived", "missing-profile"] {
+            for settle_first in [false, true] {
+                let mut store = fixture();
+                let cfg = enabled(&store);
+                let (ticket, launched) = admit(
+                    &mut store, &cfg.id, "Native authority fence",
+                    &format!("authority-fence-{fault}-{settle_first}"), false,
+                ).unwrap();
+                assert!(launched);
+                let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+                assert!(read_only_policy(&store, &session).unwrap().is_some());
+                if settle_first {
+                    assert!(on_run_finished(&store, &session, true, "Original evidence").unwrap());
+                    assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+                }
+                match fault {
+                    "foreign-actor" => {
+                        store.db.execute(
+                            "UPDATE sa_tickets SET actor='untrusted' WHERE id=?1", [&ticket.id],
+                        ).unwrap();
+                        store.db.execute(
+                            "UPDATE sa_mandates SET actor='untrusted' WHERE ticket_id=?1", [&ticket.id],
+                        ).unwrap();
+                    }
+                    "archived" => {
+                        store.db.execute(
+                            "INSERT INTO sa_demand_archives(ticket_id,archived_at) VALUES(?1,?2)",
+                            params![&ticket.id, storage::now()],
+                        ).unwrap();
+                    }
+                    "missing-profile" => {
+                        assert_eq!(store.db.execute(
+                            "DELETE FROM sa_ticket_profiles WHERE ticket_id=?1", [&ticket.id],
+                        ).unwrap(), 1);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(!read_only_mandate_scope_current(&store, &ticket.id, storage::now()).unwrap(), "{fault}");
+                if settle_first {
+                    let waiting = get_ticket(&store, &ticket.id).unwrap();
+                    assert!(accept(&store, &ticket.id, waiting.revision).is_err(), "{fault}");
+                    assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+                } else {
+                    assert!(read_only_policy(&store, &session).is_err(), "{fault}");
+                    assert!(on_run_finished(&store, &session, true, "Untrusted late evidence").unwrap());
+                    let blocked = get_ticket(&store, &ticket.id).unwrap();
+                    assert_eq!(blocked.state, "blocked", "{fault}");
+                    assert!(blocked.evidence.is_none());
+                    assert!(retry_blocked(&mut store, &ticket.id, false).is_err(), "{fault}");
+                    assert!(!on_run_finished(&store, &session, true, "Replay").unwrap());
+                }
+                assert!(!history(&store, &ticket.id, 20).unwrap().iter()
+                    .any(|entry| entry.kind == "human_accepted"));
+            }
+        }
+    }
+
+    #[test]
+    fn historical_manual_ticket_without_strategy_or_profile_preserves_read_only_admission() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &cfg.id, "Legacy read-only request", "legacy-profile-absence", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        // Model the absence of both v46/v50 snapshots in a historical Ticket,
+        // not a newly admitted v50+ Ticket whose profile disappeared.
+        store.db.execute("DELETE FROM sa_ticket_strategies WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        store.db.execute("DELETE FROM sa_ticket_profiles WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        assert!(read_only_mandate_scope_current(&store, &ticket.id, storage::now()).unwrap());
+        assert_eq!(read_only_policy(&store, &session).unwrap(),
+            Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly));
+        assert!(on_run_finished(&store, &session, true, "Legacy evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+        assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
     }
 
     #[test]

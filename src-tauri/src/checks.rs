@@ -17,7 +17,8 @@ const TAIL_BYTES: usize = 4000;
 const NO_PLAN: &str = "This project declares no fast check (no npm test script and no Cargo.toml).";
 
 /// A bounded, deterministic snapshot of regular workspace files, excluding
-/// generated/dependency directories and Git metadata. Only the aggregate
+/// root output directories, dependency/cache directories and Git metadata.
+/// Ambiguous nested output names are included. Only the aggregate
 /// digest is retained; this is not an immutable or full artifact snapshot.
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 const MAX_SOURCE_FILES: usize = 8_192;
@@ -70,11 +71,18 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
             // Never intentionally traverse symbolic links.
             if metadata.file_type().is_symlink() { return None; }
             if metadata.is_dir() {
+                // Dependency/cache directories retain the existing bounded
+                // exclusion. Generic output names are ambiguous under source
+                // trees (for example src/build or src/vendor); only exclude
+                // them at the workspace root. Nested generated output can
+                // exhaust the budget or invalidate a receipt, never certify
+                // an unobserved source mutation.
                 if matches!(name,
-                    "node_modules" | "target" | "dist" | "build" |
-                    "coverage" | "vendor" | ".venv" | ".next" | ".turbo" |
-                    ".cache" | ".vite-cache" | "out"
-                ) { continue; }
+                    "node_modules" | ".venv" | ".next" | ".turbo" |
+                    ".cache" | ".vite-cache"
+                ) || (depth == 0 && matches!(name,
+                    "target" | "dist" | "build" | "coverage" | "vendor" | "out"
+                )) { continue; }
                 snapshot.push(SourceEntry { path: path.clone(), size: None, mode: source_mode(&metadata) });
                 collect(&path, snapshot, entries_seen, file_count, bytes, depth + 1)?;
             } else if metadata.is_file() {
@@ -98,7 +106,8 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
     collect(root, &mut snapshot, &mut count, &mut file_count, &mut bytes, 0)?;
     if file_count == 0 { return None; }
     let mut sha = Sha256::new();
-    sha.update(b"pandacode:bounded-source-snapshot:v3");
+    // Older observations remain historical, but cannot attest the expanded scope.
+    sha.update(b"pandacode:bounded-source-snapshot:v4");
     sha.update(source_mode(&root_metadata).to_le_bytes());
     for entry in snapshot {
         let relative = entry.path.strip_prefix(root).ok()?.to_str()?;
@@ -671,6 +680,45 @@ mod tests {
         let oversized = fs::File::create(root.join("oversized.bin")).unwrap();
         oversized.set_len(MAX_SOURCE_BYTES + 1).unwrap();
         assert!(source_snapshot_sha256(root).is_none());
+    }
+
+    #[test]
+    fn native_task_check_covers_nested_source_directories_named_like_outputs() {
+        let temp = Scratch::new("native-nested-source-snapshot");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/generated.txt"), "before").unwrap();
+        let nested = ["build", "dist", "target", "vendor", "coverage", "out"];
+        for name in nested {
+            let directory = root.join("src").join(name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("fixture.txt"), "original").unwrap();
+        }
+        let runner = root.join("fake-npm");
+        fake(&runner, "echo generated > build/generated.txt\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let first = report_for_plan_inner(root, &plan, true);
+        assert_eq!(first["hostObservation"]["passed"], true);
+        let digest = first["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        let manifest = first["hostObservation"]["manifestSha256"].as_str().unwrap();
+        for name in nested {
+            let fixture = root.join("src").join(name).join("fixture.txt");
+            fs::write(&fixture, "modified").unwrap();
+            assert!(validate_native_check_observation(root, "npm test", manifest, digest).is_err(),
+                "nested source under {name} must invalidate a previous receipt");
+            fs::write(&fixture, "original").unwrap();
+            validate_native_check_observation(root, "npm test", manifest, digest).unwrap();
+        }
+        // A passing process that changes a nested source file must not
+        // produce a receipt, even if the directory name resembles output.
+        fake(&runner, "echo changed > src/build/fixture.txt\necho generated > build/generated.txt\nexit 0");
+        let changed = report_for_plan_inner(root, &plan, true);
+        assert_eq!(changed["checked"], true);
+        assert_eq!(changed["ok"], true);
+        assert!(changed.get("hostObservation").is_none());
     }
 
     #[test]

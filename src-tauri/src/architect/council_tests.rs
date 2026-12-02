@@ -373,6 +373,32 @@ fn prior_cycle_findings_remain_unverified_and_require_the_native_parent_session_
                 assert_eq!(restored.reported_findings.len(), 1);
             }
         }
+        // Matching native ownership and model cannot authorize a report from a
+        // different checkout. Check current, same-cycle and retired history.
+        let original = store.session(&reviewer_session).unwrap();
+        for (path, branch) in [
+            (Some("foreign-checkout"), original.worktree_branch.as_deref()),
+            (original.worktree_path.as_deref(), Some("foreign-branch")),
+        ] {
+            store.db.execute(
+                "UPDATE sessions SET worktree_path=?2,worktree_branch=?3 WHERE id=?1",
+                rusqlite::params![&reviewer_session, path, branch],
+            ).unwrap();
+            let hidden = council_inspection_state(&store, &sid).unwrap().unwrap();
+            assert!(hidden.reported_findings.is_empty());
+            assert!(hidden.historical_reported_findings.is_empty(),
+                "a reviewer from another checkout cannot expose findings");
+            store.db.execute(
+                "UPDATE sessions SET worktree_path=?2,worktree_branch=?3 WHERE id=?1",
+                rusqlite::params![&reviewer_session, &original.worktree_path, &original.worktree_branch],
+            ).unwrap();
+            let restored = council_inspection_state(&store, &sid).unwrap().unwrap();
+            if historical {
+                assert_eq!(restored.historical_reported_findings.len(), 1);
+            } else {
+                assert_eq!(restored.reported_findings.len(), 1);
+            }
+        }
     };
     assert_isolated_findings(false);
     // The same identity boundary applies when a new turn moves the score
@@ -17668,6 +17694,19 @@ fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
     let scopes = council::local_log_scopes(&store, &inspection).unwrap();
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].worker_id, "local-log-reviewer");
+    // A local log link is not sufficient if the reviewer checkout changed.
+    store.db.execute("UPDATE sessions SET worktree_branch='foreign-branch' WHERE id=?1",
+        [&session.id]).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+    store.db.execute("UPDATE sessions SET worktree_branch=?2 WHERE id=?1",
+        rusqlite::params![&session.id, &root.worktree_branch]).unwrap();
+    assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
+    store.db.execute("UPDATE sessions SET worktree_path='foreign-checkout' WHERE id=?1",
+        [&session.id]).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+    store.db.execute("UPDATE sessions SET worktree_path=?2 WHERE id=?1",
+        rusqlite::params![&session.id, &root.worktree_path]).unwrap();
+    assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
     store.db.execute("UPDATE sessions SET resume_id=?1 WHERE id=?2",
         rusqlite::params![scopes[0].link, foreign.id]).unwrap();
     assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());

@@ -998,6 +998,8 @@ fn finding_session_is_isolated(
          JOIN sessions AS root ON root.id=w.parent_session_id
          WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND w.session_id=?3
            AND reviewer.project_id=root.project_id
+           AND reviewer.worktree_path IS root.worktree_path
+           AND reviewer.worktree_branch IS root.worktree_branch
            AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id)

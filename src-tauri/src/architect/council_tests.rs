@@ -4386,6 +4386,41 @@ fn composed_root_admission_caps_actual_reviewer_attempts_without_legacy_changes(
 }
 
 #[test]
+fn native_s2_and_s3_bound_automatic_and_selected_bot_retry_admissions() {
+    use council::CouncilExecutionStrategy::{Escalated, Parallel, TwoPhase};
+    // The new strategies must not inherit the unbounded fresh-seat retry
+    // behavior of the original M1/M2 parallel Council.
+    for selected in [false, true] {
+        let mut config = on(9.0, 100, if selected { 0 } else { 8 });
+        if selected {
+            config.reviewer_bot_ids = (0..8).map(|i| format!("bot-{i}")).collect();
+        }
+        let mut team = team_with(config, Vec::new());
+        for i in 0..1023 {
+            let mut attempt = seat(&format!("spent-{i}"), 1, None, SINCE + 1);
+            attempt.abandoned = true;
+            team.workers.push(attempt);
+        }
+        for strategy in [Escalated, TwoPhase] {
+            team.config.council.as_mut().unwrap().strategy = strategy;
+            assert!(team.config.council.as_ref().unwrap().validate().is_ok());
+            assert!(council::require_root_attempt_capacity(&team).is_ok());
+            team.workers.push(seat("last-admitted", 2, None, SINCE + 2));
+            assert!(council::require_root_attempt_capacity(&team).is_err(),
+                "selected={selected}, strategy={strategy:?}: fresh keys cannot refund attempts");
+            // A historical cycle does not consume this task's budget.
+            team.workers.last_mut().unwrap().created_at = SINCE - 1;
+            assert!(council::require_root_attempt_capacity(&team).is_ok());
+            team.workers.pop();
+        }
+        team.workers.push(seat("last-parallel", 1, None, SINCE + 2));
+        team.config.council.as_mut().unwrap().strategy = Parallel;
+        assert!(council::require_root_attempt_capacity(&team).is_ok(),
+            "original parallel M1/M2 behavior is preserved");
+    }
+}
+
+#[test]
 fn composed_runtime_budget_counts_actual_child_and_root_attempts() {
     let mut config = on(9.0, 3, 0);
     config.nested_bot_reviewers = ["security-child", "architecture-child"]

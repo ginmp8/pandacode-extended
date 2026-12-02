@@ -1096,8 +1096,8 @@ pub(super) fn consume(
     let changed = tx.execute(
         "UPDATE sa_headless_dispatch_requests SET state='admitted',assignment_id=?2,updated_at=?3
          WHERE id=?1 AND ticket_id=?4 AND expected_revision=?5 AND kind=?6
-           AND state='pending' AND created_at=?7",
-        params![request.id,assignment_id,now,ticket.id,ticket.revision,expected_kind,request.created_at],
+           AND state='pending' AND created_at=?7 AND request_key=?8",
+        params![request.id,assignment_id,now,ticket.id,ticket.revision,expected_kind,request.created_at,request.request_key],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return Err("Headless dispatch request was already settled or changed.".into());
@@ -1147,8 +1147,9 @@ fn poll_after_settlement(
     };
     let receipt: Option<(String, Option<String>)> = store.db.query_row(
         "SELECT state,assignment_id FROM sa_headless_dispatch_requests
-         WHERE id=?1 AND ticket_id=?2 AND expected_revision=?3 AND kind=?4 AND created_at=?5",
-        params![request.id, request.ticket_id, request.expected_revision, request.kind, request.created_at],
+         WHERE id=?1 AND ticket_id=?2 AND expected_revision=?3 AND kind=?4 AND created_at=?5
+           AND request_key=?6",
+        params![request.id, request.ticket_id, request.expected_revision, request.kind, request.created_at, request.request_key],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional().map_err(|e| e.to_string())?;
     match receipt {
@@ -1175,8 +1176,9 @@ fn settle_pending(
     let (state, current_revision): (String, i64) = tx.query_row(
         "SELECT r.state,t.revision FROM sa_headless_dispatch_requests r
          JOIN sa_tickets t ON t.id=r.ticket_id
-         WHERE r.id=?1 AND r.ticket_id=?2 AND r.expected_revision=?3",
-        params![request.id, request.ticket_id, request.expected_revision],
+         WHERE r.id=?1 AND r.ticket_id=?2 AND r.expected_revision=?3
+           AND r.kind=?4 AND r.created_at=?5 AND r.request_key=?6",
+        params![request.id, request.ticket_id, request.expected_revision, request.kind, request.created_at, request.request_key],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|e| e.to_string())?;
     match state.as_str() {
@@ -1200,8 +1202,9 @@ fn settle_pending(
     let detail: String = reason.chars().take(500).collect();
     let changed = tx.execute(
         "UPDATE sa_headless_dispatch_requests SET state='rejected',rejection=?2,updated_at=?3
-         WHERE id=?1 AND ticket_id=?4 AND expected_revision=?5 AND state='pending'",
-        params![request.id,detail,now,request.ticket_id,request.expected_revision],
+         WHERE id=?1 AND ticket_id=?4 AND expected_revision=?5 AND state='pending'
+           AND kind=?6 AND created_at=?7 AND request_key=?8",
+        params![request.id,detail,now,request.ticket_id,request.expected_revision,request.kind,request.created_at,request.request_key],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return Err("Dispatch request was already settled or changed.".into());
@@ -1251,6 +1254,14 @@ mod stale_capacity_tests {
         let live = stage("live");
         let pending = stage("pending");
         let mut peer = open_headless_transition_store(&path).unwrap();
+        let mut mismatched = live.clone();
+        mismatched.request_key = "different-authorization".into();
+        assert!(super::super::retry_blocked_with_request(
+            &mut peer, &live.ticket_id, live.expected_revision, false, Some(&mismatched),
+        ).is_err());
+        assert_eq!(get_ticket(&peer, &live.ticket_id).unwrap().revision, live.expected_revision);
+        assert!(super::super::assignment_session(&peer, &live.ticket_id).unwrap().is_none());
+        assert_eq!(by_key(&peer, &live.ticket_id, "live").unwrap().unwrap().state, "pending");
         super::super::retry_blocked_with_request(
             &mut peer, &live.ticket_id, live.expected_revision, false, Some(&live),
         ).unwrap();
@@ -1712,6 +1723,24 @@ mod stale_capacity_tests {
         mismatched.created_at = live.created_at.saturating_add(1);
         assert!(poll_after_settlement(&store, &mismatched, Err("test settlement failure".into())).is_err());
         store.db.execute_batch("DROP TRIGGER fail_busy_audit;").unwrap();
+
+        // The whole immutable intent identity, not just its id and Ticket
+        // revision, is required even when the genuine request is obsolete.
+        for field in 0..3 {
+            let mut mismatched = live.clone();
+            match field {
+                0 => mismatched.created_at = live.created_at.saturating_add(1),
+                1 => mismatched.kind = "coordinated".into(),
+                _ => mismatched.request_key = "different-authorization".into(),
+            }
+            assert!(settle_poll_failure(&store, &mismatched, super::super::RETRY_WORKER_OCCUPIED).is_err());
+            assert!(reject_pending(&store, &mismatched, "wrong intent").is_err());
+            assert_eq!(by_key(&store, &current, "live").unwrap().unwrap().state, "pending");
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+                [&current], |row| row.get::<_, i64>(0),
+            ).unwrap(), 0);
+        }
 
         assert!(settle_poll_failure(&store, &live, super::super::RETRY_WORKER_OCCUPIED).unwrap());
         assert!(settle_poll_failure(&other_host, &live, super::super::RETRY_WORKER_OCCUPIED).unwrap());

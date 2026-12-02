@@ -7593,6 +7593,37 @@ async fn dispatch_initial_coordinator(
     get_ticket(&store,&ticket.id)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PendingDispatchRoute {
+    Coordinator,
+    Worker,
+    Skip,
+    Stop,
+}
+
+/// Resolve the native role before dispatch. A damaged Ticket's role history
+/// must not select a different executor or abort the entire independent queue.
+/// Reuse durable settlement, which stops the scan if another host has already
+/// admitted this intent or its exact identity cannot be established.
+fn resolve_pending_dispatch_route(
+    store: &Store, request: &headless_dispatch::DispatchRequest,
+) -> Result<PendingDispatchRoute> {
+    let rejection = if !headless_dispatch::is_current(request, storage::now()) {
+        "Explicit headless dispatch request expired; inspect the Demand and confirm a new request."
+    } else {
+        match initial_coordinator_pending(store, &request.ticket_id) {
+            Ok(true) => return Ok(PendingDispatchRoute::Coordinator),
+            Ok(false) => return Ok(PendingDispatchRoute::Worker),
+            Err(_) => "Native dispatch role could not be verified; inspect the Demand before confirming new work.",
+        }
+    };
+    if headless_dispatch::reject_pending(store, request, rejection)? {
+        Ok(PendingDispatchRoute::Skip)
+    } else {
+        Ok(PendingDispatchRoute::Stop)
+    }
+}
+
 /// Poll only explicit local-operator intents. Pending requests expire; an
 /// admitted request never launches again, even after host restart. Ordinary
 /// queue drains, GitHub events and provider text cannot create these intents.
@@ -7609,24 +7640,20 @@ async fn dispatch_pending_local(app: &tauri::AppHandle, desktop_only: bool) -> R
         if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             return Ok(());
         }
-        if !headless_dispatch::is_current(&request, storage::now()) {
+        let route = {
             let store = state.store.lock().map_err(|e| e.to_string())?;
-            if !headless_dispatch::reject_pending(&store, &request,
-                "Explicit headless dispatch request expired; inspect the Demand and confirm a new request.")? {
-                break;
-            }
-            continue;
-        }
-        let initial = {
-            let store = state.store.lock().map_err(|e| e.to_string())?;
-            initial_coordinator_pending(&store, &request.ticket_id)?
+            resolve_pending_dispatch_route(&store, &request)?
         };
-        let result = if initial {
-            dispatch_initial_coordinator(app, &state, &request.ticket_id,
-                request.expected_revision, Some(&request)).await
-        } else {
-            dispatch_worker_native(app, &state, &request.ticket_id, request.expected_revision,
-                request.kind == "coordinated", Some(&request)).await
+        let result = match route {
+            PendingDispatchRoute::Coordinator => dispatch_initial_coordinator(
+                app, &state, &request.ticket_id, request.expected_revision, Some(&request),
+            ).await,
+            PendingDispatchRoute::Worker => dispatch_worker_native(
+                app, &state, &request.ticket_id, request.expected_revision,
+                request.kind == "coordinated", Some(&request),
+            ).await,
+            PendingDispatchRoute::Skip => continue,
+            PendingDispatchRoute::Stop => break,
         };
         match result {
             Ok(_) => break,
@@ -9428,6 +9455,69 @@ mod tests {
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
             [first_id], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn unreadable_coordinator_history_retires_only_its_dispatch_and_allows_independent_work() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit_role(
+            &mut store, &cfg.id, "Inspect checkout", "unreadable-coordinator-history", false, true,
+        ).unwrap();
+        assert!(started);
+        fail_launch(&store, &ticket, "Gateway launch failed").unwrap();
+        let blocked = get_ticket(&store, &ticket.id).unwrap();
+        let first = headless_dispatch::enqueue(
+            &store, &ticket.id, blocked.revision, "failed-coordinator-retry",
+        ).unwrap();
+        assert!(initial_coordinator_pending(&store, &ticket.id).unwrap());
+
+        let raw = headless_queue_demand(
+            &store.path, &cfg.id, "Inspect independent work", "independent-after-role-error",
+        ).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let other_id = view["ticketId"].as_str().unwrap();
+        let other_revision = view["revision"].as_i64().unwrap();
+        let other = headless_dispatch::enqueue(
+            &store, other_id, other_revision, "independent-dispatch",
+        ).unwrap();
+        store.db.execute(
+            "UPDATE sa_headless_dispatch_requests SET created_at=?2 WHERE id=?1",
+            params![first.id, storage::now() - 1000],
+        ).unwrap();
+        // A damaged historical identity is a native decoding error, not a
+        // reason to substitute a Worker or starve the next independent Ticket.
+        store.db.execute(
+            "UPDATE sa_assignments SET session_id=X'FF' WHERE ticket_id=?1",
+            [&ticket.id],
+        ).unwrap();
+        assert!(initial_coordinator_pending(&store, &ticket.id).is_err());
+        let batch = headless_dispatch::pending_for_host(&store, false).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].id, first.id);
+        assert_eq!(batch[1].id, other.id);
+        assert_eq!(resolve_pending_dispatch_route(&store, &batch[0]).unwrap(), PendingDispatchRoute::Skip);
+        assert_eq!(resolve_pending_dispatch_route(&store, &batch[0]).unwrap(), PendingDispatchRoute::Skip);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(history(&store, &ticket.id, 100).unwrap().iter()
+            .filter(|event| event.kind == "headless_dispatch_rejected").count(), 1);
+
+        assert_eq!(resolve_pending_dispatch_route(&store, &batch[1]).unwrap(), PendingDispatchRoute::Worker);
+        let (running, _, worker, _) = retry_blocked_with_request(
+            &mut store, other_id, other_revision, false, Some(&batch[1]),
+        ).unwrap();
+        assert_eq!(running.state, "running");
+        assert_eq!(worker, "worker");
+        assert_eq!(assignments(&store, other_id, 10).unwrap().len(), 1);
+        assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+        assert!(!mandate(&store, other_id).unwrap().allowed_side_effects);
+        let reopened = Store::open_read_only(&store.path).unwrap();
+        assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().state, "blocked");
+        assert_eq!(get_ticket(&reopened, other_id).unwrap().state, "running");
     }
 
     #[test]

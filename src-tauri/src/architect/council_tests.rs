@@ -13129,6 +13129,18 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
                 council::same_lens(&seat.lens, "File SHA-256: proof.txt"));
             (worker.id.clone(), worker.attempt, child.generation, assigned)
         };
+        // Exercise the actual issued native launch, not a UI projection. Only
+        // the assigned leaf gets the criterion ID and the host-check handoff.
+        if assigned {
+            assert!(launch.prompt.contains(r#"Frozen Council criterion ID: "child-file-proof""#));
+            assert!(launch.prompt.contains(r#"pandacode_reviewer_file_verify with {"criterionId":"child-file-proof"}"#));
+            assert!(launch.prompt.contains("Independent native evidence is mandatory"));
+            assert!(!launch.prompt.contains(&format!("{:x}", sha2::Sha256::digest(contents))),
+                "the reviewer must independently inspect evidence, not echo an expected digest");
+        } else {
+            assert!(!launch.prompt.contains("child-file-proof"));
+            assert!(!launch.prompt.contains("pandacode_reviewer_file_verify"));
+        }
         let actor = coordination::Actor::Worker { id: worker_id, attempt };
         if assigned && !relink_denied {
             // The retained skill host must recheck the root even when its

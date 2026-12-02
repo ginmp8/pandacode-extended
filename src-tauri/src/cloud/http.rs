@@ -202,14 +202,17 @@ fn transport_detail(err: &reqwest::Error, eof: &'static str) -> Option<&'static 
 }
 
 pub async fn send(service: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
-    let response = request.send().await.map_err(|e| transport_error(service, &e))?;
+    let mut response = request.send().await.map_err(|e| transport_error(service, &e))?;
     let status = response.status().as_u16();
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err(format!("{service} sent a response that is too large."));
     }
-    let bytes = response.bytes().await.map_err(|e| body_transport_error(service, status, &e))?;
-    if bytes.len() > LIMIT {
-        return Err(format!("{service} sent a response that is too large."));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| body_transport_error(service, status, &e))? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(format!("{service} sent a response that is too large."));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&bytes);
     if !(200..300).contains(&status) {
@@ -428,6 +431,32 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_response_is_bounded_even_without_content_length() {
+        let (base, _) = mock::serve_raw(|request, _| {
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+            if request.path == "/small" {
+                reply.extend_from_slice(b"2\r\n{}\r\n0\r\n\r\n");
+                return reply;
+            }
+            // More than LIMIT arrives before the deliberately missing final chunk.
+            // Reading the entire body first reports a transport failure instead of the size limit.
+            for size in [LIMIT / 2, LIMIT / 2 + 1] {
+                reply.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+                reply.resize(reply.len() + size, b' ');
+                reply.extend_from_slice(b"\r\n");
+            }
+            reply
+        });
+        block(async {
+            let client = client(Duration::from_secs(30)).unwrap();
+            let small = send("Sandbox", client.get(format!("{base}/small"))).await.unwrap();
+            assert_eq!(small, serde_json::json!({}));
+            let error = send("Sandbox", client.get(format!("{base}/large"))).await.unwrap_err();
+            assert_eq!(error, "Sandbox sent a response that is too large.");
+        });
+    }
 
     #[test]
     fn transport_errors_classify_dropped_connections_without_echoing_the_request() {

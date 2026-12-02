@@ -2722,7 +2722,8 @@ fn team_observe_plan(store: &Store, team: &str)
                AND l.subject_key LIKE 'pull:%'
              ORDER BY s.id,l.subject_key,l.ticket_id LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![team,TEAM_LINKED_CHECK_LIMIT+1], |row| {
+        let query_limit = i64::try_from(TEAM_LINKED_CHECK_LIMIT + 1).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![team, query_limit], |row| {
             Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
@@ -9964,12 +9965,16 @@ mod tests {
         assert!(preflight_team_linked_pr_check(&store,&checks[0]).is_err());
         let (_,fresh) = team_observe_plan(&store,"orch").unwrap();
         assert!(preflight_team_linked_pr_check(&store,&fresh[0]).is_ok());
-        for number in 100..112 {
+        for number in 100..111 {
             link_thread(&store,&on.id,"check-ticket",&format!("pull:{number}")).unwrap();
         }
-        assert!(observe_team_sources_with_checks(&store,"orch",
+        let (_, at_limit) = team_observe_plan(&store, "orch").unwrap();
+        assert_eq!(at_limit.len(), TEAM_LINKED_CHECK_LIMIT);
+        link_thread(&store, &on.id, "check-ticket", "pull:111").unwrap();
+        let error = observe_team_sources_with_checks(&store,"orch",
             |_,_| panic!("Overflow must precede network IO"),
-            |_,_| panic!("Overflow must precede network IO")).is_err());
+            |_,_| panic!("Overflow must precede network IO")).unwrap_err();
+        assert!(error.contains("exceeds 12 linked PRs"));
     }
 
     #[test]

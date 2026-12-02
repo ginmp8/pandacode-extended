@@ -164,7 +164,12 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     || (evidence.challengeReceipt != null && !evidence.challengeCorrelated));
   // Missing required phases are pending, not conflicting receipts. Check
   // every child independently; a completed sibling cannot cover a missing wave.
-  const pendingChildPhase = childEvidence.some(evidence => {
+  // A hierarchical mode cannot be verified without any child reservation.
+  // Array.some() alone vacuously succeeds when the native projection loses
+  // every child; never present that incomplete projection as a native pass.
+  const requiresChild = inspection.mode === 'm4' || inspection.mode === 'm5'
+    || inspection.mode === 'm6' || inspection.mode === 'm7';
+  const pendingChildPhase = (requiresChild && childEvidence.length === 0) || childEvidence.some(evidence => {
     if (inspection.strategy === 'two_phase') return evidence.receipt == null || evidence.challengeReceipt == null;
     if (inspection.strategy !== 'escalated') return evidence.receipt == null;
     const child = evidence.child;

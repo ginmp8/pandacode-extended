@@ -2022,6 +2022,39 @@ test('Council inspector rejects self-consistent malformed native root scores and
   }
 });
 
+test('hierarchical Council inspector requires child reservations in every strategy', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const base = {
+      sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 17,
+      status: { state: 'passed', round: 2, lowest: 9.4, target: 9, stale: false },
+      verifiedPass: true,
+      verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 17, round: 2, lowest: 9.4 },
+      criteria: [], attempts: [],
+    };
+    return ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'].flatMap(mode =>
+      ['parallel', 'escalated', 'two_phase'].flatMap(strategy =>
+        [undefined, []].map(reservedChildren => {
+          const host = document.createElement('div');
+          host.innerHTML = councilInspectionHtml({ ...base, mode, strategy, reservedChildren } as any);
+          return {
+            name: mode + '/' + strategy + '/' + (reservedChildren ? 'empty' : 'absent'),
+            expected: ['m1', 'm2', 'm3'].includes(mode),
+            verified: host.textContent?.includes('Verified native pass') ?? false,
+            completion: host.querySelectorAll('.council-verified-completion').length,
+            pending: host.textContent?.includes('Required child phase receipts are pending') ?? false,
+          };
+        })));
+  });
+  expect(results).toHaveLength(42);
+  for (const { name, expected, verified, completion, pending } of results) {
+    expect(verified, name).toBe(expected);
+    expect(completion, name).toBe(expected ? 1 : 0);
+    expect(pending, name).toBe(!expected);
+  }
+});
+
 test('Council inspector never promotes a legacy pass without a root task identity', async ({ page }) => {
   const inspection = {
     cycleStartedAt: 1000, teamRevision: 17,

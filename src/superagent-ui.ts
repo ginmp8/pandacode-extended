@@ -203,6 +203,7 @@ export function mountSuperagent(
   let bots: Bot[] = [], presets: Config[] = [], tickets: Ticket[] = [];
   let pendingWorkItem: {ticketId:string;summary:string;parentId:string|null;key:string}|null=null;
   let batchPlanDraft: {ticketId:string;json:string}|null=null;
+  let pendingCombinedPlan: {ticketId:string;revision:number;json:string;key:string}|null=null;
   let pendingCancelWorkItem: {ticketId:string;itemId:string;key:string}|null=null;
   let pendingDesktopPlan: {ticketId:string;revision:number;key:string}|null=null;
   let allDemands: DemandIndex[] = [], allDemandsLoaded = false, allDemandsHasMore = false;
@@ -850,8 +851,11 @@ let demandArchived = false;
             (ticketDetails.coordinatorPlanReviewRequired === true
               ? 'Every item requires workerBotId and routingReason matching an admitted same-project Worker. '
               : 'Optional workerBotId and routingReason must be supplied together and match an admitted same-project Worker. ') +
-            'Review the entire plan before saving. No Worker is dispatched or authorized.</p>' +
-            '<button type="submit">Save dependency plan without dispatch</button></form>' : '') +
+            'Review the entire plan before saving. Save without dispatch does not authorize a Worker; the separate dispatch option requires confirmation.</p>' +
+            '<button type="submit">Save dependency plan without dispatch</button>' +
+            (!ticketDetails.pendingDispatch && !ticketDetails.truncatedWorkItems && plannedWorkItems.length===0
+              ? '<button type="submit" data-sa-combined-plan>Save and authorize read-only dispatch</button>' : '') +
+            '</form>' : '') +
         '</section>' +
         '<h5>Assignment attempts</h5><ul>' +
         (ticketDetails.assignments.map(item => '<li>Attempt ' + item.attempt + ' · ' +
@@ -3989,7 +3993,17 @@ let demandArchived = false;
       if (!detail || ticketId!==detail.ticket.id || detail.ticket.orchestrationId!==selected ||
           !['blocked','queued'].includes(detail.ticket.state)) return;
       batchPlanDraft={ticketId:detail.ticket.id,json:planJson};
-      void work(async () => {
+      const combined=(event as SubmitEvent).submitter?.hasAttribute('data-sa-combined-plan')===true;
+      if (combined && (detail.pendingDispatch || detail.truncatedWorkItems || detail.workItems?.length)) return;
+      if (combined && (!pendingCombinedPlan || pendingCombinedPlan.ticketId!==ticketId ||
+          pendingCombinedPlan.revision!==detail.ticket.revision || pendingCombinedPlan.json!==planJson)) {
+        pendingCombinedPlan={ticketId,revision:detail.ticket.revision,json:planJson,key:crypto.randomUUID()};
+      }
+      const pending=combined ? pendingCombinedPlan : null;
+      const action=async () => {
+        if (combined && (!pending || pendingCombinedPlan!==pending || ticketDetails!==detail ||
+            inspectedTicket!==ticketId || selected!==detail.ticket.orchestrationId))
+          throw Error('Demand changed before initial plan authorization.');
         if (new TextEncoder().encode(planJson).length>16*1024)
           throw Error('WorkItem plan exceeds the native 16 KiB limit.');
         let parsed:unknown;
@@ -4018,7 +4032,17 @@ let demandArchived = false;
               existing.has(item.requestKey)) throw Error('Native WorkItem snapshot is inconsistent; reload before planning.');
           existing.set(item.requestKey,item.id);
         }
-        const items=await call<PlannedWorkItem[]>('superagent_plan_work_items',{
+        const result=pending ? await call<{items:PlannedWorkItem[];dispatchRequest:{
+          id:string;ticketId:string;expectedRevision:number;requestKey:string;state:string;
+        }}>('superagent_plan_and_dispatch',{
+          ticketId,expectedRevision:detail.ticket.revision,planJson,requestKey:pending.key,
+        }) : null;
+        if (pending && (!result?.dispatchRequest?.id || result.dispatchRequest.ticketId!==ticketId ||
+            result.dispatchRequest.expectedRevision!==detail.ticket.revision+parsed.length ||
+            result.dispatchRequest.requestKey!=='plan-create.'+pending.key ||
+            !['pending','admitted','rejected'].includes(result.dispatchRequest.state)))
+          throw Error('Native initial plan dispatch acknowledgement is inconsistent.');
+        const items=result ? result.items : await call<PlannedWorkItem[]>('superagent_plan_work_items',{
           ticketId,expectedRevision:detail.ticket.revision,planJson,
         });
         const ids=new Map<string,string>();
@@ -4045,8 +4069,16 @@ let demandArchived = false;
             })) throw Error('Native dependency plan acknowledgement is inconsistent.');
         await refreshTicketDetails();
         batchPlanDraft=null;
-        feedback='Dependency plan saved atomically. No Worker was dispatched or authorized.';
-      });
+        if (pending) pendingCombinedPlan=null;
+        feedback=result ? 'Reviewed read-only plan saved and dispatch authorization recorded ('+
+          result.dispatchRequest.state+'). Human acceptance is still required.' :
+          'Dependency plan saved atomically. No Worker was dispatched or authorized.';
+      };
+      if (combined) {
+        ask('Save this entire reviewed initial plan and authorize sequential read-only dispatch at revision '+
+          detail.ticket.revision+'? Each result still requires human acceptance. No write grant or Council verdict is issued.',
+          action, () => host.querySelector<HTMLElement>('[data-sa-combined-plan]'));
+      } else void work(action);
       return;
     }
     if (form.dataset.saForm === 'plan-work-item') {

@@ -3216,6 +3216,78 @@ test('pending native Coordinator keeps WorkItem planning unavailable', async ({p
     .pendingCoordinatorCalls.filter(command=>command.includes('plan_work_item')))).toEqual([]);
 });
 
+test('initial plan and dispatch require explicit confirmation and one native command', async ({page}) => {
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-combined-plan-test';document.body.appendChild(host);
+    let revision=3;
+    let items:Array<Record<string,unknown>>=[];
+    let dispatch:Record<string,unknown>|null=null;
+    const calls:Array<Record<string,unknown>>=[];
+    const ticket=()=>({id:'ticket',orchestrationId:'team',objective:'Review dependency plan',
+      state:'blocked',revision,evidence:null});
+    (window as unknown as {combinedPlanEvidence:()=>unknown}).combinedPlanEvidence=()=>({calls,revision,items,dispatch});
+    mountSuperagent(host,async (command,args) => {
+      if(command==='bots_list') return [{id:'lead',name:'Lead',paused:false},
+        {id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [{id:'team',name:'Plan Team',coordinatorBotId:'lead',
+        workerBotId:'worker',enabled:true,policyRevision:1}] as never;
+      if(command==='superagent_tickets') return [ticket()] as never;
+      if(command==='superagent_source_thread_links') return [] as never;
+      if(command==='superagent_snapshot') return {ticket:ticket(),
+        mandate:{actor:'local-user',authorizationId:'native-user-issued',policyRevision:1,
+          projectId:'project',expiresAt:1900000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[],workItems:items,truncatedWorkItems:false,pendingDispatch:dispatch,
+        coordinatorPlanReviewRequired:items.length===0} as never;
+      if(command==='superagent_plan_and_dispatch') {
+        const request=args as Record<string,unknown>;
+        calls.push(request);
+        if(request.ticketId!=='ticket' || request.expectedRevision!==revision)
+          throw Error('Stale native plan revision');
+        const input=JSON.parse(String(request.planJson)) as Array<{requestKey:string;summary:string;parentRequestKey?:string;workerBotId?:string;routingReason?:string}>;
+        items=input.map(item=>({id:'item-'+item.requestKey,ticketId:'ticket',
+          requestKey:item.requestKey,summary:item.summary,parentId:item.parentRequestKey?'item-'+item.parentRequestKey:null,
+          dependencyIds:[],workerBotId:item.workerBotId ?? null,routingReason:item.routingReason ?? null,
+          state:'planned',createdAt:1800000000100,cancelledAt:null,assignmentId:null}));
+        revision+=items.length;
+        dispatch={id:'request',ticketId:'ticket',requestKey:'plan-create.'+request.requestKey,
+          expectedRevision:revision,state:'pending',kind:'retry'};
+        return {items,dispatchRequest:dispatch} as never;
+      }
+      throw Error('Unexpected native command: '+command);
+    });
+  });
+  const host=page.locator('#sa-combined-plan-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  const plans=host.getByRole('region',{name:'Operator-planned WorkItems'});
+  const valid=JSON.stringify([{requestKey:'root',summary:'Inspect checkout',
+    workerBotId:'worker',routingReason:'Backend specialist'},
+    {requestKey:'child',summary:'Verify results',parentRequestKey:'root',
+      workerBotId:'worker',routingReason:'Verify backend evidence'}]);
+  await plans.getByLabel('Reviewed dependency plan (JSON)').fill(valid);
+  await plans.getByRole('button',{name:'Save and authorize read-only dispatch'}).click();
+  await expect(host).toContainText('Each result still requires human acceptance');
+  const before=await page.evaluate(()=>(window as unknown as {combinedPlanEvidence:()=> {calls:unknown[]}}).combinedPlanEvidence());
+  expect(before.calls).toHaveLength(0);
+  await host.locator('[data-sa-cancel]').click();
+  await expect(plans.getByLabel('Reviewed dependency plan (JSON)')).toHaveValue(valid);
+  await plans.getByRole('button',{name:'Save and authorize read-only dispatch'}).click();
+  await host.locator('[data-sa-confirm]').click();
+  await expect(host).toContainText('Reviewed read-only plan saved and dispatch authorization recorded');
+  await expect(plans).toContainText('Pending dispatch · Not admitted');
+  await expect(plans.getByRole('button',{name:'Save and authorize read-only dispatch'})).toHaveCount(0);
+  const result=await page.evaluate(()=>(window as unknown as {combinedPlanEvidence:()=> {
+    calls:Array<Record<string,unknown>>;revision:number;
+  }}).combinedPlanEvidence());
+  expect(result.calls).toHaveLength(1);
+  expect(result.calls[0].expectedRevision).toBe(3);
+  expect(result.calls[0].planJson).toBe(valid);
+  expect(result.revision).toBe(5);
+});
+
 test('reviewed dependency plan sends one revision-bound native batch', async ({page}) => {
   // The full invalid/save/extend journey reached the 20s total test deadline
   // on CI while the extension textarea was already resolved. Preserve all

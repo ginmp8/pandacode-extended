@@ -672,12 +672,21 @@ fn plan_batch_with_revision(
     store: &Store, ticket_id: &str, expected_revision: i64,
     inputs: &[PlannedWorkItemInput],
 ) -> Result<(Vec<WorkItem>,i64)> {
-    if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0 {
-        return Err("A WorkItem plan must contain 1 to 16 items and a valid revision.".into());
-    }
     let tx = rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e|e.to_string())?;
+    let result = plan_batch_in_transaction(store, &tx, ticket_id, expected_revision, inputs)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+
+fn plan_batch_in_transaction(
+    store: &Store, tx: &rusqlite::Transaction<'_>, ticket_id: &str, expected_revision: i64,
+    inputs: &[PlannedWorkItemInput],
+) -> Result<(Vec<WorkItem>,i64)> {
+    if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0 {
+        return Err("A WorkItem plan must contain 1 to 16 items and a valid revision.".into());
+    }
     // Freeze the review requirement before the first insert. Otherwise an
     // explicitly routed first item would hide the pending review from later
     // items in this same transaction and permit an implicit default route.
@@ -724,7 +733,7 @@ fn plan_batch_with_revision(
             _ => return Err("WorkItem route requires both workerBotId and routingReason.".into()),
         };
         let before = super::get_ticket(store, ticket_id)?.revision;
-        let item = plan_in_transaction(store, &tx, ticket_id, revision,
+        let item = plan_in_transaction(store, tx, ticket_id, revision,
             &input.request_key, &input.summary, PlanMetadata { parent_id: parent.as_deref(), route, dependencies: &dependencies })?;
         let after = super::get_ticket(store, ticket_id)?.revision;
         // An idempotent receipt cannot refresh a stale caller's authority
@@ -736,8 +745,77 @@ fn plan_batch_with_revision(
         items.push(item);
     }
     let receipt_revision = super::get_ticket(store,ticket_id)?.revision;
-    tx.commit().map_err(|e|e.to_string())?;
     Ok((items,receipt_revision))
+}
+
+/// Explicitly review and authorize the initial plan in one transaction.
+/// A queue failure rolls back the entire plan; an exact replay only returns
+/// existing receipts. Existing plans use the separate progression operation.
+pub(super) fn plan_and_dispatch(
+    store: &Store, ticket_id: &str, expected_revision: i64, request_key: &str,
+    inputs: &[PlannedWorkItemInput], desktop: bool,
+) -> Result<(Vec<WorkItem>, super::headless_dispatch::DispatchRequest)> {
+    if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0
+        || ticket_id.is_empty() || ticket_id.len() > 128
+        || !ticket_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("An initial plan requires a bounded Ticket ID, 1 to 16 WorkItems and a valid revision.".into());
+    }
+    let planned_revision = expected_revision.checked_add(inputs.len() as i64)
+        .ok_or("Invalid initial plan revision.")?;
+    let key = super::headless_dispatch::combined_plan_key(request_key)?;
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e|e.to_string())?;
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sa_work_items WHERE ticket_id=?1", [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let request = if let Some(prior) = super::headless_dispatch::existing_combined_plan(
+        store, &tx, ticket_id, planned_revision, &key, desktop,
+    )? {
+        if count != inputs.len() as i64 {
+            return Err("Initial plan changed; inspect its existing dispatch receipt.".into());
+        }
+        for input in inputs {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_work_items WHERE ticket_id=?1 AND request_key=?2)",
+                params![ticket_id, &input.request_key], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !exists { return Err("Initial plan replay does not match persisted keys.".into()); }
+        }
+        let (items, _) = plan_batch_in_transaction(store, &tx, ticket_id, expected_revision, inputs)?;
+        tx.commit().map_err(|e|e.to_string())?;
+        return Ok((items, prior));
+    } else {
+        let ticket = super::get_ticket(store, ticket_id)?;
+        if count != 0 || ticket.revision != expected_revision {
+            return Err("Initial plan requires an empty plan at the exact observed Ticket revision.".into());
+        }
+        super::headless_dispatch::require_no_live_pending(store, &ticket)?;
+        let (items, revision) = plan_batch_in_transaction(store, &tx, ticket_id, expected_revision, inputs)?;
+        if revision != planned_revision {
+            return Err("Initial plan revision did not advance for every item.".into());
+        }
+        let request = super::headless_dispatch::enqueue_combined_plan(
+            store, &tx, ticket_id, revision, &key, desktop,
+        )?;
+        (items, request)
+    };
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(request)
+}
+
+pub(crate) fn headless_plan_and_dispatch(
+    database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
+    request_key: &str, inputs: &[PlannedWorkItemInput],
+) -> Result<String> {
+    let store = super::open_headless_transition_store(database_path)?;
+    let (items, request) = plan_and_dispatch(&store, ticket_id, expected_revision, request_key, inputs, false)?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "items": items, "dispatchRequest": request,
+        "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
+        "grantIssued": false, "externalEffectReplayed": false,
+    })).map_err(|e| e.to_string())
 }
 
 pub(crate) fn headless_plan_batch(

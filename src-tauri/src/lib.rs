@@ -4586,6 +4586,7 @@ pub fn run() {
                 superagent::superagent_snapshot,
                 superagent::superagent_plan_work_item,
                 superagent::superagent_plan_work_items,
+                superagent::superagent_plan_and_dispatch,
                 superagent::superagent_cancel_work_item,
                 superagent::superagent_graph,
                 superagent::superagent_effect_receipts,

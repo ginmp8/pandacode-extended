@@ -559,14 +559,64 @@ fn enqueue_mode(
     }
     let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if key.starts_with("plan-next.") {
-        return Err("This request key namespace is reserved for native plan continuations.".into());
+    if key.starts_with("plan-next.") || (key.starts_with("plan-create.") && by_key(store,ticket_id,key)?.is_none()) {
+        return Err("This request key namespace is reserved for native plan operations.".into());
     }
+    let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, plan, desktop)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(request)
+}
+
+pub(super) fn combined_plan_key(key: &str) -> Result<String> {
+    let scoped = format!("plan-create.{key}");
+    if !valid_key(key) || !valid_key(&scoped) {
+        return Err("Initial plan requires a bounded dispatch request key.".into());
+    }
+    Ok(scoped)
+}
+
+pub(super) fn existing_combined_plan(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
+    key: &str, desktop: bool,
+) -> Result<Option<DispatchRequest>> {
+    let Some(prior) = by_key(store, ticket_id, key)? else { return Ok(None); };
+    let combined: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+           AND kind='initial_plan_dispatch_authorized' AND detail=?2)",
+        params![ticket_id, &prior.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !combined || prior.expected_revision != revision || binding(tx, &prior.id)?.is_none()
+        || desktop_authorized(tx, &prior.id)? != desktop
+    {
+        return Err("Initial plan request key is bound to another authorization.".into());
+    }
+    Ok(Some(prior))
+}
+
+pub(super) fn enqueue_combined_plan(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
+    key: &str, desktop: bool,
+) -> Result<DispatchRequest> {
+    if !key.starts_with("plan-create.") || !valid_key(key) || by_key(store, ticket_id, key)?.is_some() {
+        return Err("Invalid or previously used initial plan request key.".into());
+    }
+    let request = enqueue_mode_in_transaction(store, tx, ticket_id, revision, key, true, desktop)?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'initial_plan_dispatch_authorized',?2,?3)",
+        params![ticket_id, &request.id, storage::now()],
+    ).map_err(|e| e.to_string())?;
+    Ok(request)
+}
+
+fn enqueue_mode_in_transaction(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
+    key: &str, plan: bool, desktop: bool,
+) -> Result<DispatchRequest> {
     let now=storage::now();
     let existed=by_key(store,ticket_id,key)?.is_some();
-    let request=enqueue_in_transaction(store,&tx,ticket_id,revision,key,now,None)?;
+    let request=enqueue_in_transaction(store,tx,ticket_id,revision,key,now,None)?;
     if existed {
-        if binding(&tx,&request.id)?.is_some()!=plan || desktop_authorized(&tx,&request.id)?!=desktop {
+        if binding(tx,&request.id)?.is_some()!=plan || desktop_authorized(tx,&request.id)?!=desktop {
             return Err("Dispatch request key is bound to another progression mode or operator surface.".into());
         }
     } else if plan {
@@ -578,11 +628,10 @@ fn enqueue_mode(
         if item.assignment_id.is_some() && request.kind!="retry" {
             return Err("An attempted WorkItem requires a blocked Demand and explicit retry authorization.".into());
         }
-        let digest=attempt_plan_digest(&plan_digest(&tx,ticket_id)?,item.assignment_id.as_deref());
-        bind_plan(&tx,&request,&digest,None,now)?;
-        if desktop { mark_desktop(&tx,&request.id)?; }
+        let digest=attempt_plan_digest(&plan_digest(tx,ticket_id)?,item.assignment_id.as_deref());
+        bind_plan(tx,&request,&digest,None,now)?;
+        if desktop { mark_desktop(tx,&request.id)?; }
     }
-    tx.commit().map_err(|e|e.to_string())?;
     Ok(request)
 }
 

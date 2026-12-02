@@ -1271,7 +1271,7 @@ pandacode serve --plan-work-items <ticket-id> <revision> <plan-file>
 pandacode serve --cancel-planned-work-item <ticket-id> <revision> <work-item-id> <cancel-key>
 ```
 
-Use `--plan-work-items` to apply an operator-reviewed dependency plan in one native transaction. The local UTF-8 JSON file (maximum 16 KiB) contains 1–16 entries, for example:
+Use `--plan-work-items` to apply an operator-reviewed dependency plan in one native transaction. For an empty plan, `pandacode serve --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file>` explicitly authorizes both the initial plan and its read-only sequential dispatch in the same transaction. A failure to persist the plan or queue authorization rolls back every new item; replaying the same key and exact plan returns existing receipts without new authority. A running host consumes the intent, and every result still needs human acceptance. Existing plans continue using `--dispatch-plan`. The local UTF-8 JSON file (maximum 16 KiB) contains 1–16 entries, for example:
 
 ```json
 [

@@ -1650,7 +1650,7 @@ test.describe('shared bot channels', () => {
   });
 
 
-  test('Channel detail and settings reject a response bound to another Channel', async ({ page }) => {
+  test('Channel detail and settings reject foreign or ambiguous native responses', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch();
@@ -1678,10 +1678,13 @@ test.describe('shared bot channels', () => {
           authorBotId: null, status: 'Completed', createdAt: 1 }],
       };
       w.__channelDetailDenials = 0;
+      w.__ambiguousChannelDenials = 0;
       const toast = document.querySelector('#toast')!;
       new MutationObserver(() => {
         if (toast.textContent === 'Channel details do not match the requested channel.')
           w.__channelDetailDenials++;
+        if (toast.textContent === 'Channel details contain invalid or duplicate message identities.')
+          w.__ambiguousChannelDenials++;
       }).observe(toast, { childList: true });
     });
 
@@ -1697,6 +1700,29 @@ test.describe('shared bot channels', () => {
     await expect(channel).not.toContainText('Foreign private message');
     await expect(page.locator('#breadcrumb')).toContainText('#launch');
     await expect(prompt).toHaveValue('Keep this Channel draft.');
+
+    // A matching Channel ID is insufficient when two native records share
+    // one identity. Do not relabel messages or bind inspection to either row.
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__foreignChannelDetail = {
+        ...w.__foreignChannelDetail, id: 'sample-launch', name: 'Ambiguous replacement',
+        messages: [
+          { id: 'collision', kind: 'user', text: 'Ambiguous private message',
+            authorBotId: null, status: 'Completed', createdAt: 1 },
+          { id: 'collision', kind: 'assigned', text: 'Ambiguous delivery',
+            authorBotId: null, status: 'Completed', createdAt: 2 },
+        ],
+      };
+    });
+    await page.evaluate(() => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' }));
+    await expect.poll(() => page.evaluate(() => (window as any).__ambiguousChannelDenials)).toBe(1);
+    await expect(channel).not.toContainText('Ambiguous private message');
+    await expect(channel).not.toContainText('Ambiguous delivery');
+    await expect(prompt).toHaveValue('Keep this Channel draft.');
+    await channel.getByRole('button', { name: 'Channel settings' }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__ambiguousChannelDenials)).toBe(2);
+    await expect(settings).not.toBeVisible();
 
     await page.evaluate(() => { delete (window as any).__foreignChannelDetail; });
     await refreshUnchangedChannel(page, 'sample-launch');

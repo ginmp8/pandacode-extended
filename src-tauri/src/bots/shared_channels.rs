@@ -671,6 +671,13 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
         })).map_err(|e| e.to_string())?;
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
+    // The renderer keys posts, deliveries and direct delegations by the same
+    // identity. Separate tables must not contribute ambiguous rows, even
+    // when one colliding row would be outside the visible page.
+    let mut message_ids = HashSet::new();
+    if messages.iter().any(|message| message.id.is_empty() || !message_ids.insert(message.id.as_str())) {
+        return Err("Channel details contain invalid or duplicate message identities.".into());
+    }
     messages.sort_by(|a,b| a.created_at.cmp(&b.created_at).then_with(|| {
         let rank = |kind: &str| match kind { "user" | "bot_request" => 0, "assigned" => 1, "reply" | "bot_post" => 2, _ => 3 };
         rank(&a.kind).cmp(&rank(&b.kind))

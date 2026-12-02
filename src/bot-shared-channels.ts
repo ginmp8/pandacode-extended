@@ -68,6 +68,12 @@ export interface SharedChannelUiOptions {
 export async function readSharedChannelDetail(call: SharedChannelUiOptions['call'], channelId: string, limit?: number): Promise<SharedChannelDetail> {
   const detail = await call<SharedChannelDetail>('bot_shared_channel_detail', { channelId, ...(limit === undefined ? {} : { limit }) });
   if (detail?.id !== channelId) throw new Error('Channel details do not match the requested channel.');
+  const ids = new Set<string>();
+  if (!Array.isArray(detail.messages) || detail.messages.some(message => {
+    if (typeof message?.id !== 'string' || !message.id || ids.has(message.id)) return true;
+    ids.add(message.id);
+    return false;
+  })) throw new Error('Channel details contain invalid or duplicate message identities.');
   return detail;
 }
 

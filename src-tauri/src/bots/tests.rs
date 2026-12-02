@@ -2036,6 +2036,36 @@ fn channel_history_returns_the_latest_page() {
 }
 
 #[test]
+fn channel_detail_rejects_ambiguous_post_and_delivery_identities() {
+    let f = fixture();
+    let scout = bot(&f);
+    let (session, _) = thread_session(&f.store, &scout, DESKTOP, DESKTOP, "Scout").unwrap();
+    let channel = shared_channels::create(&f.store, "launch", std::slice::from_ref(&scout.id)).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('collision',?1,'user','Original task','completed',1)",
+        [&channel.id],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+         VALUES('collision',?1,'collision',?2,?3,'completed',2,2)",
+        params![channel.id, scout.id, session],
+    ).unwrap();
+    // Each table has a unique primary key, but their merged history would
+    // associate two different native records with the same renderer identity.
+    for limit in [1, 10] {
+        assert!(shared_channels::detail(&f.store, &channel.id, limit)
+            .unwrap_err().contains("invalid or duplicate message identities"));
+    }
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET id='independent-delivery' WHERE id='collision'", [],
+    ).unwrap();
+    let detail = shared_channels::detail(&f.store, &channel.id, 10).unwrap();
+    assert_eq!(detail.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+        ["collision", "independent-delivery"]);
+}
+
+#[test]
 fn reset_wipes_conversations_memories_schedules_and_activity() {
     let f = fixture();
     let bot = bot(&f);

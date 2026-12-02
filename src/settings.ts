@@ -8,7 +8,7 @@ import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
-import { setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 import type { Project, Provider, ProviderId } from './types';
@@ -156,7 +156,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'notifications': return notificationsSettingsHtml();
     case 'appearance': return `<div class="settings-group">
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
-        ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels.', solidSurfacesEnabled())}
+        ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels. Faster on slower computers and basic graphics.', solidSurfacesEnabled())}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
         ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
@@ -339,6 +339,10 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
       const solidSurfaces = panel.querySelector<HTMLInputElement>('#solid-surfaces')!;
       solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
+      // The app menu's Solid Surfaces checkbox can change it while this page is open.
+      const syncSolid = () => { solidSurfaces.checked = solidSurfacesEnabled(); };
+      window.addEventListener(SOLID_SURFACES_CHANGE, syncSolid);
+      cleanups.push(() => window.removeEventListener(SOLID_SURFACES_CHANGE, syncSolid));
       cleanups.push(mountReadingWidthControl(panel));
     }
     if (id === 'general') {

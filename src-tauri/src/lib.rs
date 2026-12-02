@@ -18,6 +18,8 @@ pub(crate) fn is_main_webview(label: &str) -> bool {
 }
 mod memory;
 mod app_updates;
+#[cfg(target_os = "macos")]
+mod app_menu;
 mod appearance;
 mod architect;
 mod bots;
@@ -1090,7 +1092,16 @@ async fn configure_window_appearance(
     reduced_transparency: bool,
     increased_contrast: bool,
     dark_mode: Option<bool>,
+    solid_surfaces: Option<bool>,
 ) -> Result<appearance::Appearance> {
+    // Settings → Solid surfaces, kept natively so the next launch starts solid (#556).
+    if let Some(enabled) = solid_surfaces {
+        if let Err(error) = appearance::store_solid(enabled) {
+            eprintln!("Could not store Solid surfaces: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        app_menu::sync_solid(window.app_handle(), enabled);
+    }
     appearance::configure(
         window,
         reduced_transparency,
@@ -4830,7 +4841,8 @@ pub fn run() {
     }
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate);
+    let builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate)
+        .menu(app_menu::build).on_menu_event(app_menu::on_menu_event);
     let app = builder
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {

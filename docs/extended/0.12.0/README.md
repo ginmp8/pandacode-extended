@@ -1,5 +1,10 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
+
+Exact-tested-revision CI evidence for `2b66940bbda6c51a094a8868d6d9dd969854ab1b` is recorded in the [parity contract](../upstream/parity-contract.md). Both workflows completed 12/14 jobs successfully; the native queue regression passed, but PandaOS drift remains a mandatory failure. Application version 0.3.171 and planned Extended 0.12.0 (DRAFT) are unchanged. The last observed installer version is 0.3.165.
+
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 Frozen source `20a00a40a1ccb9a9de9806e709911d04f92cdddf` (tree `16ad8fc9a6dcd2caee09257ac89f5e6f129923a5`, app 0.3.171); destination parent `f41a556cc05b1df1fa8e91af6e439f43cebb1127`. The cumulative 80-commit, 183-path source delta is structurally reconciled: 155 byte/mode-exact paths and 28 reviewed adaptations, including 11 paths in the previous mobile checkpoint. This checkpoint incorporates the remaining 172 paths (146 exact, 26 adapted) and advances all six app-version fields, source baseline, 215 original release-note hashes and release-date history together. Full inventory: 2,380 source paths, 2,271 exact, 109 Extended divergences, 62 Extended-only paths; zero missing and zero type/mode differences. The prior broader semantic/native acceptance gaps are separate from the new delta.

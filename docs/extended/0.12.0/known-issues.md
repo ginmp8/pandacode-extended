@@ -1,5 +1,10 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
+
+The queue regression is resolved in the tested Linux CI revision `2b66940bbda6c51a094a8868d6d9dd969854ab1b` (4,723 passed, zero failed, 118 ignored). The remaining observed CI failure is the external PandaOS vendored relay checksum mismatch in both browser jobs of [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917) and [PR CI 46886988354](https://github.com/ginmp8/pandacode-extended/actions/runs/46886988354); browser test assertions themselves passed. Keep the request-ID correction and mandatory integrity gate. Live Settings, harness integration and 0.3.171 installers are not accepted. See [exact-SHA parity evidence](../upstream/parity-contract.md).
+
+
 ## 2026-12-02 — Headless queue admission regression
 
 On Extended parent `a6aff25a9e4e50c605a4429a5bb7e4bddb451571`, both [PR Linux CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46877983432/job/143449431524) and [push Linux CI](https://github.com/ginmp8/pandacode-extended/actions/runs/46877969133/job/143458165702) report 4,722 passed, one failed, and 118 ignored. The Extended queue ordering regression detects the removal of the direct lead-agent guard when the upstream 0.3.171 team-aware `busy_task` check is introduced. Keep the upstream check and restore the pre-existing lead lock across the queue claim (agent lock before store lock); all original Rust tests are unchanged. An independent static replay of the existing assertion conditions plus the upstream guard check reproduces one failure on the parent and passes all 17 on the candidate. This is not native Rust execution. GitHub DNS prevents local checkout; Cargo is unavailable. Candidate CI, native acceptance and the external PandaOS relay drift remain pending. No version, baseline, permissions or dependency change.

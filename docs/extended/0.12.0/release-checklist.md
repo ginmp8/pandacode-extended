@@ -1,5 +1,13 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
+
+- [x] Observe Linux Rust queue regression, Node, release, relay and both browser suites passing on `2b66940bbda6c51a094a8868d6d9dd969854ab1b` in [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917).
+- [x] Observe npm audit, RustSec, mobile/Expo, cross-platform Clippy and macOS ONNX jobs passing in both workflows.
+- [ ] Resolve the external PandaOS drift guard; both workflows remain failed (12/14 jobs each).
+- [ ] Establish live native Settings/harness acceptance, all-green exact-candidate CI and current 0.3.171 installer identity. No release approval.
+
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 - [x] Reconcile all 183 source delta paths; verify all 155 exact imports, 28 reviewed adaptations and complete source inventory.

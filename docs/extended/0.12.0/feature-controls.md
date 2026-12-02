@@ -1,5 +1,10 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
+
+The existing headless lead-admission lock and upstream team-aware busy check are retained on `2b66940bbda6c51a094a8868d6d9dd969854ab1b`. Linux Rust CI reports zero failures after the queue correction; no new control, provider restriction or change to On/Off defaults was introduced. Passing automated suites do not establish live native Settings or external-harness acceptance. See [parity evidence](../upstream/parity-contract.md).
+
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 Preserve the Extended bot pause, fresh-context policy, Feature controls page and tests, Connect/master and direct-route admission, MCP/cloud/credential/VM controls, schema 38 rollback compatibility and dependency pins. New ordinary bot turns still run the independent-context hook; a retry reuses the same failed turn rather than resetting it as a new turn. The gateway keeps both the existing pause/fresh-context checks and upstream busy-team admission. The internal MCP always-load change retains the loopback bearer, and upstream Full access keeps always-ask cloud actions and ambiguous lasting approvals gated. Existing web host-switch regression is stricter than the incoming port-collision retry and is retained. Native On/Off and live harness acceptance remain unverified.

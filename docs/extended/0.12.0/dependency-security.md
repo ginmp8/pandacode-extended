@@ -1,5 +1,10 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
+
+The npm lockfile audit and Cargo.lock RustSec audit jobs passed on `2b66940bbda6c51a094a8868d6d9dd969854ab1b` in both [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917) and [PR CI 46886988354](https://github.com/ginmp8/pandacode-extended/actions/runs/46886988354); the mobile dependency/Expo and relay checks also passed. This is exact-tested-revision evidence, not a claim of absence of vulnerabilities or live cloud runtime acceptance. No dependency changes or audit threshold changes in this evidence checkpoint.
+
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 Application version-only changes in the desktop npm/Cargo manifests and lockfiles preserve the existing dependency resolutions and overrides. The earlier mobile Expo image-manipulator 58.0.16 addition remains integrated with Extended dependency pins. Parent npm and RustSec audits passed; the new candidate audits are pending. No new dependency security claim is made.

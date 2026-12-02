@@ -1,5 +1,10 @@
 # PandaCode Extended documentation
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+The current candidate inherits upstream application 0.3.170; the planned Extended distribution remains 0.12.0 (DRAFT). See [candidate details](0.12.0/README.md) and [parity contract](upstream/parity-contract.md).
+
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 All 16 paths in the four-commit follow-up from `3573aa763b9227365979adc3149d153b64cc1a45` to `947fd10332b8f5cb9271272aee5fc18e0425edc5` (tree `4d869b2f68f44d2842cc73f04da900b12721f9db`) are reconciled: ten already byte/mode-exact forward fixes, four newly imported exact paths, and two existing adaptations rechecked against current source. The latter retain Extended action pins, audit and CI recovery gates, and explicit Connect opt-in in the PandaOS test helper while including the upstream browser matrix, Windows PowerShell array fix and T3 exit-status change. The four imports apply Unix-only test helper cfgs in auth/grants/tunnel and URL normalization in the PowerShell Boat regression; production authorization is unchanged. App 0.3.169 and all 213 original note/date hashes remain unchanged. The source baseline advances to this actual source HEAD, not a destination SHA. Static inventory/parity evidence is distinct from functional and installer acceptance. Extended 0.12.0 remains DRAFT.

@@ -1,5 +1,10 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+Inherit 0.3.170 stale Claude-family session recovery from fork `6dd4e25edbb643c2afa47899d304de5888270068`. The next user message can restore prior conversation after a refused saved session; stale IDs are cleared transactionally without clearing newer IDs. The failed turn is not automatically resent. Model health and team failover distinguish stale sessions from provider failures. All six application version fields and the source baseline advance together. Planned Extended distribution remains DRAFT; see the parity contract for evidence and remaining acceptance gaps.
+
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 Fork HEAD `947fd10332b8f5cb9271272aee5fc18e0425edc5` (tree `4d869b2f68f44d2842cc73f04da900b12721f9db`, application 0.3.169) is structurally reconciled. The 16-path follow-up includes ten exact forward fixes already present, four new exact imports and two justified existing adaptations. App identity and all 213 original release-note hashes remain unchanged. The source baseline now pins this HEAD; see the parity contract for provenance. Native acceptance and exact-SHA CI remain pending.

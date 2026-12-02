@@ -1,5 +1,10 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+Upstream 0.3.170 changes only application-version fields in npm and Cargo manifests/locks; existing dependency resolutions and hardening are retained. Parent npm and RustSec audits passed; new-SHA audits remain pending.
+
+
 ## 2026-12-01 — Cloudflare sandbox WebSocket remediation
 
 The exact parent `ae8dd8d182bebf9f74cc337e2d594fc115d2169a` failed the [push npm audit](https://github.com/ginmp8/pandacode-extended/actions/runs/46754839317/job/143063699112) and [PR npm audit](https://github.com/ginmp8/pandacode-extended/actions/runs/46754854778/job/143027786258) on [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr): the Cloudflare sandbox Wrangler/Miniflare chain resolves vulnerable ws 8.0.0–8.22.2, with three high-severity dependency findings. Root, website, mobile and relay audits each reported zero vulnerabilities. Scope the override to Miniflare's ws 8.23.1, already present in the source-exact relay lockfile and passing relay audit. Preserve Wrangler 4.156.0, Sandbox SDK 1.0.3, other dependencies, audit threshold, deployment authorization and application identity. The native sandbox installer embeds this manifest, so the pin applies to its fresh npm installation, not only CI. A local Node manifest regression failed on the parent and passed on the candidate (1/1); actual resolution, fresh audit and Cloudflare runtime remain unverified because Git/npm DNS failed. Source baseline 0.3.169 remains unchanged; Extended 0.12.0 remains DRAFT.

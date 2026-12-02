@@ -1,5 +1,10 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+The upstream stale-resume recovery is integrated without altering existing controls; the Extended fresh-context bot opt-out in context_recovery remains in place. Native Settings On/Off acceptance remains unverified.
+
+
 ## 2026-12-01 — Current upstream HEAD reconciliation
 
 Existing Connect opt-in in test helpers, native command admission and production authorization remain intact. The follow-up changes Unix-only test helpers and PowerShell URL comparison; it does not change production authorization or Settings. Native On/Off acceptance remains pending.

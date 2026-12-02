@@ -1,5 +1,10 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+A lost Claude-family session requires the user to send the message again; native harness-only state is not restored. Live refusal/recovery and fresh-context bot acceptance remain unverified. Parent PandaOS relay drift remains a mandatory CI failure. No 0.3.170 installer has been verified.
+
+
 ## 2026-12-01 — PandaOS external vendored bundle mismatch
 
 Both browser CI jobs for `eb19c1b926dc1526d2ac9a0baeaf134ce3d1bda7` stop at the mandatory PandaOS drift guard (28/29 assertions pass; rebuilt and vendored relay SHA-256 differ). The read-only external PandaOS main is still at the committed pin. The request-ID correction is retained, and the drift gate remains a hard failure. Browser validation is scheduled independently after a failed guard so its results can be collected without declaring the job green. External bundle reconciliation and fresh exact-SHA CI are pending; see [parity contract](../upstream/parity-contract.md). No release readiness claim.

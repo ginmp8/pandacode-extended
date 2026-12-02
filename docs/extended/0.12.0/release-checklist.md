@@ -1,5 +1,13 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-02 — Upstream 0.3.170 reconciliation
+
+- [x] Reconcile all nine changed source paths and preserve existing Extended controls and dependency resolutions.
+- [x] Align application identity and original upstream note/date history with the source baseline.
+- [ ] Verify exact-SHA CI, release tests, native stale-session recovery, Settings and installer identity.
+- [ ] Resolve external PandaOS relay bundle drift without waiving integrity checks.
+
+
 ## 2026-12-01 — Cloudflare sandbox WebSocket remediation
 
 - [x] Add a scoped Miniflare ws 8.23.1 pin; local manifest regression red/green verified.

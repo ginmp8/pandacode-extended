@@ -351,6 +351,9 @@ fn retire_invalid_authority(
           AND o.enabled=1 AND m.allowed_side_effects=0
           -- Native read-only admission requires the exact canonical grant.
           AND m.allowed_tools='[]'
+          -- Match native admission: a modern strategy without its frozen profile is invalid.
+          AND (NOT EXISTS(SELECT 1 FROM sa_ticket_strategies strategy WHERE strategy.ticket_id=t.id)
+               OR EXISTS(SELECT 1 FROM sa_ticket_profiles profile WHERE profile.ticket_id=t.id))
           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
           AND NOT EXISTS(SELECT 1 FROM sa_effect_receipts effect
                          WHERE effect.ticket_id=t.id AND effect.state!='applied')
@@ -1463,6 +1466,22 @@ mod stale_capacity_tests {
         let ascii_blank_issuer = stage("ascii-blank-issuer");
         let unicode_blank_issuer = stage("unicode-blank-issuer");
         let unresolved_effect = stage("unresolved-effect");
+        let missing_profile = stage("missing-profile");
+        let legacy = stage("legacy");
+        for request in [&missing_profile, &legacy] {
+            assert_eq!(store.db.execute(
+                "DELETE FROM sa_ticket_profiles WHERE ticket_id=?1",
+                [&request.ticket_id],
+            ).unwrap(), 1);
+        }
+        assert_eq!(store.db.execute(
+            "DELETE FROM sa_ticket_strategies WHERE ticket_id=?1",
+            [&legacy.ticket_id],
+        ).unwrap(), 1);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_ticket_strategies WHERE ticket_id=?1",
+            [&missing_profile.ticket_id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
         store.db.execute(
             "UPDATE sa_mandates SET allowed_tools=?2 WHERE ticket_id=?1",
             params![&tool_drift.ticket_id, r#"["shell"]"#],
@@ -1506,7 +1525,7 @@ mod stale_capacity_tests {
         ).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&reopened).unwrap().len(), 10);
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 12);
         reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
         drop(reopened);
 
@@ -1522,6 +1541,7 @@ mod stale_capacity_tests {
             (&ascii_blank_issuer, "Native dispatch authority no longer current"),
             (&unicode_blank_issuer, "Native dispatch authority no longer current"),
             (&unresolved_effect, "Native dispatch authority no longer current"),
+            (&missing_profile, "Native dispatch authority no longer current"),
         ] {
             let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
             assert_eq!(receipt.id, request.id);
@@ -1533,8 +1553,9 @@ mod stale_capacity_tests {
             ).unwrap(), 1);
         }
         let pending = pending_batch(&reopened).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, current.id);
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().any(|request| request.id == current.id));
+        assert!(pending.iter().any(|request| request.id == legacy.id));
         assert_eq!(effects::unresolved_count(&reopened, &unresolved_effect.ticket_id).unwrap(), 1);
         assert_eq!(effects::unresolved_count(&reopened, &current.ticket_id).unwrap(), 0);
         assert_eq!(reopened.db.query_row(
@@ -1542,11 +1563,14 @@ mod stale_capacity_tests {
         ).unwrap(), 0);
         drop(reopened);
         let again = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&again).unwrap()[0].id, current.id);
+        let pending = pending_batch(&again).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().any(|request| request.id == current.id));
+        assert!(pending.iter().any(|request| request.id == legacy.id));
         assert_eq!(again.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
             [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 10);
+        ).unwrap(), 11);
     }
 
     #[test]

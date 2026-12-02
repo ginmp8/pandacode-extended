@@ -497,11 +497,42 @@ pub(super) fn require_current_profile(
     Ok(())
 }
 
-// A known unavailable reviewed route may be skipped, but malformed snapshots,
-// missing roster identities and storage/filesystem errors must still fail closed.
+// Re-resolve only previously pinned, deliverable bundles. Never upgrade a
+// historical unavailable/unsupported pin just because the library changed.
+// This is a preflight, not an invocation receipt; the provider boundary
+// still checks the exact prompt, digest and session disable switches.
+fn member_skill_pin_current(store:&Store,member:&AdmittedMemberProfile)->bool {
+    match member.worker_skill_prompt.as_ref() {
+        Some(WorkerSkillPromptPin::Ready{..}) =>
+            capture_worker_skill_prompt(store,member)==member.worker_skill_prompt,
+        _=>true,
+    }
+}
+
+pub(super) fn require_current_worker_skill_pin(
+    store:&Store,ticket_id:&str,bot_id:&str,
+)->Result<()> {
+    let Some(snapshot)=ticket_profile(store,ticket_id)? else {return Ok(());};
+    let member=snapshot.members.iter().find(|m|m.role=="worker" && m.bot_id==bot_id)
+        .ok_or("Bot role was not captured in the original Demand.")?;
+    if !member_skill_pin_current(store,member) {
+        return Err("Admitted Worker Skill package is unavailable or changed; create a newly authorized Demand or restore the exact package.".into());
+    }
+    Ok(())
+}
+
+// A known unavailable reviewed route may be skipped, but malformed snapshots
+// and missing roster identities still fail closed. A missing/changed pinned
+// Skill bundle is scoped to its own Worker, not an unrelated ready route.
 pub(super) fn reviewed_worker_available(
     store:&Store,ticket_id:&str,bot_id:&str,requires_snapshot:bool,
 )->Result<bool> {
+    Ok(reviewed_worker_unavailability(store,ticket_id,bot_id,requires_snapshot)?.is_none())
+}
+
+pub(super) fn reviewed_worker_unavailability(
+    store:&Store,ticket_id:&str,bot_id:&str,requires_snapshot:bool,
+)->Result<Option<&'static str>> {
     let snapshot=ticket_profile(store,ticket_id)?;
     let recorded=match snapshot.as_ref() {
         Some(snapshot)=>Some(snapshot.members.iter()
@@ -512,15 +543,17 @@ pub(super) fn reviewed_worker_available(
     };
     let bot=bots::get(store,bot_id)?;
     if bot.paused || member_execution_issue(&bot).is_some() {
-        return Ok(false);
+        return Ok(Some("admitted_profile_unavailable"));
     }
     if let Some(recorded)=recorded {
-        if recorded.project_id!=bot.project_id {
-            return Ok(false);
+        if recorded.project_id!=bot.project_id || !profile_matches(store,recorded,&bot)? {
+            return Ok(Some("admitted_profile_unavailable"));
         }
-        return profile_matches(store,recorded,&bot);
+        if !member_skill_pin_current(store,recorded) {
+            return Ok(Some("admitted_skill_package_unavailable"));
+        }
     }
-    Ok(true)
+    Ok(None)
 }
 
 fn profile_matches(store:&Store,recorded:&AdmittedMemberProfile,bot:&bots::Bot)->Result<bool> {

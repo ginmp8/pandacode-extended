@@ -484,6 +484,10 @@ fn plan_in_transaction(
         let config = super::configuration(store, &ticket.orchestration_id)?;
         super::direct_team_member(store, &config, worker)?;
         super::roster::require_current_profile(store, ticket_id, "worker", worker)?;
+        super::roster::require_current_worker_skill_pin(store, ticket_id, worker)?;
+    } else {
+        let worker = super::ticket_worker(store, ticket_id)?;
+        super::roster::require_current_worker_skill_pin(store, ticket_id, &worker)?;
     }
     // Each remaining non-cancelled, unaccepted item needs at least one
     // more native Worker attempt. Failed attempts count too. Reserve this
@@ -649,6 +653,7 @@ pub(super) fn validate_coordinator_proposal(
         }
         super::direct_team_member(store, config, worker)?;
         super::roster::require_current_profile(store, &ticket.id, "worker", worker)?;
+        super::roster::require_current_worker_skill_pin(store, &ticket.id, worker)?;
     }
     Ok(())
 }

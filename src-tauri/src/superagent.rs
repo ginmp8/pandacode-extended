@@ -6399,13 +6399,13 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
         // known to be unavailable cannot receive a plan route, but need not
         // prevent planning with the still-authorized selected Worker.
         // Storage/snapshot errors propagate; this never replaces a grant.
-        if !roster::reviewed_worker_available(store, &ticket.id, &member.bot_id, true)? {
+        if let Some(reason) = roster::reviewed_worker_unavailability(store, &ticket.id, &member.bot_id, true)? {
             if member.bot_id == selected_id {
-                return Err("The selected admitted Worker is unavailable; Coordinator planning cannot substitute another default.".into());
+                return Err(format!("The selected admitted Worker is unavailable ({reason}); Coordinator planning cannot substitute another default."));
             }
             unavailable.push(serde_json::json!({
                 "botId": &member.bot_id,
-                "reason": "admitted_profile_unavailable",
+                "reason": reason,
             }));
             continue;
         }
@@ -6429,6 +6429,8 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
             "reasoningEffort": &member.reasoning_effort,
             "assignedSkillIds": &member.assigned_skill_ids,
             "skillPromptStatus": skill_prompt_status,
+            "skillReferenceIntegrity": if matches!(&member.worker_skill_prompt,
+                Some(roster::WorkerSkillPromptPin::Ready{..})) { "matches_admission" } else { "not_pinned" },
             "executionAuthority": "read-only; explicit reviewed WorkItem route or original default",
         }));
     }
@@ -6453,7 +6455,7 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
         "unavailableWorkers": unavailable,
     });
     let packet = format!(
-        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Never route to unavailableWorkers. Assigned Skill IDs and admission-time prompt status do not prove current Skill availability or invocation; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
+        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Never route to unavailableWorkers. Assigned Skill IDs do not prove invocation. A matching admitted reference bundle is only a current bounded preflight, not provider execution or tool eligibility; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
         initial_manual_packet(ticket, true), context,
     );
     // The native gateway truncates messages at 32 Ki characters. Enforce a
@@ -6805,7 +6807,7 @@ fn next_work_item_with_live_availability(
         if live_occupied {
             return Err(occupied_error.into());
         }
-        return Err("All dependency-ready new WorkItems have unavailable Workers (paused, unsupported or changed profile); inspect their original routes.".into());
+        return Err("All dependency-ready new WorkItems have unavailable Workers (paused, unsupported, changed profile or changed pinned Skill package); inspect their original routes.".into());
     }
     let selected = ready.iter().copied()
         .find(|item| item.assignment_id.is_none() == prefer_new)
@@ -7136,6 +7138,7 @@ fn retry_blocked_with_active(
         return Err("Coordinator evidence is stale; a worker retry cannot bypass coordination.".into());
     }
     roster::require_current_profile(store,ticket_id,"worker",&worker.id)?;
+    roster::require_current_worker_skill_pin(store,ticket_id,&worker.id)?;
     let (attempts, worker_attempts): (i64,i64) = store.db.query_row(
         "SELECT COALESCE(MAX(attempt),0),COUNT(*) FILTER (WHERE bot_id<>?2)
          FROM sa_assignments WHERE ticket_id=?1",
@@ -7307,6 +7310,7 @@ fn prepare_coordinated_worker_with_active(
         return Err("Coordinator plan or original workspace is no longer current.".into());
     }
     roster::require_current_profile(store,ticket_id,"worker",&worker.id)?;
+    roster::require_current_worker_skill_pin(store,ticket_id,&worker.id)?;
     let Some(plan) = original_coordinator_advice(
         store, ticket_id, &coordinator.id, &coordinator.project_id,
     )? else {
@@ -20561,6 +20565,101 @@ mod tests {
             assert_eq!(assignments(&store, id, 10).unwrap().len(), if coordinated { 3 } else { 2 });
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
+    }
+
+    #[test]
+    fn pinned_worker_skill_drift_preserves_independent_reviewed_dispatch() {
+        let root = std::env::temp_dir().join(format!("sa-route-skill-{}", storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("kingcode.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let library = crate::skills::Library::new(root.join("skills"), root.clone());
+        let import = |body: &str| {
+            library.import(crate::skills::Kind::Skill,
+                vec![("SKILL.md".to_owned(),
+                    format!("---\nname: sa-route-specialist\n---\n{body}").into_bytes())],
+                "sa-route-specialist",
+                crate::skills::Source { kind:"folder".into(),location:"fixture".into(),
+                    git_ref:None,commit:None }).unwrap();
+        };
+        import("Inspect frontend implementation.");
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+            [root.to_string_lossy().into_owned()],
+        ).unwrap();
+        for (id, role) in [("router","Coordinator"),("worker","Backend"),("peer","Frontend")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,?2,'project','codex','default','plan',?3,?3)",
+                params![id,role,storage::now()],
+            ).unwrap();
+        }
+        store.db.execute("UPDATE bots SET skills='[\"sa-route-specialist\"]' WHERE id='peer'", []).unwrap();
+        let team = enabled(&store);
+        store.db.execute(
+            "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+             VALUES(?1,'worker',1,'peer')", [&team.id],
+        ).unwrap();
+        let (ticket, launched) = admit_role_with_staging_member(
+            &mut store, &team.id, "Inspect independent components", "skill-drift-route",
+            false, ManualAdmissionOptions { coordinate:false, headless_staging:true,
+                selected_worker_id:Some("worker") },
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let packet = coordinator_capability_packet(&store, &ticket).unwrap();
+        let inventory: serde_json::Value = serde_json::from_str(
+            packet.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+        assert_eq!(inventory["workers"][1]["botId"], "peer");
+        assert_eq!(inventory["workers"][1]["skillReferenceIntegrity"], "matches_admission");
+        assert!(!packet.contains("Inspect frontend implementation."));
+        let plan = work_items::decode_plan(
+            r#"[{"requestKey":"frontend","summary":"Inspect frontend","workerBotId":"peer","routingReason":"Frontend specialist"},{"requestKey":"backend","summary":"Inspect backend","workerBotId":"worker","routingReason":"Backend specialist"}]"#,
+        ).unwrap();
+        let items = work_items::plan_batch(&store,id,ticket.revision,&plan).unwrap();
+        let revision = get_ticket(&store,id).unwrap().revision;
+        let frozen = roster::ticket_profile(&store,id).unwrap().unwrap().members;
+        import("Changed frontend package, not admitted.");
+        assert!(!roster::reviewed_worker_available(&store,id,"peer",true).unwrap());
+        assert!(roster::reviewed_worker_available(&store,id,"worker",true).unwrap());
+        let packet = coordinator_capability_packet(&store,&ticket).unwrap();
+        let inventory:serde_json::Value = serde_json::from_str(
+            packet.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+        assert_eq!(inventory["unavailableWorkers"][0]["botId"],"peer");
+        assert_eq!(inventory["unavailableWorkers"][0]["reason"],"admitted_skill_package_unavailable");
+        assert!(!packet.contains("Changed frontend package"));
+        let bad = work_items::decode_plan(
+            r#"[{"requestKey":"new","summary":"Inspect UI","workerBotId":"peer","routingReason":"Frontend specialist"}]"#,
+        ).unwrap();
+        assert!(work_items::validate_coordinator_proposal(&store,&ticket,&team,&bad)
+            .unwrap_err().contains("Skill package"));
+        assert!(work_items::plan_batch(&store,id,revision,&bad)
+            .unwrap_err().contains("Skill package"));
+        let replay = work_items::plan_batch(&store,id,ticket.revision,&plan).unwrap();
+        assert_eq!(replay[0].id,items[0].id);
+        assert_eq!(get_ticket(&store,id).unwrap().revision,revision);
+        assert_eq!(roster::ticket_profile(&store,id).unwrap().unwrap().members,frozen);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let request = headless_dispatch::enqueue_plan(&store,id,revision,"independent-skill-route").unwrap();
+        let (_, _, worker, context) = retry_blocked_with_request(
+            &mut store,id,request.expected_revision,false,Some(&request),
+        ).unwrap();
+        assert_eq!(worker,"worker");
+        assert!(context.contains(items[1].id.as_str()));
+        assert!(!context.contains(items[0].id.as_str()));
+        let session=assignment_session(&store,id).unwrap().unwrap();
+        assert!(read_only_policy(&store,&session).unwrap().is_some());
+        assert!(on_run_finished(&store,&session,true,"Backend evidence").unwrap());
+        let waiting=get_ticket(&store,id).unwrap();
+        let pending=accept(&store,id,waiting.revision).unwrap();
+        assert!(matches!(pending.state.as_str(),"blocked"|"queued"));
+        let persisted=work_items::list(&store,id,100).unwrap().0;
+        assert!(persisted.iter().any(|w| w.id==items[0].id && w.state=="planned" && w.assignment_id.is_none()));
+        assert!(persisted.iter().any(|w| w.id==items[1].id && w.state=="accepted"));
+        assert!(!mandate(&store,id).unwrap().allowed_side_effects);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

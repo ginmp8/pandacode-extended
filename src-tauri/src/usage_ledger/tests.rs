@@ -329,6 +329,10 @@ fn council_log_observation_requires_exclusive_window_and_deduplicates_identical_
     let sample = council_log_sample(&scope, &[record.clone(), record.clone()]).unwrap();
     assert_eq!(sample.0.token_count, 15);
     assert_eq!(sample.0.source, "local_harness_log");
+    let all_counters = Record {
+        cache_read: 2, cache_write: 3, cache_write_1h: 4, ..record.clone()
+    };
+    assert_eq!(council_log_sample(&scope, &[all_counters]).unwrap().0.token_count, 24);
     let mut conflicting = record.clone();
     conflicting.output = 8;
     assert!(council_log_sample(&scope, &[record.clone(), conflicting]).is_none());

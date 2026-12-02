@@ -565,10 +565,7 @@ fn council_log_sample(scope: &CouncilLogScope, records: &[Record]) -> Option<(Co
                 continue;
             }
         }
-        for count in [record.input, record.cache_read, record.cache_write,
-            record.cache_write_1h, record.output] {
-            total = total.checked_add(count)?;
-        }
+        total = total.checked_add(record.checked_tokens()?)?;
     }
     if total == 0 || total > 9_007_199_254_740_991 { return None; }
     Some((CouncilLogObservation {

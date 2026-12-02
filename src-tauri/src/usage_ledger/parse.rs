@@ -83,8 +83,10 @@ pub(crate) struct Record {
     pub output: u64,
 }
 impl Record {
-    pub(crate) fn tokens(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write + self.cache_write_1h + self.output
+    /// Return no total for malformed counters that overflow a token sum.
+    pub(crate) fn checked_tokens(&self) -> Option<u64> {
+        [self.input, self.cache_read, self.cache_write, self.cache_write_1h, self.output]
+            .into_iter().try_fold(0u64, u64::checked_add)
     }
     fn absorb(&mut self, other: &Record) {
         self.input += other.input;

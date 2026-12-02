@@ -1449,6 +1449,23 @@ fn root_artifact_revision(
         if !root.workers.iter().any(|worker|
             worker.id == worker_id && worker.session_id == session_id && worker.read_only)
         {
+            // A current child coordinator also has a native ownership row, but
+            // it is not a root reviewer. Preserve its specific revocation
+            // reason without allowing any active coordinator to pass this gate.
+            if let Some(config) = root.config.council.as_ref() {
+                for choice in &config.nested_bot_reviewers {
+                    let reserved: bool = store.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM architect_requests
+                         WHERE parent_session_id=?1 AND key=?2 AND kind='council_child'
+                           AND worker_id=?3)",
+                        params![&root.session_id, key(root, &choice.bot_id), &session_id],
+                        |row| row.get(0),
+                    ).map_err(|error| error.to_string())?;
+                    if reserved {
+                        return Err("child_council_revoked: child coordinator native session remains active.".into());
+                    }
+                }
+            }
             return Err("child_council_revoked: native root writer or untracked worker remains active.".into());
         }
     }

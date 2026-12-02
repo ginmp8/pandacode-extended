@@ -12794,6 +12794,12 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
     // Independently verify the larger composed budget. Child admission itself
     // must stop at the stricter 256-leaf task limit before reaching 1024.
     let remaining_total = 1024usize - already_admitted - 4;
+    // A root admission consumes only the composed budget, not another child leaf.
+    // Both entry points still authenticate current reservations and retired grants.
+    assert!(child_council::require_composed_root_attempt_capacity(&store, &root, remaining_total).is_ok());
+    let root_error = child_council::require_composed_root_attempt_capacity(&store, &root, remaining_total + 1)
+        .unwrap_err();
+    assert!(root_error.contains("admitted root and child reviewer attempts"), "{root_error}");
     assert!(council::require_composed_attempt_budget(&root, 4, remaining_total).is_ok());
     assert!(council::require_composed_attempt_budget(&root, 4, remaining_total + 1)
         .unwrap_err().contains("1024 admitted root and child reviewer attempts"),

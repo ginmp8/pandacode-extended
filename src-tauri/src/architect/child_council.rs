@@ -2575,6 +2575,20 @@ pub(super) fn retired_child_usage_attempts(
 pub(super) fn require_total_attempt_capacity(
     store: &Store, root: &TeamSnapshot, additional_attempts: usize,
 ) -> Result<()> {
+    require_attempt_capacity(store, root, additional_attempts, 0)
+}
+
+/// Root reviews consume the shared task budget, not the child-only leaf budget.
+pub(super) fn require_composed_root_attempt_capacity(
+    store: &Store, root: &TeamSnapshot, additional_attempts: usize,
+) -> Result<()> {
+    require_attempt_capacity(store, root, 0, additional_attempts)
+}
+
+fn require_attempt_capacity(
+    store: &Store, root: &TeamSnapshot,
+    additional_child_attempts: usize, additional_root_attempts: usize,
+) -> Result<()> {
     let Some(config) = root.config.council.as_ref() else { return Ok(()) };
     if config.nested_bot_reviewers.is_empty() { return Ok(()); }
     // Root reviewer dispatch must reject the same stale roster as child
@@ -2594,7 +2608,7 @@ pub(super) fn require_total_attempt_capacity(
     }
     // The per-task child cap includes all retired waves, even if their
     // leaf ownership was detached during explicit crash recovery.
-    if all_attempts.saturating_add(additional_attempts)
+    if all_attempts.saturating_add(additional_child_attempts)
         > super::council::MAX_CHILD_LEAF_ATTEMPTS
     {
         return Err(format!(
@@ -2602,7 +2616,9 @@ pub(super) fn require_total_attempt_capacity(
             super::council::MAX_CHILD_LEAF_ATTEMPTS,
         ));
     }
-    super::council::require_composed_attempt_budget(root, all_attempts, additional_attempts)
+    super::council::require_composed_attempt_budget(
+        root, all_attempts, additional_child_attempts.saturating_add(additional_root_attempts),
+    )
 }
 
 /// The inspector intentionally projects best-effort tail findings. S3

@@ -6,12 +6,16 @@
 //! Manager). Values never enter prompts, logs, the database or the webview.
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "pandaos_file_guard.rs"]
+pub(crate) mod file_guard;
+
 const FILE: &str = "secrets.json";
 const LABEL: &str = "PandaCode secrets";
+const MAX_SECRETS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -199,9 +203,27 @@ fn file_set(dir: &Path, service: &str, account: &str, value: Option<&str>) -> cr
 /// Serializes read-modify-write of every secrets file in this process.
 static WRITE: Mutex<()> = Mutex::new(());
 
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = file_guard::open_regular(path)?;
+    let meta = file.metadata()?;
+    if !file_guard::is_plain_file(&meta) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "file is too large");
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+}
+
 /// A JSON secrets file's contents. Missing means default; any other failure is an error.
 pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path, label: &str) -> crate::Result<T> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_regular_file_bounded(path, MAX_SECRETS_FILE_BYTES) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(error) => return Err(format!("Could not read {label} at {}: {error}", path.display())),
@@ -210,17 +232,14 @@ pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path, label: &str) -> c
 }
 
 /// Replaces `dir/file` with `change(current)` atomically (0600 temp, fsync, rename) under this
-/// process's lock and an advisory lock on `<name>.lock`, so app processes cannot interleave.
+/// process's lock and the bounded exclusive lock on `<name>.lock` the PandaOS and boat stores use
+/// (`file_guard::lock_file`): an advisory lock, or a 0600 dot-lock where the file system refuses
+/// advisory locks, so app processes cannot interleave and a stuck holder never hangs a write.
 /// A default result deletes the file; a file that could not be read is never replaced.
 pub(crate) fn update<T: Serialize + DeserializeOwned + Default + PartialEq>(dir: &Path, file: &str, label: &str, change: impl FnOnce(T) -> T) -> crate::Result<()> {
     let _guard = WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let lock_name = format!("{}.lock", file.trim_end_matches(".json"));
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(lock_name))
-        .and_then(|file| file.lock().map(|_| file))
+    let lock_path = dir.join(format!("{}.lock", file.trim_end_matches(".json")));
+    let lock = file_guard::lock_file(&lock_path, &lock_path, std::time::Duration::from_secs(3))
         .map_err(|e| format!("Could not lock {label}: {e}"))?;
     let path = dir.join(file);
     let next = change(load(&path, label)?);
@@ -231,6 +250,9 @@ pub(crate) fn update<T: Serialize + DeserializeOwned + Default + PartialEq>(dir:
         }
     } else {
         let text = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX_SECRETS_FILE_BYTES {
+            return Err(format!("Could not save {label}: file is too large"));
+        }
         write_atomic(dir, &path, file, &text).map_err(|e| format!("Could not save {label}: {e}"))
     };
     drop(lock);
@@ -447,6 +469,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_load_never_follows_a_symlink() {
+        let dir = temp_dir();
+        let target = dir.join("other.json");
+        let path = dir.join(FILE);
+        std::fs::write(&target, br#"{"service/account":"secret"}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &path).is_err() {
+            return std::fs::remove_dir_all(dir).unwrap(); // Developer Mode may be disabled.
+        }
+        assert!(load::<Map>(&path, LABEL).is_err());
+        assert!(file_set(&dir, "service", "account", None).is_err());
+        assert!(std::fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_load_refuses_oversized_json() {
+        let dir = temp_dir();
+        let path = dir.join(FILE);
+        let oversized = format!(r#"{{"secret":"{}"}}"#, "x".repeat(MAX_SECRETS_FILE_BYTES as usize));
+        std::fs::write(&path, oversized).unwrap();
+        assert!(matches!(load::<Map>(&path, LABEL), Err(error) if error.contains("too large")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_load_and_update_refuse_fifo_without_blocking() {
+        use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+        let dir = temp_dir();
+        let path = dir.join(FILE);
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+
+        let (send, receive) = mpsc::channel();
+        let worker_dir = dir.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(load::<Map>(&worker_dir.join(FILE), LABEL).map(|_| ())).unwrap();
+            send.send(update::<Map>(&worker_dir, FILE, LABEL, |_| panic!("FIFO reached the update"))).unwrap();
+        });
+        for operation in ["load", "update"] {
+            // Generous: `update` waits on the process-wide WRITE lock that concurrent tests share,
+            // while a regression (an open that blocks on the FIFO) never answers at all.
+            let result = receive.recv_timeout(Duration::from_secs(10));
+            if result.is_err() {
+                // Wake a blocked reader on regression so it cannot retain the write lock.
+                let _ = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+            }
+            let error = result.unwrap_or_else(|error| panic!("{operation}: {error}")).unwrap_err();
+            assert!(error.contains("not a regular file"), "{operation}: {error}");
+        }
+        worker.join().unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_fifo(&std::fs::symlink_metadata(path).unwrap().file_type()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_update_preserves_existing_secrets_when_new_contents_are_oversized() {
+        let dir = temp_dir();
+        file_set(&dir, "s", "a", Some("original")).unwrap();
+        let oversized = "x".repeat(MAX_SECRETS_FILE_BYTES as usize);
+        assert!(file_set(&dir, "s", "a", Some(&oversized)).unwrap_err().contains("too large"));
+        assert_eq!(load::<Map>(&dir.join(FILE), LABEL).unwrap()["s/a"], "original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn corrupt_file_reads_as_none_skips_migration_and_is_kept() {
         let dir = temp_dir();
@@ -585,6 +676,31 @@ mod tests {
         assert_eq!(file_get(&dir, "s", &account, &keychain).as_deref(), Some("old"));
         assert_eq!(load::<Map>(&dir.join(FILE), LABEL).unwrap()[&key("s", &account)], "old");
         assert_eq!((keychain.reads.get(), keychain.deletes.get()), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_holds_the_fallback_dot_lock() {
+        let dir = temp_dir();
+        let lock_path = dir.join("secrets.lock.dotlock");
+        file_guard::FORCE_DOT_LOCK.with(|force| {
+            force.set(true);
+            let written = update::<Map>(&dir, FILE, LABEL, |mut map| {
+                assert!(lock_path.is_file(), "the fallback lock covers the update");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                map.insert(key("app.pandacode.cloud", "boat_key"), "test-key".into());
+                map
+            });
+            force.set(false);
+            written.unwrap();
+        });
+        assert!(!lock_path.exists());
+        let saved: Map = load(&dir.join(FILE), LABEL).unwrap();
+        assert_eq!(saved["app.pandacode.cloud/boat_key"], "test-key");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

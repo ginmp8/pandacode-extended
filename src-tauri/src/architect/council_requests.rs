@@ -858,7 +858,7 @@ pub(crate) fn inspect_native_task_with_current_host_checks(
         let review_digest = if inspected.host_checks.iter().any(|receipt| receipt.schema_version == 4) {
             Some(native_host_review_digest(
                 &native_receipt_team_snapshot(store, session_id)?,
-                &native_host_child_snapshot(store, session_id, &inspected.request.cycle_id)?,
+                &native_host_review_dependencies_snapshot(store, session_id, &inspected.request.cycle_id)?,
             )?)
         } else {
             None
@@ -1072,7 +1072,7 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 /// projection for nested reviews. Pin only the presence of an unexpected
 /// coordinator resume context, never its opaque provider token. Ordinary bot
 /// ownership and forbidden leaf coordinator state are authority boundaries.
-fn native_host_child_snapshot(
+fn native_host_review_dependencies_snapshot(
     store: &Store, session_id: &str, cycle_id: &str,
 ) -> Result<Vec<String>> {
     let prefix = format!("{session_id}:");
@@ -1120,7 +1120,43 @@ fn native_host_child_snapshot(
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![session_id, pattern, parent_pattern], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
-    rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())
+    let mut dependencies = rows.collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(|e| e.to_string())?;
+    // Root direct/automatic seats also have independently issued authority
+    // and scheduler/session ownership. Those rows can drift without changing
+    // the root team JSON. Include current-cycle grants even before admission,
+    // and retain malformed or relabelled grants for currently mapped seats.
+    // This private projection is hashed; no grant contents or resume tokens
+    // are exposed to the inspector.
+    let mut root_stmt = store.db.prepare(
+        "SELECT json_array('root-authority',g.key,g.kind,g.worker_id,g.content) AS entry
+         FROM architect_requests AS g WHERE g.parent_session_id=?1
+           AND (g.kind='reviewer_authority' OR g.key GLOB 'native-reviewer-authority:*')
+           AND (CASE WHEN json_valid(g.content) THEN
+                 json_type(g.content,'$.councilCycleId') IS NOT 'text'
+                 OR json_extract(g.content,'$.councilCycleId')=?2
+               ELSE 1 END
+               OR EXISTS(SELECT 1 FROM architect_workers AS w
+                         WHERE w.parent_session_id=?1 AND w.worker_id=g.worker_id))
+         UNION ALL
+         SELECT json_array('root-worker',w.worker_id,w.session_id,s.id,s.project_id,
+                           s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,
+                           s.mode,s.remote_device,s.archived,s.task_stage,s.status,
+                           s.restart_interrupted,s.stop_requested,s.task_description,s.resume_id IS NOT NULL,
+                           EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM architect_requests AS revoked
+                                  WHERE revoked.parent_session_id=w.session_id
+                                    AND revoked.key='native-council-revoked-leaf')) AS entry
+         FROM architect_workers AS w LEFT JOIN sessions AS s ON s.id=w.session_id
+         WHERE w.parent_session_id=?1 ORDER BY entry",
+    ).map_err(|e| e.to_string())?;
+    let root_rows = root_stmt.query_map(params![session_id, cycle_id], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    dependencies.extend(root_rows.collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(|e| e.to_string())?);
+    Ok(dependencies)
 }
 
 /// Hash the same ordered root/child projection used by the launch and receipt
@@ -1138,7 +1174,7 @@ pub(crate) struct NativeHostCheckBinding {
     pub(crate) team_revision: u64,
     pub(crate) review_round: usize,
     team_snapshot: String,
-    child_snapshot: Vec<String>,
+    dependency_snapshot: Vec<String>,
     workspace: std::path::PathBuf,
 }
 
@@ -1158,7 +1194,7 @@ pub(crate) fn prepare_native_host_check(
             return Err("council_task_stale: native host check authority was revoked.".into());
         }
         let team_snapshot = native_receipt_team_snapshot(store, &request.session_id)?;
-        let child_snapshot = native_host_child_snapshot(store, &request.session_id, &request.cycle_id)?;
+        let dependency_snapshot = native_host_review_dependencies_snapshot(store, &request.session_id, &request.cycle_id)?;
         let workspace = store.workspace_root(&request.project_id, Some(&request.session_id))?;
         let current = inspect_native_task(
             store, &request.session_id, &request.project_id, &request.assignment_key,
@@ -1169,7 +1205,7 @@ pub(crate) fn prepare_native_host_check(
         )?;
         if current.request != *request
             || native_receipt_team_snapshot(store, &request.session_id)? != team_snapshot
-            || native_host_child_snapshot(store, &request.session_id, &request.cycle_id)? != child_snapshot
+            || native_host_review_dependencies_snapshot(store, &request.session_id, &request.cycle_id)? != dependency_snapshot
         {
             return Err("council_task_stale: native review state changed before host check.".into());
         }
@@ -1178,7 +1214,7 @@ pub(crate) fn prepare_native_host_check(
             team_revision: current.native.team_revision,
             review_round: current.native.status.round,
             team_snapshot,
-            child_snapshot,
+            dependency_snapshot,
             workspace,
         })
     })
@@ -1241,7 +1277,7 @@ fn record_native_host_check_report_in_snapshot(
     let team_before = native_receipt_team_snapshot(store, &request.session_id)?;
     if let Some(pin) = binding {
         if pin.request_id != request.request_id || pin.team_snapshot != team_before
-            || pin.child_snapshot != native_host_child_snapshot(store, &request.session_id, &request.cycle_id)?
+            || pin.dependency_snapshot != native_host_review_dependencies_snapshot(store, &request.session_id, &request.cycle_id)?
         {
             return Err("council_task_stale: native review state changed during host check.".into());
         }
@@ -1302,7 +1338,7 @@ fn record_native_host_check_report_in_snapshot(
         review_team_revision: binding.map(|pin| pin.team_revision),
         review_round: binding.map(|pin| pin.review_round),
         review_snapshot_sha256: binding.map(|pin|
-            native_host_review_digest(&pin.team_snapshot, &pin.child_snapshot)).transpose()?,
+            native_host_review_digest(&pin.team_snapshot, &pin.dependency_snapshot)).transpose()?,
         observed_at, check_passed, output_truncated,
     };
     if !native_host_check_is_current(&receipt, request) {
@@ -1487,7 +1523,64 @@ mod native_snapshot_tests {
     use super::*;
 
     #[test]
-    fn native_host_child_snapshot_tracks_independent_current_cycle_changes() {
+    fn native_host_review_snapshot_tracks_root_reviewer_authority_and_ownership() {
+        let directory = std::env::temp_dir().join(format!("council-host-root-snapshot-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        {
+            let store = Store::open(&directory.join("state.sqlite")).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let direct = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let cycle = format!("{}:42", root.id);
+            let snapshot = || native_host_review_dependencies_snapshot(&store, &root.id, &cycle).unwrap();
+            let issue = |parent: &str, seat: &str, cycle_id: &str| {
+                store.db.execute(
+                    "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                     VALUES(?1,?2,'reviewer_authority',?3,?4)",
+                    params![parent, format!("native-reviewer-authority:{seat}"),
+                        serde_json::json!({"councilCycleId": cycle_id}).to_string(), seat],
+                ).unwrap();
+            };
+            assert!(snapshot().is_empty());
+            issue(&root.id, "old-seat", &format!("{}:41", root.id));
+            issue(&foreign.id, "foreign-seat", &format!("{}:42", foreign.id));
+            assert!(snapshot().is_empty(), "unrelated cycles must not change a current receipt");
+            issue(&root.id, "direct-seat", &cycle);
+            let issued = snapshot();
+            assert_eq!(issued.len(), 1, "root authority is pinned before a worker starts");
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
+                 VALUES(?1,'direct-seat',?2)", params![root.id, direct.id],
+            ).unwrap();
+            let admitted = snapshot();
+            assert_eq!(admitted.len(), 2);
+            assert_ne!(issued, admitted);
+            let original_digest = native_host_review_digest("unchanged root team", &admitted).unwrap();
+            for (sql, argument) in [
+                ("UPDATE sessions SET archived=1 WHERE id=?1", direct.id.as_str()),
+                ("UPDATE sessions SET mode='full' WHERE id=?1", direct.id.as_str()),
+                ("UPDATE sessions SET stop_requested=1 WHERE id=?1", direct.id.as_str()),
+                ("UPDATE architect_requests SET content='{}' WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
+                ("UPDATE architect_requests SET kind='changed' WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
+                ("DELETE FROM architect_requests WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
+                ("DELETE FROM architect_workers WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
+            ] {
+                store.db.execute_batch("SAVEPOINT root_authority_drift").unwrap();
+                assert_eq!(store.db.execute(sql, [argument]).unwrap(), 1);
+                assert_ne!(original_digest,
+                    native_host_review_digest("unchanged root team", &snapshot()).unwrap(), "{sql}");
+                store.db.execute_batch("ROLLBACK TO root_authority_drift; RELEASE root_authority_drift").unwrap();
+                assert_eq!(admitted, snapshot());
+            }
+            store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&foreign.id]).unwrap();
+            assert_eq!(admitted, snapshot());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn native_host_review_dependencies_snapshot_tracks_independent_current_cycle_changes() {
         let directory = std::env::temp_dir().join(format!("council-host-child-snapshot-{}", storage::id()));
         std::fs::create_dir_all(&directory).unwrap();
         {
@@ -1498,7 +1591,7 @@ mod native_snapshot_tests {
             let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
             let leaf = store.create_session(&project.id, "codex", "default", "plan").unwrap();
             let cycle = format!("{}:42", root.id);
-            let snapshot = || native_host_child_snapshot(&store, &root.id, &cycle).unwrap();
+            let snapshot = || native_host_review_dependencies_snapshot(&store, &root.id, &cycle).unwrap();
             let insert = |parent: &str, key: &str, kind: &str, content: &str| {
                 store.db.execute(
                     "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
@@ -1641,7 +1734,7 @@ mod native_snapshot_tests {
             let legacy_json = serde_json::to_string(&observation).unwrap();
             assert!(!legacy_json.contains("reviewSnapshotSha256"));
             assert_eq!(serde_json::from_str::<NativeTaskHostCheckReceipt>(&legacy_json).unwrap(), observation);
-            assert!(native_host_child_snapshot(&store, &root.id, &format!("{}:42", foreign.id)).is_err());
+            assert!(native_host_review_dependencies_snapshot(&store, &root.id, &format!("{}:42", foreign.id)).is_err());
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }

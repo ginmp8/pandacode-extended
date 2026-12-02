@@ -4,7 +4,7 @@ mod text_search;
 mod explorer;
 pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
 pub use file_search::search_files;
-pub use text_search::{search_text, TextSearchResult};
+pub use text_search::{search_text, search_text_for_phone, TextSearchResult};
 /// Build output and version-control folders that no listing should walk into.
 pub(crate) fn excluded_entry(name: &str, directory: bool) -> bool {
     file_search::excluded(std::ffi::OsStr::new(name), directory)

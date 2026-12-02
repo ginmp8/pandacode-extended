@@ -486,7 +486,13 @@ fn plan_in_transaction(
         super::roster::require_current_profile(store, ticket_id, "worker", worker)?;
         super::roster::require_current_worker_skill_pin(store, ticket_id, worker)?;
     } else {
+        // Legacy single-Worker plans still create new execution intent.
+        // Apply the same current membership/profile checks as explicit routes;
+        // only exact historical replays may bypass current availability.
         let worker = super::ticket_worker(store, ticket_id)?;
+        let config = super::configuration(store, &ticket.orchestration_id)?;
+        super::direct_team_member(store, &config, &worker)?;
+        super::roster::require_current_profile(store, ticket_id, "worker", &worker)?;
         super::roster::require_current_worker_skill_pin(store, ticket_id, &worker)?;
     }
     // Each remaining non-cancelled, unaccepted item needs at least one
@@ -1563,6 +1569,56 @@ mod headless_tests {
         assert_eq!(superagent::assignments(&store, id, 100).unwrap().len(), 2);
         assert!(!superagent::mandate(&store, id).unwrap().allowed_side_effects);
         assert_eq!(plan_batch(&store, id, queued.revision, &plan).unwrap()[0].id, saved[0].id);
+    }
+
+    #[test]
+    fn implicit_single_worker_plan_requires_current_admitted_worker() {
+        let path = std::env::temp_dir().join(format!(
+            "pandacode-plan-worker-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/plan-worker')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Single Worker plan".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        superagent::change_enabled(&store, &config.id, config.policy_revision, true).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Inspect components", "implicit-worker-plan", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let root = plan(&store, id, ticket.revision, "root", "Inspect root", None).unwrap();
+        let revision = superagent::get_ticket(&store, id).unwrap().revision;
+        let extension = decode_plan(r#"[{"requestKey":"child","summary":"Inspect child","parentRequestKey":"root"}]"#).unwrap();
+        // A plan extension is new execution intent, not a historical receipt.
+        store.db.execute("UPDATE bots SET paused=1 WHERE id='worker'", []).unwrap();
+        assert!(plan_batch(&store, id, revision, &extension).unwrap_err().contains("paused"));
+        assert!(headless_plan_batch(&path, id, revision, &extension).unwrap_err().contains("paused"));
+        assert_eq!(plan(&store, id, ticket.revision, "root", "Inspect root", None).unwrap().id, root.id);
+        store.db.execute("UPDATE bots SET paused=0,model='changed-model' WHERE id='worker'", []).unwrap();
+        assert!(plan_batch(&store, id, revision, &extension).unwrap_err().contains("changed after Demand admission"));
+        assert_eq!(superagent::get_ticket(&store, id).unwrap().revision, revision);
+        assert_eq!(list(&store, id, 100).unwrap().0.len(), 1);
+        assert!(superagent::assignments(&store, id, 100).unwrap().is_empty());
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(headless_plan_batch(&path, id, revision, &extension).is_err());
+        store.db.execute("UPDATE bots SET model='default' WHERE id='worker'", []).unwrap();
+        let child = plan_batch(&store, id, revision, &extension).unwrap();
+        assert_eq!(child[0].parent_id.as_deref(), Some(root.id.as_str()));
+        assert_eq!(list(&store, id, 100).unwrap().0.len(), 2);
+        assert!(superagent::assignments(&store, id, 100).unwrap().is_empty());
+        assert!(!superagent::mandate(&store, id).unwrap().allowed_side_effects);
     }
 
     #[test]

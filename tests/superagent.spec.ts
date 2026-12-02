@@ -3319,6 +3319,12 @@ test('reviewed dependency plan sends one revision-bound native batch', async ({p
         mandate:{actor:'local-user',authorizationId:'native-user-issued',policyRevision:1,
           projectId:'project',expiresAt:1900000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
         assignments:[],activity:[],workItems:items,truncatedWorkItems:false,
+        admittedProfile:{policyRevision:1,capturedAt:1800000000000,
+          members:['lead','worker','peer'].map((botId,position)=>({
+            botId,position:position===0?0:position-1,role:position===0?'coordinator':'worker',
+            projectId:'project',provider:'codex',model:'default',mode:'plan',reasoningEffort:'',
+            assignedSkillIds:[],
+          }))},
         coordinatorPlanReviewRequired:items.length===0} as never;
       if(command==='superagent_plan_work_items') {
         const request=args as Record<string,unknown>;
@@ -3389,6 +3395,17 @@ test('reviewed dependency plan sends one revision-bound native batch', async ({p
   expect(result.items[1].routingReason).toBe('Verify backend evidence');
   expect(result.revision).toBe(5);
   await expect(plans).toContainText('Plan key child');
+  await expect(plans.getByLabel('New planned work item')).toHaveCount(0);
+  const implicitExtension=JSON.stringify([{requestKey:'unrouted',summary:'Inspect unrouted follow-up'}]);
+  await input.fill(implicitExtension);
+  await plans.getByRole('button',{name:'Save dependency plan without dispatch'}).click();
+  await expect(host).toContainText('Multi-worker plans require an explicit Worker ID');
+  await expect(input).toHaveValue(implicitExtension);
+  const afterDenied=await page.evaluate(()=>(window as unknown as {batchPlanEvidence:()=> {
+    calls:unknown[];revision:number;
+  }}).batchPlanEvidence());
+  expect(afterDenied.calls).toHaveLength(2);
+  expect(afterDenied.revision).toBe(5);
   const extension=JSON.stringify([{requestKey:'followup',summary:'Inspect follow-up',
     parentRequestKey:'child',dependencyRequestKeys:['root'],workerBotId:'worker',routingReason:'Follow-up evidence'}]);
   await input.fill(extension);

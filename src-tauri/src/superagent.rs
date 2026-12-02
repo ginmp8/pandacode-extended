@@ -19196,6 +19196,55 @@ mod tests {
     }
 
     #[test]
+    fn multi_worker_plan_extensions_require_explicit_routes_and_preserve_peer_dispatch() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('peer','Peer Worker','project','codex','default','plan',?1,?1)",
+            [storage::now()],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+             VALUES(?1,'worker',1,'peer')", [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = admit_role_with_staging_member(
+            &mut store, &cfg.id, "Inspect both components", "explicit-peer-extension", false,
+            ManualAdmissionOptions { coordinate: false, headless_staging: true,
+                selected_worker_id: Some("worker") },
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let root_plan = work_items::decode_plan(
+            r#"[{"requestKey":"root","summary":"Inspect frontend","workerBotId":"peer","routingReason":"Frontend specialist"}]"#,
+        ).unwrap();
+        let root = work_items::plan_batch(&store, id, ticket.revision, &root_plan).unwrap().remove(0);
+        let revision = get_ticket(&store, id).unwrap().revision;
+        assert!(work_items::plan(&store, id, revision, "implicit", "Inspect backend", Some(&root.id))
+            .unwrap_err().contains("explicit Worker ID"));
+        let mixed = work_items::decode_plan(
+            r#"[{"requestKey":"explicit","summary":"Inspect backend","workerBotId":"worker","routingReason":"Backend specialist"},{"requestKey":"implicit","summary":"Inspect another component"}]"#,
+        ).unwrap();
+        assert!(work_items::plan_batch(&store, id, revision, &mixed)
+            .unwrap_err().contains("explicit Worker ID"));
+        assert_eq!(get_ticket(&store, id).unwrap().revision, revision);
+        assert_eq!(work_items::list(&store, id, 100).unwrap().0.len(), 1);
+        assert_eq!(work_items::plan_batch(&store, id, ticket.revision, &root_plan).unwrap()[0].id, root.id);
+        let extension = work_items::decode_plan(
+            r#"[{"requestKey":"child","summary":"Inspect backend","parentRequestKey":"root","workerBotId":"worker","routingReason":"Backend specialist"}]"#,
+        ).unwrap();
+        work_items::plan_batch(&store, id, revision, &extension).unwrap();
+        let revision = get_ticket(&store, id).unwrap().revision;
+        let (_, _, selected, packet) = retry_blocked_at_revision(&mut store, id, revision, false).unwrap();
+        assert_eq!(selected, "peer");
+        assert!(packet.contains(root.id.as_str()));
+        assert_eq!(ticket_worker(&store, id).unwrap(), "worker");
+        let session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &session).unwrap().is_some());
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+    }
+
+    #[test]
     fn reviewed_work_items_dispatch_two_distinct_workers_on_one_native_demand() {
         let mut store = fixture();
         let cfg = enabled(&store);

@@ -153,6 +153,11 @@ interface TicketDetails {
   finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent';
   unresolvedExternalEffects?: number;
 }
+function multiWorkerPlan(detail: TicketDetails | null): boolean {
+  const profile = detail?.admittedProfile;
+  return !!profile && profile.policyRevision === detail?.mandate.policyRevision &&
+    profile.members.filter(member => member.role === 'worker').length > 1;
+}
 interface EventSource {
   id: string; orchestrationId: string; repository: string; actorFilter: string;
   eventKind: string; mode: 'off' | 'observe'; policyRevision: number; lastSequence: number;
@@ -827,7 +832,7 @@ let demandArchived = false;
         (ticketDetails.truncatedWorkItems ? '<p>Only the first 100 plans are shown.</p>' : '') +
         (validWorkItems && ticketDetails.initialCoordinatorPending !== true &&
           ['blocked','queued'].includes(ticketDetails.ticket.state)
-          ? (ticketDetails.coordinatorPlanReviewRequired === true ? '' :
+          ? (ticketDetails.coordinatorPlanReviewRequired === true || multiWorkerPlan(ticketDetails) ? '' :
             '<form data-sa-form="plan-work-item"><label>New planned work item' +
             '<input type="text" name="summary" maxlength="1000" required ' +
             'placeholder="Describe a discrete task"></label>' +
@@ -848,8 +853,8 @@ let demandArchived = false;
                 '. Review or edit every item before saving; no plan has been accepted.</p>' : '') +
             '<p>Up to 16 items. Each needs a stable requestKey and summary; ' +
             'Optional parentRequestKey and dependencyRequestKeys (up to 15 additional keys) must refer to unique preceding or existing WorkItems in this Demand. ' +
-            (ticketDetails.coordinatorPlanReviewRequired === true
-              ? 'Every item requires workerBotId and routingReason matching an admitted same-project Worker. '
+            (ticketDetails.coordinatorPlanReviewRequired === true || multiWorkerPlan(ticketDetails)
+              ? 'Every new item requires workerBotId and routingReason matching an admitted same-project Worker. '
               : 'Optional workerBotId and routingReason must be supplied together and match an admitted same-project Worker. ') +
             'Review the entire plan before saving. Save without dispatch does not authorize a Worker; the separate dispatch option requires confirmation.</p>' +
             '<button type="submit">Save dependency plan without dispatch</button>' +
@@ -4025,6 +4030,12 @@ let demandArchived = false;
             typeof item.routingReason!=='string' || !item.routingReason.trim())) {
           throw Error('Review each Coordinator WorkItem with an explicit Worker ID and routing rationale.');
         }
+        if (multiWorkerPlan(detail) && parsed.some(item=>
+            !(detail.workItems ?? []).some(previous=>previous.requestKey===item.requestKey) &&
+            (typeof item.workerBotId!=='string' || !item.workerBotId.trim() ||
+             typeof item.routingReason!=='string' || !item.routingReason.trim()))) {
+          throw Error('Multi-worker plans require an explicit Worker ID and routing rationale for each new WorkItem.');
+        }
         const existing=new Map<string,string>();
         for (const item of detail.workItems ?? []) {
           if (item.ticketId!==ticketId || typeof item.requestKey!=='string' ||
@@ -4088,7 +4099,7 @@ let demandArchived = false;
       const summary=String(data.get('summary') ?? '').trim();
       const parentId=String(data.get('parentId') ?? '') || null;
       if (!detail || ticketId!==detail.ticket.id || detail.ticket.orchestrationId!==selected ||
-          !['blocked','queued'].includes(detail.ticket.state) ||
+          !['blocked','queued'].includes(detail.ticket.state) || multiWorkerPlan(detail) ||
           !summary || summary.length>1000 || /[\x00-\x1F\x7F]/.test(summary) ||
           (parentId!==null && !detail.workItems?.some(item=>item.id===parentId))) return;
       if (!pendingWorkItem || pendingWorkItem.ticketId!==ticketId ||

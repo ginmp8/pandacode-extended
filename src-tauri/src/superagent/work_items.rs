@@ -460,20 +460,7 @@ fn plan_in_transaction(
     // Off -> On must not reactivate a historical Demand. The immediate
     // transaction serializes this check with policy revocation and the plan
     // mutation; identical request-key replays above remain read-only.
-    let authorized: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM sa_mandates m
-            JOIN sa_tickets t ON t.id=m.ticket_id
-            JOIN sa_orchestrations o ON o.id=t.orchestration_id
-            WHERE t.id=?1 AND m.revoked=0 AND m.expires_at>?2
-              AND m.policy_revision=t.policy_revision AND t.policy_revision=o.policy_revision
-              AND m.project_id=t.project_id AND t.project_id=o.project_id
-              AND m.actor=t.actor AND trim(m.authorization_id)<>''
-              AND m.allowed_side_effects=0 AND m.allowed_tools='[]' AND o.enabled=1
-         )",
-        params![ticket_id,storage::now()], |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
-    if !authorized {
+    if !super::read_only_mandate_scope_current(store, ticket_id, storage::now())? {
         return Err("Original Demand mandate expired, was revoked or differs from current Team policy; new WorkItem planning denied.".into());
     }
     // An unreviewed structured Coordinator plan cannot be resolved by an
@@ -481,6 +468,14 @@ fn plan_in_transaction(
     // Identical historical request-key replays already returned above.
     if route.is_none() && super::unreviewed_coordinator_plan(store, &ticket)? {
         return Err("Review each Coordinator WorkItem with an explicit Worker ID and routing rationale.".into());
+    }
+    // A new multi-worker plan item must never implicitly select the original
+    // default Worker. Keep exact historical replays above and single-worker
+    // legacy plans compatible; explicit routes still require native admission.
+    if route.is_none() && super::roster::ticket_profile(store, ticket_id)?
+        .is_some_and(|profile| profile.members.iter().filter(|member| member.role == "worker").count() > 1)
+    {
+        return Err("Multi-worker plans require an explicit Worker ID and routing rationale for each new WorkItem.".into());
     }
     if let Some((worker, _)) = route {
         if super::roster::ticket_profile(store, ticket_id)?.is_none() {
@@ -1594,6 +1589,17 @@ mod headless_tests {
         let root = plan(&store, id, ticket.revision, "root", "Inspect root", None).unwrap();
         let revision = superagent::get_ticket(&store, id).unwrap().revision;
         let next = decode_plan(r#"[{"requestKey":"another","summary":"Inspect another item"}]"#).unwrap();
+        let original_issuer = superagent::mandate(&store, id).unwrap().authorization_id;
+        for invalid in ["\t", "\n", "\u{2003}"] {
+            store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+                params![id, invalid]).unwrap();
+            assert!(plan_batch(&store, id, revision, &next).unwrap_err().contains("mandate expired"));
+            assert_eq!(superagent::get_ticket(&store, id).unwrap().revision, revision);
+            assert_eq!(list(&store, id, 100).unwrap().0.len(), 1);
+            assert_eq!(plan(&store, id, ticket.revision, "root", "Inspect root", None).unwrap().id, root.id);
+        }
+        store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+            params![id, original_issuer]).unwrap();
         let expiry = superagent::mandate(&store, id).unwrap().expires_at;
         store.db.execute("UPDATE sa_mandates SET expires_at=?2 WHERE ticket_id=?1",
             params![id, storage::now()-1]).unwrap();

@@ -27,6 +27,14 @@ accepted by this operator-invoked Events adapter. Each review/comment is only
 recorded against the typed `pull:<number>` subject. It is never a native
 SuperAgent Council pass.
 
+When complete review metadata is available, the same numeric review ID must
+refer to the same PR and reviewed commit across all event classes in a Team
+and its independently attested repository. Legitimate state changes (such as
+a dismissal) remain separate observations. A conflicting thread or commit
+rolls back the entire receipt batch, including newly established source pins
+and cursor updates. Other Teams and repositories do not participate in this
+identity check. Missing legacy metadata remains unknown.
+
 For PR lifecycle/review events, a GitHub Events payload that includes both
 `payload.number` and `payload.pull_request.number` must agree. If the PR
 payload includes a base repository ID, it must match the independently

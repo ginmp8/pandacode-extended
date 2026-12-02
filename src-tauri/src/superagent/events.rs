@@ -2402,6 +2402,32 @@ fn record_review_observation(
         // A replay cannot retroactively attest missing legacy metadata.
         return Ok(());
     }
+    // GitHub's review ID identifies one review of one PR revision. Separate
+    // source classes (created, updated, dismissed) may observe the same ID,
+    // but must not relocate it to another thread or commit. Check only this
+    // Team and the independently pinned numeric repository: neither a
+    // similarly named repository nor another Team's private history may
+    // influence this receipt. Review state itself can legitimately change.
+    let conflicting_identity: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM sa_pr_review_observations prior
+           JOIN sa_event_decisions d
+             ON d.source_id=prior.source_id AND d.delivery_id=prior.delivery_id
+           JOIN sa_event_sources origin ON origin.id=prior.source_id
+           JOIN sa_source_repository_identity origin_repo ON origin_repo.source_id=origin.id
+           JOIN sa_event_sources current
+             ON current.id=?1 AND current.orchestration_id=origin.orchestration_id
+           JOIN sa_source_repository_identity current_repo
+             ON current_repo.source_id=current.id AND current_repo.repository_id=origin_repo.repository_id
+           WHERE prior.review_id=?2
+             AND (d.subject_key<>?3 OR prior.commit_sha<>?4 COLLATE NOCASE)
+         )",
+        params![&event.source_id,review.0,&event.subject_key,&review.2],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if conflicting_identity {
+        return Err("Authenticated review identity conflicts with its original PR or commit; cursor unchanged.".into());
+    }
     tx.execute(
         "INSERT INTO sa_pr_review_observations
          (source_id,delivery_id,review_id,review_state,commit_sha)
@@ -7825,6 +7851,72 @@ mod tests {
         let reopened = Store::open(&path).unwrap();
         let linked = serde_json::to_value(linked_decisions(&reopened, "review-ticket", 10).unwrap()).unwrap();
         assert!(linked.as_array().unwrap().iter().any(|row| row["reviewState"] == "changes_requested"));
+    }
+
+    #[test]
+    fn authenticated_review_identity_cannot_move_between_prs_or_commits_across_sources() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "review-ticket", "orch");
+        let submitted = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "pull_request_review.submitted").unwrap();
+        let submitted = set_mode(&store, &submitted.id, submitted.policy_revision, "observe").unwrap();
+        let updated = create_source(&store, "orch", "test/fixture", "trusted-bot",
+            "pull_request_review.updated").unwrap();
+        let updated = set_mode(&store, &updated.id, updated.policy_revision, "observe").unwrap();
+        let identity = ObserveFeedContext {
+            repository_id:73, operator_id:Some(101), background_team_revision:None,
+        };
+        let sha = "1234567890abcdef1234567890abcdef12345678";
+        let first = serde_json::json!([{
+            "id":"5000189991","created_at":"2026-11-12T09:00:00Z",
+            "type":"PullRequestReviewEvent","repo":{"name":"test/fixture","id":73},
+            "actor":{"login":"trusted-bot","id":202},
+            "payload":{"action":"created","pull_request":{"number":88},
+                "review":{"id":77,"state":"approved","commit_id":sha}}
+        }]);
+        let poll = |store: &Store, src: &EventSource, raw: &serde_json::Value|
+            poll_authenticated_events_with_repository_id_scoped(
+                store, src, 0, raw, "operator", 1, identity,
+            );
+        assert_eq!(poll(&store, &submitted, &first).unwrap().recorded, 1);
+        let mut second = first.clone();
+        second[0]["id"] = serde_json::json!("5000189992");
+        second[0]["payload"]["action"] = serde_json::json!("updated");
+        second[0]["payload"]["review"]["state"] = serde_json::json!("commented");
+
+        // A separate event-class subscription must not relocate the same
+        // review ID to a different PR or reviewed commit.
+        let mut wrong_pr = second.clone();
+        wrong_pr[0]["payload"]["pull_request"]["number"] = serde_json::json!(99);
+        assert!(poll(&store, &updated, &wrong_pr).is_err());
+        let mut wrong_sha = second.clone();
+        wrong_sha[0]["payload"]["review"]["commit_id"] =
+            serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(poll(&store, &updated, &wrong_sha).is_err());
+        assert_eq!(source(&store, &updated.id).unwrap().last_sequence, 0);
+        assert!(list_decisions(&store, &updated.id, 10).unwrap().is_empty());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_source_repository_identity WHERE source_id=?1",
+            [&updated.id], |row| row.get::<_,i64>(0),
+        ).unwrap(), 0, "conflicting batch must also roll back its new source pin");
+
+        // Legitimate updates preserve identity but may change the state.
+        assert_eq!(poll(&store, &updated, &second).unwrap().recorded, 1);
+        assert_eq!(poll(&store, &updated, &second).unwrap().duplicates, 1);
+        link_thread(&store, &submitted.id, "review-ticket", "pull:88").unwrap();
+        assert_eq!(linked_decisions(&store, "review-ticket", 10).unwrap().len(), 2);
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let current = source(&reopened, &updated.id).unwrap();
+        wrong_sha[0]["id"] = serde_json::json!("5000189993");
+        let window = serde_json::json!([wrong_sha[0].clone(), second[0].clone()]);
+        assert!(poll(&reopened, &current, &window).is_err());
+        assert_eq!(source(&reopened, &updated.id).unwrap().last_sequence, 5_000_189_992);
+        assert_eq!(linked_decisions(&reopened, "review-ticket", 10).unwrap().len(), 2);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(super::super::get_ticket(&reopened, "review-ticket").unwrap().state, "queued");
     }
 
     #[test]

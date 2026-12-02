@@ -1,5 +1,5 @@
 // Warm paths for the inspector's Changes view: the viewer module, its worker pool and
-// themes start after the app's first paint, and the pool warms the grammars of the
+// themes start when a visible Changes view needs them, and the pool warms the grammars of the
 // files in the current git status first. The patch splitting here is shared with
 // mounting, so every viewer derives the same pool cache keys.
 
@@ -28,10 +28,15 @@ export function preloadDiffs(): Promise<unknown> {
   return preloaded;
 }
 
-/** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
-export function preloadDiffsAfterPaint(): void {
-  if (preloaded || backgroundPaused) return;
-  requestAnimationFrame(() => setTimeout(() => { if (!backgroundPaused) void preloadDiffs(); }, 0));
+let preloadScheduled = false;
+/** Warm after paint only while the requesting view still needs speculative diff work. */
+export function preloadDiffsAfterPaint(isWanted: () => boolean = () => true): void {
+  if (preloaded || preloadScheduled || backgroundPaused || !isWanted()) return;
+  preloadScheduled = true;
+  requestAnimationFrame(() => setTimeout(() => {
+    preloadScheduled = false;
+    if (!backgroundPaused && isWanted()) void preloadDiffs();
+  }, 0));
 }
 
 let changedNames: string[] = [];

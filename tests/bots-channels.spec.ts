@@ -93,6 +93,28 @@ test.describe('shared bot channels', () => {
     await expect(changes).toBeVisible();
   });
 
+  test('Channel navigation does not start a cold diff engine until Changes is requested', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.addInitScript(() => {
+      localStorage.setItem('pandacode.inspector.tabs', JSON.stringify({ open: ['changes', 'files'], selected: 'files' }));
+    });
+    const diffRequests: string[] = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.pathname === '/src/diff-viewer.ts') diffRequests.push(url.pathname);
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(page.locator('.bc-channel')).toHaveAttribute('data-channel-id', 'sample-launch');
+    await refreshUnchangedChannel(page, 'sample-launch');
+    expect(diffRequests, 'unrelated Channel work must not warm a cold diff viewer').toEqual([]);
+    await page.getByRole('button', { name: 'Back to conversation' }).click();
+    await page.locator('#inspector .inspector-tab[data-view="changes"] .inspector-tab-button').click();
+    await expect(page.locator('#inspector-content .changes-view')).toBeVisible();
+    await expect(page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]').first()).toBeVisible();
+    expect(diffRequests.length).toBeGreaterThan(0);
+  });
+
   test('retains the Channel Back control through a native detail refresh', async ({ page }) => {
     test.setTimeout(60_000);
     await showBots(page);

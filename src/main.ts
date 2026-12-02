@@ -5272,6 +5272,12 @@ function renderInspector(): void {
     return;
   }
   if (!state.git?.isRepo) { target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>'; return; }
+  // Do not fetch or highlight project patches behind a closed inspector.
+  // Retain an existing view for reopening the same checkout.
+  if (!visible) return;
+  preloadDiffsAfterPaint(() => state.inspector && !inspectorSuppressed && !state.sharedChannelId
+    && state.inspectorTab === 'changes' && !state.selectedKind
+    && Boolean(state.git?.isRepo && state.git.files.length));
   showChangesView(target, changesKey);
 }
 async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }): Promise<void> {
@@ -7010,7 +7016,6 @@ function leaveSharedChannel(): void {
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelFromBottom = null;
   setBackgroundDiffsPaused(false);
-  preloadDiffsAfterPaint();
   state.sharedChannelRequest++;
   syncChannelWorkingLabel();
 }
@@ -7939,6 +7944,4 @@ renderThemeToggle(); render(); renderInspector();
 // A failed boot still ends in a usable empty state (its error is reported by run()).
 bootPending = boot().finally(() => { bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });
 run(bootPending);
-// The diff engine (module, highlighter workers, themes) starts right after the first paint.
-preloadDiffsAfterPaint();
 if (!preview) initializeNativeAppearance();

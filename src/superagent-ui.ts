@@ -1062,8 +1062,8 @@ let demandArchived = false;
             'pull_request_review_comment.created','check_run.completed']
             .map(kind => '<option value="' + kind + '">' + kind + '</option>').join('') +
           '</select></label><button type="submit">Add source (Off)</button></form>' +
-          (sources.some(src => src.mode === 'observe' && src.eventKind !== 'check_run.completed')
-            ? '<button type="button" data-sa-source-poll-team>Poll all enabled GitHub Events sources</button>'
+          (sources.some(src => src.mode === 'observe')
+            ? '<button type="button" data-sa-source-poll-team>Poll all enabled GitHub sources</button>'
             : '') +
           '<ul class="sa-tickets sa-source-list">' +
           (sourceRows || '<li class="sa-empty">No event sources configured.</li>') + '</ul>' +
@@ -3394,11 +3394,12 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-source-poll-team')) {
       const teamId = selected;
       if (!teamId || !sourcesLoaded ||
-          !sources.some(src => src.mode === 'observe' && src.eventKind !== 'check_run.completed')) return;
+          !sources.some(src => src.mode === 'observe')) return;
       void work(async () => {
         const summary = await call<{
           orchestrationId:string; observationalOnly:boolean; skippedOff:number; skippedCheckRuns:number;
           observed:Array<{scanned:number;recorded:number;duplicates:number;selfIgnored:number;pagesFetched:number}>;
+          observedChecks?:Array<{observed:number;duplicates:number;pendingSkipped:number;historicalSkipped:number;observationalOnly:boolean;authorizationIssued:boolean;councilApproved:boolean}>;
         }>('superagent_source_poll_team_authenticated', {orchestrationId:teamId});
         if (summary.orchestrationId !== teamId || !summary.observationalOnly ||
             !Array.isArray(summary.observed)) {
@@ -3412,11 +3413,25 @@ let demandArchived = false;
           tot.pagesFetched += item.pagesFetched;
           return tot;
         }, {scanned:0,recorded:0,duplicates:0,selfIgnored:0,pagesFetched:0});
+        const checks = summary.observedChecks ?? [];
+        if (!Array.isArray(checks) || checks.some(item => !item.observationalOnly ||
+            item.authorizationIssued !== false || item.councilApproved !== false ||
+            ![item.observed,item.duplicates,item.pendingSkipped,item.historicalSkipped]
+              .every(value => Number.isSafeInteger(value) && value >= 0))) {
+          throw new Error('Native linked PR Checks response is not an observational receipt.');
+        }
+        const checkCounts = checks.reduce((tot,item) => ({
+          observed:tot.observed+item.observed,duplicates:tot.duplicates+item.duplicates,
+          pending:tot.pending+item.pendingSkipped,historical:tot.historical+item.historicalSkipped,
+        }),{observed:0,duplicates:0,pending:0,historical:0});
+        const checkFeedback = checks.length ? checks.length + ' linked PR(s): ' +
+          checkCounts.observed + ' checks recorded, ' + checkCounts.duplicates + ' duplicate, ' +
+          checkCounts.pending + ' pending skipped, ' + checkCounts.historical + ' historical skipped. ' : '';
         feedback = 'Authenticated Team Observe: ' + summary.observed.length + ' source(s), ' +
           counts.scanned + ' scanned across ' + counts.pagesFetched + ' page(s), ' +
           counts.recorded + ' recorded, ' + counts.duplicates + ' duplicate, ' +
           counts.selfIgnored + ' self-authored ignored. ' +
-          summary.skippedOff + ' Off and ' + summary.skippedCheckRuns +
+          checkFeedback + summary.skippedOff + ' Off and ' + summary.skippedCheckRuns +
           ' Check Run source(s) skipped. No tasks or effects started.';
         await reload();
       });

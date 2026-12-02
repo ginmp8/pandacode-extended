@@ -3128,8 +3128,8 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --observe-source <id> Authenticated one-shot GitHub Observe poll for an activated source; exit.
                          No Auto, inferred task, webhook or external write.
   --observe-team-sources <team-id>
-                         Observe every enabled GitHub Events source of a Team once.
-                         Off and Checks-only sources are skipped without requests;
+                         Observe enabled Events and explicitly linked PR Checks (max 12 links).
+                         Off and unlinked Checks sources are skipped without requests;
                          failures exit nonzero; earlier receipts remain durable.
   --observe-check-run <id> <check-run-id>
                          Verify one completed GitHub Checks API result for an Observe source;

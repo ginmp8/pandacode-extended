@@ -1627,7 +1627,7 @@ test('Off source never polls GitHub and Observe only records authenticated nativ
   expect(calls.filter(c=>c==='superagent_submit'||c==='superagent_dispatch_worker')).toHaveLength(0);
 });
 
-test('Team Observe batches only enabled authenticated GitHub Events sources without work', async ({page}) => {
+test('Team Observe batches authenticated Events and linked PR Checks without work', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {
@@ -1662,6 +1662,8 @@ test('Team Observe batches only enabled authenticated GitHub Events sources with
         if(args?.orchestrationId!=='team-1') throw Error('Cross-Team Observe denied');
         return {
           orchestrationId:'team-1',observationalOnly:true,skippedOff:1,skippedCheckRuns:1,
+          observedChecks:[{observed:2,duplicates:1,pendingSkipped:1,historicalSkipped:0,
+            observationalOnly:true,authorizationIssued:false,councilApproved:false}],
           observed:[
             {scanned:3,recorded:1,duplicates:2,selfIgnored:0,pagesFetched:1},
             {scanned:2,recorded:2,duplicates:0,selfIgnored:1,pagesFetched:1},
@@ -1674,12 +1676,15 @@ test('Team Observe batches only enabled authenticated GitHub Events sources with
   const host = page.locator('#sa-team-observe');
   await host.getByRole('button',{name:'Sources',exact:true}).click();
   await host.getByRole('button',{name:'Load sources'}).click();
-  await host.getByRole('button',{name:'Poll all enabled GitHub Events sources'}).click();
+  await host.getByRole('button',{name:'Poll all enabled GitHub sources'}).click();
   await expect(host.getByRole('status').filter({
     hasText:'2 source(s), 5 scanned across 2 page(s), 3 recorded, 2 duplicate, 1 self-authored ignored',
   })).toBeVisible();
   await expect(host.getByRole('status').filter({
     hasText:'1 Off and 1 Check Run source(s) skipped. No tasks or effects started.',
+  })).toBeVisible();
+  await expect(host.getByRole('status').filter({
+    hasText:'1 linked PR(s): 2 checks recorded, 1 duplicate, 1 pending skipped, 0 historical skipped.',
   })).toBeVisible();
   const called = await page.evaluate(
     () => (window as unknown as {saTeamObserveCalls:string[]}).saTeamObserveCalls,

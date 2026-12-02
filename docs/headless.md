@@ -658,12 +658,16 @@ operator-initiated invocation safely deduplicates them. This is a bounded
 snapshot, **not** continuous CI subscription, a complete quality gate, or a
 Council verdict.
 
-The explicit `--observe-team-sources` command processes every enabled GitHub
-Events source configured for one Team using the same individual authenticated
-adapter and native policy checks. Off sources and Observe Check Run sources
-are skipped without making requests; Check Runs still require an exact ID
-through `--observe-check-run`. Each source commits its own immutable receipts
-and cursor. On a provider error or source-policy change, the batch exits
+The explicit `--observe-team-sources` command processes enabled GitHub Events
+sources and up to 12 explicitly linked PR Checks per Team using the same
+individual authenticated adapters and native policy checks. Off and unlinked
+Check Run sources are skipped without making requests. A Checks-only Team
+with an explicit PR link can use this command. The batch freezes the selected
+source revisions and Ticket/link identities before network I/O, rechecks them
+before each linked request and again at settlement. Overflow fails before
+network I/O; use individual linked PR Checks instead. Each source or PR link
+commits its own immutable receipts and cursor. Check receipts are reported
+separately as `observedChecks`; they do not approve work or authorize writes. On a provider error or source-policy change, the batch exits
 nonzero; earlier successfully committed source observations are retained.
 Re-running is idempotent for unchanged provider delivery IDs, and there is no
 batch-wide promise of atomic rollback or a gap-free live subscription.

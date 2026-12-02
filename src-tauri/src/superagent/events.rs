@@ -2697,22 +2697,83 @@ fn fetch_authenticated_github_window(
 pub(crate) struct TeamObserveBatch {
     pub orchestration_id: String,
     pub observed: Vec<AuthenticatedPoll>,
+    pub observed_checks: Vec<serde_json::Value>,
     pub skipped_off: usize,
     pub skipped_check_runs: usize,
     pub observational_only: bool,
+}
+
+const TEAM_LINKED_CHECK_LIMIT: usize = 12;
+
+/// Freeze the exact explicit links and source revisions in one read snapshot.
+/// Never silently truncate the batch or discover new PRs from remote data.
+fn team_observe_plan(store: &Store, team: &str)
+    -> Result<(Vec<EventSource>, Vec<LinkedPrCheckContext>)>
+{
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let sources = list_sources(store, team)?;
+    let links = {
+        let mut stmt = tx.prepare(
+            "SELECT l.source_id,l.ticket_id,l.subject_key FROM sa_source_thread_links l
+             JOIN sa_event_sources s ON s.id=l.source_id
+             JOIN sa_tickets t ON t.id=l.ticket_id
+             WHERE s.orchestration_id=?1 AND t.orchestration_id=?1
+               AND s.mode='observe' AND s.event_kind='check_run.completed'
+               AND l.subject_key LIKE 'pull:%'
+             ORDER BY s.id,l.subject_key,l.ticket_id LIMIT ?2",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![team,TEAM_LINKED_CHECK_LIMIT+1], |row| {
+            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))
+        }).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+    };
+    if links.len() > TEAM_LINKED_CHECK_LIMIT {
+        return Err("Team Observe exceeds 12 linked PRs; use individual linked PR Checks.".into());
+    }
+    let mut checks = Vec::with_capacity(links.len());
+    for (source_id,ticket_id,pull_key) in links {
+        let selected = sources.iter().find(|s| s.id == source_id)
+            .ok_or("Linked Check source unavailable in Team snapshot.")?;
+        checks.push(LinkedPrCheckContext {
+            source: selected.clone(),
+            revision_and_links: issue_pull_context_fence(store,&ticket_id)?,
+            ticket_id, pull_key, background_team_revision: None,
+        });
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((sources,checks))
+}
+
+fn preflight_team_linked_pr_check(store: &Store, context: &LinkedPrCheckContext) -> Result<()> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    recheck_linked_pr_check_context(store, context)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// An operator may inspect several enabled event classes with one bounded
 /// headless command. Each source retains its own durable transaction/cursor:
 /// an error stops the batch, but previously committed receipts remain valid.
 /// Retry is safe through the existing immutable delivery-id deduplication.
+#[cfg(test)]
 fn observe_team_sources_with<F>(
-    store: &Store, orchestration_id: &str, mut fetch: F,
+    store: &Store, orchestration_id: &str, fetch: F,
 ) -> Result<TeamObserveBatch>
 where
     F: FnMut(&EventSource, i64) -> Result<(String, serde_json::Value, usize, u64, u64)>,
 {
-    let sources = list_sources(store, orchestration_id)?;
+    observe_team_sources_with_checks(store, orchestration_id, fetch,
+        |_,_| panic!("Unexpected linked PR Checks request"))
+}
+
+fn observe_team_sources_with_checks<F,C>(
+    store: &Store, orchestration_id: &str, mut fetch: F, mut fetch_checks: C,
+) -> Result<TeamObserveBatch>
+where
+    F: FnMut(&EventSource, i64) -> Result<(String, serde_json::Value, usize, u64, u64)>,
+    C: FnMut(&str, &str) -> Result<(String, serde_json::Value, serde_json::Value, u64)>,
+{
+    let (sources,checks) = team_observe_plan(store, orchestration_id)?;
     let mut observed = Vec::new();
     let mut skipped_off = 0;
     let mut skipped_check_runs = 0;
@@ -2723,7 +2784,9 @@ where
             continue;
         }
         if selected.event_kind == "check_run.completed" {
-            skipped_check_runs += 1;
+            if !checks.iter().any(|context| context.source.id == selected.id) {
+                skipped_check_runs += 1;
+            }
             continue;
         }
         // Each source has an independent policy, cursor and receipt transaction.
@@ -2760,18 +2823,31 @@ where
             Err(reason) => failures.push(format!("{}: {}", selected.id, reason)),
         }
     }
+    let mut observed_checks = Vec::new();
+    for context in checks {
+        let result = (|| -> Result<serde_json::Value> {
+            preflight_team_linked_pr_check(store,&context)?;
+            let (operator,pull,listing,repository_id) =
+                fetch_checks(&context.source.repository,&context.pull_key)?;
+            commit_authenticated_linked_pr_checks(store,&context,&pull,&listing,&operator,repository_id)
+        })();
+        match result {
+            Ok(receipt) => observed_checks.push(receipt),
+            Err(reason) => failures.push(format!("{} {}: {}",context.source.id,context.pull_key,reason)),
+        }
+    }
     if !failures.is_empty() {
         return Err(format!(
-            "GitHub Observe batch incomplete: {} source(s) succeeded, {} failed; retry after inspecting: {}",
-            observed.len(), failures.len(), failures.join("; "),
+            "GitHub Observe batch incomplete: {} source(s)/PR link(s) succeeded, {} failed; retry after inspecting: {}",
+            observed.len()+observed_checks.len(), failures.len(), failures.join("; "),
         ));
     }
-    if observed.is_empty() {
-        return Err("Team has no enabled GitHub Events Observe sources; no network request made.".into());
+    if observed.is_empty() && observed_checks.is_empty() {
+        return Err("Team has no enabled GitHub Events Observe sources or linked PR Checks; no network request made.".into());
     }
     Ok(TeamObserveBatch {
         orchestration_id: orchestration_id.to_owned(),
-        observed, skipped_off, skipped_check_runs, observational_only: true,
+        observed, observed_checks, skipped_off, skipped_check_runs, observational_only: true,
     })
 }
 
@@ -2782,11 +2858,11 @@ pub(crate) fn headless_observe_team_sources(
     database_path: &std::path::Path, orchestration_id: &str,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
-    let batch = observe_team_sources_with(&store, orchestration_id, |selected, since| {
+    let batch = observe_team_sources_with_checks(&store, orchestration_id, |selected, since| {
         fetch_authenticated_github_window(
             &selected.repository, since, selected.last_sequence,
         )
-    })?;
+    }, fetch_authenticated_linked_pr_checks)?;
     serde_json::to_string_pretty(&batch).map_err(|e| e.to_string())
 }
 
@@ -2975,9 +3051,9 @@ pub async fn superagent_source_poll_team_authenticated(
     window: tauri::WebviewWindow, state: State<'_,AppState>, orchestration_id: String,
 ) -> Result<TeamObserveBatch> {
     require_main_window(&window)?;
-    let sources = {
+    let (sources,checks) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        list_sources(&store, &orchestration_id)?
+        team_observe_plan(&store, &orchestration_id)?
     };
     let mut observed = Vec::new();
     let mut skipped_off = 0;
@@ -2989,7 +3065,9 @@ pub async fn superagent_source_poll_team_authenticated(
             continue;
         }
         if selected.event_kind == "check_run.completed" {
-            skipped_check_runs += 1;
+            if !checks.iter().any(|context| context.source.id == selected.id) {
+                skipped_check_runs += 1;
+            }
             continue;
         }
         match poll_source_authenticated(&state, &selected.id, None, Some(selected.policy_revision)).await {
@@ -2997,17 +3075,37 @@ pub async fn superagent_source_poll_team_authenticated(
             Err(reason) => failures.push(format!("{}: {}", selected.id, reason)),
         }
     }
+    let mut observed_checks = Vec::new();
+    for context in checks {
+        let result: Result<serde_json::Value> = async {
+            {
+                let store = state.store.lock().map_err(|e| e.to_string())?;
+                preflight_team_linked_pr_check(&store,&context)?;
+            }
+            let repository = context.source.repository.clone();
+            let key = context.pull_key.clone();
+            let (operator,pull,listing,repository_id) = tokio::task::spawn_blocking(move ||
+                fetch_authenticated_linked_pr_checks(&repository,&key)
+            ).await.map_err(|e| e.to_string())??;
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            commit_authenticated_linked_pr_checks(&store,&context,&pull,&listing,&operator,repository_id)
+        }.await;
+        match result {
+            Ok(receipt) => observed_checks.push(receipt),
+            Err(reason) => failures.push(format!("{} {}: {}",context.source.id,context.pull_key,reason)),
+        }
+    }
     if !failures.is_empty() {
         return Err(format!(
-            "GitHub Observe batch incomplete: {} source(s) succeeded, {} failed; retry after inspecting: {}",
-            observed.len(), failures.len(), failures.join("; "),
+            "GitHub Observe batch incomplete: {} source(s)/PR link(s) succeeded, {} failed; retry after inspecting: {}",
+            observed.len()+observed_checks.len(), failures.len(), failures.join("; "),
         ));
     }
-    if observed.is_empty() {
-        return Err("Team has no enabled GitHub Events Observe sources; no network request made.".into());
+    if observed.is_empty() && observed_checks.is_empty() {
+        return Err("Team has no enabled GitHub Events Observe sources or linked PR Checks; no network request made.".into());
     }
     Ok(TeamObserveBatch {
-        orchestration_id, observed, skipped_off, skipped_check_runs,
+        orchestration_id, observed, observed_checks, skipped_off, skipped_check_runs,
         observational_only: true,
     })
 }
@@ -3344,6 +3442,22 @@ fn linked_pr_check_context_scoped(store: &Store, source_id: &str, ticket_id: &st
     })
 }
 
+fn recheck_linked_pr_check_context(store: &Store, context: &LinkedPrCheckContext)
+    -> Result<EventSource>
+{
+    let selected = &context.source;
+    let current = linked_pr_check_source(
+        store, &selected.id, &context.ticket_id, &context.pull_key,
+    )?;
+    if current.policy_revision != selected.policy_revision {
+        return Err("Linked PR Check source policy changed during authenticated fetch.".into());
+    }
+    if issue_pull_context_fence(store, &context.ticket_id)? != context.revision_and_links {
+        return Err("Ticket revision or source links changed during authenticated Check fetch.".into());
+    }
+    Ok(current)
+}
+
 const LINKED_PR_CHECK_PAGE_SIZE: usize = 100;
 const LINKED_PR_CHECK_MAX_PAGES: usize = 3;
 const LINKED_PR_CHECK_LIMIT: usize = LINKED_PR_CHECK_PAGE_SIZE * LINKED_PR_CHECK_MAX_PAGES;
@@ -3582,16 +3696,7 @@ fn observe_linked_pr_check_batch(
         return Err("Linked PR Check batch exceeds the native limit.".into());
     }
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let selected = &context.source;
-    let current = linked_pr_check_source(
-        store, &selected.id, &context.ticket_id, &context.pull_key,
-    )?;
-    if current.policy_revision != selected.policy_revision {
-        return Err("Linked PR Check source policy changed during authenticated fetch.".into());
-    }
-    if issue_pull_context_fence(store, &context.ticket_id)? != context.revision_and_links {
-        return Err("Ticket revision or source links changed during authenticated Check fetch.".into());
-    }
+    let current = recheck_linked_pr_check_context(store, context)?;
     if let Some(revision) = context.background_team_revision {
         // The same receipt transaction checks Team disable/re-enable ABA,
         // including pending-only batches with no per-run receipt writes.
@@ -3658,7 +3763,7 @@ fn observe_linked_pr_check_batch(
             continue;
         }
         let receipt = observe_authenticated_check_run_in_tx(
-            store, &tx, selected, *id, raw, signed_in, repository_id,
+            store, &tx, &context.source, *id, raw, signed_in, repository_id,
         )?;
         if receipt.duplicate { duplicates += 1; }
         else if receipt.decision == "observed_permitted" { observed += 1; }
@@ -9789,6 +9894,82 @@ mod tests {
         assert!(list_decisions(&reopened, &fresh.id, 10).unwrap().is_empty());
         assert_eq!(source(&reopened, &fresh.id).unwrap().last_sequence, 0);
         assert!(list_decisions(&reopened, &peer.id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn team_observe_batch_includes_only_explicit_linked_checks_and_replays_safely() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "check-ticket", "orch");
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "check_run.completed").unwrap();
+        link_thread(&store, &off.id, "check-ticket", "pull:42").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let unlinked = create_source(&store, "orch", "owner/other", "trusted-bot",
+            "check_run.completed").unwrap();
+        set_mode(&store, &unlinked.id, unlinked.policy_revision, "observe").unwrap();
+        let disabled = create_source(&store, "orch", "owner/off", "trusted-bot",
+            "check_run.completed").unwrap();
+        link_thread(&store, &disabled.id, "check-ticket", "pull:43").unwrap();
+        let sha = "0123456789012345678901234567890123456789";
+        let pull = serde_json::json!({
+            "id":99,"number":42,"html_url":"https://github.com/owner/repo/pull/42",
+            "base":{"repo":{"id":1,"full_name":"owner/repo"}},"head":{"sha":sha}
+        });
+        let listing = serde_json::json!({"total_count":1,"check_runs":[{
+            "id":390,"status":"completed","conclusion":"success",
+            "head_sha":sha,"completed_at":(chrono::Utc::now()+chrono::Duration::seconds(2)).to_rfc3339(),
+            "app":{"slug":"trusted-bot","id":44},
+            "pull_requests":[{"id":99,"number":42,"head":{"sha":sha},
+                "base":{"repo":{"id":1,"url":"https://api.github.com/repos/owner/repo"}}}]
+        }]});
+        let mut requests = 0;
+        let mut fetch = |repository: &str, key: &str| {
+            requests += 1;
+            assert_eq!((repository,key), ("owner/repo","pull:42"));
+            Ok(("operator".into(),pull.clone(),listing.clone(),1))
+        };
+        let first = observe_team_sources_with_checks(&store,"orch",
+            |_,_| panic!("Checks-only Team must not request Events"),&mut fetch).unwrap();
+        assert!(first.observed.is_empty());
+        assert_eq!(first.observed_checks.len(),1);
+        assert_eq!(first.observed_checks[0]["observed"],1);
+        assert_eq!((first.skipped_off,first.skipped_check_runs),(1,1));
+        assert!(first.observational_only);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let replay = observe_team_sources_with_checks(&reopened,"orch",
+            |_,_| panic!("No Events request"),&mut fetch).unwrap();
+        assert_eq!(replay.observed_checks[0]["duplicates"],1);
+        assert_eq!(requests,2);
+        assert_eq!(list_decisions(&reopened,&on.id,10).unwrap().len(),1);
+        assert!(list_decisions(&reopened,&disabled.id,10).unwrap().is_empty());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates",[],
+            |r| r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_tickets",[],
+            |r| r.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn team_checks_snapshot_rejects_reactivated_source_before_network() {
+        let (store, _) = fixture();
+        insert_manual_ticket(&store,"check-ticket","orch");
+        let off = create_source(&store,"orch","owner/repo","trusted-bot",
+            "check_run.completed").unwrap();
+        link_thread(&store,&off.id,"check-ticket","pull:42").unwrap();
+        let on = set_mode(&store,&off.id,off.policy_revision,"observe").unwrap();
+        let (_,checks) = team_observe_plan(&store,"orch").unwrap();
+        assert_eq!(checks.len(),1);
+        let disabled = set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
+        set_mode(&store,&disabled.id,disabled.policy_revision,"observe").unwrap();
+        assert!(preflight_team_linked_pr_check(&store,&checks[0]).is_err());
+        let (_,fresh) = team_observe_plan(&store,"orch").unwrap();
+        assert!(preflight_team_linked_pr_check(&store,&fresh[0]).is_ok());
+        for number in 100..112 {
+            link_thread(&store,&on.id,"check-ticket",&format!("pull:{number}")).unwrap();
+        }
+        assert!(observe_team_sources_with_checks(&store,"orch",
+            |_,_| panic!("Overflow must precede network IO"),
+            |_,_| panic!("Overflow must precede network IO")).is_err());
     }
 
     #[test]

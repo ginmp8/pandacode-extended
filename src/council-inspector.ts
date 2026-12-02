@@ -13,11 +13,9 @@ function nonNegativeCount(value: number | null | undefined): string {
     ? String(value) : 'unknown';
 }
 
-function observedProviderCost(amount: number | null | undefined, currency: string | null | undefined): string {
-  return typeof amount === 'number' && Number.isFinite(amount) && amount >= 0
-    && typeof currency === 'string' && currency.trim().length > 0
-    ? amount + ' ' + currency : 'unknown';
-}
+// Native Council currently emits only usageProvenance: 'unknown'. Neither a
+// numeric field nor a model claim is a verified provider billing receipt.
+const UNKNOWN_PROVIDER_USAGE = 'Provider tokens unknown · Cost unknown';
 
 /** The native aggregate includes retired attempts, but only current reservations may expose leaves. */
 function composedAttemptBreakdown(total: number, retired: number | null | undefined): string {
@@ -342,11 +340,6 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       // reviewer score or billable usage in this read-only inspection.
       const score = typeof a.score === 'number' && Number.isFinite(a.score)
         && a.score >= 0 && a.score <= 10 ? a.score.toFixed(1) + '/10' : 'No native score';
-      const usage = Number.isSafeInteger(a.tokenCount) && a.tokenCount !== null
-        && a.tokenCount >= 0 ? a.tokenCount + ' tokens' : 'Tokens unknown';
-      const cost = typeof a.costAmount === 'number' && Number.isFinite(a.costAmount)
-        && a.costAmount >= 0 && a.costCurrency
-        ? a.costAmount + ' ' + a.costCurrency : 'Cost unknown';
       const observed = observedDuration('Queue', a.queueWaitMs) + ' · ' +
         observedDuration('Observed span (last update)', a.observedSpanMs);
       const attributed = reported.filter(f => f.workerId === a.workerId && f.round === a.round);
@@ -365,7 +358,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       return '<li><strong>' + escape(a.name + ' — ' + a.lens) + '</strong> ' +
         escape(a.reviewerSource.replace('_', ' ') + ' · ' + a.status + ' · ' + score) +
         '<small>Provider: ' + escape(a.provider + ' / ' + a.model + ' · ' + observed +
-        ' · ' + usage + ' · ' + cost + ' (' + a.usageProvenance + ')') + '</small>' + drilldown + '</li>';
+        ' · Tokens unknown · Cost unknown (unknown)') + '</small>' + drilldown + '</li>';
     }).join('');
     return '<section aria-label="Review round ' + round + '"><h4>Round ' + round +
       '</h4><ul>' + entries + '</ul></section>';
@@ -394,8 +387,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
             ' · Observed span ' + escape(observedDuration('', measured.cumulativeObservedSpanMs).trim()) +
             ' (' + escape(nonNegativeCount(measured.spanMeasuredAttempts)) + ' measured)' +
             ' · Settled review window ' + escape(observedDuration('', measured.settledReviewWindowMs).trim()) +
-            ' · Provider tokens ' + escape(nonNegativeCount(measured.tokenCount)) +
-            ' · Cost ' + escape(observedProviderCost(measured.costAmount, measured.costCurrency)) +
+            ' · ' + UNKNOWN_PROVIDER_USAGE +
             '</p>'
           : '<p>No child leaf attempts have been admitted.</p>';
         // An escalated child can have two waves of up to eight native leaves.
@@ -516,8 +508,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       ' (' + escape(nonNegativeCount(usage.spanMeasuredAttempts)) + '/' + escape(nonNegativeCount(usage.uniqueAttempts)) + ' measured)' +
       ' · Settled review window ' + escape(observedDuration('', usage.settledReviewWindowMs).trim()) +
       ' (overlap counted once; not provider time)' +
-      ' · Provider tokens ' + escape(nonNegativeCount(usage.tokenCount)) +
-      ' · Cost ' + escape(observedProviderCost(usage.costAmount, usage.costCurrency)) +
+      ' · ' + UNKNOWN_PROVIDER_USAGE +
       '</p>'
     : '';
   const composed = inspection.composedUsage;
@@ -529,8 +520,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       ' (' + escape(nonNegativeCount(composed.spanMeasuredAttempts)) + ' measured)' +
       ' · Settled review window ' + escape(observedDuration('', composed.settledReviewWindowMs).trim()) +
       ' (overlap counted once; not provider time)' +
-      ' · Provider tokens ' + escape(nonNegativeCount(composed.tokenCount)) +
-      ' · Cost ' + escape(observedProviderCost(composed.costAmount, composed.costCurrency)) +
+      ' · ' + UNKNOWN_PROVIDER_USAGE +
       ' · Child reservations and parent composite seats excluded.</p>' +
       '<p class="council-composed-usage-breakdown">' +
       escape(composedAttemptBreakdown(composed.uniqueAttempts, inspection.retiredChildAttempts)) +

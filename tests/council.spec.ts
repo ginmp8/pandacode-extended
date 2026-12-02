@@ -842,6 +842,16 @@ test('Council inspector does not present invalid native reviewer scores or usage
       reviewerSource: 'direct_bot', status: 'completed', score: -1,
       provider: 'codex', model: 'native', tokenCount: -3,
       costAmount: -2, costCurrency: 'USD', usageProvenance: 'unknown',
+    }, {
+      workerId: 'reviewer-positive', name: 'Unverified billing reviewer', round: 1, lens: 'QA',
+      reviewerSource: 'direct_bot', status: 'completed', score: 9.5,
+      provider: 'codex', model: 'native', tokenCount: 321,
+      costAmount: 12.5, costCurrency: 'USD', usageProvenance: 'unknown',
+    }, {
+      workerId: 'reviewer-zero', name: 'Unverified zero reviewer', round: 1, lens: 'Design',
+      reviewerSource: 'automatic', status: 'completed', score: 9.5,
+      provider: 'codex', model: 'native', tokenCount: 0,
+      costAmount: 0, costCurrency: 'USD', usageProvenance: 'unknown',
     }],
   };
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
@@ -853,6 +863,10 @@ test('Council inspector does not present invalid native reviewer scores or usage
   await expect(panel(page)).not.toContainText('-1.0/10');
   await expect(panel(page)).not.toContainText('-3 tokens');
   await expect(panel(page)).not.toContainText('-2 USD');
+  await expect(panel(page)).not.toContainText('321 tokens');
+  await expect(panel(page)).not.toContainText('12.5 USD');
+  await expect(panel(page)).not.toContainText('0 tokens');
+  await expect(panel(page)).not.toContainText('Cost 0 USD');
   await expect(panel(page).getByText('Native pass not verified', { exact: false })).toBeVisible();
 });
 
@@ -955,7 +969,8 @@ test('Council inspector rejects invalid root, child and composed metering but pr
   await expect(inspector).not.toContainText('Provider tokens -800');
   await expect(inspector).not.toContainText('attempts: -3');
   await expect(inspector).toContainText('Native pass not verified');
-  // Zero is valid observed usage; rejecting bad values must preserve it.
+  // Zero native lifecycle observations remain valid. Zero provider billing
+  // values are still unknown without a provider receipt.
   const zero = { ...invalid, uniqueAttempts: 0, queueMeasuredAttempts: 0,
     spanMeasuredAttempts: 0, cumulativeQueueWaitMs: 0,
     cumulativeObservedSpanMs: 0, settledReviewWindowMs: 0,
@@ -966,11 +981,27 @@ test('Council inspector rejects invalid root, child and composed metering but pr
   });
   await inspector.getByRole('button', { name: 'Refresh native evidence' }).click();
   await expect(rootUsage).toContainText('Native attempts: 0');
-  await expect(rootUsage).toContainText('Provider tokens 0 · Cost 0 USD');
-  await expect(inspector.locator('.council-composed-usage')).toContainText('Provider tokens 0 · Cost 0 USD');
+  await expect(rootUsage).toContainText('Cumulative queue 0 ms');
+  await expect(rootUsage).toContainText('Provider tokens unknown · Cost unknown');
+  await expect(inspector.locator('.council-composed-usage')).toContainText('Provider tokens unknown · Cost unknown');
   await expect(child).toContainText('Child-observed native leaf attempts: 0');
   await expect(inspector.locator('.council-composed-usage-breakdown'))
     .toContainText('Retired child attempts (included in total): 0');
+  await expect(child).toContainText('Provider tokens unknown · Cost unknown');
+  const unverified = { ...zero, uniqueAttempts: 3, tokenCount: 456, costAmount: 23.75 };
+  await page.evaluate(next => { (window as any).__councilInspectorOverride = next; }, {
+    ...inspection, usage: unverified, composedUsage: unverified, retiredChildAttempts: 0,
+    reservedChildren: [{ ...inspection.reservedChildren[0], observedLeafUsage: unverified }],
+  });
+  await inspector.getByRole('button', { name: 'Refresh native evidence' }).click();
+  await expect(rootUsage).toContainText('Provider tokens unknown · Cost unknown');
+  await expect(inspector.locator('.council-composed-usage')).toContainText('Provider tokens unknown · Cost unknown');
+  await expect(child).toContainText('Provider tokens unknown · Cost unknown');
+  await expect(rootUsage).toContainText('Native attempts: 3');
+  await expect(inspector.locator('.council-composed-usage')).toContainText('Root + child native attempts: 3');
+  await expect(child).toContainText('Child-observed native leaf attempts: 3');
+  await expect(inspector).not.toContainText('456');
+  await expect(inspector).not.toContainText('23.75 USD');
 });
 
 test('Council inspector displays frozen user criterion targets and evidence requirements without treating configuration as proof', async ({ page }) => {

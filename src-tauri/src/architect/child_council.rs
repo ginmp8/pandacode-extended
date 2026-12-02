@@ -3233,12 +3233,30 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
         return Err("child_council_revoked: native leaf run is no longer scheduled.".into());
     }
     require_pinned_root_artifact(store, &root)?;
-    if config.strategy == super::council::CouncilExecutionStrategy::Escalated
-        && !config.force_escalation
-        && child.workers.iter().any(|leaf| leaf.session_id == sid
-            && leaf.council.as_ref().is_some_and(|seat| seat.round == 2))
+    if child.workers.iter().any(|leaf| leaf.session_id == sid
+        && leaf.council.as_ref().is_some_and(|seat| seat.round == 2))
     {
-        bind_s2_trigger_reports(store, &root, &record, &child, false)?;
+        // A queued or running second-wave grant does not outlive the exact
+        // first-wave evidence that authorized it. Recheck the pinned receipt
+        // at both launch and callback, even if its numeric score is unchanged.
+        match config.strategy {
+            super::council::CouncilExecutionStrategy::Escalated
+                if !config.force_escalation =>
+            {
+                bind_s2_trigger_reports(store, &root, &record, &child, false)?;
+            }
+            super::council::CouncilExecutionStrategy::Escalated
+            | super::council::CouncilExecutionStrategy::TwoPhase => {
+                if read_verified_receipt(store, &root, &record, &child)?.is_none()
+                    || parent_seat(store, &root, &record, &child, false)?.is_none()
+                {
+                    return Err("child_council_revoked: second-wave leaf requires current first-wave child evidence.".into());
+                }
+            }
+            super::council::CouncilExecutionStrategy::Parallel => {
+                return Err("child_council_denied: parallel child Council cannot launch a second-wave leaf.".into());
+            }
+        }
     }
     Ok(())
 }

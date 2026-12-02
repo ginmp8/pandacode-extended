@@ -15028,6 +15028,35 @@ fn nested_m4_parallel_task_receipt_requires_both_child_council_callbacks() {
     ).is_err(), "a corrupted sibling leaf must revoke native terminal proof");
 }
 
+// A genuine first-wave report may be replaced without changing its score.
+// The second-wave native grant must refuse a callback until the exact receipt
+// is restored; no new grant or synthetic score can satisfy the boundary.
+fn assert_child_second_wave_rechecks_first_report(store: &Store, launch: &Launch) {
+    let child = load(store, &launch.admission.parent).unwrap().unwrap();
+    let first = child.workers.iter().find(|worker|
+        worker.council.as_ref().is_some_and(|seat| seat.round == 1)).unwrap();
+    let (message_id, report): (i64, String) = store.db.query_row(
+        "SELECT id, content FROM messages WHERE session_id=?1 AND role='assistant'
+         ORDER BY id DESC LIMIT 1", [&first.session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let altered = report.replace("Council score:", "Substituted evidence.\nCouncil score:");
+    assert_ne!(report, altered);
+    let before = serde_json::to_value(&child).unwrap();
+    child_council::authorize_leaf(store, &launch.sid, &launch.admission).unwrap();
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![message_id, &altered]).unwrap();
+    let denied = child_council::authorize_leaf(store, &launch.sid, &launch.admission)
+        .unwrap_err();
+    assert!(denied.contains("child receipt no longer matches"), "{denied}");
+    assert_eq!(serde_json::to_value(
+        load(store, &launch.admission.parent).unwrap().unwrap()).unwrap(), before,
+        "revoked evidence cannot change the admitted child");
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![message_id, &report]).unwrap();
+    child_council::authorize_leaf(store, &launch.sid, &launch.admission).unwrap();
+}
+
 #[test]
 fn nested_m4_s3_admits_fresh_child_challengers_without_approving_unverified_phase_two() {
     let (state, sid) = state_fixture();
@@ -15174,6 +15203,7 @@ fn nested_m4_s3_admits_fresh_child_challengers_without_approving_unverified_phas
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         {
             let store = state.store.lock().unwrap();
+            assert_child_second_wave_rechecks_first_report(&store, &launch);
             store.message(&launch.sid, "assistant",
                 "Independent challenge, still awaiting a native phase-two receipt.\nCouncil score: 9.7/10").unwrap();
         }
@@ -15534,6 +15564,7 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         {
             let store = state.store.lock().unwrap();
+            assert_child_second_wave_rechecks_first_report(&store, &launch);
             store.message(&launch.sid, "assistant",
                 "Fresh second-wave child evidence.\nCouncil score: 9.7/10").unwrap();
         }

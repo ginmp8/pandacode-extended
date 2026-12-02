@@ -276,13 +276,15 @@ fn retire_invalid_authority(
           AND ((t.state='queued' AND sa_headless_dispatch_requests.kind='coordinated')
             OR (t.state='blocked' AND sa_headless_dispatch_requests.kind='retry'))
           AND m.revoked=0 AND m.expires_at>?2
-          AND length(trim(m.authorization_id))>0
+          -- Match Rust str::trim (Unicode White_Space), not SQLite\x27s ASCII-space default.
+          AND length(trim(m.authorization_id,char(9,10,11,12,13,32,133,160,5760,
+                8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,
+                8232,8233,8239,8287,12288)))>0
           AND t.project_id=m.project_id AND m.project_id=o.project_id
           AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
           AND o.enabled=1 AND m.allowed_side_effects=0
-          AND CASE WHEN json_valid(m.allowed_tools)
-              THEN json_type(m.allowed_tools)='array' AND json_array_length(m.allowed_tools)=0
-              ELSE 0 END
+          -- Native read-only admission requires the exact canonical grant.
+          AND m.allowed_tools='[]'
           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
           AND NOT EXISTS(SELECT 1 FROM sa_effect_receipts effect
                          WHERE effect.ticket_id=t.id AND effect.state!='applied')
@@ -1300,11 +1302,24 @@ mod stale_capacity_tests {
         let expired_mandate = stage("expired-mandate");
         let cancelled = stage("cancelled");
         let tool_drift = stage("tool-drift");
+        let noncanonical_tools = stage("noncanonical-tools");
+        let ascii_blank_issuer = stage("ascii-blank-issuer");
+        let unicode_blank_issuer = stage("unicode-blank-issuer");
         let unresolved_effect = stage("unresolved-effect");
         store.db.execute(
             "UPDATE sa_mandates SET allowed_tools=?2 WHERE ticket_id=?1",
             params![&tool_drift.ticket_id, r#"["shell"]"#],
         ).unwrap();
+        store.db.execute(
+            "UPDATE sa_mandates SET allowed_tools=?2 WHERE ticket_id=?1",
+            params![&noncanonical_tools.ticket_id, "[ ]"],
+        ).unwrap();
+        for (request, issuer) in [(&ascii_blank_issuer, "\t\n"), (&unicode_blank_issuer, "\u{2003}\u{00a0}")] {
+            store.db.execute(
+                "UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+                params![&request.ticket_id, issuer],
+            ).unwrap();
+        }
         // Simulate persisted receipts from another host or an older writer.
         // Recovery must not turn either receipt into new authority.
         for (request, state) in [(&unresolved_effect, "uncertain"), (&current, "applied")] {
@@ -1334,7 +1349,7 @@ mod stale_capacity_tests {
         ).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&reopened).unwrap().len(), 7);
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 10);
         reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
         drop(reopened);
 
@@ -1346,6 +1361,9 @@ mod stale_capacity_tests {
             (&revoked, "Native dispatch authority no longer current"),
             (&expired_mandate, "Native dispatch authority no longer current"),
             (&tool_drift, "Native dispatch authority no longer current"),
+            (&noncanonical_tools, "Native dispatch authority no longer current"),
+            (&ascii_blank_issuer, "Native dispatch authority no longer current"),
+            (&unicode_blank_issuer, "Native dispatch authority no longer current"),
             (&unresolved_effect, "Native dispatch authority no longer current"),
         ] {
             let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
@@ -1371,7 +1389,7 @@ mod stale_capacity_tests {
         assert_eq!(again.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
             [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 7);
+        ).unwrap(), 10);
     }
 
     #[test]

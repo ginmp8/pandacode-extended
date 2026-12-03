@@ -98,7 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, SharedChannelIdentityError, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, SharedChannelIdentityError, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
@@ -6984,6 +6984,15 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     const detail = await readSharedChannelDetail(call, channelId, state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE);
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
     state.sharedChannelDetail = detail;
+    const acceptance = document.querySelector<HTMLFormElement>('#dialog[open] .bc-council-accept-form');
+    if (acceptance?.dataset.channelId === channelId
+      && !sharedChannelCouncilAcceptanceIsCurrent(detail, acceptance.dataset.deliveryId ?? '', acceptance.dataset.acceptanceRevision ?? '')) {
+      // A valid newer snapshot can revoke or replace a previously displayed
+      // exception. Remove the old form before closing so a queued submit cannot
+      // act on the superseded review, and require a fresh explicit user choice.
+      acceptance.remove();
+      closeModal();
+    }
     renderHeader(); renderTranscript(true); renderComposer(); renderBots();
     syncChannelWorkingLabel();
   } catch (error) {
@@ -7341,7 +7350,10 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const deliveryId = element.dataset.deliveryId;
       const acceptanceRevision = element.dataset.acceptanceRevision;
       const channelId = state.sharedChannelId;
-      if (deliveryId && acceptanceRevision && channelId) {
+      const detail = state.sharedChannelDetail;
+      if (deliveryId && acceptanceRevision && channelId && detail?.id === channelId
+        && element.isConnected && element.closest<HTMLElement>('.bc-channel')?.dataset.channelId === channelId
+        && sharedChannelCouncilAcceptanceIsCurrent(detail, deliveryId, acceptanceRevision)) {
         openSharedChannelCouncilAcceptance(channelId, deliveryId, acceptanceRevision, sharedChannelUi());
       }
       break;

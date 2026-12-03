@@ -135,7 +135,22 @@ export function openCreateChannel(options: SharedChannelUiOptions): void {
   dialog.querySelector('[data-shared-action="cancel"]')?.addEventListener('click', options.closeModal);
 }
 
-function messageHtml(message: SharedChannelMessage, bots: Bot[]): string {
+function canAcceptCouncil(message: SharedChannelMessage): boolean {
+  const council = message.council;
+  return (message.kind === 'assigned' || message.kind === 'direct_delegation')
+    && Boolean(council?.acceptanceRevision && council.round > 0
+      && ['Limit reached', 'Needs correction', 'Inconclusive'].includes(council.state)
+      && message.status !== 'Stopped' && message.status !== 'Failed');
+}
+
+/** A visible exception is valid only for the current, unambiguous native delivery revision. */
+export function sharedChannelCouncilAcceptanceIsCurrent(detail: SharedChannelDetail, deliveryId: string, revision: string): boolean {
+  if (detail.archived || detail.councilEvidenceUnavailable || !deliveryId || !revision) return false;
+  const matches = detail.messages.filter(message => message.id === deliveryId);
+  return matches.length === 1 && canAcceptCouncil(matches[0]) && matches[0].council?.acceptanceRevision === revision;
+}
+
+function messageHtml(message: SharedChannelMessage, bots: Bot[], allowAcceptance: boolean): string {
   if (message.kind === 'assigned' || message.kind === 'direct_delegation') {
     const bot = bots.find(item => item.id === message.authorBotId);
     const description = message.kind === "direct_delegation"
@@ -158,7 +173,7 @@ function messageHtml(message: SharedChannelMessage, bots: Bot[]): string {
         : '';
       return `${escape(reviewer.name)} (${escape(reviewer.lens ?? 'review')})${reviewer.score == null ? '' : ` ${reviewer.score.toFixed(1)}`}${skillNote}`;
     }).join(' · ') ?? '';
-    const verdict = council ? `<span class="bc-council-summary" aria-label="Delivery Council status"><strong>Council: ${escape(council.state)}</strong>${council.round ? ` · round ${council.round}` : ''}${council.lowest != null ? ` · lowest ${council.lowest.toFixed(1)}/10` : ''}<span class="bc-council-reviewers">${reviewerSummary}</span>${council.notice ? `<span class="bc-council-notice">${escape(council.notice)}</span>` : ''}${council.acceptanceReason ? `<span class="bc-council-acceptance">Accepted by local user: ${escape(council.acceptanceReason)}</span>` : ''}${council.followupStatus ? `<span class="bc-council-followup">GitHub follow-up: ${escape(council.followupStatus)}${council.followupError ? ` · ${escape(council.followupError)}` : ''}${council.followupUrl?.startsWith('https://github.com/') ? ` · <a href="${escape(council.followupUrl)}" target="_blank" rel="noopener noreferrer">Open issue</a>` : ''}</span>` : ''}${council.sessionId ? `<button type="button" class="secondary-button bc-council-report" data-action="channel-council-report" data-session-id="${escape(council.sessionId)}">View Council report</button><button type="button" class="secondary-button bc-council-report" data-action="channel-council-inspect" data-delivery-id="${escape(message.id)}">Inspect Council evidence</button>` : ''}${council.acceptanceRevision && council.round > 0 && ['Limit reached', 'Needs correction', 'Inconclusive'].includes(council.state) && message.status !== 'Stopped' && message.status !== 'Failed' ? `<button type="button" class="secondary-button" data-action="channel-council-accept" data-delivery-id="${escape(message.id)}" data-acceptance-revision="${escape(council.acceptanceRevision)}">Accept with reason</button>` : ''}</span>` : '';
+    const verdict = council ? `<span class="bc-council-summary" aria-label="Delivery Council status"><strong>Council: ${escape(council.state)}</strong>${council.round ? ` · round ${council.round}` : ''}${council.lowest != null ? ` · lowest ${council.lowest.toFixed(1)}/10` : ''}<span class="bc-council-reviewers">${reviewerSummary}</span>${council.notice ? `<span class="bc-council-notice">${escape(council.notice)}</span>` : ''}${council.acceptanceReason ? `<span class="bc-council-acceptance">Accepted by local user: ${escape(council.acceptanceReason)}</span>` : ''}${council.followupStatus ? `<span class="bc-council-followup">GitHub follow-up: ${escape(council.followupStatus)}${council.followupError ? ` · ${escape(council.followupError)}` : ''}${council.followupUrl?.startsWith('https://github.com/') ? ` · <a href="${escape(council.followupUrl)}" target="_blank" rel="noopener noreferrer">Open issue</a>` : ''}</span>` : ''}${council.sessionId ? `<button type="button" class="secondary-button bc-council-report" data-action="channel-council-report" data-session-id="${escape(council.sessionId)}">View Council report</button><button type="button" class="secondary-button bc-council-report" data-action="channel-council-inspect" data-delivery-id="${escape(message.id)}">Inspect Council evidence</button>` : ''}${allowAcceptance && canAcceptCouncil(message) && council.acceptanceRevision ? `<button type="button" class="secondary-button" data-action="channel-council-accept" data-delivery-id="${escape(message.id)}" data-acceptance-revision="${escape(council.acceptanceRevision)}">Accept with reason</button>` : ''}</span>` : '';
     // A revision/cycle can change while the visible verdict stays identical.
     // Bind row retention to the native review identity, not just visible text.
     const councilIdentity = council ? ` data-council-cycle-id="${escape(council.cycleId)}" data-council-artifact-revision="${escape(council.artifactRevision)}"` : '';
@@ -195,7 +210,7 @@ export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[
     counts.set(message.id, (counts.get(message.id) ?? 0) + 1);
   }
   const messages = channel.messages.map(message => {
-    if (typeof message.id === 'string' && message.id.trim() && counts.get(message.id) === 1) return messageHtml(message, bots);
+    if (typeof message.id === 'string' && message.id.trim() && counts.get(message.id) === 1) return messageHtml(message, bots, !channel.archived && !channel.councilEvidenceUnavailable);
     return `<article class="bc-message" data-message-id="${escape(message.id)}"><div class="bc-message-main"><div role="status">Channel message unavailable: ambiguous native message identity.</div></div></article>`;
   }).join('');
   return `<section class="bc-channel" data-channel-id="${escape(channel.id)}">
@@ -764,6 +779,8 @@ export function openSharedChannelCouncilAcceptance(channelId: string, deliveryId
   </form>`, 'bot-shared-dialog');
   const form = dialog.querySelector<HTMLFormElement>('.bc-council-accept-form')!;
   form.dataset.channelId = channelId;
+  form.dataset.deliveryId = deliveryId;
+  form.dataset.acceptanceRevision = acceptanceRevision;
   form.addEventListener('submit', event => {
     event.preventDefault();
     // The document-level generic submit handler must not re-enable this button

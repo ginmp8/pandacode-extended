@@ -1832,6 +1832,59 @@ test.describe('shared bot channels', () => {
     await expect(prompt).toHaveValue('Keep this unsent message.');
   });
 
+  test('valid Channel refresh revokes a superseded Council exception without accepting it', async ({ page }) => {
+    test.setTimeout(60_000);
+    await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_detail' && window.__replacementCouncilDetail) return structuredClone(window.__replacementCouncilDetail);\n"
+          + "if (command === 'bot_shared_channel_council_accept') { window.__unexpectedCouncilAccept = true; return; }\n" + match,
+      );
+      if (body === source) throw new Error('Channel replacement interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const accept = page.locator('.bc-channel').getByRole('button', { name: 'Accept with reason' });
+    await accept.click();
+    const dialog = page.getByRole('dialog', { name: 'Accept Council exception' });
+    await dialog.getByRole('textbox', { name: 'Acceptance reason' }).fill('Only for the original revision.');
+    const original = await dialog.locator('form').elementHandle();
+    expect(original).not.toBeNull();
+    await refreshUnchangedChannel(page, 'sample-launch');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Acceptance reason' })).toHaveValue('Only for the original revision.');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__replacementCouncilDetail = { id: 'sample-launch', name: 'launch', memberIds: [],
+        leadBotId: null, archived: false, updatedAt: 2, activeBotIds: [], messages: [{
+          id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'In progress', createdAt: 1,
+          council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Needs correction', round: 2,
+            target: 9, lowest: 8, artifactRevision: 'artifact-two', acceptanceRevision: 'revision-two', reviewers: [] },
+        }] };
+      w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+    });
+    await expect(dialog).toBeHidden();
+    await expect(accept).toHaveAttribute('data-acceptance-revision', 'revision-two');
+    expect(await page.evaluate(form => {
+      form?.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      return !form?.isConnected && !(window as any).__unexpectedCouncilAccept;
+    }, original)).toBe(true);
+    await accept.click();
+    await expect(dialog.getByRole('textbox', { name: 'Acceptance reason' })).toHaveValue('');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__replacementCouncilDetail.archived = true;
+      w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+    });
+    await expect(dialog).toBeHidden();
+    await expect(accept).toHaveCount(0);
+    expect(await page.evaluate(() => Boolean((window as any).__unexpectedCouncilAccept))).toBe(false);
+  });
+
   test('Channel creation submits once and cannot close a newer draft after native completion', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview.ts*', async route => {

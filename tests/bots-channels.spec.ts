@@ -1767,6 +1767,71 @@ test.describe('shared bot channels', () => {
     await expect(prompt).toHaveValue('Keep this Channel draft.');
   });
 
+  test('rejected native Channel identities revoke displayed Council evidence and open review controls', async ({ page }) => {
+    test.setTimeout(60_000);
+    await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_detail' && window.__invalidCouncilDetail) return structuredClone(window.__invalidCouncilDetail);\n" + match,
+      );
+      if (body === source) throw new Error('Channel detail interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const channel = page.locator('.bc-channel');
+    const inspect = channel.getByRole('button', { name: 'Inspect Council evidence' });
+    const accept = channel.getByRole('button', { name: 'Accept with reason' });
+    const prompt = page.getByRole('textbox', { name: 'Message channel' });
+    const notice = channel.getByText('Council evidence unavailable:', { exact: false });
+    await prompt.fill('Keep this unsent message.');
+    await expect(inspect).toBeVisible();
+    await expect(accept).toBeVisible();
+    const reject = async (id: string) => {
+      await page.evaluate(channelId => {
+        const w = window as any;
+        const message = { id: 'collision', kind: 'user', text: 'Untrusted native payload',
+          authorBotId: null, status: 'Completed', createdAt: 1 };
+        w.__invalidCouncilDetail = { id: channelId, name: 'untrusted', memberIds: [],
+          leadBotId: null, archived: false, updatedAt: 1, activeBotIds: [], messages: [message, message] };
+        w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+      }, id);
+      await expect(notice).toBeVisible();
+      await expect(inspect).toHaveCount(0);
+      await expect(accept).toHaveCount(0);
+      await expect(channel.getByLabel('Delivery Council status')).toHaveCount(0);
+      await expect(channel).not.toContainText('Untrusted native payload');
+      await expect(prompt).toHaveValue('Keep this unsent message.');
+    };
+    const recover = async () => {
+      await page.evaluate(() => {
+        delete (window as any).__invalidCouncilDetail;
+        (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+      });
+      await expect(notice).toHaveCount(0);
+      await expect(inspect).toBeVisible();
+      await expect(accept).toBeVisible();
+    };
+    await inspect.click();
+    const inspector = page.getByRole('dialog', { name: 'Council inspection' });
+    await expect(inspector).toBeVisible();
+    await reject('foreign-channel');
+    await expect(inspector).toBeHidden();
+    await expect(page.locator('#dialog .bc-council-inspector-host .council-inspection')).toHaveCount(0);
+    await recover();
+
+    await accept.click();
+    const exception = page.getByRole('dialog', { name: 'Accept Council exception' });
+    await expect(exception).toBeVisible();
+    await reject('sample-launch');
+    await expect(exception).toBeHidden();
+    await recover();
+    await expect(prompt).toHaveValue('Keep this unsent message.');
+  });
+
   test('Channel creation submits once and cannot close a newer draft after native completion', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview.ts*', async route => {

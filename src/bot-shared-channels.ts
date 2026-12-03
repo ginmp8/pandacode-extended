@@ -53,6 +53,8 @@ export interface SharedChannelDetail extends SharedChannelSummary {
   activeBotIds: string[];
   /** Older history exists beyond the latest page returned. */
   hasMore?: boolean;
+  /** Local projection only: the latest native detail failed identity validation. */
+  councilEvidenceUnavailable?: boolean;
 }
 export interface SharedChannelUiOptions {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -64,16 +66,24 @@ export interface SharedChannelUiOptions {
   notify(text: string): void;
 }
 
+/** Identity failures invalidate the displayed Council projection, unlike a transient transport error. */
+export class SharedChannelIdentityError extends Error {}
+
+export function withoutSharedChannelCouncilEvidence(detail: SharedChannelDetail): SharedChannelDetail {
+  return { ...detail, councilEvidenceUnavailable: true,
+    messages: detail.messages.map(message => message.council ? { ...message, council: undefined } : message) };
+}
+
 /** Bind native detail responses to the requested Channel before rendering or editing. */
 export async function readSharedChannelDetail(call: SharedChannelUiOptions['call'], channelId: string, limit?: number): Promise<SharedChannelDetail> {
   const detail = await call<SharedChannelDetail>('bot_shared_channel_detail', { channelId, ...(limit === undefined ? {} : { limit }) });
-  if (detail?.id !== channelId) throw new Error('Channel details do not match the requested channel.');
+  if (detail?.id !== channelId) throw new SharedChannelIdentityError('Channel details do not match the requested channel.');
   const ids = new Set<string>();
   if (!Array.isArray(detail.messages) || detail.messages.some(message => {
-    if (typeof message?.id !== 'string' || !message.id || ids.has(message.id)) return true;
+    if (typeof message?.id !== 'string' || !message.id.trim() || ids.has(message.id)) return true;
     ids.add(message.id);
     return false;
-  })) throw new Error('Channel details contain invalid or duplicate message identities.');
+  })) throw new SharedChannelIdentityError('Channel details contain invalid or duplicate message identities.');
   return detail;
 }
 
@@ -185,13 +195,13 @@ export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[
     counts.set(message.id, (counts.get(message.id) ?? 0) + 1);
   }
   const messages = channel.messages.map(message => {
-    if (message.id && counts.get(message.id) === 1) return messageHtml(message, bots);
+    if (typeof message.id === 'string' && message.id.trim() && counts.get(message.id) === 1) return messageHtml(message, bots);
     return `<article class="bc-message" data-message-id="${escape(message.id)}"><div class="bc-message-main"><div role="status">Channel message unavailable: ambiguous native message identity.</div></div></article>`;
   }).join('');
   return `<section class="bc-channel" data-channel-id="${escape(channel.id)}">
     <header class="bc-header"><span class="bc-title">${channelFaceCluster(channel.memberIds, bots)}<span class="bc-member-names">${escape(members.map(bot => bot.name).join(', ') || 'No members')}</span></span>${channel.archived ? '' : `<button type="button" class="icon-button bc-settings" data-action="shared-channel-settings" aria-label="Channel settings">${icon('settings')}</button>`}</header>
     ${channel.archived ? '<div class="bc-archived" role="status">Deleted channel. Preview only.</div>' : ''}
-    <div class="bc-history" aria-label="Channel messages">${channel.hasMore ? '<button type="button" class="secondary-button bc-earlier" data-shared-action="earlier">Show earlier messages</button>' : ''}${empty ? `<div class="bc-empty">${channelFaceCluster([], bots)}<p>${members.length ? 'No messages yet. @mention a bot or write to the lead.' : 'Add bots in channel settings to start work.'}</p></div>` : messages}${workingHtml(channel, bots)}</div>
+    <div class="bc-history" aria-label="Channel messages">${channel.councilEvidenceUnavailable ? '<p class="bc-council-notice" role="status">Council evidence unavailable: native Channel identity validation failed. Refresh to inspect or accept a review.</p>' : ''}${channel.hasMore ? '<button type="button" class="secondary-button bc-earlier" data-shared-action="earlier">Show earlier messages</button>' : ''}${empty ? `<div class="bc-empty">${channelFaceCluster([], bots)}<p>${members.length ? 'No messages yet. @mention a bot or write to the lead.' : 'Add bots in channel settings to start work.'}</p></div>` : messages}${workingHtml(channel, bots)}</div>
   </section>`;
 }
 
@@ -744,7 +754,7 @@ export async function openSharedChannelSettings(channelId: string, options: Shar
 const pendingCouncilAcceptances = new Set<string>();
 
 /** This is a local user action, not a model instruction or a bot tool. */
-export function openSharedChannelCouncilAcceptance(deliveryId: string, acceptanceRevision: string, options: SharedChannelUiOptions): void {
+export function openSharedChannelCouncilAcceptance(channelId: string, deliveryId: string, acceptanceRevision: string, options: SharedChannelUiOptions): void {
   const dialog = options.modal('Accept Council exception', `<form class="bc-council-accept-form">
     <p class="dialog-description">The Council has not passed. Accept this review as a user exception only with an explicit reason. The result will be attributed to the local user.</p>
     <label for="bc-council-accept-reason">Acceptance reason</label>
@@ -753,6 +763,7 @@ export function openSharedChannelCouncilAcceptance(deliveryId: string, acceptanc
     <button type="submit" class="primary-button">Accept with reason</button></div>
   </form>`, 'bot-shared-dialog');
   const form = dialog.querySelector<HTMLFormElement>('.bc-council-accept-form')!;
+  form.dataset.channelId = channelId;
   form.addEventListener('submit', event => {
     event.preventDefault();
     // The document-level generic submit handler must not re-enable this button

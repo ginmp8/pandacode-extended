@@ -879,3 +879,47 @@ test('Extended Feature controls remain accessible in redesigned Settings', async
     await expect(controls.getByRole('checkbox', { name, exact: true })).toBeVisible();
   }
 });
+
+test('settings organization stacks the navigation in a narrow window without clipping its labels', async ({ page }) => {
+  await page.setViewportSize({ width: 540, height: 900 });
+  await page.addInitScript(() => { localStorage.setItem('pandacode.uiScale', '1.6'); });
+  await open(page);
+  await settings(page);
+  const nav = dialog(page).locator('.settings-nav');
+  const content = dialog(page).locator('.settings-content');
+  const [sidebar, body] = await Promise.all([nav.boundingBox(), content.boundingBox()]);
+  expect(sidebar).not.toBeNull();
+  expect(body).not.toBeNull();
+  expect(body!.y).toBeGreaterThanOrEqual(sidebar!.y + sidebar!.height - 1);
+  expect(Math.abs(body!.x - sidebar!.x)).toBeLessThanOrEqual(1);
+  for (const group of ['Recommended', 'Feature controls', 'Connections']) {
+    const label = tab(page, group).locator('span');
+    await expect(label).toHaveText(group);
+    expect(await label.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  for (const selector of ['.settings-page-root', '.settings-nav', '.settings-nav-list', '.settings-content']) {
+    expect(await page.locator(selector).evaluate(node => node.scrollWidth - node.clientWidth), selector).toBeLessThanOrEqual(1);
+  }
+  await tab(page, 'Feature controls').click();
+  await expect(panel(page, 'Feature controls')).toBeVisible();
+});
+
+test('settings organization keeps selected navigation distinguishable in forced colors after focus moves', async ({ page }) => {
+  await page.emulateMedia({ forcedColors: 'active' });
+  await open(page);
+  await settings(page);
+  await tab(page, 'General').click();
+  await back(page).focus();
+  const selected = tab(page, 'General');
+  const other = tab(page, 'Appearance');
+  await expect(selected).toHaveAttribute('aria-selected', 'true');
+  await expect(other).toHaveAttribute('aria-selected', 'false');
+  if (await page.evaluate(() => matchMedia('(forced-colors: active)').matches)) {
+    const appearance = (target: Locator) => target.evaluate(node => {
+      const { outlineStyle, backgroundColor, color } = getComputedStyle(node);
+      return { outlineStyle, backgroundColor, color };
+    });
+    expect(await appearance(selected)).not.toEqual(await appearance(other));
+    await expect(selected).toHaveCSS('outline-style', 'solid');
+  }
+});

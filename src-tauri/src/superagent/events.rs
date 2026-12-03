@@ -971,6 +971,11 @@ fn next_background_linked_pr_check(
                SELECT 1 FROM sa_event_decisions d
                WHERE d.source_id=s.id AND d.sequence>s.last_sequence
            )
+           AND s.last_sequence=(SELECT COALESCE(MAX(d.sequence),0)
+               FROM sa_event_decisions d WHERE d.source_id=s.id)
+           AND s.last_sequence=(SELECT COUNT(*) FROM sa_event_decisions d WHERE d.source_id=s.id)
+           AND s.last_sequence=(SELECT COUNT(DISTINCT d.sequence)
+               FROM sa_event_decisions d WHERE d.source_id=s.id)
            AND (SELECT COUNT(*) FROM sa_event_decisions d WHERE d.source_id=s.id)<?3
            AND (?1 IS NULL OR s.id>?1 OR (s.id=?1 AND l.subject_key>?2))
          ORDER BY s.id,l.subject_key LIMIT 1",
@@ -1118,13 +1123,13 @@ fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Resul
         "SELECT actor_id FROM sa_source_actor_identity WHERE source_id=?1",
         [source_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    let (receipt_count, permitted_receipt_count, max_receipt_sequence):
-        (i64, i64, i64) = store.db.query_row(
+    let (receipt_count, permitted_receipt_count, max_receipt_sequence, distinct_receipt_sequences):
+        (i64, i64, i64, i64) = store.db.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN decision='observed_permitted' THEN 1 ELSE 0 END),0),
-                COALESCE(MAX(sequence),0)
+                COALESCE(MAX(sequence),0),COUNT(DISTINCT sequence)
          FROM sa_event_decisions WHERE source_id=?1",
-        [source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        [source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).map_err(|e| e.to_string())?;
     let gap = store.db.query_row(
         "SELECT cursor_sequence,last_detected_at,reason,occurrences,
@@ -1155,7 +1160,9 @@ fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Resul
             params![source_id,&selected.orchestration_id], |row| row.get::<_, bool>(0),
         ).map_err(|e| e.to_string())?
     } else { false };
-    let cursor_consistent = selected.last_sequence >= max_receipt_sequence;
+    let cursor_consistent = source_cursor_matches_receipts(
+        &selected, receipt_count, max_receipt_sequence, distinct_receipt_sequences,
+    );
     let receipt_capacity_reached = receipt_count >= MAX_RECEIPTS;
     let background_selected = team_enabled == 1 && selected.mode == "observe"
         && (!is_check_source || has_pr_link) && !gap_needs_operator
@@ -1187,17 +1194,33 @@ fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Resul
     })
 }
 
+/// GitHub Events use a sparse provider high-watermark, while Check Runs use
+/// a dense, locally allocated ordinal. The latter must account for every
+/// receipt, including ignored decisions; gaps or duplicate ordinals are
+/// evidence of damaged history, not a new starting point.
+fn source_cursor_matches_receipts(
+    selected: &EventSource, count: i64, highest: i64, distinct: i64,
+) -> bool {
+    selected.last_sequence >= highest
+        && (selected.event_kind != "check_run.completed"
+            || (selected.last_sequence == highest && highest == count && count == distinct))
+}
+
 /// Corrupted cursor records must not reclassify previously stored observations.
 /// The guard runs inside the same transaction as new receipts and cursor writes.
 fn require_source_cursor_integrity(
     tx: &rusqlite::Transaction<'_>, selected: &EventSource,
 ) -> Result<()> {
-    let highest_receipt: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(sequence),0) FROM sa_event_decisions WHERE source_id=?1",
-        [&selected.id], |row| row.get(0),
+    let (count, highest, distinct): (i64, i64, i64) = tx.query_row(
+        "SELECT COUNT(*),COALESCE(MAX(sequence),0),COUNT(DISTINCT sequence)
+         FROM sa_event_decisions WHERE source_id=?1",
+        [&selected.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).map_err(|e| e.to_string())?;
-    if selected.last_sequence < highest_receipt {
+    if selected.last_sequence < highest {
         return Err("Source cursor is behind durable receipts; observation denied pending reconciliation.".into());
+    }
+    if !source_cursor_matches_receipts(selected, count, highest, distinct) {
+        return Err("Check Run cursor does not account for every durable receipt; observation denied pending reconciliation.".into());
     }
     Ok(())
 }
@@ -1309,7 +1332,10 @@ fn require_observe_preflight(store: &Store, selected: &EventSource) -> Result<()
         return Err("Source policy changed; observation denied before GitHub request.".into());
     }
     if !integrity.cursor_consistent {
-        return Err("Source cursor is behind durable receipts; observation denied before GitHub request.".into());
+        if integrity.last_sequence < integrity.max_receipt_sequence {
+            return Err("Source cursor is behind durable receipts; observation denied before GitHub request.".into());
+        }
+        return Err("Check Run cursor does not account for every durable receipt; observation denied before GitHub request.".into());
     }
     if integrity.receipt_capacity_reached {
         return Err("Source receipt capacity exhausted; observation denied before GitHub request.".into());
@@ -8538,6 +8564,74 @@ mod tests {
         assert_eq!(list_decisions(&after, &on.id, 10).unwrap().len(), 1);
         assert_eq!(after.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
             |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn check_run_cursor_gaps_and_duplicate_sequences_block_every_observe_path() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "check-ticket", "orch");
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "check_run.completed").unwrap();
+        link_thread(&store, &off.id, "check-ticket", "pull:42").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        store.db.execute("UPDATE sa_orchestrations SET enabled=1 WHERE id='orch'", [])
+            .unwrap();
+        let sha = "0123456789012345678901234567890123456789";
+        let mut run = serde_json::json!({
+            "id": 801, "status": "completed", "conclusion": "success",
+            "head_sha": sha,
+            "completed_at": (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339(),
+            "app": {"slug": "trusted-bot", "id": 44},
+            "pull_requests": [{"number": 42, "head": {"sha": sha},
+                "base": {"repo": {"url": "https://api.github.com/repos/owner/repo", "id": 1}}}]
+        });
+        for id in 801..=803 {
+            run["id"] = serde_json::json!(id);
+            assert_eq!(observe_authenticated_check_run(&store, &on, id, &run, "operator")
+                .unwrap().sequence, id - 800);
+        }
+        let context = linked_pr_check_context_scoped(
+            &store, &on.id, "check-ticket", "pull:42", true,
+        ).unwrap();
+        assert!(next_background_linked_pr_check(&store, None).unwrap().is_some());
+        run["id"] = serde_json::json!(804);
+        // Cursor ahead, missing ordinal (moved into a gap), duplicate ordinal.
+        // All retain the original three durable receipts and must not advance.
+        for (cursor, middle) in [(4, 2), (4, 4), (3, 1)] {
+            store.db.execute(
+                "UPDATE sa_event_sources SET last_sequence=?2 WHERE id=?1",
+                params![&on.id, cursor],
+            ).unwrap();
+            store.db.execute(
+                "UPDATE sa_event_decisions SET sequence=?2 WHERE source_id=?1 AND delivery_id='checkrun_802'",
+                params![&on.id, middle],
+            ).unwrap();
+            let health = inspect_source_integrity(&store, &on.id).unwrap();
+            assert!(!health.cursor_consistent && !health.background_selected);
+            assert_eq!(health.next_action, "investigate_cursor_receipt_mismatch");
+            assert!(next_background_linked_pr_check(&store, None).unwrap().is_none());
+            assert!(require_observe_preflight(&store, &on).is_err());
+            assert!(observe_linked_pr_check_batch(
+                &store, &context, &[], "operator", 1, None,
+            ).is_err());
+            assert!(observe_authenticated_check_run(&store, &on, 804, &run, "operator").is_err());
+            assert_eq!(source(&store, &on.id).unwrap().last_sequence, cursor);
+            assert_eq!(list_decisions(&store, &on.id, 10).unwrap().len(), 3);
+        }
+        drop(store);
+        assert!(headless_observe_check_run(&path, &on.id, 804).unwrap_err()
+            .contains("before GitHub request"));
+        let reopened = Store::open(&path).unwrap();
+        assert!(!inspect_source_integrity(&reopened, &on.id).unwrap().cursor_consistent);
+        // Restore only the deliberately damaged fixture; production never
+        // repairs receipt histories automatically or fabricates missing data.
+        reopened.db.execute(
+            "UPDATE sa_event_decisions SET sequence=2 WHERE source_id=?1 AND delivery_id='checkrun_802'",
+            [&on.id],
+        ).unwrap();
+        assert!(inspect_source_integrity(&reopened, &on.id).unwrap().cursor_consistent);
+        assert_eq!(observe_authenticated_check_run(&reopened, &on, 804, &run, "operator")
+            .unwrap().sequence, 4);
     }
 
     #[test]

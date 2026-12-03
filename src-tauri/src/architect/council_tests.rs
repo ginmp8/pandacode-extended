@@ -2200,6 +2200,15 @@ fn required_project_toml_syntax_uses_host_bytes_not_reviewer_claims() {
 
 #[test]
 fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
+    assert_required_text_fragment_receipts(false);
+}
+
+#[test]
+fn required_text_fragment_rejects_individually_valid_receipts_for_different_bytes() {
+    assert_required_text_fragment_receipts(true);
+}
+
+fn assert_required_text_fragment_receipts(divergent_bytes: bool) {
     let (state, sid) = state_fixture();
     let folder = std::env::temp_dir().join(format!("native-council-text-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -2304,6 +2313,11 @@ fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
         std::fs::write(&path, b"feature: enabled\n").unwrap();
     }
     for id in ["text-a", "text-b"] {
+        if divergent_bytes && id == "text-b" {
+            // Both observations satisfy the required fragment, but refer to
+            // different contents within the very same frozen review round.
+            std::fs::write(&path, b"feature: enabled\nother: changed\n").unwrap();
+        }
         let actor = coordination::Actor::Worker { id: id.into(), attempt: 1 };
         let (receipt, changed) = reviewer_skill_evidence::dispatch_state(&state, &sid, generation,
             &actor, "pandacode_reviewer_file_verify",
@@ -2318,6 +2332,22 @@ fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
     }
     let mut verified = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
     for worker in &mut verified.workers { worker.status = "completed".into(); }
+    if divergent_bytes {
+        let criterion = &verified.config.council.as_ref().unwrap().criteria[0];
+        let digests = verified.workers.iter().map(|worker| {
+            let record = &worker.reviewer_binding.as_ref().unwrap().skill_evidence["criterion-file:text-proof"];
+            assert!(record.evidence_verified);
+            assert!(record.criterion_receipt.as_ref().unwrap()
+                .valid_file_for(&verified, worker, criterion, &record.content_sha256));
+            record.content_sha256.as_str()
+        }).collect::<Vec<_>>();
+        assert_ne!(digests[0], digests[1]);
+        assert!(!council::native_criterion_check_verified(&verified, criterion, 1));
+        assert_ne!(council::status(&verified).unwrap().state, "passed");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        return;
+    }
     assert_eq!(council::status(&verified).unwrap().state, "passed");
     assert_eq!(council::inspection(&verified, false).unwrap()
         .criterion_observations[0].state, "reviewed_file_text_contains_verified");
@@ -2326,6 +2356,28 @@ fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
         .check_kind = Some("model_claim".into());
     assert_eq!(council::status(&verified).unwrap().state, "fixing",
         "a model claim cannot replace host-issued evidence");
+
+    // Rechecking an already-attested seat after observing changed bytes
+    // must durably invalidate the original proof, not overwrite or restore it.
+    // The changed file also fails the original predicate.
+    std::fs::write(&path, b"feature: disabled\n").unwrap();
+    let (response, changed) = reviewer_skill_evidence::dispatch_state(
+        &state, &sid, generation, &first, "pandacode_reviewer_file_verify",
+        json!({"criterionId":"text-proof"})).unwrap();
+    assert_eq!(response["status"], "artifact_content_changed");
+    assert_eq!(response["nativeTextMatchVerified"], false);
+    assert!(changed.is_some());
+    let mut revoked = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    let record = &revoked.workers[0].reviewer_binding.as_ref().unwrap()
+        .skill_evidence["criterion-file:text-proof"];
+    assert!(!record.evidence_verified);
+    assert!(record.criterion_receipt.is_some(), "retain original receipt provenance");
+    for worker in &mut revoked.workers { worker.status = "completed".into(); }
+    assert_ne!(council::status(&revoked).unwrap().state, "passed");
+    std::fs::write(&path, b"feature: enabled\n").unwrap();
+    assert!(reviewer_skill_evidence::dispatch_state(
+        &state, &sid, generation, &first, "pandacode_reviewer_file_verify",
+        json!({"criterionId":"text-proof"})).unwrap_err().contains("fresh native review round"));
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(folder).unwrap();
 }

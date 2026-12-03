@@ -1706,6 +1706,11 @@ pub(super) fn native_criterion_check_verified(
                 && worker.status == "completed" && seat.score.is_some()
                 && same_lens(&seat.lens, &criterion.lens))
             .collect::<Vec<_>>();
+        // All seats checking the same file in one immutable round must have
+        // observed the same bytes, even when different contents satisfy the
+        // same text or syntax predicate. Individual valid receipts cannot
+        // establish a shared revision if their digests disagree.
+        let mut agreed_digest: Option<String> = None;
         return !reviewers.is_empty() && reviewers.into_iter().all(|(worker, _)| {
             if !worker.read_only || worker.abandoned || worker.wrote_at != 0 || !worker.files.is_empty() {
                 return false;
@@ -1723,6 +1728,8 @@ pub(super) fn native_criterion_check_verified(
                                 && record.check_kind.as_deref() == Some(check.kind.as_str())
                                 && record.criterion_receipt.as_ref().is_some_and(|receipt|
                                     receipt.valid_file_for(team, worker, criterion, &record.content_sha256))
+                                && agreed_digest.get_or_insert_with(|| record.content_sha256.clone())
+                                    .as_str() == record.content_sha256.as_str()
                         })
             })
         });

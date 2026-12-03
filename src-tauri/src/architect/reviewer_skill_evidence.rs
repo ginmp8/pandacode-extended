@@ -413,6 +413,12 @@ fn dispatch_file_state(
     let check = criterion.native_evidence.as_ref().unwrap();
     let relative = check.path.as_deref().unwrap_or("");
     let expected = check.expected_sha256.as_deref().unwrap_or("");
+    let key = format!("criterion-file:{}", criterion.id);
+    // A seat which observed contradictory bytes cannot re-attest the same
+    // frozen revision, even if the file is subsequently restored.
+    if binding.skill_evidence.get(&key).is_some_and(|record| !record.evidence_verified) {
+        return Err("reviewer_file_evidence_unverified: file evidence was invalidated; a fresh native review round is required.".into());
+    }
     // Child reviewers inherit the frozen canonical project/worktree scope
     // of their reservation. Revalidate the native grant before resolving any
     // file, including an ordinary project without a worktree path. Relinking
@@ -460,6 +466,30 @@ fn dispatch_file_state(
         return Err("reviewer_file_evidence_denied: file exceeds the native check size limit.".into());
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(previous) = binding.skill_evidence.get(&key)
+        .filter(|previous| previous.content_sha256 != digest)
+    {
+        // Preserve the original receipt for provenance but revoke its
+        // verification bit. Do this before testing the new bytes so even a
+        // failed predicate cannot leave an earlier receipt eligible to pass.
+        let mut invalidated = previous.clone();
+        invalidated.evidence_verified = false;
+        let revision = binding.artifact_revision.clone();
+        let response = json!({
+            "criterionId": criterion.id,
+            "checkKind": check.kind,
+            "artifactRevision": revision,
+            "nativeFileDigestVerified": false,
+            "nativeTextMatchVerified": false,
+            "nativeJsonSyntaxVerified": false,
+            "nativeTomlSyntaxVerified": false,
+            "status": "artifact_content_changed",
+            "note": "Contradictory file bytes invalidated the existing receipt. A fresh native review round is required."
+        });
+        team.workers[index].reviewer_binding.as_mut().unwrap().skill_evidence.insert(key, invalidated);
+        save(&store, &mut team)?;
+        return Ok((response, Some(team)));
+    }
     if check.kind == FILE_SHA256 && digest != expected {
         return Err("reviewer_file_evidence_unverified: file SHA-256 differs from the required digest.".into());
     }
@@ -486,7 +516,6 @@ fn dispatch_file_state(
         &team, worker, &criterion, &digest)
         .ok_or("reviewer_file_evidence_denied: native criterion authority no longer matches.")?;
     let revision = binding.artifact_revision.clone();
-    let key = format!("criterion-file:{}", criterion.id);
     let observed = ObservedSkillEvidence {
         content_sha256: digest.clone(), artifact_revision: revision.clone(),
         invoked: true, check_executed: true, evidence_verified: true,

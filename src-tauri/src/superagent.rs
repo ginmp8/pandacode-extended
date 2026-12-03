@@ -5454,8 +5454,15 @@ fn accept_with_pause(
             params![ticket_id,now],
         ).map_err(|e| e.to_string())?;
     }
+    // A detached host can consume a reviewed continuation as soon as this
+    // transaction commits. Return the exact human-decision receipt, not the
+    // state or revision of a later admission or concurrent Stop.
+    let receipt = get_ticket(store,ticket_id)?;
+    if receipt.revision != expected_revision.saturating_add(1) || receipt.state != next_state {
+        return Err("Native acceptance receipt changed during settlement; acceptance rolled back.".into());
+    }
     tx.commit().map_err(|e| e.to_string())?;
-    get_ticket(store,ticket_id)
+    Ok(receipt)
 }
 
 /// A negative human decision is not Council approval, completion, or a
@@ -20031,6 +20038,70 @@ mod tests {
             assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
             assert_eq!(assignments(&store, id, 10).unwrap().len(), 2);
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn reviewed_acceptance_receipt_is_revision_bound_before_peer_dispatch() {
+        for desktop in [false, true] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect two components", "decision-receipt", false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let root = work_items::plan(&store, id, ticket.revision, "root", "Inspect root", None).unwrap();
+            let child = work_items::plan(&store, id, get_ticket(&store,id).unwrap().revision,
+                "child", "Inspect child", Some(&root.id)).unwrap();
+            let revision = get_ticket(&store,id).unwrap().revision;
+            let request = if desktop {
+                headless_dispatch::enqueue_desktop_plan(&store,id,revision,"reviewed-receipt")
+            } else {
+                headless_dispatch::enqueue_plan(&store,id,revision,"reviewed-receipt")
+            }.unwrap();
+            retry_blocked_with_request(&mut store,id,revision,false,Some(&request)).unwrap();
+            let session = assignment_session(&store,id).unwrap().unwrap();
+            assert!(on_run_finished(&store,&session,true,"Root evidence").unwrap());
+            let waiting = get_ticket(&store,id).unwrap();
+            assert_eq!(waiting.state,"waiting_approval");
+
+            // A damaged local transition must not commit a human acceptance
+            // with a revision other than the one actually decided.
+            store.db.execute_batch(
+                "CREATE TRIGGER test_acceptance_revision_drift AFTER UPDATE OF state ON sa_tickets
+                 WHEN OLD.state='waiting_approval' AND NEW.state='blocked'
+                 BEGIN UPDATE sa_tickets SET revision=revision+1 WHERE id=NEW.id; END;",
+            ).unwrap();
+            assert!(accept(&store,id,waiting.revision).unwrap_err()
+                .contains("Native acceptance receipt changed"));
+            assert_eq!(get_ticket(&store,id).unwrap().revision,waiting.revision);
+            assert_eq!(get_ticket(&store,id).unwrap().state,"waiting_approval");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_work_item_acceptances WHERE item_id=?1",
+                [&root.id], |row| row.get::<_,i64>(0),
+            ).unwrap(),0);
+            store.db.execute_batch("DROP TRIGGER test_acceptance_revision_drift;").unwrap();
+
+            let decision = accept(&store,id,waiting.revision).unwrap();
+            assert_eq!(decision.revision,waiting.revision+1);
+            assert_eq!(decision.state,"blocked");
+            let mut peer = open_headless_transition_store(&store.path).unwrap();
+            let next = headless_dispatch::next_pending(&peer).unwrap().unwrap();
+            assert_eq!(next.expected_revision,decision.revision);
+            let (_,_,_,packet) = retry_blocked_with_request(
+                &mut peer,id,next.expected_revision,false,Some(&next),
+            ).unwrap();
+            assert!(packet.contains(child.id.as_str()));
+            assert!(packet.contains("Root evidence"));
+            let running = get_ticket(&peer,id).unwrap();
+            assert_eq!(running.state,"running");
+            assert_eq!(running.revision,decision.revision+1);
+            assert_eq!(decision.state,"blocked");
+            assert_eq!(decision.revision,waiting.revision+1);
+            assert!(accept(&store,id,waiting.revision).is_err());
+            assert!(!mandate(&peer,id).unwrap().allowed_side_effects);
         }
     }
 

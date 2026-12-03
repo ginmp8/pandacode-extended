@@ -10,6 +10,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest,Sha256};
 
 const MAX_REQUEST_AGE_MS: i64 = 5 * 60 * 1000;
+const MAX_DISPATCH_SLOTS: i64 = 200;
 const OBSERVED_INITIAL_KEY: &str = "source-create.initial";
 
 pub(crate) const SCHEMA: &str = "
@@ -777,6 +778,51 @@ fn enqueue_mode_in_transaction(
     Ok(request)
 }
 
+/// An admitted reviewed chain with remaining unattempted work retains one
+/// queue slot while its exact native Assignment runs or awaits a decision.
+/// Without this reservation, unrelated pending intents can fill the queue
+/// between admission and acceptance and strand an already authorized plan.
+/// This is conservative capacity accounting, never admission authority:
+/// all plan, dependency, mandate and lease checks still run on continuation.
+fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM sa_headless_dispatch_requests WHERE state='pending') +
+         (SELECT COUNT(DISTINCT t.id) FROM sa_tickets t
+          JOIN sa_headless_dispatch_requests r ON r.ticket_id=t.id AND r.state='admitted'
+          JOIN sa_headless_plan_dispatch p ON p.request_id=r.id
+          JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id AND b.ticket_id=t.id
+          JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=t.id
+          JOIN sa_mandates m ON m.ticket_id=t.id
+          JOIN sa_orchestrations o ON o.id=t.orchestration_id
+          JOIN sa_ticket_attempt_limits budget ON budget.ticket_id=t.id
+          WHERE t.actor='local-user' AND m.actor=t.actor AND m.revoked=0 AND m.expires_at>?1
+            AND m.allowed_side_effects=0 AND m.allowed_tools='[]' AND o.enabled=1
+            AND t.project_id=m.project_id AND m.project_id=o.project_id
+            AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
+            AND b.confirmed_revision=r.expected_revision AND a.bot_id<>o.coordinator_bot_id
+            AND ((t.state='running' AND t.active_assignment_id=a.id AND a.state='running'
+                  AND t.revision=r.expected_revision+1)
+              OR (t.state='waiting_approval' AND t.active_assignment_id IS NULL AND a.state='finished'
+                  AND t.revision=r.expected_revision+2 AND a.result=t.evidence
+                  AND length(trim(a.result))>0))
+            AND budget.policy_revision=t.policy_revision AND typeof(budget.max_worker_attempts)='integer'
+            AND budget.max_worker_attempts BETWEEN 1 AND 4
+            AND (SELECT COUNT(*) FROM sa_assignments n WHERE n.ticket_id=t.id
+                 AND n.bot_id<>o.coordinator_bot_id)<budget.max_worker_attempts
+            AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=p.request_id)
+            AND NOT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests n WHERE n.ticket_id=t.id AND n.state='pending')
+            AND NOT EXISTS(SELECT 1 FROM sa_demand_archives d WHERE d.ticket_id=t.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_effect_receipts e WHERE e.ticket_id=t.id AND e.state!='applied')
+            AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations x WHERE x.item_id=b.item_id)
+            AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=b.item_id)
+            AND EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id
+                AND NOT EXISTS(SELECT 1 FROM sa_work_item_attempts x WHERE x.item_id=w.id)
+                AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations x WHERE x.item_id=w.id)
+                AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)))",
+        [now], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 fn enqueue_in_transaction(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64, key: &str, now: i64,
     maintenance_ticket: Option<&str>,
@@ -859,12 +905,14 @@ fn enqueue_in_transaction(
     let unsafe_state: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_assignments WHERE ticket_id=?1 AND state='running')
             OR EXISTS(SELECT 1 FROM sa_demand_archives WHERE ticket_id=?1)
-            OR EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')
-            OR (SELECT COUNT(*) FROM sa_headless_dispatch_requests WHERE state='pending')>=200",
+            OR EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')",
         [ticket_id], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
     if unsafe_state {
         return Err("Demand has an active reservation, archive or pending dispatch; inspect before requesting again.".into());
+    }
+    if dispatch_slots_used(tx, now)? >= MAX_DISPATCH_SLOTS {
+        return Err("Native dispatch capacity is reserved for pending intents and admitted reviewed continuations; retry when a slot is free.".into());
     }
     if maintenance_deferred {
         tx.execute(
@@ -993,13 +1041,16 @@ fn advance_reviewed_plan(
     // A human decision and its next reviewed intent must not depend on
     // unrelated Tickets' rejection audits. The live scheduler or an explicit
     // new request can retire those receipts; the raw global capacity check
-    // below still counts them and pauses progression when the queue is full.
+    // below still counts them and any active reviewed-chain reservations.
     maintain_pending(tx,Some(ticket_id),now)?;
-    let occupied:bool=tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')
-         OR (SELECT COUNT(*) FROM sa_headless_dispatch_requests WHERE state='pending')>=200",
+    let pending:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE ticket_id=?1 AND state='pending')",
         [ticket_id],|r|r.get(0),
     ).map_err(|e|e.to_string())?;
+    // The previous Assignment's slot was released by the decision's
+    // Ticket transition inside this transaction. A new continuation may
+    // consume it before any other SQLite writer can acquire capacity.
+    let occupied = pending || dispatch_slots_used(tx, now)? >= MAX_DISPATCH_SLOTS;
     let ready=super::next_work_item_with_preference(store,ticket_id,true)
         .is_ok_and(|item|item.is_some_and(|w|w.assignment_id.is_none()));
     let current_plan=plan_digest(tx,ticket_id)?;
@@ -2284,6 +2335,96 @@ mod stale_capacity_tests {
         assert!(packet.contains(child.id.as_str()));
         assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
         assert_eq!(pending_for_ticket(&store, &other.id).unwrap().unwrap().id, stale.id);
+    }
+
+
+    #[test]
+    fn admitted_reviewed_plan_keeps_continuation_capacity_under_queue_pressure() {
+        let path = std::env::temp_dir().join(format!("sa-plan-capacity-{}.sqlite3", storage::id()));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-plan-capacity')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name: "Plan capacity".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = super::super::admit_role_with_staging(
+            &mut store, &cfg.id, "Inspect two components", "capacity-plan", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        let root = super::super::work_items::plan(
+            &store, &ticket.id, ticket.revision, "root", "Inspect root", None,
+        ).unwrap();
+        let child = super::super::work_items::plan(
+            &store, &ticket.id, get_ticket(&store, &ticket.id).unwrap().revision,
+            "child", "Inspect child", Some(&root.id),
+        ).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let request = enqueue_desktop_plan(&store, &ticket.id, revision, "reviewed").unwrap();
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), 1);
+        super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, revision, false, Some(&request),
+        ).unwrap();
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), 1);
+        let session = super::super::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(super::super::on_run_finished(&store, &session, true, "Root evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), 1);
+        // An expired mandate does not retain continuation capacity. This
+        // read-side check never changes a receipt or grants execution.
+        assert_eq!(dispatch_slots_used(&store.db, i64::MAX).unwrap(), 0);
+
+        for index in 0..(MAX_DISPATCH_SLOTS - 1) {
+            let (other, launched) = super::super::admit_role_with_staging(
+                &mut store, &cfg.id, "Independent queued work", &format!("queued-{index}"),
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            enqueue(&store, &other.id, other.revision, "dispatch").unwrap();
+        }
+        let (overflow, launched) = super::super::admit_role_with_staging(
+            &mut store, &cfg.id, "Additional independent work", "overflow",
+            false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), MAX_DISPATCH_SLOTS);
+        let error = enqueue(&store, &overflow.id, overflow.revision, "dispatch").unwrap_err();
+        assert!(error.contains("dispatch capacity"));
+        assert!(pending_for_ticket(&store, &overflow.id).unwrap().is_none());
+
+        // The human decision consumes the existing chain slot in the same
+        // transaction; unrelated queue pressure cannot steal that slot.
+        let accepted = super::super::accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(accepted.state, "blocked");
+        let next = pending_for_ticket(&store, &ticket.id).unwrap().unwrap();
+        assert_eq!(next.expected_revision, accepted.revision);
+        assert_ne!(next.id, request.id);
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), MAX_DISPATCH_SLOTS);
+        assert!(super::super::accept(&store, &ticket.id, waiting.revision).is_err());
+        let (_, _, _, packet) = super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, accepted.revision, false, Some(&next),
+        ).unwrap();
+        assert!(packet.contains(child.id.as_str()));
+        // Last planned attempt has no successor to reserve. Release the
+        // slot for an independent Demand without accepting the last result.
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), MAX_DISPATCH_SLOTS - 1);
+        enqueue(&store, &overflow.id, overflow.revision, "dispatch").unwrap();
+        assert_eq!(dispatch_slots_used(&store.db, storage::now()).unwrap(), MAX_DISPATCH_SLOTS);
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
     }
 
     #[test]

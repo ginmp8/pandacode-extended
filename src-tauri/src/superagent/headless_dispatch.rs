@@ -354,6 +354,14 @@ fn retire_invalid_authority(
           -- Match native admission: a modern strategy without its frozen profile is invalid.
           AND (NOT EXISTS(SELECT 1 FROM sa_ticket_strategies strategy WHERE strategy.ticket_id=t.id)
                OR EXISTS(SELECT 1 FROM sa_ticket_profiles profile WHERE profile.ticket_id=t.id))
+          -- A pending request would consume a new Worker attempt; match enqueue admission.
+          AND EXISTS(SELECT 1 FROM sa_ticket_attempt_limits budget
+                     WHERE budget.ticket_id=t.id AND budget.policy_revision=t.policy_revision
+                       AND typeof(budget.max_worker_attempts)='integer'
+                       AND budget.max_worker_attempts BETWEEN 1 AND 4
+                       AND (SELECT COUNT(*) FROM sa_assignments attempt
+                            WHERE attempt.ticket_id=t.id AND attempt.bot_id<>o.coordinator_bot_id)
+                           < budget.max_worker_attempts)
           AND NOT EXISTS(SELECT 1 FROM sa_demand_archives archive WHERE archive.ticket_id=t.id)
           AND NOT EXISTS(SELECT 1 FROM sa_effect_receipts effect
                          WHERE effect.ticket_id=t.id AND effect.state!='applied')
@@ -1544,7 +1552,17 @@ mod stale_capacity_tests {
         let unicode_blank_issuer = stage("unicode-blank-issuer");
         let unresolved_effect = stage("unresolved-effect");
         let missing_profile = stage("missing-profile");
+        let missing_budget = stage("missing-budget");
+        let stale_budget = stage("stale-budget");
         let legacy = stage("legacy");
+        assert_eq!(store.db.execute(
+            "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1",
+            [&missing_budget.ticket_id],
+        ).unwrap(), 1);
+        assert_eq!(store.db.execute(
+            "UPDATE sa_ticket_attempt_limits SET policy_revision=policy_revision+1 WHERE ticket_id=?1",
+            [&stale_budget.ticket_id],
+        ).unwrap(), 1);
         for request in [&missing_profile, &legacy] {
             assert_eq!(store.db.execute(
                 "DELETE FROM sa_ticket_profiles WHERE ticket_id=?1",
@@ -1602,7 +1620,7 @@ mod stale_capacity_tests {
         ).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&reopened).unwrap().len(), 12);
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 14);
         reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
         drop(reopened);
 
@@ -1619,6 +1637,8 @@ mod stale_capacity_tests {
             (&unicode_blank_issuer, "Native dispatch authority no longer current"),
             (&unresolved_effect, "Native dispatch authority no longer current"),
             (&missing_profile, "Native dispatch authority no longer current"),
+            (&missing_budget, "Native dispatch authority no longer current"),
+            (&stale_budget, "Native dispatch authority no longer current"),
         ] {
             let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
             assert_eq!(receipt.id, request.id);
@@ -1647,7 +1667,7 @@ mod stale_capacity_tests {
         assert_eq!(again.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
             [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 11);
+        ).unwrap(), 13);
     }
 
     #[test]

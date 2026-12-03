@@ -692,6 +692,21 @@ fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
             params![ticket_id,format!("{issue_key} -> {pull_key} (operator asserted)"),at])
             .map_err(|e|e.to_string())?;
     }
+    // The authenticated object check is distinct from the operator's
+    // assertion that the PR relates to the Issue. Persist it even if the
+    // PR was already linked manually; otherwise a successful verified
+    // request leaves no durable evidence of the native verification.
+    if let Some((_, source_revision, repository_id, _)) = attestation {
+        let (ticket_revision, link_generation) = issue_pull_context_fence(store, ticket_id)?;
+        let detail = format!("{source_id} / {repository_id} / {issue_key} -> {pull_key} / source revision {source_revision} / Ticket revision {ticket_revision} / link generation {link_generation} (GitHub objects verified; relationship operator asserted)");
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             SELECT ?1,'source_issue_pull_verified',?2,?3
+             WHERE NOT EXISTS (SELECT 1 FROM sa_audit WHERE ticket_id=?1
+                 AND kind='source_issue_pull_verified' AND detail=?2)",
+            params![ticket_id, detail, storage::now()],
+        ).map_err(|e| e.to_string())?;
+    }
     // Capture the receipt in the mutation transaction, before a peer can
     // unlink or replace it. Failure to read it rolls back the audit too.
     let link = list_thread_links(store, ticket_id)?.into_iter()
@@ -10912,6 +10927,70 @@ mod tests {
         assert_eq!(reopened.db.query_row(
             "SELECT repository_id FROM sa_source_repository_identity WHERE source_id=?1",
             [&pull.id],|row|row.get::<_,i64>(0)).unwrap(),900);
+    }
+
+    #[test]
+    fn authenticated_existing_pr_link_persists_exact_verification_without_grant() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "verified-ticket", "orch");
+        let issue = create_source(&store, "orch", "test/fixture",
+            "trusted-bot", "issues.opened").unwrap();
+        let pull = create_source(&store, "orch", "test/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let unpinned = create_source(&store, "orch", "test/fixture",
+            "trusted-bot", "pull_request.reopened").unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        pin_authenticated_repository_identity(&tx, &issue.id, 900).unwrap();
+        pin_authenticated_repository_identity(&tx, &pull.id, 900).unwrap();
+        tx.commit().unwrap();
+        link_thread(&store, &issue.id, "verified-ticket", "issue:42").unwrap();
+        link_thread(&store, &pull.id, "verified-ticket", "pull:99").unwrap();
+
+        let count = |store: &Store| -> i64 {
+            store.db.query_row("SELECT COUNT(*) FROM sa_audit
+                WHERE ticket_id='verified-ticket' AND kind='source_issue_pull_verified'",
+                [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(count(&store), 0, "Manual links are not authenticated verification");
+        let verify = |store: &Store, source: &EventSource, key: &str| {
+            let context = issue_pull_context_fence(store, "verified-ticket").unwrap();
+            link_issue_to_pull_scoped(store, &source.id, "verified-ticket", "issue:42",
+                key, Some((&source.repository, source.policy_revision, 900, context)))
+        };
+        verify(&store, &pull, "pull:99").unwrap();
+        verify(&store, &pull, "pull:99").unwrap();
+        assert_eq!(count(&store), 1, "Exact verification replay is idempotent");
+        let detail: String = store.db.query_row(
+            "SELECT detail FROM sa_audit WHERE ticket_id='verified-ticket'
+                AND kind='source_issue_pull_verified'", [], |row| row.get(0)).unwrap();
+        let context = issue_pull_context_fence(&store, "verified-ticket").unwrap();
+        assert_eq!(detail, format!("{} / 900 / issue:42 -> pull:99 / source revision {} / Ticket revision {} / link generation {} (GitHub objects verified; relationship operator asserted)",
+            pull.id, pull.policy_revision, context.0, context.1));
+
+        store.db.execute_batch("CREATE TEMP TRIGGER deny_verified_receipt BEFORE INSERT ON sa_audit
+            WHEN NEW.kind='source_issue_pull_verified'
+            BEGIN SELECT RAISE(ABORT,'test verification receipt rollback'); END;").unwrap();
+        assert!(verify(&store, &unpinned, "pull:100").is_err());
+        assert_eq!(list_thread_links(&store, "verified-ticket").unwrap().len(), 2);
+        assert_eq!(inspect_source_integrity(&store, &unpinned.id).unwrap().repository_id, None);
+        assert_eq!(count(&store), 1);
+        store.db.execute_batch("DROP TRIGGER deny_verified_receipt").unwrap();
+        verify(&store, &unpinned, "pull:100").unwrap();
+        assert_eq!(count(&store), 2);
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(count(&reopened), 2);
+        assert_eq!(list_thread_links(&reopened, "verified-ticket").unwrap().len(), 3);
+        unlink_thread(&reopened, &pull.id, "verified-ticket", "pull:99").unwrap();
+        link_thread(&reopened, &pull.id, "verified-ticket", "pull:99").unwrap();
+        verify(&reopened, &pull, "pull:99").unwrap();
+        verify(&reopened, &pull, "pull:99").unwrap();
+        assert_eq!(count(&reopened), 3, "New link generation requires new verification");
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

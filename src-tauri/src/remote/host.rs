@@ -3700,6 +3700,33 @@ pub(crate) fn follow(app: &tauri::AppHandle, device: &str, session_id: &str) {
     inner.journal.watch(session_id);
 }
 
+/// Drops the subscriptions of `devices`, whose grant no longer lets them view tasks here:
+/// their buffered events go, and team rows nobody else follows are forgotten. True if any went.
+pub(crate) fn drop_subscriptions(inner: &mut super::Inner, devices: &[String]) -> bool {
+    let before = inner.subscribers.len();
+    inner.subscribers.retain(|id, _| !devices.contains(id));
+    let dropped = inner.subscribers.len() < before;
+    if dropped {
+        forget_unfollowed_teams(inner);
+    }
+    dropped
+}
+
+/// A device's grant here changed to one that may not view tasks (ungranted, blocked): it stops
+/// getting the events of the tasks it subscribed to at once, not when the subscription expires.
+pub(crate) fn unsubscribe(app: &tauri::AppHandle, device: &str) {
+    let state = remote(app);
+    let mut inner = state.lock();
+    drop_subscriptions(&mut inner, &[device.to_owned()]);
+}
+
+/// Splits a flush's batches into those whose device may still view tasks here and the ids of
+/// those that may not. Check the current local grants again at every flush.
+fn split_permitted<A, B>(batches: Vec<(String, A, B)>, mut allowed: impl FnMut(&str) -> bool) -> (Vec<(String, A, B)>, Vec<String>) {
+    let (kept, refused): (Vec<_>, Vec<_>) = batches.into_iter().partition(|(device, _, _)| allowed(device));
+    (kept, refused.into_iter().map(|(device, _, _)| device).collect())
+}
+
 /// Drops expired subscribers and devices no longer in presence; true if any remain.
 fn prune_subscribers(inner: &mut super::Inner, now: Instant) -> bool {
     let super::Inner { subscribers, devices, .. } = inner;
@@ -3881,6 +3908,13 @@ async fn flush(app: tauri::AppHandle, delay: Duration) {
         inner.flushed_at = Some(paid_until(now, inner.flush_frames, counted));
         (inner.journal.epoch.clone(), batches, now, counted)
     };
+    // Outside the Inner lock: the grant check takes it itself.
+    let (batches, refused) = split_permitted(batches, |device| super::grants::scope_name(&app, device).is_some());
+    if !refused.is_empty() {
+        let state = remote(&app);
+        drop_subscriptions(&mut state.lock(), &refused);
+        super::diagnostics::record("subscriber.ungranted", format!("{} subscription(s) dropped: the device may no longer view tasks here", refused.len()));
+    }
     let mut sent = 0u32;
     // Read after the run end has settled its team (architect::completed follows it), so a
     // team whose workers carry on reports the run's task as still running.
@@ -3899,6 +3933,11 @@ async fn flush(app: tauri::AppHandle, delay: Duration) {
     };
     let mut amended = HashMap::new();
     for (device, mut events, mut finished) in batches {
+        // Team-state lookup above may await: recheck a grant changed during that wait.
+        if super::grants::scope_name(&app, &device).is_none() {
+            unsubscribe(&app, &device);
+            continue;
+        }
         for data in finished.iter_mut().filter(|data| data.get("team").is_none()) {
             let team = data["sessionId"].as_str().and_then(|id| teams.get(id));
             shape_finished(data, team);
@@ -5171,6 +5210,31 @@ mod tests {
         inner.subscribers.insert("viewer".into(), subscriber);
         assert!(prune_subscribers(&mut inner, now));
         assert!(inner.subscribers.contains_key("viewer"));
+    }
+
+    #[test]
+    fn a_device_whose_grant_no_longer_allows_viewing_loses_its_subscription() {
+        let now = Instant::now();
+        let subscribed = |session: &str| Subscriber {
+            until: Some(now + SUBSCRIPTION),
+            sessions: [session.to_owned()].into_iter().collect(),
+            events: vec![json!({"sessionId": session, "kind": "text"})],
+            ..Default::default()
+        };
+        let mut inner = super::super::Inner::default();
+        inner.subscribers.insert("ungranted".into(), subscribed("s1"));
+        inner.subscribers.insert("granted".into(), subscribed("s2"));
+        // At flush: the ungranted device's events are not sent, and its subscription is dropped.
+        let batches = vec![("ungranted".to_owned(), vec![1], ()), ("granted".to_owned(), vec![2], ())];
+        let (kept, refused) = split_permitted(batches, |device| device == "granted");
+        assert_eq!(kept, vec![("granted".to_owned(), vec![2], ())]);
+        assert_eq!(refused, vec!["ungranted".to_owned()]);
+        assert!(drop_subscriptions(&mut inner, &refused));
+        assert!(!inner.subscribers.contains_key("ungranted"));
+        assert!(inner.subscribers.contains_key("granted"));
+        // Nothing left to drop is a no-op.
+        assert!(!drop_subscriptions(&mut inner, &refused));
+        assert!(inner.subscribers.values().all(|s| !s.sessions.contains("s1")));
     }
 
     #[test]

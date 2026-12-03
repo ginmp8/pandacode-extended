@@ -35,7 +35,7 @@ test.beforeEach(async ({ page }) => {
         return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
       }
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\n' });
+    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
   await page.goto('/');
@@ -133,9 +133,13 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Queued for delivery');
   await expect(panel(page)).not.toContainText('Sending next');
 
-  // This simulates a native bot drain: it changes SQLite, not the local UI state.
-  await page.evaluate(id => (window as any).__queueInvoke('queue_take', { id }), firstId);
+  // A native bot drain takes the entry in storage, then emits a plain queue-changed
+  // before launching and a delivery event after launch (bots/gateway.rs). Mutate storage
+  // directly so the fixture does not depend on the public queue_take command's events.
+  await page.evaluate(id => (window as any).__queueNativeTake(id), firstId);
   await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id }), sessionId);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
   await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id, delivery: 'started' }), sessionId);
   await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
 
@@ -145,6 +149,7 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Paused after the run failed');
   await expect(panel(page).getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0);
   await expect(page.locator('#toast')).toContainText('The bot could not start the next queued message');
+  expect(await calls(page, 'send_message')).toEqual([]);
 });
 
 test('a follow-up queued by an agent for an idle task is sent right away', async ({ page }) => {

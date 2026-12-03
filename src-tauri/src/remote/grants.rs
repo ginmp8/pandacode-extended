@@ -400,6 +400,9 @@ pub async fn remote_set_device_grant(app: tauri::AppHandle, device_id: String, s
     let snap = snapshot(&app);
     let peer = snap.peers.iter().find(|peer| peer.id == device_id).ok_or(super::UNKNOWN_DEVICE)?;
     with(&snap.dir, |grants| grants.set(peer, scope));
+    if approved_name(scope).is_none() {
+        super::host::unsubscribe(&app, &device_id);
+    }
     emit_grants(&app);
     Ok(())
 }

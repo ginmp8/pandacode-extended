@@ -177,7 +177,17 @@ function workingHtml(channel: SharedChannelDetail, bots: Bot[]): string {
 export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[]): string {
   const members = channel.memberIds.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
   const empty = channel.messages.length === 0;
-  const messages = channel.messages.map(message => messageHtml(message, bots)).join('');
+  // A delivery/message ID is the authority binding for every inspection and
+  // exception action. An ambiguous snapshot must not render either payload or
+  // expose controls that could resolve to the other row's native delivery.
+  const counts = new Map<string, number>();
+  for (const message of channel.messages) {
+    counts.set(message.id, (counts.get(message.id) ?? 0) + 1);
+  }
+  const messages = channel.messages.map(message => {
+    if (message.id && counts.get(message.id) === 1) return messageHtml(message, bots);
+    return `<article class="bc-message" data-message-id="${escape(message.id)}"><div class="bc-message-main"><div role="status">Channel message unavailable: ambiguous native message identity.</div></div></article>`;
+  }).join('');
   return `<section class="bc-channel" data-channel-id="${escape(channel.id)}">
     <header class="bc-header"><span class="bc-title">${channelFaceCluster(channel.memberIds, bots)}<span class="bc-member-names">${escape(members.map(bot => bot.name).join(', ') || 'No members')}</span></span>${channel.archived ? '' : `<button type="button" class="icon-button bc-settings" data-action="shared-channel-settings" aria-label="Channel settings">${icon('settings')}</button>`}</header>
     ${channel.archived ? '<div class="bc-archived" role="status">Deleted channel. Preview only.</div>' : ''}

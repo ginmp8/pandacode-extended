@@ -237,7 +237,13 @@ test.describe('shared bot channels', () => {
         const removed = !first.isConnected && other.isConnected;
         [first, other] = reset();
         render({ ...detail, messages: [delivery, delivery, second] });
-        const duplicate = !first.isConnected && other.isConnected;
+        const duplicate = !first.isConnected && other.isConnected
+          && wrapper.querySelectorAll('[data-message-id="delivery-one"] [data-action]').length === 0
+          && wrapper.querySelectorAll('[data-message-id="delivery-one"] [role="status"]').length === 2
+          && wrapper.querySelectorAll('[data-message-id="delivery-one"] .bc-council-summary').length === 0;
+        render(detail);
+        const recovered = other.isConnected
+          && wrapper.querySelectorAll('[data-delivery-id="delivery-one"]' + selector).length === 1;
         [first, other] = reset();
         render({ ...detail, id: 'other-channel' });
         const switched = !first.isConnected && !other.isConnected;
@@ -245,13 +251,13 @@ test.describe('shared bot channels', () => {
         render({ ...detail, messages: [second, delivery] });
         const reordered = first.isConnected && other.isConnected
           && [...wrapper.querySelectorAll<HTMLButtonElement>(selector)].map(button => button.dataset.deliveryId).join(',') === 'delivery-two,delivery-one';
-        return { unfocused, focused, revision, artifact, cycle, removed, duplicate, switched, reordered };
+        return { unfocused, focused, revision, artifact, cycle, removed, duplicate, recovered, switched, reordered };
       } finally {
         wrapper.remove();
         outside.remove();
       }
     });
-    expect(result).toEqual({ unfocused: true, focused: true, revision: true, artifact: true, cycle: true, removed: true, duplicate: true, switched: true, reordered: true });
+    expect(result).toEqual({ unfocused: true, focused: true, revision: true, artifact: true, cycle: true, removed: true, duplicate: true, recovered: true, switched: true, reordered: true });
   });
 
   test('retains rendered Channel messages only for an unchanged native message and scope', async ({ page }) => {
@@ -294,14 +300,21 @@ test.describe('shared bot channels', () => {
         render(other, context);
         const channelChanged = !original.isConnected;
         original = row();
-        render({ ...other, messages: [other.messages[0], other.messages[0]] }, context);
-        const duplicate = !original.isConnected && wrapper.querySelectorAll('.bc-message').length === 2;
+        render({ ...other, messages: [other.messages[0], { ...other.messages[0], text: '**Foreign duplicate payload**' }] }, context);
+        const duplicate = !original.isConnected && wrapper.querySelectorAll('.bc-message').length === 2
+          && wrapper.querySelectorAll('.bc-message-text').length === 0
+          && wrapper.querySelectorAll('.bc-message [role="status"]').length === 2
+          && !wrapper.textContent?.includes('Foreign duplicate payload')
+          && !wrapper.textContent?.includes('Changed');
+        render(other, context);
+        const recovered = wrapper.querySelectorAll('.bc-message').length === 1
+          && row().querySelector('.bc-message-text strong')?.textContent === 'Changed';
         render({ ...other, messages: [] }, context);
         const removed = !wrapper.querySelector('.bc-message');
-        return { retained, changed, contextChanged, membersChanged, channelChanged, duplicate, removed, errors: errors.length };
+        return { retained, changed, contextChanged, membersChanged, channelChanged, duplicate, recovered, removed, errors: errors.length };
       } finally { wrapper.remove(); }
     });
-    expect(result).toEqual({ retained: true, changed: true, contextChanged: true, membersChanged: true, channelChanged: true, duplicate: true, removed: true, errors: 0 });
+    expect(result).toEqual({ retained: true, changed: true, contextChanged: true, membersChanged: true, channelChanged: true, duplicate: true, recovered: true, removed: true, errors: 0 });
   });
 
   test('replaces focused Council actions when the native delivery identity or acceptance revision changes', async ({ page }) => {

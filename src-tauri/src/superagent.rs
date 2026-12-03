@@ -1077,6 +1077,7 @@ fn coordinator_plan_proposal(
         || grant.actor != ticket.actor || grant.expires_at <= storage::now()
         || grant.allowed_side_effects || !grant.allowed_tools.is_empty()
         || effects::unresolved_count(store, &ticket.id)? != 0
+        || !read_only_mandate_scope_current(store, &ticket.id, storage::now())?
     {
         return Ok(None);
     }
@@ -4420,6 +4421,14 @@ fn successful_coordinator_plan(
             || project.as_deref() != Some(project_id)
             || !assignment_thread_current(store,&session,ticket_id)?
         {
+            return Ok(None);
+        }
+        // A settled planning session remains task-owned evidence. A later
+        // generic chat/worktree edit must not make an originally read-only
+        // Coordinator plan eligible for a different native session profile.
+        if !admitted_session_matches_profile(
+            store, ticket_id, coordinator_id, "coordinator", &store.session(&session)?,
+        )? {
             return Ok(None);
         }
     }
@@ -23324,6 +23333,49 @@ mod tests {
         store.db.execute("DELETE FROM sessions WHERE id=?1", [&coordinator_session]).unwrap();
         assert!(prepare_coordinated_worker(&mut store, &ticket.id, false).is_err());
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "queued");
+    }
+
+    #[test]
+    fn settled_coordinator_profile_drift_blocks_plan_save_dispatch_and_late_worker_evidence() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit_role(
+            &mut store, &cfg.id, "Inspect original checkout", "settled-plan-profile", false, true,
+        ).unwrap();
+        assert!(started);
+        let coordinator = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let raw = r#"[{"requestKey":"inspect","summary":"Inspect original checkout","workerBotId":"worker","routingReason":"Admitted Worker"}]"#;
+        assert!(on_run_finished(&store, &coordinator, true, raw).unwrap());
+        let snapshot = ticket_snapshot(&store, &ticket.id, 50).unwrap();
+        let proposal = snapshot.coordinator_plan_proposal.unwrap();
+        let original_mode = store.session(&coordinator).unwrap().mode;
+        store.db.execute("UPDATE sessions SET mode='full' WHERE id=?1", [&coordinator]).unwrap();
+
+        assert!(ticket_snapshot(&store, &ticket.id, 50).unwrap().coordinator_plan_proposal.is_none());
+        let inputs = work_items::decode_plan(raw).unwrap();
+        assert!(work_items::plan_batch(&store, &ticket.id, proposal.ticket_revision, &inputs).is_err());
+        assert!(prepare_coordinated_worker_at_revision(
+            &mut store, &ticket.id, proposal.ticket_revision, false,
+        ).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, proposal.ticket_revision);
+        assert_eq!(assignments(&store, &ticket.id, 20).unwrap().len(), 1);
+        assert!(work_items::list(&store, &ticket.id, 100).unwrap().0.is_empty());
+
+        store.db.execute("UPDATE sessions SET mode=?2 WHERE id=?1",
+            params![&coordinator, original_mode]).unwrap();
+        assert!(ticket_snapshot(&store, &ticket.id, 50).unwrap().coordinator_plan_proposal.is_some());
+        work_items::plan_batch(&store, &ticket.id, proposal.ticket_revision, &inputs).unwrap();
+        let (running, _, _, _) = prepare_coordinated_worker(&mut store, &ticket.id, false).unwrap();
+        let worker = assignment_session(&store, &running.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &worker).unwrap().is_some());
+        store.db.execute("UPDATE sessions SET mode='full' WHERE id=?1", [&coordinator]).unwrap();
+        assert!(read_only_policy(&store, &worker).is_err());
+        assert!(on_run_finished(&store, &worker, true, "Result after profile drift").unwrap());
+        let blocked = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert!(accept(&store, &ticket.id, blocked.revision).is_err());
+        assert!(!history(&store, &ticket.id, 200).unwrap()
+            .iter().any(|entry| entry.kind == "human_accepted"));
     }
 
     #[test]

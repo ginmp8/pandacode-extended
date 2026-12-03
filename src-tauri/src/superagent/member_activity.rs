@@ -254,7 +254,8 @@ pub(crate) fn assignment_usage_scope(
     store: &Store, session_id: &str,
 ) -> Result<AssignmentUsageScope> {
     use crate::usage_ledger::Agent;
-    let assignment: Option<(String, String, String, Option<String>, Option<String>)> = store.db.query_row(
+    type AssignmentUsageRow = (String, String, String, Option<String>, Option<String>);
+    let assignment: Option<AssignmentUsageRow> = store.db.query_row(
         "SELECT a.id,a.ticket_id,a.bot_id,s.provider,s.project_id
          FROM sa_assignments a LEFT JOIN sessions s ON s.id=a.session_id
          WHERE a.session_id=?1",

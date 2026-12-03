@@ -27,3 +27,16 @@ test('the browser matrix selects Extended regression suites alongside every Pand
     assert.ok(command.split(/\s+/).includes(`tests/${spec}.spec.ts`), `${spec} must execute in CI`);
   }
 });
+
+test('WebKit selects the full BTW suite requested by the browser matrix', () => {
+  const config = readFileSync(new URL('../playwright.webkit.config.ts', import.meta.url), 'utf8');
+  const files = config.match(/^  testMatch: \[(.*)\],$/m)?.[1];
+  const grep = config.match(/^  grep: \/(.*)\/,$/m)?.[1];
+  assert.ok(files && grep, 'WebKit selection filters exist');
+  assert.ok(files.includes("'**/btw.spec.ts'"), 'BTW file must be discovered by WebKit');
+  // Playwright grep receives the file name as part of the full test title.
+  assert.ok(new RegExp(grep).test('webkit btw.spec.ts __selection_probe__'),
+    'all BTW titles must survive the WebKit grep filter');
+  assert.ok(!new RegExp(grep).test('webkit unrelated.spec.ts __selection_probe__'),
+    'unrelated titles must remain filtered');
+});

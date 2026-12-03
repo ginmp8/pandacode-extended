@@ -96,7 +96,7 @@ enum Command {
     PlanWorkItemBatch { ticket_id: String, expected_revision: i64, plan_file: PathBuf },
     PlanAndDispatch { ticket_id: String, expected_revision: i64, request_key: String, plan_file: PathBuf, continue_on_failure: bool },
     CancelPlannedWorkItem { ticket_id: String, expected_revision: i64,
-        item_id: String, request_key: String },
+        item_id: String, request_key: String, include_dependents: bool },
     QueueSelectedWorkerDemand { orchestration_id: String, worker_bot_id: String, request_key: String, objective_file: PathBuf, coordinated: bool },
     AcceptTicket { ticket_id: String, expected_revision: i64 },
     RejectTicket { ticket_id: String, expected_revision: i64, reason: String, continue_independent: bool },
@@ -1121,10 +1121,16 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                                     &database, ticket_id, *expected_revision, request_key, &inputs, *continue_on_failure,
                                 )
                             }
-                            Command::CancelPlannedWorkItem { ticket_id, expected_revision, item_id, request_key } =>
-                                crate::superagent::work_items::headless_cancel(
-                                    &database,ticket_id,*expected_revision,item_id,request_key,
-                                ),
+                            Command::CancelPlannedWorkItem { ticket_id, expected_revision, item_id, request_key, include_dependents } =>
+                                if *include_dependents {
+                                    crate::superagent::work_items::headless_cancel_branch(
+                                        &database,ticket_id,*expected_revision,item_id,request_key,
+                                    )
+                                } else {
+                                    crate::superagent::work_items::headless_cancel(
+                                        &database,ticket_id,*expected_revision,item_id,request_key,
+                                    )
+                                },
                             Command::AcceptTicket { ticket_id, expected_revision } =>
                                 crate::superagent::headless_accept_ticket(&database, ticket_id, *expected_revision),
                             Command::RejectTicket { ticket_id, expected_revision, reason, continue_independent } =>
@@ -2762,7 +2768,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 ops += 1;
                 index += 4;
             }
-            "--cancel-planned-work-item" => {
+            "--cancel-planned-work-item" | "--cancel-planned-work-branch" => {
                 let ticket_id=args.get(index+1).ok_or("--cancel-planned-work-item needs Ticket ID, revision, WorkItem ID and key.")?;
                 validate_ticket_id(ticket_id)?;
                 let revision=args.get(index+2).ok_or("--cancel-planned-work-item needs a Ticket revision.")?;
@@ -2773,6 +2779,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 command=Command::CancelPlannedWorkItem {
                     ticket_id:ticket_id.clone(),expected_revision:parse_ticket_revision(revision)?,
                     item_id:item_id.clone(),request_key:key.clone(),
+                    include_dependents:args[index]=="--cancel-planned-work-branch",
                 };
                 ops+=1;
                 index+=4;
@@ -3025,7 +3032,7 @@ fn parse_ticket_revision(value: &str) -> Result<i64, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> <review-digest> | --export-orchestrations <file>] [--create-orchestration <json-file> | --inspect-orchestrations | --list-tickets | --list-tickets-page [--before <created-ms> <ticket-id>] | --list-ticket-activity <id> [--before <audit-id>] | --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>] | --inspect-team-usage <team-id> | --inspect-demand-usage <team-id> <ticket-id> | --list-review-inbox [--before <ms> <ticket-id>] | --list-team-review-inbox <team-id> [--before <ms> <ticket-id>] | --list-recovery-inbox [--before <priority> <ms> <ticket-id>] | --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --preflight-worker-demand <team-id> <worker-bot-id> <objective-file> | --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --set-source-mode <id> <revision> <off|observe> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --observe-linked-pr-checks <source-id> <ticket-id> <pull:123> | --queue-demand <team-id> <request-key> <objective-file> | --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --dispatch-ticket <id> <revision> <request-key> | --dispatch-plan <id> <revision> <request-key> | --dispatch-plan-continue-on-failure <id> <revision> <request-key> | --cancel-dispatch-ticket <id> <request-revision> <request-key> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-coordinator-plan <id> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --reject-ticket-and-continue <id> <revision> <reason> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --plan-work-item <ticket-id> <revision> <key> <summary-file> [--parent-work-item <item-id>] | --plan-work-items <ticket-id> <revision> <plan-file> | --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file> | --plan-and-dispatch-continue-on-failure <ticket-id> <revision> <request-key> <plan-file> | --cancel-planned-work-item <ticket-id> <revision> <item-id> <key> | --archive-demand <id> <revision> | --restore-demand <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-expired-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --quarantine-inactive-orphan <id> <revision> | --disable-orchestration <id> <revision> | --enable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --duplicate-orchestration <id> <revision> <name> | --set-team-strategy <id> <revision> <strategy> <purpose-file>]
+Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> <review-digest> | --export-orchestrations <file>] [--create-orchestration <json-file> | --inspect-orchestrations | --list-tickets | --list-tickets-page [--before <created-ms> <ticket-id>] | --list-ticket-activity <id> [--before <audit-id>] | --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>] | --inspect-team-usage <team-id> | --inspect-demand-usage <team-id> <ticket-id> | --list-review-inbox [--before <ms> <ticket-id>] | --list-team-review-inbox <team-id> [--before <ms> <ticket-id>] | --list-recovery-inbox [--before <priority> <ms> <ticket-id>] | --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --preflight-worker-demand <team-id> <worker-bot-id> <objective-file> | --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --set-source-mode <id> <revision> <off|observe> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --observe-linked-pr-checks <source-id> <ticket-id> <pull:123> | --queue-demand <team-id> <request-key> <objective-file> | --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --dispatch-ticket <id> <revision> <request-key> | --dispatch-plan <id> <revision> <request-key> | --dispatch-plan-continue-on-failure <id> <revision> <request-key> | --cancel-dispatch-ticket <id> <request-revision> <request-key> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-coordinator-plan <id> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --reject-ticket-and-continue <id> <revision> <reason> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --plan-work-item <ticket-id> <revision> <key> <summary-file> [--parent-work-item <item-id>] | --plan-work-items <ticket-id> <revision> <plan-file> | --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file> | --plan-and-dispatch-continue-on-failure <ticket-id> <revision> <request-key> <plan-file> | --cancel-planned-work-item <ticket-id> <revision> <item-id> <key> | --cancel-planned-work-branch <ticket-id> <revision> <item-id> <key> | --archive-demand <id> <revision> | --restore-demand <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-expired-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --quarantine-inactive-orphan <id> <revision> | --disable-orchestration <id> <revision> | --enable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --duplicate-orchestration <id> <revision> <name> | --set-team-strategy <id> <revision> <strategy> <purpose-file>]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -3452,7 +3459,12 @@ mod tests {
         assert_eq!(parsed("--cancel-planned-work-item ticket_123 9 item_456 cancel.key"),
             Ok(Command::CancelPlannedWorkItem {
                 ticket_id:"ticket_123".into(),expected_revision:9,
-                item_id:"item_456".into(),request_key:"cancel.key".into(),
+                item_id:"item_456".into(),request_key:"cancel.key".into(),include_dependents:false,
+            }));
+        assert_eq!(parsed("--cancel-planned-work-branch ticket_123 9 item_456 cancel.key"),
+            Ok(Command::CancelPlannedWorkItem {
+                ticket_id:"ticket_123".into(),expected_revision:9,
+                item_id:"item_456".into(),request_key:"cancel.key".into(),include_dependents:true,
             }));
         for bad in [
             "--plan-work-item",

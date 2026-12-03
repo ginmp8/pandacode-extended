@@ -3193,6 +3193,107 @@ test('native operator WorkItem cancellation is confirmed, revision-bound and non
     /submit|dispatch|approve|grant|stop|enable|reserve/.test(command))).toBe(false);
 });
 
+test('native operator can cancel a complete unexecuted WorkItem branch without dispatch', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-work-item-cancel-test';document.body.appendChild(host);
+    const commands:string[]=[];
+    const cancelCalls:Array<Record<string,unknown>>=[];
+    let revision=3;
+    let state:'planned'|'cancelled'='planned';
+    let cancelledAt:number|null=null;
+    (window as unknown as {workItemCancelEvidence:()=>unknown}).workItemCancelEvidence =
+      ()=>({commands,cancelCalls,revision,state});
+    const planned=()=>({
+      id:'item-one',ticketId:'ticket',requestKey:'plan-one',parentId:null,
+      summary:'Retain the immutable plan',state,createdAt:1800000000100,cancelledAt,
+    });
+    const ticket=()=>({
+      id:'ticket',orchestrationId:'team',objective:'Inspect an operator plan',
+      state:'blocked',revision,evidence:null,
+    });
+    mountSuperagent(host,async (command,args) => {
+      commands.push(command);
+      if(command==='bots_list') return [
+        {id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false},
+      ] as never;
+      if(command==='superagent_list') return [{
+        id:'team',name:'Operator Plan Team',coordinatorBotId:'lead',workerBotId:'worker',
+        enabled:true,policyRevision:1,
+      }] as never;
+      if(command==='superagent_tickets') return [ticket()] as never;
+      if(command==='superagent_source_thread_links') return [] as never;
+      if(command==='superagent_snapshot') return {
+        ticket:ticket(),
+        mandate:{actor:'local-user',authorizationId:'native-user-issued',
+          policyRevision:1,projectId:'project',expiresAt:1900000000000,
+          revoked:false,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[],
+        workItems:[planned(),
+          {...planned(),id:'child',requestKey:'plan-child',parentId:'item-one',summary:'Dependent child'},
+          {...planned(),id:'independent',requestKey:'plan-independent',summary:'Independent plan',state:'planned',cancelledAt:null},
+          {...planned(),id:'join',requestKey:'plan-join',summary:'Dependent join',dependencyIds:['child','independent']},
+        ],truncatedWorkItems:false,
+        timeline:[
+          {at:1800000000100,key:'work-item:item-one',
+            label:'Operator-planned WorkItem',detail:'Retain the immutable plan',
+            assignmentId:null},
+          ...(cancelledAt ? [{at:cancelledAt,key:'work-item:~cancel:item-one',
+            label:'Operator-cancelled WorkItem',detail:'Retain the immutable plan',
+            assignmentId:null}] : []),
+        ],
+      } as never;
+      if(command==='superagent_cancel_work_item') {
+        const request=args as Record<string,unknown>;
+        cancelCalls.push(request);
+        if(request.ticketId!=='ticket' || request.itemId!=='item-one' ||
+            request.expectedRevision!==revision || request.includeDependents!==true || typeof request.requestKey!=='string') {
+          throw Error('Invalid revision-bound native cancellation');
+        }
+        revision+=3;state='cancelled';cancelledAt=1800000000100;
+        return planned() as never;
+      }
+      throw Error('Unexpected command: '+command);
+    });
+  });
+  const host=page.locator('#sa-work-item-cancel-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  const plans=host.getByRole('region',{name:'Operator-planned WorkItems'});
+  await expect(plans).toContainText('Retain the immutable plan');
+  await plans.getByRole('listitem').filter({hasText:'Retain the immutable plan'}).getByRole('button',{name:'Cancel WorkItem and dependents'}).click();
+  await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'}))
+    .toContainText('No Worker will be dispatched');
+  const confirmation=host.getByRole('alertdialog',{name:'Confirm orchestration action'});
+  await expect(confirmation).toContainText('Dependent child');
+  await expect(confirmation).toContainText('Dependent join');
+  await expect(confirmation).not.toContainText('Independent plan');
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(plans).toContainText('cancelled');
+  await expect(plans).toContainText('Cancelled');
+  await expect(host.getByRole('region',{name:'Task timeline'}))
+    .toContainText('Operator-cancelled WorkItem');
+  await expect(plans.getByRole('listitem').filter({hasText:'Dependent child'})).toContainText('cancelled');
+  await expect(plans.getByRole('listitem').filter({hasText:'Dependent join'})).toContainText('cancelled');
+  await expect(plans.getByRole('listitem').filter({hasText:'Independent plan'})).toContainText('planned');
+  await expect(plans.getByRole('button',{name:'Cancel planned WorkItem',exact:true})).toHaveCount(1);
+  const result=await page.evaluate(() =>
+    (window as unknown as {workItemCancelEvidence:()=> {
+      commands:string[];cancelCalls:Array<Record<string,unknown>>;
+      revision:number;state:string;
+    }}).workItemCancelEvidence());
+  expect(result.cancelCalls).toHaveLength(1);
+  expect(result.cancelCalls[0].expectedRevision).toBe(3);
+  expect(result.cancelCalls[0].includeDependents).toBe(true);
+  expect(result.revision).toBe(6);
+  expect(result.state).toBe('cancelled');
+  expect(result.commands.some(command =>
+    /submit|dispatch|approve|grant|stop|enable|reserve/.test(command))).toBe(false);
+});
+
 test('pending native Coordinator keeps WorkItem planning unavailable', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');

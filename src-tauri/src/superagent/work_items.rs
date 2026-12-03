@@ -884,7 +884,18 @@ fn cancel_with_revision(
     {
         return Err("WorkItem cancellation requires a valid item, request key and Ticket revision.".into());
     }
-    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let tx=rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e|e.to_string())?;
+    let result=cancel_in_transaction(store,&tx,ticket_id,expected_revision,item_id,request_key)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+
+fn cancel_in_transaction(
+    store:&Store,tx:&rusqlite::Transaction<'_>,ticket_id:&str,expected_revision:i64,
+    item_id:&str,request_key:&str,
+)->Result<(WorkItem,i64)> {
     let previous:Option<(WorkItem,Option<String>)>=tx.query_row(
         "SELECT w.id,w.ticket_id,w.request_key,w.parent_id,w.summary,
                 CASE WHEN c.item_id IS NOT NULL THEN 'cancelled'
@@ -910,7 +921,6 @@ fn cancel_with_revision(
     if item.state=="cancelled" {
         if prior_key.as_deref()==Some(request_key) {
             let revision=super::get_ticket(store,ticket_id)?.revision;
-            tx.commit().map_err(|e|e.to_string())?;
             return Ok((item,revision));
         }
         return Err("WorkItem was already cancelled by another operator request.".into());
@@ -946,7 +956,7 @@ fn cancel_with_revision(
     if changed!=1 {
         return Err("Demand revision, state, active child or effect policy changed; cancellation denied.".into());
     }
-    super::headless_dispatch::reject_stale_pending(&tx, ticket_id, now)?;
+    super::headless_dispatch::reject_stale_pending(tx, ticket_id, now)?;
     tx.execute(
         "INSERT INTO sa_work_item_cancellations(item_id,ticket_id,request_key,cancelled_at)
          VALUES(?1,?2,?3,?4)",
@@ -960,8 +970,80 @@ fn cancel_with_revision(
             now],
     ).map_err(|e|e.to_string())?;
     let revision=super::get_ticket(store,ticket_id)?.revision;
-    tx.commit().map_err(|e|e.to_string())?;
     Ok((WorkItem{state:"cancelled".into(),cancelled_at:Some(now),..item},revision))
+}
+
+/// Cancel one explicitly reviewed unexecuted branch, including all transitive
+/// dependents (parent and join edges), without touching independent plans.
+/// The exact Ticket revision and the existing leaf guard remain authoritative.
+pub(super) fn cancel_branch(
+    store:&Store,ticket_id:&str,expected_revision:i64,item_id:&str,request_key:&str,
+)->Result<WorkItem> {
+    Ok(cancel_branch_with_revision(store,ticket_id,expected_revision,item_id,request_key)?.0)
+}
+
+fn cancel_branch_with_revision(
+    store:&Store,ticket_id:&str,expected_revision:i64,item_id:&str,request_key:&str,
+)->Result<(WorkItem,i64)> {
+    if expected_revision<0 || item_id.is_empty() || item_id.len()>128
+        || !item_id.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'))
+        || request_key.is_empty() || request_key.len()>128
+        || !request_key.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'))
+    {
+        return Err("WorkItem branch cancellation requires a valid item, request key and Ticket revision.".into());
+    }
+    let tx=rusqlite::Transaction::new_unchecked(
+        &store.db,rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e|e.to_string())?;
+    let (items,truncated)=list(store,ticket_id,100)?;
+    if truncated { return Err("WorkItem branch exceeds the native plan limit.".into()); }
+    let root=items.iter().find(|item|item.id==item_id)
+        .ok_or("WorkItem does not belong to this Demand.")?;
+    // Separate the single-item and branch idempotency namespaces. The root
+    // receipt is last in the same transaction; it proves all children committed.
+    let digest=evidence_digest(request_key);
+    let root_key=format!("branch.{digest}");
+    if root.state=="cancelled" {
+        let result=cancel_in_transaction(store,&tx,ticket_id,expected_revision,item_id,&root_key)?;
+        tx.commit().map_err(|e|e.to_string())?;
+        return Ok(result);
+    }
+    if super::get_ticket(store,ticket_id)?.revision!=expected_revision {
+        return Err("Demand revision changed; branch cancellation denied.".into());
+    }
+    let mut selected=std::collections::BTreeSet::from([item_id]);
+    loop {
+        let before=selected.len();
+        for item in items.iter().filter(|item|item.state!="cancelled") {
+            if item.parent_id.as_deref().is_some_and(|id|selected.contains(id))
+                || item.dependency_ids.iter().any(|id|selected.contains(id.as_str()))
+            {
+                selected.insert(item.id.as_str());
+            }
+        }
+        if selected.len()==before { break; }
+    }
+    let mut remaining:Vec<_>=items.iter().filter(|item|selected.contains(item.id.as_str())).collect();
+    if remaining.iter().any(|item|item.state!="planned" || item.assignment_id.is_some()) {
+        return Err("Branch includes an attempted or accepted WorkItem; use native recovery or Stop.".into());
+    }
+    let mut revision=expected_revision;
+    let mut index=0;
+    // Child-first ordering is required by the existing native cancellation
+    // guard. A malformed cycle cannot be cancelled by bypassing that guard.
+    while remaining.len()>1 {
+        let leaf=remaining.iter().position(|item|item.id!=item_id && !remaining.iter().any(|other|
+            other.parent_id.as_deref()==Some(item.id.as_str())
+                || other.dependency_ids.iter().any(|id|id==&item.id)))
+            .ok_or("WorkItem branch contains a dependency cycle.")?;
+        let item=remaining.remove(leaf);
+        let key=format!("branch-child.{digest}.{index}");
+        revision=cancel_in_transaction(store,&tx,ticket_id,revision,&item.id,&key)?.1;
+        index+=1;
+    }
+    let result=cancel_in_transaction(store,&tx,ticket_id,revision,item_id,&root_key)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
 }
 
 
@@ -1139,6 +1221,19 @@ pub(crate) fn headless_cancel(
     })).map_err(|e|e.to_string())
 }
 
+pub(crate) fn headless_cancel_branch(
+    database_path:&std::path::Path, ticket_id:&str, expected_revision:i64,
+    item_id:&str, request_key:&str,
+)->Result<String> {
+    let store=super::open_headless_transition_store(database_path)?;
+    let (item,revision)=cancel_branch_with_revision(&store,ticket_id,expected_revision,item_id,request_key)?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ticketId":item.ticket_id,"workItemId":item.id,"state":item.state,
+        "revision":revision,"includeDependents":true,
+        "providerDispatched":false,"grantIssued":false,"externalEffectReplayed":false,
+    })).map_err(|e|e.to_string())
+}
+
 #[cfg(test)]
 mod headless_tests {
     use super::*;
@@ -1219,6 +1314,77 @@ mod headless_tests {
         assert!(plans.iter().all(|item|item.state=="cancelled"));
     }
 
+
+    #[test]
+    fn planned_branch_cancellation_is_atomic_dependency_scoped_and_replay_safe() {
+        let path = std::env::temp_dir().join(format!(
+            "pandacode-headless-cancel-branch-{}.sqlite3", storage::id(),
+        ));
+        let mut store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/headless-cancel-branch')", [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration(&store, NewOrchestration {
+            name: "Cancel branch".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        superagent::roster::set_worker_attempt_limit(&store, &config.id, config.policy_revision, 4).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&config.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role_with_staging(
+            &mut store, &config.id, "Inspect independent work", "cancel-branch", false, false, true,
+        ).unwrap();
+        assert!(!launched);
+        // Four items admitted under the original native budget, including an indirect join.
+        let inputs = decode_plan(r#"[{"requestKey":"root","summary":"Root"},{"requestKey":"child","summary":"Child","parentRequestKey":"root"},{"requestKey":"independent","summary":"Independent"},{"requestKey":"join","summary":"Join","dependencyRequestKeys":["child","independent"]}]"#).unwrap();
+        let items = plan_batch(&store, &ticket.id, ticket.revision, &inputs).unwrap();
+        let revision = superagent::get_ticket(&store, &ticket.id).unwrap().revision;
+        let root = &items[0].id;
+        assert!(cancel(&store, &ticket.id, revision, root, "leaf-only").is_err());
+        assert!(headless_cancel_branch(&path, &ticket.id, revision-1, root, "branch").is_err());
+        let pending=superagent::headless_dispatch::enqueue_plan(&store,&ticket.id,revision,"original-dispatch").unwrap();
+        store.db.execute_batch(
+            "CREATE TRIGGER test_cancel_branch_failure BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='work_item_cancelled' AND
+               (SELECT COUNT(*) FROM sa_work_item_cancellations WHERE ticket_id=NEW.ticket_id)>1
+             BEGIN SELECT RAISE(ABORT,'test cancellation audit failure'); END;"
+        ).unwrap();
+        assert!(headless_cancel_branch(&path, &ticket.id, revision, root, "branch").is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, revision);
+        assert!(list(&store, &ticket.id, 100).unwrap().0.iter().all(|i| i.state=="planned"));
+        assert_eq!(superagent::headless_dispatch::next_pending(&store).unwrap().unwrap().id,pending.id);
+        store.db.execute_batch("DROP TRIGGER test_cancel_branch_failure").unwrap();
+        let result: serde_json::Value = serde_json::from_str(
+            &headless_cancel_branch(&path, &ticket.id, revision, root, "branch").unwrap(),
+        ).unwrap();
+        assert_eq!(result["workItemId"].as_str(), Some(root.as_str()));
+        assert_eq!(result["revision"], revision+3);
+        assert_eq!(result["providerDispatched"], false);
+        assert_eq!(result["grantIssued"], false);
+        let current = list(&store, &ticket.id, 100).unwrap().0;
+        for item in &current {
+            assert_eq!(item.state, if item.request_key=="independent" {"planned"} else {"cancelled"});
+        }
+        assert!(superagent::headless_dispatch::next_pending(&store).unwrap().is_none());
+        assert!(headless_cancel_branch(&path, &ticket.id, revision+3, &items[2].id, "branch").is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, revision+3);
+        assert!(superagent::assignments(&store, &ticket.id, 100).unwrap().is_empty());
+        assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        drop(store);
+        let replay: serde_json::Value = serde_json::from_str(
+            &headless_cancel_branch(&path, &ticket.id, revision, root, "branch").unwrap(),
+        ).unwrap();
+        assert_eq!(replay, result);
+    }
 
     #[test]
     fn final_acceptance_requires_evidence_from_every_accepted_work_item() {

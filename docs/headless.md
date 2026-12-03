@@ -1277,6 +1277,7 @@ pandacode serve --plan-work-item <ticket-id> <revision> <request-key> <summary-f
 pandacode serve --plan-work-item <ticket-id> <revision> <child-key> <summary-file> --parent-work-item <work-item-id>
 pandacode serve --plan-work-items <ticket-id> <revision> <plan-file>
 pandacode serve --cancel-planned-work-item <ticket-id> <revision> <work-item-id> <cancel-key>
+pandacode serve --cancel-planned-work-branch <ticket-id> <revision> <work-item-id> <cancel-key>
 ```
 
 Use `--plan-work-items` to apply an operator-reviewed dependency plan in one native transaction. For an empty plan, `pandacode serve --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file>` explicitly authorizes both the initial plan and its read-only sequential dispatch in the same transaction. A failure to persist the plan or queue authorization rolls back every new item; replaying the same key and exact plan returns existing receipts without new authority. A running host consumes the intent, and every result still needs human acceptance. Existing plans continue using `--dispatch-plan`. The local UTF-8 JSON file (maximum 16 KiB) contains 1–16 entries, for example:
@@ -1295,7 +1296,7 @@ The summary is read from a private local UTF-8 file (maximum 1000 bytes)
 rather than shell arguments. Commands apply the same native Ticket revision
 compare-and-swap, idempotency, ancestry, archive and unresolved-effect guards
 as Desktop. Replay with the same request key is read-only; a different payload
-or cancellation key is denied. Cancel active children before a parent.
+or cancellation key is denied. Cancel active children before a parent with the single-item command. Alternatively, inspect the graph and explicitly use `--cancel-planned-work-branch` to cancel a root and all its unexecuted transitive dependents, including joins, in one atomic transaction. Independent plans are preserved. Attempted or accepted dependents, a stale revision, an active assignment, or any failed audit write reject the entire operation. This command never stops a live provider. Reusing its exact root/key returns the existing receipt; do not reuse the key for another branch.
 The returned JSON includes native Ticket revision and WorkItem identity from the
 same transaction, including on idempotent replay. A concurrent later mutation
 cannot advance that receipt's revision; inspect the current Ticket again if a

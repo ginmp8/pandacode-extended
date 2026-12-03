@@ -6564,10 +6564,15 @@ pub async fn superagent_plan_and_dispatch(
 pub async fn superagent_cancel_work_item(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     ticket_id: String, expected_revision: i64, item_id: String, request_key: String,
+    include_dependents: Option<bool>,
 ) -> Result<work_items::WorkItem> {
     require_main_window(&window)?;
     let store=state.store.lock().map_err(|e| e.to_string())?;
-    work_items::cancel(&store,&ticket_id,expected_revision,&item_id,&request_key)
+    if include_dependents.unwrap_or(false) {
+        work_items::cancel_branch(&store,&ticket_id,expected_revision,&item_id,&request_key)
+    } else {
+        work_items::cancel(&store,&ticket_id,expected_revision,&item_id,&request_key)
+    }
 }
 
 #[tauri::command]

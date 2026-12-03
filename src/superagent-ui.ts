@@ -131,6 +131,33 @@ interface PlannedWorkItem {
   assignmentState?:string|null;
   workerBotId?:string|null; routingReason?:string|null;
 }
+// Preview the native transitive cancellation scope; the backend independently
+// recomputes the same graph at the confirmed Ticket revision.
+function unexecutedWorkBranch(items:PlannedWorkItem[], root:PlannedWorkItem):PlannedWorkItem[]|null {
+  const ids=new Set([root.id]);
+  let previous=0;
+  while(previous!==ids.size) {
+    previous=ids.size;
+    for(const item of items) {
+      if(item.state!=='cancelled' &&
+          ((item.parentId && ids.has(item.parentId)) || item.dependencyIds?.some(id=>ids.has(id)))) {
+        ids.add(item.id);
+      }
+    }
+  }
+  const branch=items.filter(item=>ids.has(item.id));
+  if(!branch.every(item=>item.state==='planned' && !item.assignmentId)) return null;
+  // The native mutation is child-first. Do not offer cancellation for a
+  // malformed cycle even if every item in it claims to be unexecuted.
+  const remaining=[...branch];
+  while(remaining.length) {
+    const leaf=remaining.findIndex(item=>!remaining.some(other=>
+      other.parentId===item.id || other.dependencyIds?.includes(item.id)));
+    if(leaf<0) return null;
+    remaining.splice(leaf,1);
+  }
+  return branch;
+}
 interface PendingDispatch {
   id:string; ticketId:string; requestKey:string; expectedRevision:number;
   kind:string; state:string;
@@ -226,7 +253,7 @@ export function mountSuperagent(
   let pendingWorkItem: {ticketId:string;summary:string;parentId:string|null;key:string}|null=null;
   let batchPlanDraft: {ticketId:string;json:string}|null=null;
   let pendingCombinedPlan: {ticketId:string;revision:number;json:string;key:string;continueOnFailure:boolean}|null=null;
-  let pendingCancelWorkItem: {ticketId:string;itemId:string;key:string}|null=null;
+  let pendingCancelWorkItem: {ticketId:string;itemId:string;key:string;includeDependents:boolean}|null=null;
   let pendingDesktopPlan: {ticketId:string;revision:number;key:string;continueOnFailure:boolean}|null=null;
   let allDemands: DemandIndex[] = [], allDemandsLoaded = false, allDemandsHasMore = false;
   let demandTeamFilter = '', demandProjectFilter = '', demandStateFilter = '', demandSearch = '', demandSearchDraft = '';
@@ -653,6 +680,15 @@ let demandArchived = false;
           item.dependencyIds.every(id => id !== item.id && id !== item.parentId &&
             plannedWorkItems.some(parent => parent.id === id && parent.ticketId === item.ticketId)))));
     const plannedWorkItemIds = new Set(validWorkItems ? plannedWorkItems.map(item=>item.id) : []);
+    const cancellableBranchSizes = new Map<string,number>();
+    if(validWorkItems && plannedWorkItemIds.size===plannedWorkItems.length &&
+        !ticketDetails?.truncatedWorkItems && ['blocked','queued'].includes(ticketDetails?.ticket.state ?? '')) {
+      for(const item of plannedWorkItems) {
+        if(item.state!=='planned' || item.assignmentId) continue;
+        const branch=unexecutedWorkBranch(plannedWorkItems,item);
+        if(branch) cancellableBranchSizes.set(item.id,branch.length);
+      }
+    }
     const knownAssignmentIds = new Set(ticketDetails?.assignments.map(item => item.id) ?? []);
     // A timeline key and its optional navigation identity must describe the
     // same native record. A different valid Assignment ID is not sufficient.
@@ -847,14 +883,13 @@ let demandArchived = false;
           (item.workerBotId ? ' · Reviewed route ' + safe(item.workerBotId) + ': ' + safe(item.routingReason ?? '') : '') +
           (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) +
             ' · Attempt state: ' + safe(item.assignmentState ?? 'unavailable') : '') +
-          (item.state==='planned' && !item.assignmentId && ['blocked','queued'].includes(ticketDetails?.ticket.state ?? '')
-            && !ticketDetails?.truncatedWorkItems &&
-            !plannedWorkItems.some(child=>(child.parentId===item.id || child.dependencyIds?.includes(item.id)) && child.state==='planned')
+          (cancellableBranchSizes.get(item.id)===1
               ? ' <button type="button" data-sa-cancel-work-item="' + safe(item.id) +
                 '">Cancel planned WorkItem</button>'
-              : item.state==='planned' &&
-                plannedWorkItems.some(child=>(child.parentId===item.id || child.dependencyIds?.includes(item.id)) && child.state==='planned')
-                  ? ' · Cancel child plans first' : '') +
+              : (cancellableBranchSizes.get(item.id) ?? 0)>1
+                  ? ' <button type="button" data-sa-cancel-work-item="' + safe(item.id) +
+                    '" data-sa-cancel-dependents>Cancel WorkItem and dependents</button>'
+                  : '') +
           '</li>').join('') || '<li>No operator-planned WorkItems.</li>') + '</ol>' :
           '<p>WorkItem snapshot inconsistent; reload before planning.</p>') +
         (ticketDetails.truncatedWorkItems ? '<p>Only the first 100 plans are shown.</p>' : '') +
@@ -3751,24 +3786,32 @@ let demandArchived = false;
       const ticketId=inspectedTicket;
       const itemId=target.dataset.saCancelWorkItem;
       const item=detail?.workItems?.find(value=>value.id===itemId);
+      const includeDependents=target.hasAttribute('data-sa-cancel-dependents');
+      const branch=item && detail?.workItems &&
+        new Set(detail.workItems.map(value=>value.id)).size===detail.workItems.length
+        ? unexecutedWorkBranch(detail.workItems,item) : null;
       if (!detail || ticketId!==detail.ticket.id ||
           detail.ticket.orchestrationId!==selected ||
           !['blocked','queued'].includes(detail.ticket.state) ||
           detail.truncatedWorkItems || item?.state!=='planned' || item.assignmentId ||
-          detail.workItems?.some(child=>(child.parentId===itemId || child.dependencyIds?.includes(itemId)) && child.state==='planned')) return;
+          !branch || (includeDependents ? branch.length<2 : branch.length!==1)) return;
       if (!pendingCancelWorkItem || pendingCancelWorkItem.ticketId!==ticketId ||
-          pendingCancelWorkItem.itemId!==itemId) {
-        pendingCancelWorkItem={ticketId,itemId,key:crypto.randomUUID()};
+          pendingCancelWorkItem.itemId!==itemId || pendingCancelWorkItem.includeDependents!==includeDependents) {
+        pendingCancelWorkItem={ticketId,itemId,key:crypto.randomUUID(),includeDependents};
       }
       const pending=pendingCancelWorkItem;
-      ask('Cancel planned WorkItem ' + item.summary +
-        '? Its original plan and audit history will remain. No Worker will be dispatched.',async()=>{
+      const description=includeDependents
+        ? 'Cancel ' + branch.length + ' unexecuted WorkItems (including dependent joins): ' +
+          branch.map(value=>value.summary).join('; ') + '? Their original plans and audit history will remain. '
+        : 'Cancel planned WorkItem ' + item.summary + '? Its original plan and audit history will remain. ';
+      ask(description+'No Worker will be dispatched.',async()=>{
         if (pendingCancelWorkItem!==pending || ticketDetails!==detail ||
             inspectedTicket!==ticketId || selected!==detail.ticket.orchestrationId) {
           throw new Error('Demand changed before WorkItem cancellation confirmation.');
         }
         const cancelled=await call<PlannedWorkItem>('superagent_cancel_work_item',{
           ticketId,expectedRevision:detail.ticket.revision,itemId,requestKey:pending.key,
+          ...(includeDependents ? {includeDependents:true} : {}),
         });
         if (cancelled.id!==itemId || cancelled.ticketId!==ticketId ||
             cancelled.state!=='cancelled') {
@@ -3777,7 +3820,9 @@ let demandArchived = false;
         // Preserve the idempotency key if authoritative reload fails after mutation.
         await refreshTicketDetails();
         pendingCancelWorkItem=null;
-        feedback='Planned WorkItem cancelled. Audit and lineage retained; no provider dispatched.';
+        feedback=includeDependents
+          ? 'Planned WorkItem branch cancelled atomically. Audit and lineage retained; no provider dispatched.'
+          : 'Planned WorkItem cancelled. Audit and lineage retained; no provider dispatched.';
       });
       return;
     }

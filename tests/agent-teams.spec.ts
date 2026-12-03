@@ -21,13 +21,22 @@ const modelButton = (page: Page) => page.getByRole('button', { name: /^Model: / 
 // Preview startup includes loading the application and selecting a task. Give that
 // bounded setup its own budget; the scenario and its immediate-feedback checks
 // keep their original deadlines.
-const test = base.extend<{ teamPreview: void; coldTeamPreview: void }>({
+const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeamPreview: void }>({
   teamPreview: [async ({ page }, use) => {
     await install(page);
     await use();
   }, { timeout: 30_000 }],
   coldTeamPreview: [async ({ page }, use) => {
     await install(page, '/?teams', true);
+    await use();
+  }, { timeout: 30_000 }],
+  // Enable the classic switch through the real UI before the persistence scenario.
+  classicTeamPreview: [async ({ page }, use) => {
+    await install(page);
+    await openAgents(page);
+    await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
+    await closeSettings(page);
+    await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toBeVisible();
     await use();
   }, { timeout: 30_000 }],
 });
@@ -121,10 +130,6 @@ test('Team gives immediate feedback while cold model discovery and saving are pe
   expect(await team.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe(idleBackground);
   await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
   expect(await calls(page, 'architect_configure')).toHaveLength(0);
-  for (const theme of ['light', 'dark']) {
-    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-    await page.locator('#composer').screenshot({ path: `test-results/team-toggle-pending-${theme}.png` });
-  }
   // Sending waits for the team, even with the menu dismissed.
   await page.keyboard.press('Escape');
   await prompt.press('Enter');
@@ -145,6 +150,35 @@ test('Team gives immediate feedback while cold model discovery and saving are pe
   await chooseTeam(page, 'No team');
   await expect(team).not.toHaveAttribute('data-on');
   await expect(team).toHaveAttribute('aria-busy', 'false');
+});
+
+test('Team pending feedback is visible in light and dark themes', async ({ page, teamPreview: _teamPreview }, testInfo) => {
+  const team = teamTrigger(page);
+  await page.locator('#prompt').fill('Review this project');
+  await gateModels(page);
+  await page.evaluate(() => {
+    const state = (window as any).__agentTeams;
+    state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
+  });
+  try {
+    await chooseTeam(page, 'Balanced team');
+    await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
+    expect(await calls(page, 'architect_configure')).toHaveLength(0);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+      await expect(team.locator('.support-spinner')).toBeVisible();
+      await page.locator('#composer').screenshot({ path: testInfo.outputPath(`team-toggle-pending-${theme}.png`) });
+    }
+  } finally {
+    await page.evaluate(() => {
+      const state = (window as any).__agentTeams;
+      state.releaseModels?.();
+      state.releaseConfigure?.();
+    });
+  }
+  await expect(team).toHaveAttribute('aria-busy', 'false');
+  await expect(team).toHaveAttribute('data-on', '');
 });
 
 test('cold team edit stays usable while another provider catalog is pending', async ({ page, coldTeamPreview: _coldTeamPreview }) => {
@@ -286,9 +320,14 @@ test('the classic team setup switch brings back Architect & workers', async ({ p
   await classic.click();
   await expect(page.getByRole('heading', { name: 'Architect & workers', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Choose team profile', exact: true })).toBeVisible();
-  // The choice survives a reload, and switching it off restores the automatic toggle.
-  await page.reload();
+});
+
+test('the classic team setup choice persists across reload and can be switched off', async ({ page, classicTeamPreview: _classicTeamPreview }) => {
+  // The persisted setting is read by the reloaded application; the readiness checks
+  // below wait for the selected task, not unrelated resources on the load event.
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
   await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toBeVisible();
   await openAgents(page);
   await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).uncheck();

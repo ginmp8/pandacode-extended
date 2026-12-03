@@ -2223,24 +2223,64 @@ test('hierarchical Council inspector requires distinct authenticated composite s
             sessionId: 'session-1', cycleId: rootCycleId, teamRevision: 17, round: 2, lowest: 9.6,
           }, criteria: [], attempts: [],
         };
-        return [
+        const scenarios: { name: string; children: any[]; expected: boolean;
+          attempts?: any[]; forceEscalation?: boolean }[] = [
           { name: 'valid', children: [a, b], expected: true },
           { name: 'missing', children: [a, { ...b, authenticatedParentSeat: null }], expected: false },
           { name: 'duplicate', children: [a, { ...b, authenticatedParentSeat: {
             ...b.authenticatedParentSeat, parentWorkerId: a.authenticatedParentSeat.parentWorkerId,
           } }], expected: false },
-        ].map(({ name, children, expected }) => {
-          const html = councilInspectionHtml({ ...base, reservedChildren: children } as any);
+          { name: 'shared leaf', children: [a, { ...b, verifiedChildReceipt: {
+            ...b.verifiedChildReceipt, leafWorkerIds: [a.verifiedChildReceipt.leafWorkerIds[0], 'b-leaf-2'],
+          } }], expected: false },
+          { name: 'leaf reused as parent', children: [a, { ...b, authenticatedParentSeat: {
+            ...b.authenticatedParentSeat, parentWorkerId: a.verifiedChildReceipt.leafWorkerIds[0],
+          } }], expected: false },
+          { name: 'leaf reused as root reviewer', children: [a, b], expected: false, attempts: [{
+            workerId: a.verifiedChildReceipt.leafWorkerIds[0], name: 'Root reviewer', round: 1,
+            lens: 'Security', reviewerSource: 'automatic', status: 'completed', score: 9.6,
+            provider: 'codex', model: 'test-model', attempt: 1,
+          }] },
+        ];
+        if (strategy === 'two_phase' && b.verifiedChallengeReceipt) {
+          scenarios.push({ name: 'challenge reuses sibling leaf', expected: false, children: [a, {
+            ...b, verifiedChallengeReceipt: { ...b.verifiedChallengeReceipt, phaseTwo: {
+              ...b.verifiedChallengeReceipt.phaseTwo,
+              leafWorkerIds: [a.verifiedChildReceipt.leafWorkerIds[0], 'b-fresh-2'],
+            } },
+          }] });
+        }
+        if (strategy === 'escalated') {
+          const forced = (value: typeof a, prefix: string) => ({
+            ...value, verifiedEscalationReceipt: {
+              ...value.verifiedChildReceipt, leafWorkerIds: [prefix + '-fresh-1', prefix + '-fresh-2'],
+            },
+          });
+          const first = forced(a, 'a'), second = forced(b, 'b');
+          scenarios.push(
+            { name: 'valid forced escalation', children: [first, second], expected: true, forceEscalation: true },
+            { name: 'escalation reuses sibling leaf', expected: false, forceEscalation: true, children: [first, {
+              ...second, verifiedEscalationReceipt: { ...second.verifiedEscalationReceipt,
+                leafWorkerIds: [a.verifiedChildReceipt.leafWorkerIds[0], 'b-fresh-2'],
+              },
+            }] },
+          );
+        }
+        return scenarios.map(({ name, children, expected, attempts = [], forceEscalation = false }) => {
+          const html = councilInspectionHtml({ ...base, attempts, forceEscalation, reservedChildren: children } as any);
           return { name: mode + '/' + strategy + '/' + name, expected,
             verified: html.includes('Verified native pass'),
-            completion: html.includes('council-verified-completion') };
+            completion: html.includes('council-verified-completion'),
+            conflict: html.includes('Conflicting child receipts in this inspection'),
+            expectedConflict: !expected && name !== 'missing' };
         });
       }));
   });
-  expect(results).toHaveLength(36);
+  expect(results).toHaveLength(84);
   for (const result of results) {
     expect(result.verified, result.name).toBe(result.expected);
     expect(result.completion, result.name).toBe(result.expected);
+    expect(result.conflict, result.name).toBe(result.expectedConflict);
   }
 });
 

@@ -183,7 +183,22 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     if (parentWorkerIds.has(id)) duplicateParentSeat = true;
     parentWorkerIds.add(id);
   }
-  const conflictingChildEvidence = duplicateParentSeat || childEvidence.some(evidence =>
+  // Native leaves in any wave are not root seats. Check the full hierarchy
+  // after collecting every composite, so a later sibling cannot reuse a
+  // prior leaf as its parent or claim the same leaf in another phase.
+  const reviewerWorkerIds = new Set(parentWorkerIds);
+  let duplicateLeafSeat = false;
+  for (const evidence of childEvidence) {
+    for (const wave of [evidence.correlated ? evidence.ids : [],
+      evidence.escalationCorrelated ? evidence.freshIds : [],
+      evidence.challengeCorrelated ? evidence.challengeIds : []]) {
+      for (const id of wave) {
+        if (reviewerWorkerIds.has(id)) duplicateLeafSeat = true;
+        reviewerWorkerIds.add(id);
+      }
+    }
+  }
+  const conflictingChildEvidence = duplicateParentSeat || duplicateLeafSeat || childEvidence.some(evidence =>
     (evidence.receipt != null && !evidence.correlated)
     || (evidence.escalationReceipt != null && !evidence.escalationCorrelated)
     || (evidence.challengeReceipt != null && !evidence.challengeCorrelated)

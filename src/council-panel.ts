@@ -242,6 +242,7 @@ export function createCouncil(host: CouncilHost) {
     return `<div class="council-strip-slot" data-session-id="${escape(sessionId)}">${html}</div>`;
   }
 
+  let inspectionVersion = '';
   /** The inspector follows acknowledged native Council state, not an optimistic switch. */
   function syncInspection(sessionId: string, team: TeamSnapshot | null): void {
     if (!panel || panel.dataset.compact) return;
@@ -256,7 +257,18 @@ export function createCouncil(host: CouncilHost) {
       }
       return;
     }
-    if (current) return;
+    // Native team events can revoke approval or replace findings without closing
+    // the settings panel. Use the acknowledged snapshot, not an optimistic draft.
+    const version = JSON.stringify([team.sessionId, team.councilSince, team.revision,
+      team.updatedAt, team.status, team.councilStatus]);
+    if (current) {
+      if (inspectionVersion !== version) {
+        inspectionVersion = version;
+        current.dispatchEvent(new Event('council-evidence-invalidated'));
+      }
+      return;
+    }
+    inspectionVersion = version;
     const inspection = createCouncilInspector(includeLocalUsage => host.call('architect_council_inspect', { sessionId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) }), sessionId);
     panel.querySelector<HTMLElement>('.council-recovery, .council-foot')!.before(inspection);
     inspection.addEventListener('toggle', () => requestAnimationFrame(() => placeNow?.()));

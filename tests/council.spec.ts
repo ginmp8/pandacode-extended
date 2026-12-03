@@ -176,6 +176,39 @@ test('Council inspector omits malformed native round data without interpreting i
   await expect(inspector).toContainText('Native pass not verified');
 });
 
+test('direct Council inspector invalidates an open approved result when a native team event starts another round', async ({ page }) => {
+  const approved = {
+    sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 7,
+    status: { state: 'passed', round: 1, lowest: 9.5, target: 9, stale: false },
+    verifiedPass: true,
+    verifiedCompletion: {
+      sessionId: 'session-1', cycleId: 'session-1:1000',
+      teamRevision: 7, round: 1, lowest: 9.5,
+    },
+    criteria: [], attempts: [],
+  };
+  await open(page, '/?council=passed', {}, 0, '', {}, undefined, approved);
+  await button(page).click();
+  const inspector = panel(page).locator('.council-inspection');
+  await inspector.locator('summary').first().click();
+  await expect(inspector).toContainText('Verified native pass');
+
+  await page.evaluate(snapshot => {
+    (window as any).__councilInspectorOverride = snapshot;
+    (window as any).__councilSeat({
+      round: 2, lens: 'Correctness', score: null,
+      council: { state: 'reviewing', round: 2, lowest: null },
+    });
+  }, {
+    ...approved, teamRevision: 8, verifiedPass: false, verifiedCompletion: null,
+    status: { ...approved.status, state: 'reviewing', round: 2, lowest: null },
+  });
+  // No manual refresh, close/reopen or fabricated approval.
+  await expect(inspector).toHaveAttribute('open', '');
+  await expect(inspector).toContainText('Native pass not verified');
+  await expect(inspector.locator('.council-verified-completion')).toHaveCount(0);
+});
+
 test('Council inspector refreshes an approved native snapshot without promoting stale approval', async ({ page }) => {
   const current = {
     sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 7,

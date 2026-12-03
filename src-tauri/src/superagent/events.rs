@@ -479,6 +479,91 @@ pub(super) struct ObservedIssue {
     identity: String,
 }
 
+/// Historical, local-only intake provenance. An observed receipt never
+/// becomes a live subscription, provider instruction or execution grant.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DemandOrigin {
+    pub repository: String,
+    pub repository_id: String,
+    pub subject_key: String,
+    pub event_kind: String,
+    pub delivery_id: String,
+}
+
+/// Recover the exact original operator-selected receipt, not a later
+/// thread link or the source's current mutable policy. Both admission
+/// audits and the authenticated event sidecars must agree. Older or
+/// inconsistent evidence stays unknown rather than being guessed.
+pub(super) fn demand_origin(store: &Store, ticket_id: &str) -> Result<Option<DemandOrigin>> {
+    let mut stmt = store.db.prepare(
+        "SELECT kind,detail FROM sa_audit WHERE ticket_id=?1
+         AND kind IN ('source_issue_admitted','source_pull_admitted',
+                      'source_issue_subject','source_pull_subject')
+         ORDER BY id LIMIT 3",
+    ).map_err(|e| e.to_string())?;
+    let audits = stmt.query_map([ticket_id], |row| Ok((
+        row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+    ))).map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    let [(admitted_kind, selection), (subject_kind, identity)] = audits.as_slice() else {
+        return Ok(None);
+    };
+    let prefix = match (admitted_kind.as_str(), subject_kind.as_str()) {
+        ("source_issue_admitted", "source_issue_subject") => "issue:",
+        ("source_pull_admitted", "source_pull_subject") => "pull:",
+        _ => return Ok(None),
+    };
+    let fields: Vec<&str> = selection.split(" / ").collect();
+    let [source_id, delivery_id, source_revision, team_revision] = fields.as_slice() else {
+        return Ok(None);
+    };
+    if !token_ok(source_id, 128) || !token_ok(delivery_id, 128) {
+        return Ok(None);
+    }
+    let (Ok(source_revision), Ok(team_revision)) =
+        (source_revision.parse::<i64>(), team_revision.parse::<i64>()) else {
+        return Ok(None);
+    };
+    if source_revision <= 0 || team_revision <= 0 {
+        return Ok(None);
+    }
+    let record = store.db.query_row(
+        "SELECT d.repository,d.subject_key,d.event_kind,repo.repository_id
+         FROM sa_event_decisions d
+         JOIN sa_event_sources src ON src.id=d.source_id
+         JOIN sa_tickets t ON t.id=?1 AND t.orchestration_id=src.orchestration_id
+         JOIN sa_source_repository_identity repo ON repo.source_id=d.source_id
+         JOIN sa_source_actor_identity actor ON actor.source_id=d.source_id
+         JOIN sa_event_occurrences occurrence ON occurrence.source_id=d.source_id
+            AND occurrence.delivery_id=d.delivery_id
+         WHERE d.source_id=?2 AND d.delivery_id=?3 AND d.policy_revision=?4
+            AND t.policy_revision=?5 AND d.decision='observed_permitted'
+            AND d.event_kind=src.event_kind AND occurrence.occurred_at>0
+            AND d.at>=repo.attested_at AND d.at>=actor.attested_at",
+        params![ticket_id, *source_id, *delivery_id, source_revision, team_revision],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                  row.get::<_, String>(2)?, row.get::<_, i64>(3)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((repository, subject_key, event_kind, repository_id)) = record else {
+        return Ok(None);
+    };
+    let event_matches = match prefix {
+        "issue:" => matches!(event_kind.as_str(), "issues.opened" | "issues.reopened" | "issues.assigned"),
+        _ => matches!(event_kind.as_str(), "pull_request.opened" | "pull_request.reopened" | "pull_request.assigned"),
+    };
+    if !event_matches || !repo_ok(&repository.to_ascii_lowercase())
+        || !subject_key.starts_with(prefix) || !valid_thread_key(&subject_key)
+        || repository_id <= 0 || *identity != format!("{repository_id} / {subject_key}")
+    {
+        return Ok(None);
+    }
+    Ok(Some(DemandOrigin {
+        repository, repository_id: repository_id.to_string(), subject_key,
+        event_kind, delivery_id: (*delivery_id).to_owned(),
+    }))
+}
+
 /// A request key cannot change its original source selection. Replays only
 /// inspect an existing receipt, including after unlink or source revocation.
 pub(super) fn require_observed_issue_replay(
@@ -4588,6 +4673,13 @@ mod tests {
         assert_eq!(count(&store,"sa_headless_dispatch_requests"),1);
         assert_eq!(count(&store,"sa_assignments"),0);
         assert_eq!(list_thread_links(&store,id).unwrap()[0].subject_key,"issue:52");
+        let origin = demand_origin(&store,id).unwrap().unwrap();
+        assert_eq!(origin.repository,"owner/repo");
+        assert_eq!(origin.repository_id,"456");
+        assert_eq!(origin.subject_key,"issue:52");
+        assert_eq!(origin.delivery_id,"5000099202");
+        let page = super::super::list_all_demands(&store,10).unwrap();
+        assert_eq!(page[0].source_origin.as_ref().unwrap().subject_key,"issue:52");
         let request = super::super::headless_dispatch::next_pending(&store).unwrap().unwrap();
         let (running,recipient,packet) = super::super::prepare_initial_coordinator(
             &mut store,&request,false,
@@ -5028,6 +5120,17 @@ mod tests {
         assert_eq!(list_thread_links(&reopened, reopened_id).unwrap()[0].subject_key, "issue:43");
         assert_eq!(super::super::get_ticket(&reopened,id).unwrap().objective,
             "Inspect local checkout");
+        // Original intake survives source Off, unlink, alias and restart.
+        let original = demand_origin(&reopened,id).unwrap().unwrap();
+        assert_eq!(original.repository,"owner/repo");
+        assert_eq!(original.subject_key,"issue:42");
+        assert_eq!(original.event_kind,"issues.opened");
+        let next = demand_origin(&reopened,reopened_id).unwrap().unwrap();
+        assert_eq!(next.subject_key,"issue:43");
+        assert_eq!(next.event_kind,"issues.reopened");
+        let page = super::super::list_all_demands(&reopened,10).unwrap();
+        assert_eq!(page.iter().find(|row| row.id == id).unwrap()
+            .source_origin.as_ref().unwrap().delivery_id,"5000099001");
         // The historical ownership survives a detached read-only restart.
         let tx = reopened.db.unchecked_transaction().unwrap();
         assert_eq!(conflicting_thread_ticket(&tx, &team.id, "renamed/repo",
@@ -5118,6 +5221,17 @@ mod tests {
             ).unwrap();
             assert_eq!(ticket.state,"blocked");
             assert_eq!(ticket.objective,"Inspect checkout");
+            let origin = demand_origin(&store,&ticket.id).unwrap().unwrap();
+            assert_eq!(origin.subject_key,expected);
+            assert_eq!(origin.event_kind,kind);
+            // Contradictory source evidence must not label an unrelated
+            // issue or PR as the historical native intake.
+            store.db.execute("UPDATE sa_audit SET detail='456 / issue:71'
+                WHERE ticket_id=?1 AND kind='source_pull_subject'", [&ticket.id]).unwrap();
+            assert!(demand_origin(&store,&ticket.id).unwrap().is_none());
+            store.db.execute("UPDATE sa_audit SET detail=?2
+                WHERE ticket_id=?1 AND kind='source_pull_subject'",
+                params![&ticket.id,format!("456 / {expected}")]).unwrap();
             assert_eq!(list_thread_links(&store,&ticket.id).unwrap()[0].subject_key,expected);
             assert_eq!(count(&store), before+1);
             let replay = super::super::headless_queue_observed_issue(

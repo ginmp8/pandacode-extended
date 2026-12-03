@@ -527,6 +527,9 @@ pub struct DemandIndex {
     /// Immutable project chosen when this Ticket was admitted, never the Team's current project.
     pub project_id: String,
     pub archived: bool,
+    /// Original authenticated, operator-selected intake, not a live subscription.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<events::DemandOrigin>,
 }
 
 /// Test-only compatibility helper for pagination oracles; production callers
@@ -583,6 +586,15 @@ struct DemandPageFilters<'a> {
 /// Native project scope is evaluated against each Ticket's immutable admitted
 /// project, not a Team's current configuration or the loaded page.
 fn list_all_demands_page_for_project(
+    store: &Store, limit: i64, before_updated_at: Option<i64>, before_id: Option<&str>,
+    filters: DemandPageFilters<'_>,
+) -> Result<Vec<DemandIndex>> {
+    roster::with_roster_snapshot(store, || {
+        list_all_demands_page_in_snapshot(store, limit, before_updated_at, before_id, filters)
+    })
+}
+
+fn list_all_demands_page_in_snapshot(
     store: &Store, limit: i64, before_updated_at: Option<i64>, before_id: Option<&str>,
     filters: DemandPageFilters<'_>,
 ) -> Result<Vec<DemandIndex>> {
@@ -669,8 +681,13 @@ fn list_all_demands_page_for_project(
         id: row.get(0)?, orchestration_id: row.get(1)?, objective: row.get(2)?,
         state: row.get(3)?, revision: row.get(4)?, updated_at: row.get(5)?,
         project_id: row.get(6)?, archived: row.get::<_, i64>(7)? != 0,
+        source_origin: None,
     })).map_err(|e| e.to_string())?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+    let mut page = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    for item in &mut page {
+        item.source_origin = events::demand_origin(store, &item.id)?;
+    }
+    Ok(page)
 }
 
 // Retain the pre-pagination native oracle only for existing unit coverage.
@@ -697,6 +714,15 @@ fn list_review_inbox_page(
 /// Apply Team scope in SQLite before LIMIT. A Team cursor is valid only while
 /// its anchor is still a pending Ticket in that exact Team and revision clock.
 fn list_review_inbox_page_scoped(
+    store: &Store, limit: i64, before_updated_at: Option<i64>, before_id: Option<&str>,
+    orchestration_id: Option<&str>,
+) -> Result<Vec<DemandIndex>> {
+    roster::with_roster_snapshot(store, || {
+        list_review_inbox_page_in_snapshot(store, limit, before_updated_at, before_id, orchestration_id)
+    })
+}
+
+fn list_review_inbox_page_in_snapshot(
     store: &Store, limit: i64, before_updated_at: Option<i64>, before_id: Option<&str>,
     orchestration_id: Option<&str>,
 ) -> Result<Vec<DemandIndex>> {
@@ -743,9 +769,14 @@ fn list_review_inbox_page_scoped(
             id: row.get(0)?, orchestration_id: row.get(1)?, objective: row.get(2)?,
             state: row.get(3)?, revision: row.get(4)?, updated_at: row.get(5)?,
             project_id: row.get(6)?, archived: false,
+            source_origin: None,
         }),
     ).map_err(|e| e.to_string())?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+    let mut page = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    for item in &mut page {
+        item.source_origin = events::demand_origin(store, &item.id)?;
+    }
+    Ok(page)
 }
 
 /// Bounded observational projection. Review-pending never means passed.

@@ -32,8 +32,11 @@ interface EffectiveTeam {
   executionReady:boolean; grantsIssued:boolean; manualAdmissionBlockers:string[]; members:EffectiveMember[];
 }
 interface Ticket { id: string; orchestrationId: string; objective: string; state: string; revision: number; evidence: string | null }
+interface DemandOrigin { repository: string; repositoryId: string; subjectKey: string;
+  eventKind: string; deliveryId: string }
 interface DemandIndex { id: string; orchestrationId: string; objective: string;
-  state: string; revision: number; updatedAt: number; projectId?: string; archived?: boolean }
+  state: string; revision: number; updatedAt: number; projectId?: string; archived?: boolean;
+  sourceOrigin?: DemandOrigin }
 interface DemandQuery { limit?: number; beforeUpdatedAt?: number; beforeId?: string;
   orchestrationId?: string; stateFilter?: string; searchQuery?: string; projectId?: string; archived?: boolean }
 interface Preview { wouldCreate: string[]; unchanged: string[]; importedPresetsDisabled: boolean; reviewDigest: string }
@@ -328,6 +331,25 @@ let demandArchived = false;
           source.repository.toLowerCase() === link.repository.toLowerCase())
       : undefined;
   const safe = (value: unknown) => escape(String(value ?? ''));
+  // An absent or malformed historical receipt must not be presented as
+  // a verified intake. This label never enables actions or implies Auto.
+  const demandOriginLabel = (demand: DemandIndex): string => {
+    const origin = demand.sourceOrigin;
+    if (!origin || typeof origin.repository !== 'string' ||
+        !/^[A-Za-z0-9_\[\]-]{1,80}\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$/.test(origin.repository) ||
+        origin.repository.includes('..') ||
+        typeof origin.repositoryId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(origin.repositoryId) ||
+        typeof origin.deliveryId !== 'string' || !/^[A-Za-z0-9_\[\]-]{1,128}$/.test(origin.deliveryId) ||
+        typeof origin.subjectKey !== 'string' ||
+        !/^(issue|pull):[1-9][0-9]{0,18}$/.test(origin.subjectKey) ||
+        typeof origin.eventKind !== 'string') return 'No verified GitHub intake receipt';
+    const issue = origin.subjectKey.startsWith('issue:');
+    const allowed = issue ? ['issues.opened','issues.reopened','issues.assigned'] :
+      ['pull_request.opened','pull_request.reopened','pull_request.assigned'];
+    if (!allowed.includes(origin.eventKind)) return 'No verified GitHub intake receipt';
+    return 'GitHub intake (historical): ' + origin.repository + ' ' +
+      origin.subjectKey + ' · ' + origin.eventKind;
+  };
   // SQLite lower() folds ASCII only. Match the native literal-substring filter
   // without locale-sensitive case conversion that would reject valid UTF-8.
   const nativeCaseFold = (value: string): string =>
@@ -1193,6 +1215,7 @@ let demandArchived = false;
         ' · ' + safe(demand.state) + ' · Revision ' +
         demand.revision + ' · Project ' + safe(demand.projectId ?? 'Unknown') +
         ' · Updated ' + safe(activityTime(demand.updatedAt)) +
+        '</small><small>' + safe(demandOriginLabel(demand)) +
         '</small></div><button type="button" data-sa-open-demand="' + safe(demand.id) +
         '">Open demand</button>' +
         (demand.state === 'blocked'
@@ -1595,7 +1618,8 @@ let demandArchived = false;
           safe(presets.find(team => team.id === item.orchestrationId)?.name ?? 'Unknown Team') +
           ' · ' + safe(item.state === 'waiting_approval' ? 'Human decision' :
             'Awaiting native Council (not approved)') + ' · Revision ' +
-          item.revision + '</small></div><button type="button" data-sa-open-demand="' +
+          item.revision + '</small><small>' + safe(demandOriginLabel(item)) +
+          '</small></div><button type="button" data-sa-open-demand="' +
           safe(item.id) + '">Open demand</button>' +
           (item.state === 'waiting_approval'
             ? '<button type="button" data-sa-global-accept="' + safe(item.id) +

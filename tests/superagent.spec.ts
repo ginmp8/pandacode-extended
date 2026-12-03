@@ -1985,6 +1985,8 @@ test('cross-Team Demands index is native-backed and opens only the original Team
       if(command==='superagent_all_demands')return [{
         id:run.id,orchestrationId:run.orchestrationId,objective:run.objective,
         state:run.state,revision:run.revision,updatedAt:run.updatedAt,
+        sourceOrigin:{repository:'owner/repo',repositoryId:'456',subjectKey:'issue:42',
+          eventKind:'issues.opened',deliveryId:'5000099001'},
       }] as never;
       if(command==='superagent_snapshot') {
         if(args?.ticketId!==run.id)throw Error('Cross-Team Ticket leak');
@@ -2007,10 +2009,13 @@ test('cross-Team Demands index is native-backed and opens only the original Team
   const board=global.getByRole('group',{name:'Demand status board'});
   await expect(board).toBeVisible();
   await expect(board.getByRole('region',{name:'Awaiting decision Demands'})).toContainText('Inspect build logs');
+  await expect(board.getByRole('region',{name:'Awaiting decision Demands'}))
+    .toContainText('GitHub intake (historical): owner/repo issue:42');
   await expect(board.getByRole('region',{name:'Working Demands'})).toContainText('No Demands in this state.');
   await global.getByRole('button',{name:'List',exact:true}).click();
   await expect(board).toHaveCount(0);
   await expect(global.locator('.sa-global-demand-list')).toContainText('Performance');
+  await expect(global.locator('.sa-global-demand-list')).toContainText('GitHub intake (historical): owner/repo issue:42');
   await global.getByRole('button',{name:'Board',exact:true}).click();
   await expect(board).toBeVisible();
   await global.getByRole('button',{name:'Open demand'}).click();

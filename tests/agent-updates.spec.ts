@@ -238,7 +238,7 @@ test.describe('Agent updates', () => {
       expect(await surface.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     };
     await check(popup(page));
-    await page.screenshot({path:`/private/tmp/pandacode-agent-updates-${testInfo.project.name || testInfo.project.use.browserName || 'chrome'}.png`, animations:'disabled'});
+    await page.screenshot({path:testInfo.outputPath('agent-updates.png'), animations:'disabled'});
     await popup(page).getByRole('button', {name:'Later',exact:true}).click();
     await manual(page); await check(dialog(page));
   });

@@ -1704,29 +1704,39 @@ pub(crate) fn inspect_headless_demand_preflight(
 ) -> Result<String> {
     let store = Store::open_read_only(database_path)?;
     let status = manual_preflight(&store, orchestration_id, objective, coordinated, false)?;
-    format_headless_demand_preflight(status, objective)
+    format_headless_demand_preflight(status, objective, None)
 }
 
 /// Read-only preflight for one explicitly selected native Team Worker.
 /// Live provider occupancy is unknown and admission must recheck all guards.
 pub(crate) fn inspect_headless_worker_demand_preflight(
     database_path: &std::path::Path, orchestration_id: &str,
-    worker_bot_id: &str, objective: &str,
+    worker_bot_id: &str, objective: &str, coordinated: bool,
 ) -> Result<String> {
     let store = Store::open_read_only(database_path)?;
-    let status = manual_preflight_worker(
-        &store, orchestration_id, objective, worker_bot_id, false,
-    )?;
-    format_headless_demand_preflight(status, objective)
+    // Keep the role, policy revision and durable occupancy checks in one
+    // read snapshot even when a live host changes Team configuration.
+    let snapshot = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let status = if coordinated {
+        let config = configuration(&store, orchestration_id)?;
+        manual_preflight_selected_coordination(&store, &config, objective, worker_bot_id, false)?
+    } else {
+        manual_preflight_worker(&store, orchestration_id, objective, worker_bot_id, false)?
+    };
+    snapshot.commit().map_err(|e| e.to_string())?;
+    format_headless_demand_preflight(status, objective, Some(worker_bot_id))
 }
 
-fn format_headless_demand_preflight(status: ManualPreflight, objective: &str) -> Result<String> {
+fn format_headless_demand_preflight(
+    status: ManualPreflight, objective: &str, requested_worker_id: Option<&str>,
+) -> Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({
         "orchestrationId": status.orchestration_id,
         "policyRevision": status.policy_revision,
         "projectId": status.project_id,
         "selectedRole": status.selected_role,
         "selectedBotId": status.selected_bot_id,
+        "requestedWorkerBotId": requested_worker_id,
         "eligibleAtSnapshot": status.eligible,
         "canStageBlocked": status.can_stage_blocked,
         "reason": status.reason,
@@ -10211,7 +10221,7 @@ mod tests {
         let objective = "Private task objective that must not appear in preflight JSON";
         let receipt: serde_json::Value = serde_json::from_str(
             &inspect_headless_worker_demand_preflight(
-                &store.path, &cfg.id, "second", objective,
+                &store.path, &cfg.id, "second", objective, false,
             ).unwrap(),
         ).unwrap();
         assert_eq!(receipt["selectedRole"], "worker");
@@ -10226,18 +10236,18 @@ mod tests {
         assert_eq!(receipt["objectiveBytes"], objective.len());
         assert!(!receipt.to_string().contains(objective));
         assert!(inspect_headless_worker_demand_preflight(
-            &store.path, &cfg.id, "router", objective,
+            &store.path, &cfg.id, "router", objective, false,
         ).is_err());
         assert!(inspect_headless_worker_demand_preflight(
-            &store.path, &cfg.id, "missing", objective,
+            &store.path, &cfg.id, "missing", objective, false,
         ).is_err());
         assert!(inspect_headless_worker_demand_preflight(
-            &store.path, &cfg.id, "second", " ",
+            &store.path, &cfg.id, "second", " ", false,
         ).is_err());
         let off = change_enabled(&store, &cfg.id, enabled.policy_revision, false).unwrap();
         let disabled: serde_json::Value = serde_json::from_str(
             &inspect_headless_worker_demand_preflight(
-                &store.path, &cfg.id, "second", objective,
+                &store.path, &cfg.id, "second", objective, false,
             ).unwrap(),
         ).unwrap();
         assert_eq!(disabled["policyRevision"], off.policy_revision);
@@ -17835,16 +17845,29 @@ mod tests {
                 assert!(!allowed.allowed_side_effects);
                 assert!(preview(&store, paused, false).is_err());
                 assert!(!preview(&store, selected, true).unwrap().eligible);
-                if !coordinated {
+                let detached = |store: &Store, worker| -> Result<serde_json::Value> {
                     let json = inspect_headless_worker_demand_preflight(
-                        &store.path, &team.id, selected, "Inspect safely",
-                    ).unwrap();
-                    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-                    assert_eq!(value["eligibleAtSnapshot"], true);
-                    assert_eq!(value["mandateIssued"], false);
-                }
+                        &store.path, &team.id, worker, "Inspect safely", coordinated,
+                    )?;
+                    serde_json::from_str(&json).map_err(|e| e.to_string())
+                };
+                let value = detached(&store, selected).unwrap();
+                assert_eq!(value["eligibleAtSnapshot"], true);
+                assert_eq!(value["selectedRole"], if coordinated { "coordinator" } else { "worker" });
+                assert_eq!(value["selectedBotId"], if coordinated { "router" } else { selected });
+                assert_eq!(value["requestedWorkerBotId"], selected);
+                assert_eq!(value["policyRevision"], team.policy_revision);
+                assert_eq!(value["mandateIssued"], false);
+                assert_eq!(value["providerDispatched"], false);
+                assert_eq!(value["requiresLiveAdmissionRecheck"], true);
+                assert_eq!(value["allowedSideEffects"], false);
+                assert!(!value.to_string().contains("Inspect safely"));
+                assert!(detached(&store, paused).is_err());
+                assert!(detached(&store, "router").is_err());
+                assert!(detached(&store, "missing").is_err());
                 store.db.execute("UPDATE bots SET paused=1 WHERE id='router'", []).unwrap();
                 assert!(!preview(&store, selected, false).unwrap().eligible);
+                assert_eq!(detached(&store, selected).unwrap()["eligibleAtSnapshot"], false);
                 store.db.execute("UPDATE bots SET paused=0 WHERE id='router'", []).unwrap();
                 assert_eq!(store.db.query_row(
                     "SELECT COUNT(*) FROM sa_tickets", [], |row| row.get::<_, i64>(0),
@@ -17865,6 +17888,7 @@ mod tests {
                 assert!(read_only_policy(&store, &session).unwrap().is_some());
                 assert_eq!(assignments(&store, &ticket.id, 10).unwrap()[0].bot_id,
                     if coordinated { "router" } else { selected });
+                assert_eq!(detached(&store, selected).unwrap()["eligibleAtSnapshot"], false);
                 if coordinated {
                     let packet = coordinator_capability_packet(&store, &ticket).unwrap();
                     assert!(packet.contains("admitted_profile_unavailable"));

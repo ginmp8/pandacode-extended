@@ -1378,3 +1378,21 @@ pandacode serve --dispatch-ticket <ticket-id> <staged-revision> <dispatch-reques
 ```
 
 The first command freezes the Team profile and read-only mandate; it creates no native session or provider reservation. The second command records an explicit, expiring local dispatch intent. Its legacy blocked-Ticket receipt kind is `retry`, but the immutable Coordinator staging audit selects **initial Coordinator admission**, never Worker retry. Only a live serve host consumes the CLI intent. The host reserves attempt one, its native thread, and the admission receipt atomically with dispatch consumption, checks the existing native read-only policy, then delivers the same Coordinator planning packet via the existing bot gateway. Busy checkout/Coordinator requests remain pending until expiration; policy changes, unreviewed pre-existing WorkItems, stop or revocation deny admission. Repeating a consumed key cannot launch again. If the original Coordinator reservation fails at gateway launch before any successful plan or Worker attempt, an operator may submit one fresh revision-bound dispatch request (or use Desktop Retry) with the original mandate. Native recovery checks the prior failed Assignment and launch audit, reserves a fresh read-only Coordinator session, and binds its exact role receipt before dispatch. A second launch failure is terminal; failed provider callbacks or stopped/revoked tasks do not gain retry authority. A new WorkItem plan on a Coordinator-first Demand is rejected before any revision or dispatch receipt changes until the successful native Coordinator attempt is verified. This prevents a premature plan from stranding initial Coordinator admission or its one permitted launch recovery. Direct Worker-first Demand planning and identical historical request-key replays retain their existing behavior. The later Worker still requires the successful native Coordinator result and explicit reviewed-plan or single-task dispatch. No scoped write grant, Council verdict, or remote effect is created by this command.
+
+
+### Selected Worker preflight for Coordinator-first Demands
+
+Before staging a Coordinator-first Demand, use:
+
+```sh
+pandacode serve --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file>
+```
+
+This detached command uses the same selected-member preflight as Desktop,
+including the current Team policy, Coordinator, requested Worker and durable
+checkout occupancy. The JSON identifies the initial role and bot in
+`selectedRole` and `selectedBotId`, and the explicitly requested Worker in
+`requestedWorkerBotId`. It does not expose the objective or create a Ticket,
+Mandate, Assignment, tool grant or provider launch. A positive snapshot is
+advisory: the live host must independently repeat policy and occupancy checks.
+The existing `--preflight-worker-demand` remains the direct Worker path.

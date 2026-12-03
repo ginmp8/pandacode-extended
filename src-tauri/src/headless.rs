@@ -73,7 +73,7 @@ enum Command {
     UnlinkSourceThread { source_id: String, ticket_id: String, subject_key: String },
     InspectTeamReadiness { orchestration_id: String },
     PreflightDemand { orchestration_id: String, coordinated: bool, objective_file: PathBuf },
-    PreflightWorkerDemand { orchestration_id: String, worker_bot_id: String, objective_file: PathBuf },
+    PreflightWorkerDemand { orchestration_id: String, worker_bot_id: String, objective_file: PathBuf, coordinated: bool },
     InspectTeamRoster { orchestration_id: String },
     InspectTeamUsage { orchestration_id: String },
     InspectDemandUsage { orchestration_id: String, ticket_id: String },
@@ -559,7 +559,7 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 }
             }
             if let Command::PreflightWorkerDemand {
-                orchestration_id, worker_bot_id, objective_file,
+                orchestration_id, worker_bot_id, objective_file, coordinated,
             } = &command {
                 // Read-only explicit member preflight; not an admission or a grant.
                 // The live host must recheck occupancy and native policy later.
@@ -567,7 +567,7 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                     let objective = read_bounded_objective(objective_file)?;
                     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
                     crate::superagent::inspect_headless_worker_demand_preflight(
-                        &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id, &objective,
+                        &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id, &objective, *coordinated,
                     )
                 })();
                 match result {
@@ -2036,7 +2036,8 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 ops += 1;
                 index += 3;
             }
-            "--preflight-worker-demand" => {
+            "--preflight-worker-demand" | "--preflight-coordinated-demand" => {
+                let coordinated = args[index] == "--preflight-coordinated-demand";
                 let orchestration_id = args.get(index + 1)
                     .ok_or("--preflight-worker-demand needs Team ID, Worker ID and objective file.")?;
                 validate_orchestration_id(orchestration_id)?;
@@ -2052,6 +2053,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                     orchestration_id: orchestration_id.clone(),
                     worker_bot_id: worker_bot_id.clone(),
                     objective_file: PathBuf::from(path),
+                    coordinated,
                 };
                 ops += 1;
                 index += 3;
@@ -3023,7 +3025,7 @@ fn parse_ticket_revision(value: &str) -> Result<i64, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> <review-digest> | --export-orchestrations <file>] [--create-orchestration <json-file> | --inspect-orchestrations | --list-tickets | --list-tickets-page [--before <created-ms> <ticket-id>] | --list-ticket-activity <id> [--before <audit-id>] | --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>] | --inspect-team-usage <team-id> | --inspect-demand-usage <team-id> <ticket-id> | --list-review-inbox [--before <ms> <ticket-id>] | --list-team-review-inbox <team-id> [--before <ms> <ticket-id>] | --list-recovery-inbox [--before <priority> <ms> <ticket-id>] | --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --preflight-worker-demand <team-id> <worker-bot-id> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --set-source-mode <id> <revision> <off|observe> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --observe-linked-pr-checks <source-id> <ticket-id> <pull:123> | --queue-demand <team-id> <request-key> <objective-file> | --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --dispatch-ticket <id> <revision> <request-key> | --dispatch-plan <id> <revision> <request-key> | --dispatch-plan-continue-on-failure <id> <revision> <request-key> | --cancel-dispatch-ticket <id> <request-revision> <request-key> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-coordinator-plan <id> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --reject-ticket-and-continue <id> <revision> <reason> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --plan-work-item <ticket-id> <revision> <key> <summary-file> [--parent-work-item <item-id>] | --plan-work-items <ticket-id> <revision> <plan-file> | --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file> | --plan-and-dispatch-continue-on-failure <ticket-id> <revision> <request-key> <plan-file> | --cancel-planned-work-item <ticket-id> <revision> <item-id> <key> | --archive-demand <id> <revision> | --restore-demand <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-expired-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --quarantine-inactive-orphan <id> <revision> | --disable-orchestration <id> <revision> | --enable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --duplicate-orchestration <id> <revision> <name> | --set-team-strategy <id> <revision> <strategy> <purpose-file>]
+Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> <review-digest> | --export-orchestrations <file>] [--create-orchestration <json-file> | --inspect-orchestrations | --list-tickets | --list-tickets-page [--before <created-ms> <ticket-id>] | --list-ticket-activity <id> [--before <audit-id>] | --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>] | --inspect-team-usage <team-id> | --inspect-demand-usage <team-id> <ticket-id> | --list-review-inbox [--before <ms> <ticket-id>] | --list-team-review-inbox <team-id> [--before <ms> <ticket-id>] | --list-recovery-inbox [--before <priority> <ms> <ticket-id>] | --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --preflight-worker-demand <team-id> <worker-bot-id> <objective-file> | --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --set-source-mode <id> <revision> <off|observe> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --observe-linked-pr-checks <source-id> <ticket-id> <pull:123> | --queue-demand <team-id> <request-key> <objective-file> | --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --dispatch-ticket <id> <revision> <request-key> | --dispatch-plan <id> <revision> <request-key> | --dispatch-plan-continue-on-failure <id> <revision> <request-key> | --cancel-dispatch-ticket <id> <request-revision> <request-key> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-coordinator-plan <id> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --reject-ticket-and-continue <id> <revision> <reason> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --plan-work-item <ticket-id> <revision> <key> <summary-file> [--parent-work-item <item-id>] | --plan-work-items <ticket-id> <revision> <plan-file> | --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file> | --plan-and-dispatch-continue-on-failure <ticket-id> <revision> <request-key> <plan-file> | --cancel-planned-work-item <ticket-id> <revision> <item-id> <key> | --archive-demand <id> <revision> | --restore-demand <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-expired-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --quarantine-inactive-orphan <id> <revision> | --disable-orchestration <id> <revision> | --enable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --duplicate-orchestration <id> <revision> <name> | --set-team-strategy <id> <revision> <strategy> <purpose-file>]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -3120,6 +3122,10 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Detached occupancy is unknown; actual admission must recheck.
   --preflight-worker-demand <team-id> <worker-bot-id> <objective-file>
                          Check one configured Worker against native multi-member policy.
+                         Read-only; no Ticket, Mandate or provider launch.
+                         Detached occupancy is unknown; actual admission must recheck.
+  --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file>
+                         Check Coordinator-first admission with the exact requested Worker.
                          Read-only; no Ticket, Mandate or provider launch.
                          Detached occupancy is unknown; actual admission must recheck.
   --inspect-source-health <id>
@@ -4025,9 +4031,24 @@ mod tests {
                 orchestration_id: "team_123".into(),
                 worker_bot_id: "second".into(),
                 objective_file: PathBuf::from("/tmp/objective.txt"),
+                coordinated: false,
+            })
+        );
+        assert_eq!(
+            parsed("--preflight-coordinated-demand team_123 second /tmp/objective.txt"),
+            Ok(Command::PreflightWorkerDemand {
+                orchestration_id: "team_123".into(),
+                worker_bot_id: "second".into(),
+                objective_file: PathBuf::from("/tmp/objective.txt"),
+                coordinated: true,
             })
         );
         for invalid in [
+            "--preflight-coordinated-demand",
+            "--preflight-coordinated-demand team_123 second",
+            "--preflight-coordinated-demand team_123 ../second /tmp/objective.txt",
+            "--preflight-coordinated-demand team_123 second --stop-ticket",
+            "--preflight-coordinated-demand team_123 second /tmp/objective.txt --stop-ticket ticket",
             "--preflight-worker-demand",
             "--preflight-worker-demand team_123",
             "--preflight-worker-demand team_123 second",

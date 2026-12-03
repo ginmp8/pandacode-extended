@@ -6706,7 +6706,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   try {
     await reloadSessions(); const generation = state.generation;
     if (!current()) return;
-    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); return; }
+    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); btwPanel.refresh(); return; }
     const saved = await latestMessagePage(sessionId);
     if (!current()) return;
     // The saved reply draws from the cache in the swap's own task, so the card is measured as it will stay.
@@ -6714,7 +6714,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
     if (reply && !markdownCache.get(reply)) await (markdownCache.settle(reply) ?? markdownHtml(reply)).catch(() => undefined);
     if (!current()) return;
     finishingStreams.delete(sessionId);
-    if (sessionId !== state.sessionId || generation !== state.generation) return;
+    if (sessionId !== state.sessionId || generation !== state.generation) { btwPanel.refresh(); return; }
     setMessagePage(saved); state.messagesLoading = false; state.messagesError = ''; mirrorPrompts.delete(sessionId);
     // The composer lets go of the steer row's space (held since the run ended) in the task the saved card arrives,
     // whose bridge absorbs it (handOffCard), so a pinned thread does not move at the swap.

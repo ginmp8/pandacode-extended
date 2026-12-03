@@ -20,6 +20,7 @@ test.beforeEach(async ({ page }) => {
       if (command === 'send_message' && (args.sessionId === window.__mainId || window.__holdSide)) { session(args.sessionId).status = 'running'; (messages[args.sessionId] ??= []).push({ id: ++id, sessionId: args.sessionId, role: 'user', content: args.text, createdAt: Date.now() }); return; }
       if (command === 'configure_session' && window.__failConfigure) throw new Error('Model unavailable.');
       if (command === 'get_messages' && args.sessionId === window.__slowSide) await new Promise(resolve => setTimeout(resolve, 400));
+      if (command === 'list_sessions' && window.__holdBtwReload) { window.__holdBtwReload = false; await new Promise(resolve => { window.__releaseBtwReload = resolve; }); }
       if (command === 'resolve_slash_command' && window.__holdBtwSlash) await new Promise(resolve => { window.__releaseBtwSlash = resolve; });
       switch (command) {`);
     await route.fulfill({ response, body: body + `
@@ -180,6 +181,37 @@ test('the final answer stays visible from the end of the run until its saved cop
   await expect(answers(page)).toContainText('Final answer.');
   await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__answerGone)).toBe(false);
+});
+
+test('a saved side reply replaces the live reply when session refresh finishes last', async ({ page }) => {
+  await page.evaluate(() => { (window as any).__holdSide = true; });
+  await prompt(page).fill('/btw finish in the background');
+  await prompt(page).press('Enter');
+  const id = await sideId(page);
+  await page.evaluate(sessionId => (window as any).__btwEmit('agent-event', { sessionId, kind: 'text', text: 'Final background answer.' }), id);
+  await expect(log(page)).toContainText('Final background answer.');
+  const reads = (await calls(page, 'get_messages')).filter(call => call.args.sessionId === id).length;
+  try {
+    await page.evaluate(sessionId => {
+      const w = window as any;
+      w.__holdBtwReload = true;
+      w.__btwFinish(sessionId, 'Final background answer.');
+    }, id);
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBtwReload)).toBe('function');
+    await expect.poll(async () => (await calls(page, 'get_messages')).filter(call => call.args.sessionId === id).length).toBeGreaterThan(reads);
+    // Allow the already-loaded history to paint while the finishing stream is still retained.
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  } finally {
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__holdBtwReload = false;
+      w.__releaseBtwReload?.();
+    });
+  }
+  await expect(answers(page)).toHaveCount(1);
+  await expect(answers(page)).toContainText('Final background answer.');
+  await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
 });
 
 test('a worktree task forks its side thread and hides the copied transcript', async ({ page }) => {

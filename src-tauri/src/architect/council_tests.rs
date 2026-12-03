@@ -17176,6 +17176,24 @@ fn nested_m4_triggered_s2_requires_authenticated_evidence_before_terminal_pass()
                 "a matching numeric score cannot authorize a changed first-wave report");
             store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
                 rusqlite::params![message_id, original]).unwrap();
+
+            // A report pin is not enough when the original native completion
+            // was revoked. The provider/callback boundary must reject the
+            // already-issued second wave before it can run.
+            let first_id = first.id.clone();
+            let mut revoked = child.clone();
+            for status in ["failed", "stopped"] {
+                revoked.workers.iter_mut().find(|leaf| leaf.id == first_id)
+                    .unwrap().status = status.into();
+                save(&store, &mut revoked).unwrap();
+                let denial = child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+                    .expect_err("a revoked first-wave completion cannot authorize an S2 leaf");
+                assert!(denial.contains("S2 escalation trigger was revoked"), "{denial}");
+            }
+            revoked.workers.iter_mut().find(|leaf| leaf.id == first_id)
+                .unwrap().status = "completed".into();
+            save(&store, &mut revoked).unwrap();
+
             child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
             store.message(&launch.sid, "assistant",
                 "Native fresh S2 callback.\nCouncil score: 9.8/10").unwrap();

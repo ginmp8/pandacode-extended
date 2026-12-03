@@ -3284,10 +3284,10 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
             return Err("child_council_stale: child reservation is missing.".into());
         };
         if record.child_session_id == admission.parent {
-            authorized = Some(record);
+            authorized = Some((record, choice));
         }
     }
-    let Some(record) = authorized else {
+    let Some((record, choice)) = authorized else {
         return Err("child_council_denied: only admitted leaf sessions may run.".into());
     };
     if super::parent_of(store, sid)?.as_deref() != Some(admission.parent.as_str()) {
@@ -3313,6 +3313,15 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
                 if !config.force_escalation =>
             {
                 bind_s2_trigger_reports(store, &root, &record, &child, false)?;
+                // The report digest alone cannot authorize a second wave after
+                // first-wave completion or mandatory evidence was revoked.
+                // Apply the same current trigger gate as the scheduler at
+                // both provider launch and callback boundaries.
+                if authenticated_first_wave_s2_triggers(
+                    store, &root, &record, &child, choice,
+                )?.is_empty() {
+                    return Err("child_council_revoked: native S2 escalation trigger was revoked.".into());
+                }
             }
             super::council::CouncilExecutionStrategy::Escalated
             | super::council::CouncilExecutionStrategy::TwoPhase => {

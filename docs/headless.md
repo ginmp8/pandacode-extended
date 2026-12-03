@@ -1397,3 +1397,13 @@ checkout occupancy. The JSON identifies the initial role and bot in
 Mandate, Assignment, tool grant or provider launch. A positive snapshot is
 advisory: the live host must independently repeat policy and occupancy checks.
 The existing `--preflight-worker-demand` remains the direct Worker path.
+
+### Retry a selected reviewed WorkItem
+
+A blocked Demand with more than one failed or rejected WorkItem no longer needs to retry whichever item appears first in the ready frontier. Inspect its native WorkItem/Assignment history, then explicitly select the **latest settled Assignment** of the intended WorkItem:
+
+```sh
+pandacode serve --retry-planned-item <ticket-id> <revision> <request-key> <previous-assignment-id>
+```
+
+The command authorizes the exact native attempt of that item and its original Worker, using the existing reviewed-plan digest, dependency evidence, immutable Mandate, budget and revision. It persists a dispatch intent; it does not launch a provider in the detached command, grant writes, or accept evidence. After human acceptance, the reviewed plan may continue with unattempted ready items. A failed retry requires fresh authorization. The returned receipt key is `plan-retry.<request-key>`; use that exact key and original revision for `--cancel-dispatch-ticket`. Reusing the original input key with another Assignment, revision or operator surface is rejected. Desktop's **Retry this WorkItem** uses the same native operation.

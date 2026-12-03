@@ -639,18 +639,34 @@ pub(super) fn reviewed_dispatch_scope(
     store: &Store, request: Option<&DispatchRequest>,
 ) -> Result<ReviewedDispatchScope> {
     let Some(request) = request else { return Ok(ReviewedDispatchScope::Unbound); };
-    let Some(digest) = binding(&store.db, &request.id)? else { return Ok(ReviewedDispatchScope::Unbound); };
+    let selected_retry = request.request_key.starts_with("plan-retry.");
+    let Some(digest) = binding(&store.db, &request.id)? else {
+        if selected_retry { return Err("Selected retry has no reviewed plan binding.".into()); }
+        return Ok(ReviewedDispatchScope::Unbound);
+    };
     let plan = plan_digest(&store.db, &request.ticket_id)?;
-    if digest == plan {
+    if digest == plan && !selected_retry {
         return Ok(ReviewedDispatchScope::New);
     }
     if request.kind == "retry" {
         let (items, truncated) = super::work_items::list(store, &request.ticket_id, 100)?;
         if !truncated {
             for item in items.into_iter().filter(|item| item.state == "planned") {
-                if let Some(prior) = item.assignment_id {
-                    if digest == attempt_plan_digest(&plan, Some(&prior)) {
-                        return Ok(ReviewedDispatchScope::Retry(prior));
+                if let Some(prior) = item.assignment_id.as_deref() {
+                    if digest == attempt_plan_digest(&plan, Some(prior)) {
+                        if selected_retry {
+                            require_selected_retry_worker(store,&request.ticket_id,&item,prior)?;
+                            let detail = format!("{}:{prior}", request.id);
+                            let matching: bool = store.db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+                                    AND kind='selected_work_item_retry_authorized' AND detail=?2)",
+                                params![request.ticket_id,detail], |row| row.get(0),
+                            ).map_err(|e| e.to_string())?;
+                            if !matching {
+                                return Err("Selected retry has no exact operator authorization.".into());
+                            }
+                        }
+                        return Ok(ReviewedDispatchScope::Retry(prior.to_owned()));
                     }
                 }
             }
@@ -694,7 +710,8 @@ fn enqueue_mode(
     }
     let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if key.starts_with("plan-next.") || (key.starts_with("plan-create.") && by_key(store,ticket_id,key)?.is_none()) {
+    if key.starts_with("plan-next.") || key.starts_with("plan-retry.")
+        || (key.starts_with("plan-create.") && by_key(store,ticket_id,key)?.is_none()) {
         return Err("This request key namespace is reserved for native plan operations.".into());
     }
     if key == OBSERVED_INITIAL_KEY && by_key(store,ticket_id,key)?.is_none() {
@@ -702,6 +719,86 @@ fn enqueue_mode(
     }
     let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, mode)?;
     tx.commit().map_err(|e|e.to_string())?;
+    Ok(request)
+}
+
+fn require_selected_retry_worker(
+    store: &Store, ticket_id: &str, item: &super::work_items::WorkItem, previous: &str,
+) -> Result<()> {
+    if !matches!(item.assignment_state.as_deref(), Some("failed" | "finished")) {
+        return Err("Selected retry requires a settled failed or rejected Worker attempt.".into());
+    }
+    let worker = super::worker_for_selected_item(store,ticket_id,Some(item))?;
+    let same_worker: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a
+            JOIN sa_work_item_attempts b ON b.assignment_id=a.id AND b.ticket_id=a.ticket_id
+            JOIN sa_assignment_worker_authority auth ON auth.assignment_id=a.id AND auth.worker_bot_id=a.bot_id
+            WHERE a.id=?1 AND a.ticket_id=?2 AND b.item_id=?3 AND a.bot_id=?4
+              AND a.state IN ('failed','finished'))",
+        params![previous,ticket_id,item.id,worker], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !same_worker {
+        return Err("Selected retry's original native Worker route changed or is unverified.".into());
+    }
+    if !super::roster::reviewed_worker_available(store,ticket_id,&worker,item.worker_bot_id.is_some())? {
+        return Err("Selected WorkItem's original Worker is unavailable.".into());
+    }
+    Ok(())
+}
+
+/// Explicit operator recovery for one exact, previously attempted WorkItem.
+/// A retry may not select a different item when the ready frontier changes.
+/// The existing reviewed-plan digest and native admission are authoritative.
+pub(super) fn enqueue_selected_retry(
+    store: &Store, ticket_id: &str, revision: i64, key: &str,
+    previous_assignment: &str, desktop: bool,
+) -> Result<DispatchRequest> {
+    let scoped_key = format!("plan-retry.{key}");
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'));
+    if !valid_key(key) || !valid_key(&scoped_key) || revision < 0
+        || !valid_id(ticket_id) || !valid_id(previous_assignment) {
+        return Err("Selected retry requires a bounded Ticket, previous Assignment, revision and stable key.".into());
+    }
+    let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let existed = by_key(store,ticket_id,&scoped_key)?.is_some();
+    let now = storage::now();
+    let request = enqueue_in_transaction(store,&tx,ticket_id,revision,&scoped_key,now,None)?;
+    let detail = format!("{}:{previous_assignment}", request.id);
+    if request.kind != "retry" {
+        return Err("Selected retry requires a blocked Demand.".into());
+    }
+    if existed {
+        let matching: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+                AND kind='selected_work_item_retry_authorized' AND detail=?2)",
+            params![ticket_id,&detail], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !matching || binding(&tx,&request.id)?.is_none()
+            || desktop_authorized(&tx,&request.id)? != desktop
+            || continue_on_failure(&tx,&request.id)? {
+            return Err("Selected retry key is bound to another authorization.".into());
+        }
+    } else {
+        if super::initial_coordinator_pending(store,ticket_id)? {
+            return Err("Resolve the initial Coordinator before selecting a Worker retry.".into());
+        }
+        let scope = ReviewedDispatchScope::Retry(previous_assignment.to_owned());
+        let item = super::next_work_item_with_live_availability(
+            store,ticket_id,false,&scope, |_| Ok(false), super::RETRY_WORKER_OCCUPIED,
+        )?.ok_or("Selected WorkItem is not ready for retry.")?;
+        require_selected_retry_worker(store,ticket_id,&item,previous_assignment)?;
+        let digest = attempt_plan_digest(&plan_digest(&tx,ticket_id)?,Some(previous_assignment));
+        bind_plan(&tx,&request,&digest,None,false,now)?;
+        if desktop { mark_desktop(&tx,&request.id)?; }
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'selected_work_item_retry_authorized',?2,?3)",
+            params![ticket_id,detail,now],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(request)
 }
 
@@ -1125,6 +1222,19 @@ pub(crate) fn headless_enqueue_plan_continuing_independent(
     serde_json::to_string_pretty(&serde_json::json!({
         "dispatchRequest":request,"planProgressionRequested":true,
         "continueIndependentOnFailure":true,"humanAcceptanceStillRequired":true,
+        "providerDispatchedByCommand":false,"grantIssued":false,"externalEffectReplayed":false,
+    })).map_err(|e|e.to_string())
+}
+
+pub(crate) fn headless_enqueue_selected_retry(
+    database_path: &std::path::Path, ticket_id: &str, revision: i64,
+    key: &str, previous_assignment: &str,
+) -> Result<String> {
+    let store=open_headless_transition_store(database_path)?;
+    let request=enqueue_selected_retry(&store,ticket_id,revision,key,previous_assignment,false)?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "dispatchRequest":request,"selectedRetryAssignmentId":previous_assignment,
+        "planProgressionRequested":true,"humanAcceptanceStillRequired":true,
         "providerDispatchedByCommand":false,"grantIssued":false,"externalEffectReplayed":false,
     })).map_err(|e|e.to_string())
 }

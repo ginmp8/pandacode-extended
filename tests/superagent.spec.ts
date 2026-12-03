@@ -5776,3 +5776,73 @@ test(`Desktop ${demandState} reviewed plan dispatch requires explicit revision-b
   }
 });
 }
+
+test('Desktop selected WorkItem retry is exact, confirmed, and cancellable through native receipts', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.goto('/?bots=sample');
+  await page.evaluate(async()=>{
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-selected-retry-test'; document.body.appendChild(host);
+    const requests:Array<Record<string,unknown>>=[];
+    (window as unknown as {selectedRetryRequests:typeof requests}).selectedRetryRequests=requests;
+    const ticket={id:'ticket',orchestrationId:'team',objective:'Inspect project',state:'blocked',revision:5,evidence:null};
+    let pendingDispatch:Record<string,unknown>|null=null;
+    mountSuperagent(host,async(command,args)=>{
+      if(command==='bots_list') return [{id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [{
+        id:'team',name:'Retry Team',coordinatorBotId:'lead',workerBotId:'worker',enabled:true,policyRevision:1,
+      }] as never;
+      if(command==='superagent_tickets') return [ticket] as never;
+      if(command==='superagent_source_thread_links') return [] as never;
+      if(command==='superagent_snapshot') return {
+        ticket,mandate:{actor:'local-user',authorizationId:'native',policyRevision:1,projectId:'project',
+          expiresAt:1900000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[],truncatedWorkItems:false,pendingDispatch,
+        workItems:['first','second'].map((id,index)=>({
+          id,ticketId:'ticket',requestKey:'plan-'+id,parentId:null,summary:'Inspect '+id,state:'planned',
+          createdAt:1800000000100+index,cancelledAt:null,assignmentId:'attempt-'+id,assignmentState:'failed',
+        })),
+      } as never;
+      if(command==='superagent_dispatch_reviewed_plan') {
+        const request=args as Record<string,unknown>;
+        requests.push(request);
+        pendingDispatch={id:'intent',ticketId:request.ticketId,expectedRevision:request.expectedRevision,
+          requestKey:'plan-retry.'+request.requestKey,state:'pending',kind:'retry'};
+        return pendingDispatch as never;
+      }
+      if(command==='superagent_cancel_dispatch_request') {
+        requests.push(args as Record<string,unknown>);
+        const cancelled={...pendingDispatch,state:'rejected',rejection:'cancelled by local operator'};
+        pendingDispatch=null;
+        return cancelled as never;
+      }
+      throw Error('Unexpected command: '+command);
+    });
+  });
+  const host=page.locator('#sa-selected-retry-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  const action=host.getByRole('listitem').filter({hasText:'Inspect second'}).getByRole('button',{name:'Retry this WorkItem'});
+  await action.click();
+  const confirmation=host.getByRole('alertdialog',{name:'Confirm orchestration action'});
+  await expect(confirmation).toContainText('Inspect second');
+  await expect(confirmation).toContainText('exact previous native attempt');
+  const requests=()=>page.evaluate(()=>(window as unknown as {selectedRetryRequests:Array<Record<string,unknown>>}).selectedRetryRequests);
+  expect(await requests()).toHaveLength(0);
+  await confirmation.getByRole('button',{name:'Cancel',exact:true}).click();
+  await expect(action).toBeFocused();
+  expect(await requests()).toHaveLength(0);
+  await action.click();
+  await confirmation.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host.getByRole('region',{name:'Pending dispatch request'})).toContainText('Not admitted');
+  const recorded=await requests();
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]).toMatchObject({ticketId:'ticket',expectedRevision:5,retryAssignmentId:'attempt-second'});
+  await expect(action).toHaveCount(0);
+  await host.getByRole('button',{name:'Cancel pending dispatch'}).click();
+  await confirmation.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host).toContainText('Pending dispatch cancelled');
+  expect((await requests())[1]).toEqual({ticketId:'ticket',expectedRevision:5,requestKey:'plan-retry.'+recorded[0].requestKey});
+  await expect(action).toBeVisible();
+});

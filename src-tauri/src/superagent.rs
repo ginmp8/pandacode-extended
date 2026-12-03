@@ -7985,11 +7985,17 @@ pub(crate) fn start_dispatch_poll(app: tauri::AppHandle, desktop_only: bool) {
 pub async fn superagent_dispatch_reviewed_plan(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     ticket_id: String, expected_revision: i64, request_key: String,
-    continue_independent_on_failure: Option<bool>,
+    continue_independent_on_failure: Option<bool>, retry_assignment_id: Option<String>,
 ) -> Result<serde_json::Value> {
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let request = if continue_independent_on_failure.unwrap_or(false) {
+    let request = if let Some(previous) = retry_assignment_id.as_deref() {
+        if continue_independent_on_failure.unwrap_or(false) {
+            return Err("Selected retry does not authorize independent continuation on failure.".into());
+        }
+        headless_dispatch::enqueue_selected_retry(
+            &store,&ticket_id,expected_revision,&request_key,previous,true)?
+    } else if continue_independent_on_failure.unwrap_or(false) {
         headless_dispatch::enqueue_plan_continuing_independent(
             &store, &ticket_id, expected_revision, &request_key, true)?
     } else {
@@ -21352,6 +21358,78 @@ mod tests {
         assert!(!packet.contains(child.id.as_str()));
         assert_eq!(assignments(&store, id, 10).unwrap().len(), 4);
         assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+    }
+
+    #[test]
+    fn explicit_selected_retry_binds_the_nonfirst_failed_attempt_across_replay_and_restart() {
+        let mut store = fixture();
+        let initial = enabled(&store);
+        let disabled = change_enabled(&store,&initial.id,initial.policy_revision,false).unwrap();
+        let configured = roster::set_worker_attempt_limit(
+            &store,&disabled.id,disabled.policy_revision,4,
+        ).unwrap();
+        let cfg = change_enabled(&store,&disabled.id,configured.policy_revision,true).unwrap();
+        let (ticket, launched) = admit_role_with_staging(
+            &mut store,&cfg.id,"Inspect independent components","selected-retry-fixture",
+            false,false,true,
+        ).unwrap();
+        assert!(!launched);
+        let id = &ticket.id;
+        let plan = work_items::decode_plan(
+            r#"[{"requestKey":"first","summary":"Inspect first"},{"requestKey":"second","summary":"Inspect second"}]"#,
+        ).unwrap();
+        work_items::plan_batch(&store,id,ticket.revision,&plan).unwrap();
+        let first = next_work_item(&store,id).unwrap().unwrap();
+        for key in ["first-attempt","second-attempt"] {
+            let revision = get_ticket(&store,id).unwrap().revision;
+            let request = headless_dispatch::enqueue_plan(&store,id,revision,key).unwrap();
+            retry_blocked_with_request(&mut store,id,revision,false,Some(&request)).unwrap();
+            let session = assignment_session(&store,id).unwrap().unwrap();
+            assert!(on_run_finished(&store,&session,false,"Provider failed").unwrap());
+        }
+        let (items, _) = work_items::list(&store,id,100).unwrap();
+        let first = items.iter().find(|item| item.id == first.id).unwrap();
+        let second = items.iter().find(|item| item.id != first.id).unwrap();
+        let first_attempt = first.assignment_id.as_deref().unwrap();
+        let second_attempt = second.assignment_id.as_deref().unwrap();
+        let revision = get_ticket(&store,id).unwrap().revision;
+        assert_eq!(next_work_item(&store,id).unwrap().unwrap().id,first.id);
+        assert!(headless_dispatch::enqueue_selected_retry(
+            &store,id,revision,"foreign","foreign-assignment",true,
+        ).is_err());
+        assert!(headless_dispatch::enqueue_selected_retry(
+            &store,id,revision-1,"stale",second_attempt,true,
+        ).is_err());
+        assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+        let request = headless_dispatch::enqueue_selected_retry(
+            &store,id,revision,"selected",second_attempt,true,
+        ).unwrap();
+        assert_eq!(request.request_key,"plan-retry.selected");
+        assert!(headless_dispatch::desktop_authorized(&store.db,&request.id).unwrap());
+        assert!(headless_dispatch::enqueue_selected_retry(
+            &store,id,revision,"selected",first_attempt,true,
+        ).is_err());
+        assert!(headless_dispatch::enqueue_selected_retry(
+            &store,id,revision,"selected",second_attempt,false,
+        ).is_err());
+        assert!(headless_dispatch::enqueue_plan(&store,id,revision,&request.request_key).is_err());
+        let mut reopened = open_headless_transition_store(&store.path).unwrap();
+        let replay = headless_dispatch::enqueue_selected_retry(
+            &reopened,id,revision,"selected",second_attempt,true,
+        ).unwrap();
+        assert_eq!(replay.id,request.id);
+        let (_, _, _, packet) = retry_blocked_with_request(
+            &mut reopened,id,revision,false,Some(&replay),
+        ).unwrap();
+        assert!(packet.contains(second.id.as_str()));
+        assert!(!packet.contains(first.id.as_str()));
+        assert_eq!(assignments(&reopened,id,10).unwrap().len(),3);
+        assert!(!mandate(&reopened,id).unwrap().allowed_side_effects);
+        let replay = headless_dispatch::enqueue_selected_retry(
+            &reopened,id,revision,"selected",second_attempt,true,
+        ).unwrap();
+        assert_eq!(replay.state,"admitted");
+        assert_eq!(assignments(&reopened,id,10).unwrap().len(),3);
     }
 
     #[test]

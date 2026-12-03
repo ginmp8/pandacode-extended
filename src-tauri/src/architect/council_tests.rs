@@ -13155,6 +13155,11 @@ fn nested_child_required_file_evidence_case(divergent_bytes: bool) {
                 expected_text: divergent_bytes.then(|| "Native child reviewer proof".into()),
             }),
         }];
+        config.criteria.push(council::CouncilCriterion {
+            id: "child-other-review".into(),
+            lens: "Review artifact usability".into(),
+            required: false, target: 9.0, evidence_required: false, native_evidence: None,
+        });
         config.nested_bot_reviewers = ["file-security-child", "file-architecture-child"].iter()
             .map(|bot| council::CouncilNestedReviewer {
                 escalation_policy: Default::default(),
@@ -13443,7 +13448,9 @@ fn nested_child_required_criteria_are_proved_by_native_scored_leaf_lenses() {
         assert_eq!(proof.id, "security-review");
         assert_eq!(proof.lens, "Security requirements");
         assert_eq!(proof.lowest_score, 9.6);
-        assert_eq!(proof.leaf_worker_ids.len(), 1);
+        assert_eq!(proof.leaf_worker_ids.len(), 2,
+            "both independent leaves must assess the sole user-defined lens");
+        assert_ne!(proof.leaf_worker_ids[0], proof.leaf_worker_ids[1]);
     }
     assert!(verified_council_pass(&store, &root),
         "an authentic scored criterion in each child is sufficient without invented root votes");
@@ -17119,8 +17126,9 @@ fn nested_m5_unforced_s2_respects_stricter_required_criterion_with_native_termin
         let lenses = child_team.workers.iter()
             .map(|worker| worker.council.as_ref().unwrap().lens.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(lenses, vec!["Child review 2", "Child review 3"],
-            "generated child lenses must not duplicate a required user lens");
+        assert_eq!(lenses, vec!["Child review 2", "Child review 2"],
+            "user-defined child review must repeat an authorized lens rather than invent one");
+        assert_ne!(child_team.workers[0].session_id, child_team.workers[1].session_id);
     }
     for _ in 0..2 {
         let leaf = next_action_state(&state, &mut |_| {}).unwrap().unwrap();

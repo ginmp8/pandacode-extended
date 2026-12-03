@@ -1162,9 +1162,18 @@ fn validate_admitted(
         return Err(invalid().into());
     }
     let coordinator = store.session(&record.child_session_id)?;
+    let policy = team.config.council.as_ref().ok_or_else(invalid)?;
+    let user_lenses = if policy.criteria_source == super::council::CouncilCriteriaSource::User {
+        Some(child_review_lenses(policy, choice.child_reviewers)?)
+    } else { None };
     let mut ids = HashSet::new();
     let mut sessions = HashSet::new();
     for (index, leaf) in team.workers.iter().enumerate() {
+        if user_lenses.as_ref().is_some_and(|lenses| leaf.council.as_ref().is_none_or(|seat|
+            !super::council::same_lens(&seat.lens, &lenses[index % choice.child_reviewers])))
+        {
+            return Err("child_council_stale: native leaf lens violates the frozen user criteria.".into());
+        }
         let expected_round = if index < choice.child_reviewers { 1 } else { 2 };
         let session = store.session(&leaf.session_id)?;
         // The scheduler stamps started_at in the same transaction that
@@ -2743,6 +2752,40 @@ fn require_s3_child_phase_one_reports(store: &Store, child: &TeamSnapshot) -> Re
     Ok(())
 }
 
+/// Allocate child lenses without changing the user's criteria source. A
+/// user-only policy may have fewer named lenses than independent leaf seats:
+/// repeat required lenses instead of silently introducing Architect criteria.
+fn child_review_lenses(config: &CouncilConfig, count: usize) -> Result<Vec<String>> {
+    let mut lenses: Vec<String> = config.criteria.iter()
+        .filter(|criterion| criterion.required)
+        .chain(config.criteria.iter().filter(|criterion| !criterion.required))
+        .map(|criterion| criterion.lens.clone()).collect();
+    if config.criteria_source == super::council::CouncilCriteriaSource::User {
+        let required = config.criteria.iter().filter(|criterion| criterion.required).count();
+        if required == 0 {
+            return Err("child_council_denied: user-defined child review has no required lens.".into());
+        }
+        let mut repeated = 0;
+        while lenses.len() < count {
+            let lens = lenses[repeated % required].clone();
+            lenses.push(lens);
+            repeated += 1;
+        }
+    } else {
+        // Architect/Hybrid may add lenses, but never alias a named criterion.
+        let mut next_lens = lenses.len() + 1;
+        while lenses.len() < count {
+            let candidate = format!("Child review {next_lens}");
+            next_lens += 1;
+            if !lenses.iter().any(|lens| super::council::same_lens(lens, &candidate)) {
+                lenses.push(candidate);
+            }
+        }
+    }
+    lenses.truncate(count);
+    Ok(lenses)
+}
+
 /// Issue one fresh, independently authorized native child reviewer wave.
 /// Parent seats remain task-bound; this never creates a second Council engine.
 fn issue_leaf_wave(
@@ -2762,21 +2805,7 @@ fn issue_leaf_wave(
     let specialty = serde_json::to_string(&specialty).map_err(|error| error.to_string())?;
     // A valid child may have only enough seats for the required criteria.
     // Optional suggestions must never displace an immutable user-required lens.
-    let mut lenses: Vec<String> = config.criteria.iter()
-        .filter(|criterion| criterion.required)
-        .chain(config.criteria.iter().filter(|criterion| !criterion.required))
-        .map(|criterion| criterion.lens.clone()).collect();
-    // A generated lens must never alias a user-required or optional lens.
-    // Use the same normalization as native criterion evidence and keep the
-    // configured ordering unchanged across independently issued waves.
-    let mut next_lens = lenses.len() + 1;
-    while lenses.len() < choice.child_reviewers {
-        let candidate = format!("Child review {next_lens}");
-        next_lens += 1;
-        if !lenses.iter().any(|lens| super::council::same_lens(lens, &candidate)) {
-            lenses.push(candidate);
-        }
-    }
+    let lenses = child_review_lenses(config, choice.child_reviewers)?;
     let challenge_handoff = if round == 2
         && config.strategy == super::council::CouncilExecutionStrategy::TwoPhase
     {
@@ -3760,4 +3789,35 @@ pub(super) fn inspect(store: &Store, root: &TeamSnapshot) -> Result<Vec<ChildRes
             authenticated_parent_seat,
         })
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::council::{CouncilCriteriaSource, CouncilCriterion};
+
+    #[test]
+    fn child_lenses_respect_user_only_and_hybrid_criteria_sources() {
+        let mut config = CouncilConfig {
+            criteria_source: CouncilCriteriaSource::User,
+            criteria: vec![
+                CouncilCriterion {
+                    id: "optional".into(), lens: "Optional review".into(),
+                    required: false, target: 9.0, evidence_required: false,
+                    native_evidence: None,
+                },
+                CouncilCriterion {
+                    id: "required".into(), lens: "Child review 3".into(),
+                    required: true, target: 9.5, evidence_required: false,
+                    native_evidence: None,
+                },
+            ],
+            ..CouncilConfig::default()
+        };
+        assert_eq!(child_review_lenses(&config, 4).unwrap(),
+            vec!["Child review 3", "Optional review", "Child review 3", "Child review 3"]);
+        config.criteria_source = CouncilCriteriaSource::Hybrid;
+        assert_eq!(child_review_lenses(&config, 4).unwrap(),
+            vec!["Child review 3", "Optional review", "Child review 4", "Child review 5"]);
+    }
 }

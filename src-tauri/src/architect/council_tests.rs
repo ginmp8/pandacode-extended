@@ -12846,6 +12846,42 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
     refresh_council(&store, &mut live_projection);
     assert_eq!(live_projection.council_status.as_ref()
         .map(|status| status.state.as_str()), Some("passed"));
+    // The storage primary key is scoped to a parent, so an independently
+    // valid leaf ID can also be assigned to a composite coordinator. Even
+    // matching the persisted composite receipt must not authorize this alias.
+    let parent = &complete_roster[0];
+    let parent_key = format!("native-council-parent-seat:{}:{}", root.council_since, parent.bot_id);
+    let original_parent_receipt: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![sid, parent_key], |row| row.get(0),
+    ).unwrap();
+    for view in &inspected {
+        let alias = &view.leaf_attempts[0].worker_id;
+        let mut forged = parent.clone();
+        forged.parent_worker_id = alias.clone();
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, parent.child_session_id, alias],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, parent_key, serde_json::to_string(&forged).unwrap()],
+        ).unwrap();
+        let error = child_council::verified_parent_seats(&store, &root).unwrap_err();
+        assert!(error.contains("native child leaf aliases a root worker identity"), "{error}");
+        assert!(authenticated_hierarchical_status(&store, &root).is_none());
+        assert!(child_council::inspect(&store, &root).is_err());
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, parent.child_session_id, parent.parent_worker_id],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, parent_key, original_parent_receipt],
+        ).unwrap();
+        assert_eq!(child_council::verified_parent_seats(&store, &root).unwrap().unwrap(),
+            complete_roster, "independent native identities still validate");
+    }
     // A same-score change to a leaf's report cannot keep the original
     // clean child receipt or its root composite seat valid.
     let child = load(&store, &inspected[0].child_session_id).unwrap().unwrap();

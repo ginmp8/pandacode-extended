@@ -1161,6 +1161,20 @@ fn validate_admitted(
     if requests != team.workers.len() as i64 || owned != team.workers.len() as i64 {
         return Err(invalid().into());
     }
+    // Worker IDs are unique only within their native parent in storage.
+    // A child leaf must never alias a root worker, including a composite
+    // coordinator that is deliberately absent from root.workers.
+    let root_identity_collision: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM architect_workers AS leaf
+         JOIN architect_workers AS root_worker ON root_worker.parent_session_id=?1
+             AND root_worker.worker_id=leaf.worker_id
+         WHERE leaf.parent_session_id=?2)",
+        params![root.session_id, record.child_session_id],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if root_identity_collision {
+        return Err("child_council_stale: native child leaf aliases a root worker identity.".into());
+    }
     let coordinator = store.session(&record.child_session_id)?;
     let policy = team.config.council.as_ref().ok_or_else(invalid)?;
     let user_lenses = if policy.criteria_source == super::council::CouncilCriteriaSource::User {

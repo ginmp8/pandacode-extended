@@ -13109,7 +13109,17 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
 
 #[test]
 fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
+    nested_child_required_file_evidence_case(false);
+}
+
+#[test]
+fn nested_child_required_file_evidence_rejects_divergent_observations() {
+    nested_child_required_file_evidence_case(true);
+}
+
+fn nested_child_required_file_evidence_case(divergent_bytes: bool) {
     let (state, sid) = state_fixture();
+    let lens = if divergent_bytes { "File contains: proof.txt" } else { "File SHA-256: proof.txt" };
     let checkout = std::env::temp_dir()
         .join(format!("native-child-check-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&checkout).unwrap();
@@ -13136,12 +13146,13 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
         config.criteria_source = council::CouncilCriteriaSource::User;
         config.criteria = vec![council::CouncilCriterion {
             id: "child-file-proof".into(),
-            lens: "File SHA-256: proof.txt".into(),
+            lens: lens.into(),
             required: true, target: 9.5, evidence_required: true,
             native_evidence: Some(council::CouncilCriterionNativeEvidence {
-                kind: "reviewed_file_sha256".into(), skill_id: String::new(),
-                path: Some("proof.txt".into()), expected_sha256: Some(expected),
-                expected_text: None,
+                kind: if divergent_bytes { "reviewed_file_text_contains" } else { "reviewed_file_sha256" }.into(),
+                skill_id: String::new(), path: Some("proof.txt".into()),
+                expected_sha256: (!divergent_bytes).then_some(expected),
+                expected_text: divergent_bytes.then(|| "Native child reviewer proof".into()),
             }),
         }];
         config.nested_bot_reviewers = ["file-security-child", "file-architecture-child"].iter()
@@ -13178,7 +13189,7 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
             let worker = child.workers.iter()
                 .find(|worker| worker.session_id == launch.sid).unwrap();
             let assigned = worker.council.as_ref().is_some_and(|seat|
-                council::same_lens(&seat.lens, "File SHA-256: proof.txt"));
+                council::same_lens(&seat.lens, lens));
             (worker.id.clone(), worker.attempt, child.generation, assigned)
         };
         // Exercise the actual issued native launch, not a UI projection. Only
@@ -13256,6 +13267,13 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
             state.store.lock().unwrap().relink_project(&project, &checkout).unwrap();
             relink_denied = true;
         }
+        if divergent_bytes && assigned && !checked_child_sessions.is_empty()
+            && !checked_child_sessions.contains(&launch.admission.parent)
+        {
+            // Both independent child predicates succeed, but against different
+            // bytes on the same pinned checkout without an attributed write.
+            std::fs::write(checkout.join("proof.txt"), b"Native child reviewer proof\nChanged bytes\n").unwrap();
+        }
         let receipt = reviewer_skill_evidence::dispatch_state(
             &state, &launch.admission.parent, generation, &actor,
             "pandacode_reviewer_file_verify",
@@ -13263,7 +13281,8 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
         );
         if assigned {
             let (check, changed) = receipt.unwrap();
-            assert_eq!(check["nativeFileDigestVerified"], true);
+            assert_eq!(check["nativeFileDigestVerified"], !divergent_bytes);
+            assert_eq!(check["nativeTextMatchVerified"], divergent_bytes);
             assert!(changed.is_some(), "a host check must record native evidence");
             checked_child_sessions.insert(launch.admission.parent.clone());
         } else {
@@ -13285,14 +13304,39 @@ fn nested_child_required_file_evidence_uses_live_native_host_receipts() {
         "each isolated child must have its own current native host-verified criterion");
     assert!(unassigned_denied > 0, "the test must exercise a rejected unassigned leaf");
     assert!(relink_denied, "the test must reject a retained child grant after relinking");
+    if divergent_bytes {
+        // Restoring the original contents cannot turn conflicting historical
+        // observations into consistent proof of this frozen artifact.
+        std::fs::write(checkout.join("proof.txt"), contents).unwrap();
+    }
     let (settled, _) = dispatch_state(
         &state, &sid, started.generation, "pandacode_finish_team",
         json!({"summary":"Native child file checks passed"}),
         &std::sync::atomic::AtomicBool::new(false),
     ).unwrap();
-    assert_eq!(settled["completed"], true);
+    assert_eq!(settled["completed"], !divergent_bytes);
     let store = state.store.lock().unwrap();
     let root = load(&store, &sid).unwrap().unwrap();
+    if divergent_bytes {
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='council_child_receipt'",
+            [&sid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 2, "both individual child receipts must be retained");
+        let digests = checked_child_sessions.iter().map(|session| {
+            let child = load(&store, session).unwrap().unwrap();
+            child.workers.iter().find_map(|leaf| leaf.reviewer_binding.as_ref()
+                .and_then(|binding| binding.skill_evidence.get("criterion-file:child-file-proof"))
+                .map(|evidence| evidence.content_sha256.clone())).unwrap()
+        }).collect::<std::collections::HashSet<_>>();
+        assert_eq!(digests.len(), 2, "independently successful checks must have observed different bytes");
+        assert!(child_council::verified_parent_seats(&store, &root).unwrap().is_none());
+        assert!(!verified_council_pass(&store, &root));
+        assert_ne!(root.status, "completed");
+        drop(store);
+        std::fs::remove_dir_all(checkout).unwrap();
+        return;
+    }
     let seats = child_council::verified_parent_seats(&store, &root)
         .unwrap().unwrap();
     assert_eq!(seats.len(), 2);

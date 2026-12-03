@@ -7,7 +7,7 @@ use super::{council::{CouncilConfig, CouncilNestedReviewer, CouncilSeat}, review
 use crate::{bots, storage::{self, Store}, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 const RESERVATION_DESCRIPTION: &str = "Task-owned read-only Council reservation; reviewer dispatch is not yet enabled.";
@@ -2168,6 +2168,57 @@ fn parent_seat(
     Ok(candidate.filter(|_| persist))
 }
 
+/// A root and its task-owned children review one pinned checkout revision.
+/// Independently valid text/syntax checks can still observe different bytes.
+/// Preserve their individual receipts, but never combine contradictory file
+/// observations into a root approval. Historical observations before an
+/// attributed artifact edit do not constrain the fresh revision.
+fn merge_current_file_observations(
+    team: &TeamSnapshot, cutoff: i64, observations: &mut HashMap<String, String>,
+) -> bool {
+    let Some(config) = team.config.council.as_ref() else { return false };
+    for criterion in config.criteria.iter().filter(|criterion|
+        criterion.required && criterion.evidence_required)
+    {
+        let Some(check) = criterion.native_evidence.as_ref() else { continue };
+        if !matches!(check.kind.as_str(),
+            "reviewed_file_sha256" | "reviewed_file_text_contains"
+                | "reviewed_file_json_valid" | "reviewed_file_toml_valid")
+        {
+            continue;
+        }
+        let Some(path) = check.path.as_deref() else { return false };
+        let evidence_key = format!("criterion-file:{}", criterion.id);
+        for worker in &team.workers {
+            let Some(seat) = worker.council.as_ref() else { continue };
+            if worker.created_at < team.council_since || seat.started_at <= 0
+                || seat.started_at < cutoff || worker.abandoned || worker.status != "completed"
+                || !super::council::same_lens(&seat.lens, &criterion.lens)
+            {
+                continue;
+            }
+            let Some(binding) = worker.reviewer_binding.as_ref() else { continue };
+            let Some(record) = binding.skill_evidence.get(&evidence_key) else { continue };
+            // Missing required evidence is handled by the existing criterion
+            // gate. An existing invalidated or mismatched host receipt must
+            // not be hidden by another child's later passing predicate.
+            if !record.invoked || !record.check_executed || !record.evidence_verified
+                || record.artifact_revision != binding.artifact_revision
+                || record.check_kind.as_deref() != Some(check.kind.as_str())
+                || !record.criterion_receipt.as_ref().is_some_and(|receipt|
+                    receipt.valid_file_for(team, worker, criterion, &record.content_sha256))
+            {
+                return false;
+            }
+            if observations.get(path).is_some_and(|previous| previous != &record.content_sha256) {
+                return false;
+            }
+            observations.entry(path.to_owned()).or_insert_with(|| record.content_sha256.clone());
+        }
+    }
+    true
+}
+
 /// Revalidate the *entire* frozen root composite roster before any consumer can
 /// use it. Individual receipts prove leaves, but cannot prove that sibling
 /// child seats are distinct or that an extra persisted parent seat was not
@@ -2187,6 +2238,9 @@ pub(super) fn verified_parent_seats(
         store, &root.session_id, config,
     )?;
     let artifact_pinned = root_artifact_revision(store, root, false)?;
+    let cutoff = super::council::changed_at(store, root)?;
+    let mut file_observations = HashMap::new();
+    let mut coherent_files = merge_current_file_observations(root, cutoff, &mut file_observations);
     let mut workers = HashSet::new();
     let mut sessions = HashSet::new();
     let mut leaf_worker_ids = HashSet::new();
@@ -2202,6 +2256,7 @@ pub(super) fn verified_parent_seats(
         if !artifact_pinned && (child.status != "blocked" || !child.workers.is_empty()) {
             return Err("child_council_stale: root artifact revision pin is missing.".into());
         }
+        coherent_files &= merge_current_file_observations(&child, cutoff, &mut file_observations);
         // Reviewer independence spans sibling children and root reviewers.
         // A restored S1 composite cannot count a leaf session twice.
         for leaf in &child.workers {
@@ -2282,7 +2337,7 @@ pub(super) fn verified_parent_seats(
     if recorded != seats.len() as i64 {
         return Err("child_council_stale: unexpected or unverifiable composite seat in root cycle.".into());
     }
-    Ok((ready && artifact_pinned).then_some(seats))
+    Ok((ready && artifact_pinned && coherent_files).then_some(seats))
 }
 
 /// Reauthenticate triggered S2 child seats for M4-M7 without manufacturing
@@ -2307,6 +2362,9 @@ pub(super) fn verified_triggered_s2_parent_seats(
     crate::bots::shared_channels::validate_delivery_council(
         store, &root.session_id, config,
     )?;
+    let cutoff = super::council::changed_at(store, root)?;
+    let mut file_observations = HashMap::new();
+    let mut coherent_files = merge_current_file_observations(root, cutoff, &mut file_observations);
     let mut child_ids = HashSet::new();
     let mut parent_ids = HashSet::new();
     let mut leaf_ids = HashSet::new();
@@ -2320,6 +2378,7 @@ pub(super) fn verified_triggered_s2_parent_seats(
             .ok_or("child_council_stale: required M4 child reservation is missing.")?;
         let child = super::load(store, &record.child_session_id)?
             .ok_or("child_council_stale: required M4 child Council is missing.")?;
+        coherent_files &= merge_current_file_observations(&child, cutoff, &mut file_observations);
         let triggers = authenticated_first_wave_s2_triggers(
             store, root, &record, &child, choice,
         )?;
@@ -2421,7 +2480,7 @@ pub(super) fn verified_triggered_s2_parent_seats(
             return Err("child_council_stale: unexpected triggered S2 receipt in root cycle.".into());
         }
     }
-    Ok((ready && escalated_count > 0
+    Ok((ready && coherent_files && escalated_count > 0
         && seats.len() == config.nested_bot_reviewers.len()).then_some(seats))
 }
 

@@ -18,12 +18,12 @@ test('PandaOS browser tests still run after a failed drift guard without forgivi
   assert.match(browser, /npx playwright test/);
 });
 
-test('the browser matrix executes agent update regressions alongside every PandaOS spec', () => {
+test('the browser matrix selects Extended regression suites alongside every PandaOS spec', () => {
   assert.ok(job, 'PandaOS E2E job exists');
   assert.match(job, /^        browser: \[chromium, webkit\]$/m);
   const command = job.match(/^        run: PW_WORKERS=1 npx playwright test[^\n]*$/m)?.[0];
   assert.ok(command, 'browser test command exists');
-  for (const spec of ['pandaos-settings', 'pandaos-wizard', 'pandaos-a11y', 'pandaos-connect-relay', 'pandaos-host-key', 'pandaos-relay-approval', 'pandaos-server-setup', 'agent-updates']) {
+  for (const spec of ['pandaos-settings', 'pandaos-wizard', 'pandaos-a11y', 'pandaos-connect-relay', 'pandaos-host-key', 'pandaos-relay-approval', 'pandaos-server-setup', 'agent-updates', 'message-queue', 'btw']) {
     assert.ok(command.split(/\s+/).includes(`tests/${spec}.spec.ts`), `${spec} must execute in CI`);
   }
 });

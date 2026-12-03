@@ -3434,6 +3434,15 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
             }
             super::council::CouncilExecutionStrategy::Escalated
             | super::council::CouncilExecutionStrategy::TwoPhase => {
+                // Forced S2 reserves the second child wave only after both
+                // root waves have authenticated passing evidence. That
+                // authority must remain current at launch and callback too.
+                if config.strategy == super::council::CouncilExecutionStrategy::Escalated
+                    && (!super::eligible_hierarchical_s2_root_escalation(store, &root)
+                        || !fresh_s2_root_reviewers(store, &root, config))
+                {
+                    return Err("child_council_revoked: forced S2 root escalation authority was revoked.".into());
+                }
                 if read_verified_receipt(store, &root, &record, &child)?.is_none()
                     || parent_seat(store, &root, &record, &child, false)?.is_none()
                 {

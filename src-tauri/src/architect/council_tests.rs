@@ -15172,6 +15172,28 @@ fn run_nested_forced_s2_root_callbacks(mode: &str, criterion_deficit: bool) {
             "child escalation cannot reuse a root reviewer session");
         {
             let store = state.store.lock().unwrap();
+            // The root's second-wave grant remains a prerequisite even after
+            // the child leaf is queued and launched. A changed root score
+            // must not authorize its callback merely because the child receipt
+            // and artifact pin still match.
+            let current = load(&store, &sid).unwrap().unwrap();
+            assert!(child_council::authorize_leaf(&store, &action.sid, &action.admission).is_ok());
+            let mut tampered = current.clone();
+            let root_reviewer = tampered.workers.iter_mut()
+                .find(|worker| worker.council.as_ref().is_some_and(|seat| seat.round == 2))
+                .unwrap();
+            root_reviewer.council.as_mut().unwrap().score = Some(1.0);
+            store.db.execute(
+                "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+                rusqlite::params![sid, serde_json::to_string(&tampered).unwrap()],
+            ).unwrap();
+            let denied = child_council::authorize_leaf(&store, &action.sid, &action.admission);
+            store.db.execute(
+                "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+                rusqlite::params![sid, serde_json::to_string(&current).unwrap()],
+            ).unwrap();
+            assert!(denied.unwrap_err().contains("forced S2 root escalation authority was revoked"));
+            assert!(child_council::authorize_leaf(&store, &action.sid, &action.admission).is_ok());
             store.message(&action.sid, "assistant",
                 "Fresh independent child S2 review.\nCouncil score: 9.6/10").unwrap();
         }

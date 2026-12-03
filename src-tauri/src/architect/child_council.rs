@@ -1469,8 +1469,15 @@ fn root_artifact_revision(
     ).map_err(|error| error.to_string())?;
     for active in active_workers {
         let (worker_id, session_id) = active.map_err(|error| error.to_string())?;
+        // A mutable read_only flag does not establish native reviewer authority.
+        // Only a current-cycle, independently issued root Council seat may
+        // overlap the child artifact barrier.
         if !root.workers.iter().any(|worker|
-            worker.id == worker_id && worker.session_id == session_id && worker.read_only)
+            worker.id == worker_id && worker.session_id == session_id
+                && worker.read_only && !worker.abandoned && worker.wrote_at == 0
+                && worker.created_at >= root.council_since && worker.council.is_some()
+                && super::require_composed_root_reviewer_authority(store, root, worker).is_ok()
+                && super::native_root_reviewer_session_is_current(store, &root.session_id, worker))
         {
             // A current child coordinator also has a native ownership row, but
             // it is not a root reviewer. Preserve its specific revocation

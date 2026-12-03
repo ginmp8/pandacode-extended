@@ -10183,20 +10183,25 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
             "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'artifact-pin-writer',?2)",
             rusqlite::params![&sid, &native.id],
         ).unwrap();
-        save(&store, &mut root).unwrap();
-        for status in ["running", "waiting"] {
-            store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
-                rusqlite::params![&native.id, status]).unwrap();
-            for owner in ["artifact-pin-writer", "untracked-writer"] {
-                store.db.execute("UPDATE architect_workers SET worker_id=?2 WHERE session_id=?1",
-                    rusqlite::params![&native.id, owner]).unwrap();
-                let before: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
-                    [], |row| row.get(0)).unwrap();
-                let error = child_council::admit_leaves(&store, &root).unwrap_err();
-                assert!(error.contains("native root writer or untracked worker remains active"), "{error}");
-                let after: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
-                    [], |row| row.get(0)).unwrap();
-                assert_eq!(before, after, "active writer cannot establish the artifact pin or grant authority");
+        for read_only in [false, true] {
+            // A read-only snapshot flag on an ordinary native session is not
+            // an issued Council seat, even when its owner mapping is intact.
+            root.workers.last_mut().unwrap().read_only = read_only;
+            save(&store, &mut root).unwrap();
+            for status in ["running", "waiting"] {
+                store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
+                    rusqlite::params![&native.id, status]).unwrap();
+                for owner in ["artifact-pin-writer", "untracked-writer"] {
+                    store.db.execute("UPDATE architect_workers SET worker_id=?2 WHERE session_id=?1",
+                        rusqlite::params![&native.id, owner]).unwrap();
+                    let before: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
+                        [], |row| row.get(0)).unwrap();
+                    let error = child_council::admit_leaves(&store, &root).unwrap_err();
+                    assert!(error.contains("native root writer or untracked worker remains active"), "{error}");
+                    let after: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_requests",
+                        [], |row| row.get(0)).unwrap();
+                    assert_eq!(before, after, "unissued active worker cannot establish the artifact pin or grant authority");
+                }
             }
         }
         store.db.execute("UPDATE architect_workers SET worker_id='artifact-pin-writer' WHERE session_id=?1",

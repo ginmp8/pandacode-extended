@@ -1096,6 +1096,8 @@ fn native_host_review_dependencies_snapshot(
                  SELECT json_array(w.worker_id,w.session_id,l.id,l.project_id,l.worktree_path,l.worktree_branch,
                                    l.provider,l.model,l.reasoning_effort,l.mode,l.remote_device,l.archived,
                                    l.task_stage,l.status,l.restart_interrupted,l.stop_requested,l.task_description,
+                                   l.resume_id IS NOT NULL,
+                                   EXISTS(SELECT 1 FROM messages WHERE session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
@@ -1126,6 +1128,10 @@ fn native_host_review_dependencies_snapshot(
     // and scheduler/session ownership. Those rows can drift without changing
     // the root team JSON. Include current-cycle grants even before admission,
     // and retain malformed or relabelled grants for currently mapped seats.
+    // Include coordinator ownership, which invalidates a direct leaf even
+    // before a descendant runs. Child leaf context presence is pinned above
+    // without exposing transcript contents or provider resume tokens.
+    // A receipt from an earlier projection may conservatively appear stale.
     // This private projection is hashed; no grant contents or resume tokens
     // are exposed to the inspector.
     let mut root_stmt = store.db.prepare(
@@ -1146,6 +1152,9 @@ fn native_host_review_dependencies_snapshot(
                            EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
                            EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
                            EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM architect_teams WHERE session_id=w.session_id),
+                           EXISTS(SELECT 1 FROM architect_requests WHERE parent_session_id=w.session_id),
                            EXISTS(SELECT 1 FROM architect_requests AS revoked
                                   WHERE revoked.parent_session_id=w.session_id
                                     AND revoked.key='native-council-revoked-leaf')) AS entry
@@ -1561,6 +1570,9 @@ mod native_snapshot_tests {
                 ("UPDATE sessions SET archived=1 WHERE id=?1", direct.id.as_str()),
                 ("UPDATE sessions SET mode='full' WHERE id=?1", direct.id.as_str()),
                 ("UPDATE sessions SET stop_requested=1 WHERE id=?1", direct.id.as_str()),
+                ("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", direct.id.as_str()),
+                ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                  VALUES(?1,'foreign-coordinator','task','{}',?1)", direct.id.as_str()),
                 ("UPDATE architect_requests SET content='{}' WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
                 ("UPDATE architect_requests SET kind='changed' WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
                 ("DELETE FROM architect_requests WHERE parent_session_id=?1 AND worker_id='direct-seat'", root.id.as_str()),
@@ -1573,6 +1585,14 @@ mod native_snapshot_tests {
                 store.db.execute_batch("ROLLBACK TO root_authority_drift; RELEASE root_authority_drift").unwrap();
                 assert_eq!(admitted, snapshot());
             }
+            store.db.execute_batch("SAVEPOINT root_descendant_drift").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
+                 VALUES(?1,'foreign-worker',?2)", params![direct.id, foreign.id],
+            ).unwrap();
+            assert_ne!(admitted, snapshot(), "root reviewer cannot acquire coordinator ownership");
+            store.db.execute_batch("ROLLBACK TO root_descendant_drift; RELEASE root_descendant_drift").unwrap();
+            assert_eq!(admitted, snapshot());
             store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&foreign.id]).unwrap();
             assert_eq!(admitted, snapshot());
         }
@@ -1673,6 +1693,9 @@ mod native_snapshot_tests {
                   VALUES(?1,'foreign-coordinator','task','{}',?1)", leaf.id.as_str()),
                 ("UPDATE architect_workers SET worker_id='other-seat' WHERE session_id=?1", child.id.as_str()),
                 ("UPDATE sessions SET mode='full' WHERE id=?1", leaf.id.as_str()),
+                ("UPDATE sessions SET resume_id='unexpected-context' WHERE id=?1", leaf.id.as_str()),
+                ("INSERT INTO messages(session_id,role,content,created_at)
+                  VALUES(?1,'assistant','Foreign prior report',1)", leaf.id.as_str()),
                 ("DELETE FROM architect_workers WHERE session_id=?1", leaf.id.as_str()),
                 ("UPDATE architect_requests SET content='changed' WHERE parent_session_id=?1 AND key='leaf-authority'", child.id.as_str()),
                 ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)

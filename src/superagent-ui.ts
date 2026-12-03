@@ -211,7 +211,7 @@ export function mountSuperagent(
   let batchPlanDraft: {ticketId:string;json:string}|null=null;
   let pendingCombinedPlan: {ticketId:string;revision:number;json:string;key:string}|null=null;
   let pendingCancelWorkItem: {ticketId:string;itemId:string;key:string}|null=null;
-  let pendingDesktopPlan: {ticketId:string;revision:number;key:string}|null=null;
+  let pendingDesktopPlan: {ticketId:string;revision:number;key:string;continueOnFailure:boolean}|null=null;
   let allDemands: DemandIndex[] = [], allDemandsLoaded = false, allDemandsHasMore = false;
   let demandTeamFilter = '', demandProjectFilter = '', demandStateFilter = '', demandSearch = '', demandSearchDraft = '';
 let demandArchived = false;
@@ -819,7 +819,8 @@ let demandArchived = false;
           !ticketDetails.pendingDispatch && ['queued','blocked'].includes(ticketDetails.ticket.state) && !ticketDetails.truncatedWorkItems &&
           plannedWorkItems.some(item=>item.state==='planned' && (!item.assignmentId || ticketDetails?.ticket.state==='blocked'))
           ? '<button type="button" data-sa-dispatch-reviewed-plan>Authorize sequential plan dispatch</button>' +
-            '<p>Read-only Workers only. A new explicit authorization may retry a blocked item; subsequent items advance only after human acceptance.</p>' : '') +
+            '<button type="button" data-sa-dispatch-reviewed-plan data-sa-continue-on-failure>Authorize plan with independent failure continuation</button>' +
+            '<p>Read-only Workers only. A new explicit authorization may retry a blocked item. The optional failure continuation never retries a failed item or accepts its evidence; successful results still require human acceptance.</p>' : '') +
         (validWorkItems ? '<ol>' + (plannedWorkItems.map(item => '<li><strong>' +
           safe(item.summary) + '</strong> · ' + safe(item.state) +
           (item.state==='cancelled' ? ' · Cancelled ' + safe(activityTime(item.cancelledAt ?? undefined)) : '') +
@@ -3669,18 +3670,22 @@ let demandArchived = false;
           detail.ticket.orchestrationId!==selected || !['queued','blocked'].includes(detail.ticket.state) ||
           detail.pendingDispatch || detail.truncatedWorkItems || !detail.workItems?.some(item=>item.state==='planned' && (!item.assignmentId || detail.ticket.state==='blocked'))) return;
       const ticketId=detail.ticket.id, revision=detail.ticket.revision;
-      if (!pendingDesktopPlan || pendingDesktopPlan.ticketId!==ticketId || pendingDesktopPlan.revision!==revision) {
-        pendingDesktopPlan={ticketId,revision,key:crypto.randomUUID()};
+      const continueOnFailure=target.hasAttribute('data-sa-continue-on-failure');
+      if (!pendingDesktopPlan || pendingDesktopPlan.ticketId!==ticketId || pendingDesktopPlan.revision!==revision ||
+          pendingDesktopPlan.continueOnFailure!==continueOnFailure) {
+        pendingDesktopPlan={ticketId,revision,key:crypto.randomUUID(),continueOnFailure};
       }
       const pending=pendingDesktopPlan;
       ask('Authorize sequential read-only dispatch of the reviewed WorkItem plan at revision '+revision+
-        '? This explicitly authorizes retry of a blocked ready item, if selected by native policy. Each result still requires human acceptance. No write grant or Council verdict is issued.',async()=>{
+        '? This explicitly authorizes retry of a blocked ready item, if selected by native policy. Each result still requires human acceptance. No write grant or Council verdict is issued.'+
+        (continueOnFailure ? ' After a settled provider failure, permit only previously unattempted independent WorkItems. Failed items are never automatically retried or accepted.' : ''),async()=>{
         if (pendingDesktopPlan!==pending || ticketDetails!==detail ||
             inspectedTicket!==ticketId || selected!==detail.ticket.orchestrationId) {
           throw new Error('Demand changed before plan dispatch confirmation.');
         }
         const receipt=await call<{id:string;ticketId:string;expectedRevision:number;requestKey:string;state:string}>(
-          'superagent_dispatch_reviewed_plan',{ticketId,expectedRevision:revision,requestKey:pending.key});
+          'superagent_dispatch_reviewed_plan',{ticketId,expectedRevision:revision,requestKey:pending.key,
+            ...(continueOnFailure ? {continueIndependentOnFailure:true} : {})});
         if (!receipt.id || receipt.ticketId!==ticketId || receipt.expectedRevision!==revision ||
             receipt.requestKey!==pending.key || !['pending','admitted','rejected'].includes(receipt.state)) {
           throw new Error('Native plan dispatch acknowledgement is inconsistent.');
@@ -3691,7 +3696,9 @@ let demandArchived = false;
           ? 'Plan dispatch was rejected. Inspect native Ticket activity before authorizing again.'
           : 'Reviewed read-only plan authorization recorded ('+receipt.state+'). Refresh for native execution activity; human acceptance is still required.';
       }, () => ticketDetails===detail && inspectedTicket===ticketId
-        ? host.querySelector<HTMLElement>('[data-sa-dispatch-reviewed-plan]') : null);
+        ? host.querySelector<HTMLElement>(continueOnFailure
+          ? '[data-sa-dispatch-reviewed-plan][data-sa-continue-on-failure]'
+          : '[data-sa-dispatch-reviewed-plan]:not([data-sa-continue-on-failure])') : null);
       return;
     }
     if (target.dataset.saCancelWorkItem) {

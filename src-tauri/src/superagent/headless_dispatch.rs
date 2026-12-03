@@ -463,22 +463,45 @@ fn retire_pause_authority(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct DispatchMode {
+    reviewed: bool,
+    desktop: bool,
+    continue_on_failure: bool,
+}
+
 pub(super) fn enqueue(
     store: &Store, ticket_id: &str, revision: i64, key: &str,
 ) -> Result<DispatchRequest> {
-    enqueue_mode(store,ticket_id,revision,key,false,false)
+    enqueue_mode(store,ticket_id,revision,key,DispatchMode {
+        reviewed: false, desktop: false, continue_on_failure: false,
+    })
 }
 
 pub(super) fn enqueue_plan(
     store: &Store, ticket_id: &str, revision: i64, key: &str,
 ) -> Result<DispatchRequest> {
-    enqueue_mode(store,ticket_id,revision,key,true,false)
+    enqueue_mode(store,ticket_id,revision,key,DispatchMode {
+        reviewed: true, desktop: false, continue_on_failure: false,
+    })
 }
 
 pub(super) fn enqueue_desktop_plan(
     store: &Store, ticket_id: &str, revision: i64, key: &str,
 ) -> Result<DispatchRequest> {
-    enqueue_mode(store,ticket_id,revision,key,true,true)
+    enqueue_mode(store,ticket_id,revision,key,DispatchMode {
+        reviewed: true, desktop: true, continue_on_failure: false,
+    })
+}
+
+/// A separate, explicit local operator opt-in. Legacy requests and the
+/// combined initial-plan operation keep stopping after a provider failure.
+pub(super) fn enqueue_plan_continuing_independent(
+    store: &Store, ticket_id: &str, revision: i64, key: &str, desktop: bool,
+) -> Result<DispatchRequest> {
+    enqueue_mode(store,ticket_id,revision,key,DispatchMode {
+        reviewed: true, desktop, continue_on_failure: true,
+    })
 }
 
 pub(super) fn desktop_authorized(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
@@ -627,11 +650,18 @@ pub(super) fn reviewed_dispatch_scope(
     Err("Reviewed WorkItem plan or prior attempt changed; progression authorization is stale.".into())
 }
 
+fn continue_on_failure(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT continue_on_failure FROM sa_headless_plan_dispatch WHERE request_id=?1",
+        [request_id], |row| row.get(0),
+    ).optional().map(|value| value.unwrap_or(false)).map_err(|e|e.to_string())
+}
+
 fn bind_plan(tx: &Transaction<'_>, request: &DispatchRequest, digest: &str,
-    previous: Option<&str>, now: i64) -> Result<()> {
+    previous: Option<&str>, continue_on_failure: bool, now: i64) -> Result<()> {
     tx.execute(
-        "INSERT INTO sa_headless_plan_dispatch(request_id,plan_sha256,previous_request_id)
-         VALUES(?1,?2,?3)",params![request.id,digest,previous],
+        "INSERT INTO sa_headless_plan_dispatch(request_id,plan_sha256,previous_request_id,continue_on_failure)
+         VALUES(?1,?2,?3,?4)",params![request.id,digest,previous,continue_on_failure],
     ).map_err(|e|e.to_string())?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
@@ -639,13 +669,14 @@ fn bind_plan(tx: &Transaction<'_>, request: &DispatchRequest, digest: &str,
         params![request.ticket_id,serde_json::json!({
             "requestId":request.id,"requestKey":request.request_key,
             "planSha256":digest,"previousRequestId":previous,"revision":request.expected_revision,
+            "continueIndependentOnFailure":continue_on_failure,
         }).to_string(),now],
     ).map_err(|e|e.to_string())?;
     Ok(())
 }
 
 fn enqueue_mode(
-    store: &Store, ticket_id: &str, revision: i64, key: &str, plan: bool, desktop: bool,
+    store: &Store, ticket_id: &str, revision: i64, key: &str, mode: DispatchMode,
 ) -> Result<DispatchRequest> {
     if !valid_key(key) || revision < 0 || ticket_id.is_empty() || ticket_id.len() > 128
         || !ticket_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'))
@@ -660,7 +691,7 @@ fn enqueue_mode(
     if key == OBSERVED_INITIAL_KEY && by_key(store,ticket_id,key)?.is_none() {
         return Err("This request key is reserved for native observed Demand intake.".into());
     }
-    let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, plan, desktop)?;
+    let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, mode)?;
     tx.commit().map_err(|e|e.to_string())?;
     Ok(request)
 }
@@ -685,6 +716,7 @@ pub(super) fn existing_combined_plan(
     ).map_err(|e| e.to_string())?;
     if !combined || prior.expected_revision != revision || binding(tx, &prior.id)?.is_none()
         || desktop_authorized(tx, &prior.id)? != desktop
+        || continue_on_failure(tx, &prior.id)?
     {
         return Err("Initial plan request key is bound to another authorization.".into());
     }
@@ -698,7 +730,9 @@ pub(super) fn enqueue_combined_plan(
     if !key.starts_with("plan-create.") || !valid_key(key) || by_key(store, ticket_id, key)?.is_some() {
         return Err("Invalid or previously used initial plan request key.".into());
     }
-    let request = enqueue_mode_in_transaction(store, tx, ticket_id, revision, key, true, desktop)?;
+    let request = enqueue_mode_in_transaction(store, tx, ticket_id, revision, key, DispatchMode {
+        reviewed: true, desktop, continue_on_failure: false,
+    })?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'initial_plan_dispatch_authorized',?2,?3)",
         params![ticket_id, &request.id, storage::now()],
@@ -708,14 +742,16 @@ pub(super) fn enqueue_combined_plan(
 
 fn enqueue_mode_in_transaction(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
-    key: &str, plan: bool, desktop: bool,
+    key: &str, mode: DispatchMode,
 ) -> Result<DispatchRequest> {
+    let DispatchMode { reviewed: plan, desktop, continue_on_failure: failure_policy } = mode;
     let now=storage::now();
     let existed=by_key(store,ticket_id,key)?.is_some();
     let request=enqueue_in_transaction(store,tx,ticket_id,revision,key,now,None)?;
     if existed {
-        if binding(tx,&request.id)?.is_some()!=plan || desktop_authorized(tx,&request.id)?!=desktop {
-            return Err("Dispatch request key is bound to another progression mode or operator surface.".into());
+        if binding(tx,&request.id)?.is_some()!=plan || desktop_authorized(tx,&request.id)?!=desktop
+            || continue_on_failure(tx,&request.id)?!=failure_policy {
+            return Err("Dispatch request key is bound to another progression mode, failure policy or operator surface.".into());
         }
     } else if plan {
         if super::initial_coordinator_pending(store,ticket_id)? {
@@ -727,7 +763,7 @@ fn enqueue_mode_in_transaction(
             return Err("An attempted WorkItem requires a blocked Demand and explicit retry authorization.".into());
         }
         let digest=attempt_plan_digest(&plan_digest(tx,ticket_id)?,item.assignment_id.as_deref());
-        bind_plan(tx,&request,&digest,None,now)?;
+        bind_plan(tx,&request,&digest,None,failure_policy,now)?;
         if desktop { mark_desktop(tx,&request.id)?; }
     }
     Ok(request)
@@ -908,6 +944,34 @@ pub(super) fn advance_after_rejection(
     advance_reviewed_plan(store,tx,ticket_id,rejected_revision,now,prior)
 }
 
+/// A provider failure is not evidence or a human decision. Only a prior
+/// immutable opt-in for this admitted attempt may enqueue a NEW independent
+/// WorkItem. The normal revision, lease, mandate and plan gates still apply.
+pub(super) fn advance_after_provider_failure(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str,
+    assignment_id: &str, running_revision: i64, now: i64,
+) -> Result<()> {
+    let prior: Option<(String,String,String)> = tx.query_row(
+        "SELECT r.id,p.plan_sha256,b.assignment_id FROM sa_headless_plan_dispatch p
+         JOIN sa_headless_dispatch_requests r ON r.id=p.request_id
+         JOIN sa_work_item_attempts b ON b.assignment_id=r.assignment_id AND b.ticket_id=r.ticket_id
+         JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
+         WHERE r.ticket_id=?1 AND b.assignment_id=?2 AND a.state='failed'
+           AND r.state='admitted' AND r.expected_revision=?3
+           AND b.confirmed_revision=r.expected_revision AND p.continue_on_failure=1
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=b.item_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=b.item_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_headless_plan_dispatch n WHERE n.previous_request_id=r.id)",
+        params![ticket_id,assignment_id,running_revision.saturating_sub(1)],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    if prior.is_none() { return Ok(()); }
+    if global_pause_on(tx)? {
+        return Err("Bots globally paused; independent continuation denied.".into());
+    }
+    advance_reviewed_plan(store,tx,ticket_id,running_revision,now,prior)
+}
+
 fn advance_reviewed_plan(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, decision_revision: i64,
     now: i64, prior: Option<(String,String,String)>,
@@ -950,7 +1014,8 @@ fn advance_reviewed_plan(
         let request=enqueue_in_transaction(store,tx,ticket_id,ticket.revision,&key,now,Some(ticket_id))?;
         // Only the explicitly requested retry may repeat an item. Every automatic
         // continuation is bound to a new item and the original plain plan digest.
-        bind_plan(tx,&request,&current_plan,Some(&previous),now)?;
+        let failure_policy = continue_on_failure(tx,&previous)?;
+        bind_plan(tx,&request,&current_plan,Some(&previous),failure_policy,now)?;
         if desktop_authorized(tx,&previous)? { mark_desktop(tx,&request.id)?; }
         Ok(())
     })();
@@ -990,6 +1055,18 @@ pub(crate) fn headless_enqueue_plan(
         "dispatchRequest":request,"planProgressionRequested":true,
         "humanAcceptanceStillRequired":true,"providerDispatchedByCommand":false,
         "grantIssued":false,"externalEffectReplayed":false,
+    })).map_err(|e|e.to_string())
+}
+
+pub(crate) fn headless_enqueue_plan_continuing_independent(
+    database_path: &std::path::Path, ticket_id: &str, revision: i64, key: &str,
+) -> Result<String> {
+    let store=open_headless_transition_store(database_path)?;
+    let request=enqueue_plan_continuing_independent(&store,ticket_id,revision,key,false)?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "dispatchRequest":request,"planProgressionRequested":true,
+        "continueIndependentOnFailure":true,"humanAcceptanceStillRequired":true,
+        "providerDispatchedByCommand":false,"grantIssued":false,"externalEffectReplayed":false,
     })).map_err(|e|e.to_string())
 }
 
@@ -1880,7 +1957,7 @@ mod stale_capacity_tests {
         // Recreate that valid historical format, with no invented grant.
         let old = enqueue(&store, &ticket.id, revision, "legacy-join").unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        bind_plan(&tx, &old, &old_digest, None, storage::now()).unwrap();
+        bind_plan(&tx, &old, &old_digest, None, false, storage::now()).unwrap();
         tx.commit().unwrap();
         assert!(super::super::retry_blocked_with_request(
             &mut store, &ticket.id, revision, false, Some(&old),

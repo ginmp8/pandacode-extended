@@ -5301,6 +5301,28 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
             else if recoverable_plan_failure { "Worker failed; inspect the attempt and explicitly confirm independent work or bounded repair" }
             else { next },now],
     ).map_err(|e| e.to_string())?;
+    if recoverable_plan_failure {
+        // The provider has already settled. An opt-in continuation is a
+        // separate native reservation, not acceptance of this failed result.
+        // A failed enqueue must not strand the failed Worker as running.
+        tx.execute_batch("SAVEPOINT sa_failure_continuation")
+            .map_err(|e|e.to_string())?;
+        let continuation=headless_dispatch::advance_after_provider_failure(
+            store,&tx,&task_id,&assignment_id,ticket.revision,now,
+        );
+        if continuation.is_err() {
+            tx.execute_batch("ROLLBACK TO sa_failure_continuation; RELEASE sa_failure_continuation")
+                .map_err(|e|e.to_string())?;
+            tx.execute(
+                "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                 VALUES(?1,'headless_plan_progression_paused',
+                 'Failed Worker continuation unavailable; explicit recovery required',?2)",
+                params![task_id,now],
+            ).map_err(|e|e.to_string())?;
+        } else {
+            tx.execute_batch("RELEASE sa_failure_continuation").map_err(|e|e.to_string())?;
+        }
+    }
     if authorized && oversized_plan {
         tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
@@ -7832,11 +7854,17 @@ pub(crate) fn start_dispatch_poll(app: tauri::AppHandle, desktop_only: bool) {
 pub async fn superagent_dispatch_reviewed_plan(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     ticket_id: String, expected_revision: i64, request_key: String,
+    continue_independent_on_failure: Option<bool>,
 ) -> Result<serde_json::Value> {
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let request = headless_dispatch::enqueue_desktop_plan(
-        &store, &ticket_id, expected_revision, &request_key)?;
+    let request = if continue_independent_on_failure.unwrap_or(false) {
+        headless_dispatch::enqueue_plan_continuing_independent(
+            &store, &ticket_id, expected_revision, &request_key, true)?
+    } else {
+        headless_dispatch::enqueue_desktop_plan(
+            &store, &ticket_id, expected_revision, &request_key)?
+    };
     serde_json::to_value(request).map_err(|e| e.to_string())
 }
 
@@ -20564,6 +20592,106 @@ mod tests {
             assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
             assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
             assert!(items.iter().find(|w| w.id == child.id).unwrap().assignment_id.is_none());
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn opted_in_provider_failure_continues_only_new_independent_reviewed_work() {
+        for (desktop, revoke, fail_binding) in [
+            (true, false, false), (false, false, false),
+            (true, true, false), (false, false, true),
+        ] {
+            let mut store = fixture();
+            let initial = enabled(&store);
+            let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+            let configured = roster::set_worker_attempt_limit(
+                &store, &disabled.id, disabled.policy_revision, 4,
+            ).unwrap();
+            let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect independent components", "opted-in-failure",
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"},{"requestKey":"join","summary":"Inspect join","parentRequestKey":"root","dependencyRequestKeys":["peer"]}]"#,
+            ).unwrap();
+            let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+            let join = items.iter().find(|item| item.request_key == "join").unwrap();
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let request = headless_dispatch::enqueue_plan_continuing_independent(
+                &store, id, revision, "first", desktop,
+            ).unwrap();
+            let legacy = if desktop {
+                headless_dispatch::enqueue_desktop_plan(&store, id, revision, "first")
+            } else {
+                headless_dispatch::enqueue_plan(&store, id, revision, "first")
+            };
+            assert!(legacy.is_err(), "an existing request cannot change its failure policy");
+            assert_eq!(headless_dispatch::enqueue_plan_continuing_independent(
+                &store, id, revision, "first", desktop,
+            ).unwrap().id, request.id);
+            let (running, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, revision, false, Some(&request),
+            ).unwrap();
+            let failed = items.iter().find(|item| packet.contains(item.id.as_str())).unwrap();
+            assert_ne!(failed.id, join.id);
+            let independent = items.iter().find(|item|
+                item.id != failed.id && item.id != join.id).unwrap();
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            if revoke {
+                store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [id]).unwrap();
+            }
+            if fail_binding {
+                store.db.execute_batch(
+                    "CREATE TRIGGER deny_failure_continuation BEFORE INSERT ON sa_headless_plan_dispatch
+                     WHEN NEW.previous_request_id IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT,'test continuation storage failure'); END;"
+                ).unwrap();
+            }
+            assert!(on_run_finished(&store, &session, false, "Provider failed").unwrap());
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert_eq!(blocked.revision, running.revision + 1);
+            assert!(blocked.evidence.is_none());
+            assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+            assert!(accept(&store, id, blocked.revision).is_err());
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+            assert_eq!(assignments(&store, id, 10).unwrap()[0].state, "failed");
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            let pending = headless_dispatch::next_pending(&reopened).unwrap();
+            drop(reopened);
+            if revoke || fail_binding {
+                assert!(pending.is_none());
+                continue;
+            }
+            let next = pending.unwrap();
+            assert_eq!(next.expected_revision, blocked.revision);
+            assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(),
+                if desktop { 1 } else { 0 });
+            assert!(store.db.query_row(
+                "SELECT continue_on_failure FROM sa_headless_plan_dispatch WHERE request_id=?1",
+                [&next.id], |row| row.get::<_,bool>(0),
+            ).unwrap());
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&next),
+            ).unwrap();
+            assert!(packet.contains(independent.id.as_str()));
+            assert!(!packet.contains(failed.id.as_str()));
+            assert!(!packet.contains(join.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(waiting.state, "waiting_approval");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "blocked");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            let items = work_items::list(&store, id, 100).unwrap().0;
+            assert_eq!(items.iter().find(|w| w.id == failed.id).unwrap().state, "planned");
+            assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
+            assert!(items.iter().find(|w| w.id == join.id).unwrap().assignment_id.is_none());
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
     }

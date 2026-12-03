@@ -5533,5 +5533,20 @@ test(`Desktop ${demandState} reviewed plan dispatch requires explicit revision-b
   await expect(host).toContainText('Pending dispatch cancelled');
   expect(await requests()).toEqual([recorded[0],recorded[0]]);
   await expect(action).toBeVisible();
+  if (demandState==='blocked') {
+    const continuation=host.getByRole('button',{name:'Authorize plan with independent failure continuation'});
+    await continuation.click();
+    await expect(confirmation).toContainText('Failed items are never automatically retried or accepted');
+    await confirmation.getByRole('button',{name:'Cancel',exact:true}).click();
+    await expect(continuation).toBeFocused();
+    expect(await requests()).toHaveLength(2);
+    await continuation.click();
+    await confirmation.getByRole('button',{name:'Confirm',exact:true}).click();
+    await expect(host).toContainText('Reviewed read-only plan authorization recorded (pending)');
+    const optedIn=await requests();
+    expect(optedIn).toHaveLength(3);
+    expect(optedIn[2]).toMatchObject({ticketId:'ticket',expectedRevision:3,continueIndependentOnFailure:true});
+    expect(optedIn[2].requestKey).not.toBe(recorded[0].requestKey);
+  }
 });
 }

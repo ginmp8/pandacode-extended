@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-03 — Desktop DOMPurify dependency remediation
+
+- [x] Confirm parent npm advisory and update desktop manifest/lock with registry metadata; retain all existing audit gates.
+- [ ] Verify fresh npm install, audit and regression on the exact new candidate SHA.
+- [ ] Resolve remaining BTW/queue failures and the external PandaOS integrity mismatch; verify current native installers and live Settings acceptance.
+
 ## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
 
 - [x] Observe Linux Rust queue regression, Node, release, relay and both browser suites passing on `2b66940bbda6c51a094a8868d6d9dd969854ab1b` in [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917).

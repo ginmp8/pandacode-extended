@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-03 — Desktop DOMPurify dependency remediation
+
+The parent desktop audit fails on DOMPurify <3.4.18; a targeted manifest/lock update is included, with fresh installation and audit acceptance pending. WebKit now executes BTW cases and reports two failures and one flaky test; Chromium reports five failures and three flaky tests in the push browser suite. The PandaOS relay integrity guard still fails. See [dependency tracking](dependency-security.md). No release acceptance.
+
 ## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
 
 The queue regression is resolved in the tested Linux CI revision `2b66940bbda6c51a094a8868d6d9dd969854ab1b` (4,723 passed, zero failed, 118 ignored). The remaining observed CI failure is the external PandaOS vendored relay checksum mismatch in both browser jobs of [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917) and [PR CI 46886988354](https://github.com/ginmp8/pandacode-extended/actions/runs/46886988354); browser test assertions themselves passed. Keep the request-ID correction and mandatory integrity gate. Live Settings, harness integration and 0.3.171 installers are not accepted. See [exact-SHA parity evidence](../upstream/parity-contract.md).

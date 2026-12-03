@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-03 — Desktop DOMPurify dependency remediation
+
+Both exact-parent desktop npm audits on `05b749fa798bdaa7ca5437d115d78018c50d2f2d` report [GHSA-qm7q-q8h9-jg8q](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q) (moderate, CVE-2026-140391), affecting DOMPurify before 3.4.18: [push job](https://github.com/ginmp8/pandacode-extended/actions/runs/47203622840/job/144601696453) and [PR job](https://github.com/ginmp8/pandacode-extended/actions/runs/47203642734/job/144601767500). Raise the desktop range and lock resolution from 3.4.17 to 3.4.18 using [registry metadata](https://registry.npmjs.org/dompurify/3.4.18); retain optional trusted-types dependency, license, other lock records and audit threshold. Static manifest/lock checks against fetched parent and candidate produce two failing assertions before and none after; the new Node regression is included but the full suite, npm installation, audit and browser behavior are unverified locally (Git and npm DNS failures). This is a dependency remediation, not proof of an exploitable application path. Application 0.3.171, source baseline `20a00a40a1ccb9a9de9806e709911d04f92cdddf`, Settings and planned Extended 0.12.0 (DRAFT) remain unchanged. No publish.
+
 ## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
 
 The npm lockfile audit and Cargo.lock RustSec audit jobs passed on `2b66940bbda6c51a094a8868d6d9dd969854ab1b` in both [push CI 46886966917](https://github.com/ginmp8/pandacode-extended/actions/runs/46886966917) and [PR CI 46886988354](https://github.com/ginmp8/pandacode-extended/actions/runs/46886988354); the mobile dependency/Expo and relay checks also passed. This is exact-tested-revision evidence, not a claim of absence of vulnerabilities or live cloud runtime acceptance. No dependency changes or audit threshold changes in this evidence checkpoint.

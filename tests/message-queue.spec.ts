@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -24,12 +25,12 @@ test.beforeEach(async ({ page }) => {
         await invoke('queue_remove', { id: args.id });
         throw new Error('This queued message was already sent or removed.');
       }
-      if (command === 'queue_list' && args.sessionId === window.__holdQueueList) {
+      if (command === 'queue_list' && typeof window.__holdQueueList === 'string' && args.sessionId === window.__holdQueueList) {
         window.__holdQueueList = undefined;
         const snapshot = structuredClone(await invoke('queue_list', args));
         return await new Promise(resolve => { window.__releaseQueueList = () => resolve(snapshot); });
       }
-      if (command === 'get_task' && args.sessionId === window.__holdDetails) {
+      if (command === 'get_task' && typeof window.__holdDetails === 'string' && args.sessionId === window.__holdDetails) {
         window.__holdDetails = undefined;
         const snapshot = structuredClone(session(args.sessionId));
         return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
@@ -38,8 +39,12 @@ test.beforeEach(async ({ page }) => {
     await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
-  await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/');
+    await expect(prompt(page)).toBeEnabled();
+  });
+  await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);
 });
 
 async function startRun(page: Page): Promise<void> {

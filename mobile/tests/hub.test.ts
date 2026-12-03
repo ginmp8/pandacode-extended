@@ -111,3 +111,12 @@ test('the run script\'s preview address copies with a toast', () => {
   assert.match(servers, /showToast\(\{ title: 'Preview address copied'/);
   assert.match(servers, /onPress=\{\(\) => void copyPreview\(preview\)\} onLongPress=\{\(\) => void copyPreview\(preview\)\}/);
 });
+
+test('Rooms is a negotiated hub feature and carries its own device', () => {
+  const entry = HUB_ENTRIES.find(e => e.key === 'rooms')!;
+  assert.equal(entry.pathname, '/rooms');
+  assert.deepEqual(entryParams(entry, 'studio', null), { device: 'studio' });
+  assert.equal(offers(legacy(), entry.needs), false);
+  assert.equal(offers(hello(['rooms.list']), entry.needs), true);
+  assert.equal(offers(hello(['tasks.list']), entry.needs), false);
+});

@@ -5676,6 +5676,69 @@ fn frozen_selected_roster_cannot_admit_removed_or_duplicate_direct_seats() {
 }
 
 #[test]
+fn composed_direct_rosters_reject_missing_frozen_creation_identity() {
+    use council::{CouncilExecutionStrategy, CouncilNestedReviewer};
+    // M3, M6 and M7 all use the same frozen direct-bot admission path.
+    for (automatic, nested) in [(1, false), (0, true), (1, true)] {
+        for strategy in [CouncilExecutionStrategy::Parallel, CouncilExecutionStrategy::Escalated, CouncilExecutionStrategy::TwoPhase] {
+            let (store, mut team) = fixture();
+            let project = store.session(&team.session_id).unwrap().project_id;
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('bot-a','Reviewer',?1,'codex','frozen-model','plan',1,1)",
+                [&project],
+            ).unwrap();
+            let mut config = on(9.0, 3, 0);
+            config.reviewer_bot_ids = vec!["bot-a".into()];
+            config.automatic_reviewers = automatic;
+            config.strategy = strategy;
+            if nested {
+                config.nested_bot_reviewers = vec![CouncilNestedReviewer {
+                    bot_id: "child-a".into(), child_reviewers: 2, child_target: 9.0,
+                    child_max_rounds: 3, escalation_policy: Default::default(),
+                }];
+            }
+            config.validate().unwrap();
+            team.config.council = Some(config);
+            team.council_since = SINCE;
+            let first = bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+                .unwrap().unwrap();
+            let key = format!("native-reviewer-round:{}:1", team.council_since);
+            let original: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+                params![team.session_id, key], |row| row.get(0),
+            ).unwrap();
+            let mut corrupted: serde_json::Value = serde_json::from_str(&original).unwrap();
+            assert_eq!(corrupted[0]["context"]["botCreatedAt"], json!(1));
+            assert!(corrupted[0]["context"].as_object_mut().unwrap().remove("botCreatedAt").is_some());
+            let corrupted = corrupted.to_string();
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+                params![team.session_id, key, &corrupted],
+            ).unwrap();
+            // Reusing an ID must not inherit the previous bot's frozen persona.
+            store.db.execute("UPDATE bots SET created_at=2 WHERE id='bot-a'", []).unwrap();
+            assert!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+                .unwrap_err().contains("frozen reviewer creation identity"));
+            let retained: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+                params![team.session_id, key], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(retained, corrupted, "denied admission must not rewrite the frozen record");
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+                params![team.session_id, key, &original],
+            ).unwrap();
+            assert!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+                .unwrap_err().contains("identity was replaced"));
+            store.db.execute("UPDATE bots SET created_at=1 WHERE id='bot-a'", []).unwrap();
+            assert_eq!(bot_reviewers::seat_bot_inner(&store, &team, 1, None, false)
+                .unwrap().unwrap(), first);
+        }
+    }
+}
+
+#[test]
 fn selected_reviewer_skills_are_frozen_with_native_round_without_global_activation() {
     selected_reviewer_skill_round_case(false);
 }

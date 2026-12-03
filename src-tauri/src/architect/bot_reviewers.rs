@@ -229,6 +229,14 @@ fn round_reviewers(store: &Store, team: &TeamSnapshot, round: usize, check_execu
         {
             return Err("reviewer_session_mismatch: frozen reviewer roster differs from the selected round.".into());
         }
+        // New composed/strategic rounds always freeze the persistent bot's
+        // creation identity. A missing pin is not a legacy compatibility
+        // grant: otherwise a recreated bot could inherit a prior persona.
+        if config.requires_bounded_report()
+            && frozen.iter().any(|r| r.context.bot_created_at.is_none())
+        {
+            return Err("reviewer_session_mismatch: missing frozen reviewer creation identity; start a new round.".into());
+        }
         if check_executable && frozen.iter().any(|r| !r.context.skill_ids.is_empty() && r.skills.is_none()) {
             return Err("reviewer_skill_unavailable: legacy round has assigned skills without immutable pins; start a new round.".into());
         }

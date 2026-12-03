@@ -4565,6 +4565,18 @@ fn admitted_session_matches_profile(
         && session.reasoning_effort.as_deref().unwrap_or("") == member.reasoning_effort)
 }
 
+/// An already admitted Worker consumes one attempt. Revalidate the frozen
+/// budget at execution and evidence boundaries, allowing exactly the ceiling
+/// but never a missing budget or more attempts than the operator authorized.
+fn worker_attempt_budget_current(store: &Store, ticket_id: &str, coordinator_id: &str) -> Result<bool> {
+    let limit = roster::ticket_worker_attempt_limit(store, ticket_id)?;
+    let attempts: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1 AND bot_id<>?2",
+        params![ticket_id, coordinator_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(attempts > 0 && attempts <= limit)
+}
+
 /// Only the active, user-admitted read-only assignment is allowed to run.
 /// Leverages the existing provider-level Council isolation (native plan,
 /// tool-host removal, external MCP checks and permission denial), not a prompt.
@@ -4665,6 +4677,11 @@ pub(crate) fn read_only_policy(
         } else {
             "worker"
         };
+        if assigned_role == "worker" && !worker_attempt_budget_current(
+            store, &scope.ticket_id, &scope.coordinator_id,
+        )? {
+            return Err("policy_unsupported: admitted Worker attempt budget exceeded.".into());
+        }
         if !admitted_session_matches_profile(
             store, &scope.ticket_id, &scope.bot_id, assigned_role, &assigned_session,
         )? {
@@ -5234,6 +5251,12 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // A provider response is not remote reconciliation. Do not stage its
     // result for approval or Coordinator dispatch while any effect is unknown.
     let authorized = authorized && unique_running && !unresolved_effects;
+    // A Worker can lose its immutable budget between admission and callback.
+    // Check even successful or ordinary (non-plan) responses; they must not
+    // become trusted evidence or a final human-accepted result.
+    let worker_budget_invalid = !coordinator && !worker_attempt_budget_current(
+        store, &task_id, &cfg.coordinator_bot_id,
+    ).unwrap_or(false);
     // A failed, individually bound reviewed WorkItem is a recoverable plan
     // interruption only while its exact admission and finite budget survive.
     // No provider failure constitutes acceptance or consent to continue.
@@ -5249,12 +5272,12 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // running or grant a retry. Revoke and record a bounded native diagnostic
     // in the same transaction; actual settlement/storage errors still roll back.
     let recovery_invalid = recovery.is_err();
-    let recoverable_plan_failure = recovery.unwrap_or(false);
-    if recovery_invalid {
+    let recoverable_plan_failure = recovery.unwrap_or(false) && !worker_budget_invalid;
+    if recovery_invalid || worker_budget_invalid {
         tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&task_id])
             .map_err(|e| e.to_string())?;
     }
-    let authorized = authorized && !recovery_invalid;
+    let authorized = authorized && !recovery_invalid && !worker_budget_invalid;
     let next = if !authorized || recoverable_plan_failure { "blocked" }
         else if !successful { "failed" }
         else if trimmed.is_empty() { "inconclusive" }
@@ -5292,12 +5315,14 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         params![task_id,if unresolved_effects { "callback_effect_unresolved" }
             else if !within_budget { "assignment_timed_out" }
             else if recovery_invalid { "reviewed_recovery_invalid" }
+            else if worker_budget_invalid { "worker_budget_invalid" }
             else if !authorized { "callback_rejected" }
             else if recoverable_plan_failure { "reviewed_work_item_failed" }
             else if coordinator && next == "queued" { "coordinator_planned" }
             else if coordinator { "coordinator_settled" } else { "turn_settled" },
             if !unique_running { "blocked: conflicting running Assignments require native recovery" }
             else if recovery_invalid { "Worker failed; reviewed recovery metadata could not be verified; Mandate revoked" }
+            else if worker_budget_invalid { "Worker attempt budget missing, invalid or exceeded; Mandate revoked" }
             else if recoverable_plan_failure { "Worker failed; inspect the attempt and explicitly confirm independent work or bounded repair" }
             else { next },now],
     ).map_err(|e| e.to_string())?;
@@ -5379,6 +5404,9 @@ fn accept_with_pause(
     }
     let coordinator = configuration(store, &ticket.orchestration_id)?;
     let coordinator = bots::get(store, &coordinator.coordinator_bot_id)?;
+    if !worker_attempt_budget_current(store, ticket_id, &coordinator.id)? {
+        return Err("Admitted Worker attempt budget exceeded; acceptance denied.".into());
+    }
     if !coordinator_plan_current(store, ticket_id, &coordinator.id, &coordinator.project_id)? {
         return Err("Coordinator plan is stale or its original session is unavailable.".into());
     }
@@ -19092,6 +19120,102 @@ mod tests {
         let (retried, _, _) = retry_blocked(&mut store, &ticket.id, false).unwrap();
         assert_eq!(retried.state, "running");
         assert_ne!(assignment_session(&store, &ticket.id).unwrap(), Some(session));
+    }
+
+    #[test]
+    fn immutable_worker_budget_is_required_at_launch_callback_and_final_acceptance() {
+        for fault_at in ["before-callback", "before-acceptance", "none"] {
+            let mut store = fixture();
+            let root = std::env::temp_dir().join(format!("sa-worker-budget-{}", storage::id()));
+            std::fs::create_dir(&root).unwrap();
+            store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+                [root.to_string_lossy().into_owned()]).unwrap();
+            let cfg = enabled(&store);
+            let disabled = change_enabled(&store, &cfg.id, cfg.policy_revision, false).unwrap();
+            let limited = roster::set_worker_attempt_limit(
+                &store, &cfg.id, disabled.policy_revision, 1,
+            ).unwrap();
+            change_enabled(&store, &cfg.id, limited.policy_revision, true).unwrap();
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Inspect checkout", "native-worker-budget-boundary", false,
+            ).unwrap();
+            assert!(started);
+            let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let session = store.session(&sid).unwrap();
+            let config = crate::providers::RunConfig {
+                session_id: sid.clone(), provider: session.provider, model: session.model,
+                reasoning_effort: session.reasoning_effort, mode: "plan".into(),
+                reviewer_boundary: true, reviewer_policy: read_only_policy(&store, &sid).unwrap(),
+                cwd: store.workspace_root(&session.project_id, Some(&sid)).unwrap(),
+                resume_id: None, prompt: "Inspect".into(), instructions: String::new(),
+                skill: None, goal: None, codex_settings: None, images: Vec::new(),
+            };
+            // At the exact ceiling the already reserved first Worker remains valid.
+            assert!(guard_prepared_provider_launch(&store, &config).is_ok());
+            let peer = rusqlite::Connection::open(&store.path).unwrap();
+            if fault_at == "before-callback" {
+                assert_eq!(peer.execute(
+                    "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1", [&ticket.id],
+                ).unwrap(), 1);
+                assert!(read_only_policy(&store, &sid).is_err());
+                assert!(guard_prepared_provider_launch(&store, &config).is_err());
+                assert!(with_prepared_provider_launch(&store, &config, || -> Result<()> {
+                    panic!("Invalid Worker budget must never spawn a provider");
+                }).is_err());
+            }
+            assert!(on_run_finished(&store, &sid, true, "Verified inspection").unwrap());
+            let current = get_ticket(&store, &ticket.id).unwrap();
+            if fault_at == "before-callback" {
+                assert_eq!(current.state, "blocked");
+                assert!(current.evidence.is_none());
+                assert!(mandate(&store, &ticket.id).unwrap().revoked);
+                assert_eq!(assignments(&store, &ticket.id, 10).unwrap()[0].state, "failed");
+                assert!(!on_run_finished(&store, &sid, true, "Late result").unwrap());
+                assert_eq!(history(&store, &ticket.id, 100).unwrap().iter()
+                    .filter(|event| event.kind == "worker_budget_invalid").count(), 1);
+                std::fs::remove_dir(&root).unwrap();
+                continue;
+            }
+            assert_eq!(current.state, "waiting_approval");
+            if fault_at == "before-acceptance" {
+                assert_eq!(peer.execute(
+                    "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1", [&ticket.id],
+                ).unwrap(), 1);
+                assert!(accept(&store, &ticket.id, current.revision).is_err());
+                assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+                assert!(!history(&store, &ticket.id, 100).unwrap().iter()
+                    .any(|event| event.kind == "human_accepted"));
+            } else {
+                assert_eq!(accept(&store, &ticket.id, current.revision).unwrap().state, "completed");
+            }
+            std::fs::remove_dir(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn over_budget_worker_attempt_cannot_supply_evidence() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (first, started) = admit(&mut store, &cfg.id, "Inspect checkout",
+            "over-budget-worker", false).unwrap();
+        assert!(started);
+        fail_launch(&store, &first, "Provider unavailable").unwrap();
+        let (second, _, _) = retry_blocked(&mut store, &first.id, false).unwrap();
+        let sid = assignment_session(&store, &second.id).unwrap().unwrap();
+        assert!(worker_attempt_budget_current(&store, &second.id, &cfg.coordinator_bot_id).unwrap());
+        assert!(read_only_policy(&store, &sid).unwrap().is_some());
+        // Simulate inconsistent historical budget metadata after admission.
+        store.db.execute(
+            "UPDATE sa_ticket_attempt_limits SET max_worker_attempts=1 WHERE ticket_id=?1",
+            [&second.id],
+        ).unwrap();
+        assert!(!worker_attempt_budget_current(&store, &second.id, &cfg.coordinator_bot_id).unwrap());
+        assert!(read_only_policy(&store, &sid).is_err());
+        assert!(on_run_finished(&store, &sid, true, "Untrusted result").unwrap());
+        let blocked = get_ticket(&store, &second.id).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert!(blocked.evidence.is_none());
+        assert!(mandate(&store, &second.id).unwrap().revoked);
     }
 
     #[test]

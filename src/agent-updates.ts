@@ -224,15 +224,21 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
     if (disposed || !pending.has(value.provider)) return;
     pending.set(value.provider, value); render();
   }).then(off => { if (disposed) off(); else unlisten = off; }).catch(() => { /* The IPC result still reports success or failure. */ });
-  void call<{ agentUpdateChecks: boolean }>('feature_controls_get')
-    .then(flags => { if (!disposed) { backgroundEnabled = flags.agentUpdateChecks; schedule(); } })
-    .catch(() => { /* If unavailable, do not start background requests. */ });
+  let flagsRevision = 0;
   void subscribe('feature-controls-changed', (flags: { agentUpdateChecks: boolean }) => {
     if (disposed) return;
+    flagsRevision++;
     backgroundEnabled = flags.agentUpdateChecks;
     if (!backgroundEnabled) { allowPopup = false; hidePopup(); }
     schedule();
-  }).then(off => { if (disposed) off(); else flagsUnlisten = off; }).catch(() => undefined);
+  }).then(async off => {
+    if (disposed) { off(); return; }
+    flagsUnlisten = off;
+    // Listen before reading and ignore a snapshot superseded by a change event.
+    const revision = flagsRevision;
+    const flags = await call<{ agentUpdateChecks: boolean }>('feature_controls_get');
+    if (!disposed && revision === flagsRevision) { backgroundEnabled = flags.agentUpdateChecks; schedule(); }
+  }).catch(() => { /* If unavailable, do not start background requests. */ });
   return { show, providersChanged: render, dispose() {
     disposed = true; clearTimeout(timer); unlisten?.(); flagsUnlisten?.(); overlayObserver.disconnect();
     document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', backgroundCheck);

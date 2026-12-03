@@ -1354,6 +1354,9 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
       if(command==='superagent_source_list')return [{
         id:'source-one',orchestrationId:'one',repository:'test/fixture',actorFilter:'trusted',
         eventKind:'issues.opened',mode:'off',policyRevision:1,lastSequence:0
+      },{
+        id:'source-renamed',orchestrationId:'one',repository:'renamed/fixture',actorFilter:'trusted',
+        eventKind:'pull_request.opened',mode:'off',policyRevision:1,lastSequence:0
       }] as never;
       if(command==='superagent_source_thread_links')return links.filter(
         link=>link.ticketId===args?.ticketId) as never;
@@ -1379,16 +1382,19 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
         links.push(link);return link as never;
       }
       if(command==='superagent_source_verify_link_issue_pull'){
-        if(args?.sourceId!=='source-one'||args.ticketId!=='ticket-one'||
+        if(args?.sourceId!=='source-renamed'||args.ticketId!=='ticket-one'||
             args.issueKey!=='issue:42'||args.pullKey!=='pull:78'||
-            !links.some(link=>link.subjectKey===args.issueKey))throw Error('Invalid verification scope');
-        const link={sourceId:'source-one',ticketId:'ticket-one',repository:'test/fixture',
+            !links.some(link=>link.sourceId==='source-one' && link.subjectKey===args.issueKey))
+          throw Error('Invalid verification scope');
+        const link={sourceId:'source-renamed',ticketId:'ticket-one',repository:'renamed/fixture',
           subjectKey:'pull:78',createdAt:Date.now()};
         links.push(link);return link as never;
       }
       if(command==='superagent_source_unlink_thread'){
-        if(args?.sourceId!=='source-one' || args.ticketId!=='ticket-one' ||
-            !['issue:42','pull:77','pull:78'].includes(String(args.subjectKey))) throw Error('Wrong unlink scope');
+        if(args?.ticketId!=='ticket-one' ||
+            (args.subjectKey==='pull:78' ? args.sourceId!=='source-renamed'
+              : args.sourceId!=='source-one' || !['issue:42','pull:77'].includes(String(args.subjectKey))))
+          throw Error('Wrong unlink scope');
         const index=links.findIndex(link=>link.sourceId===args.sourceId &&
           link.ticketId===args.ticketId && link.subjectKey===args.subjectKey);
         if(index<0) throw Error('Missing native link');
@@ -1425,9 +1431,10 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await host.getByRole('checkbox',{
     name:'Verify Issue and PR objects with signed-in GitHub before associating',
   }).check();
+  await host.getByRole('combobox',{name:'PR event source'}).selectOption('source-renamed');
   await host.getByRole('textbox',{name:'Exact PR thread key'}).fill('pull:78');
   await host.getByRole('button',{name:'Associate PR with linked issue (context only)'}).click();
-  await expect(host.locator('.sa-linked-threads')).toContainText('pull:78');
+  await expect(host.locator('.sa-linked-threads')).toContainText('renamed/fixture / pull:78');
   await expect(host.locator('.sa-feedback[role="status"]')).toContainText(
     'objects verified; relationship remains operator asserted');
   await expect(host.getByRole('button',{name:'Unlink test/fixture / issue:42'})).toBeVisible();
@@ -1437,7 +1444,7 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await expect(host.locator('.sa-linked-threads')).toContainText('pull:77');
   await host.getByRole('button',{name:'Unlink test/fixture / pull:77'}).click();
   await host.getByRole('button',{name:'Confirm'}).click();
-  await host.getByRole('button',{name:'Unlink test/fixture / pull:78'}).click();
+  await host.getByRole('button',{name:'Unlink renamed/fixture / pull:78'}).click();
   await host.getByRole('button',{name:'Confirm'}).click();
   await expect(host.locator('.sa-linked-threads')).toContainText('No threads linked.');
   await host.getByRole('button',{name:'Load linked source decisions'}).click();

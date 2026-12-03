@@ -638,16 +638,19 @@ fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
          JOIN sa_event_sources initial ON initial.id=l.source_id
          JOIN sa_event_sources target ON target.id=?1
          JOIN sa_tickets t ON t.id=l.ticket_id
+         LEFT JOIN sa_source_repository_identity initial_identity ON initial_identity.source_id=initial.id
+         LEFT JOIN sa_source_repository_identity target_identity ON target_identity.source_id=target.id
          WHERE l.ticket_id=?2 AND l.subject_key=?3
            AND initial.orchestration_id=t.orchestration_id
            AND target.orchestration_id=t.orchestration_id
-           AND initial.repository=target.repository COLLATE NOCASE
-           -- A reused GitHub owner/name must not join independently attested
-           -- repositories. Both missing IDs preserve legacy-only references.
-           AND (SELECT repository_id FROM sa_source_repository_identity
-                WHERE source_id=initial.id)
-               IS (SELECT repository_id FROM sa_source_repository_identity
-                   WHERE source_id=target.id)
+           -- A rename preserves the numeric repository identity, not its name.
+           -- Name-only legacy links are compatible only with other name-only
+           -- links to that same repository. Never equate unknown with attested.
+           AND ((initial_identity.repository_id>0
+                 AND initial_identity.repository_id=target_identity.repository_id)
+             OR (initial_identity.repository_id IS NULL
+                 AND target_identity.repository_id IS NULL
+                 AND initial.repository=target.repository COLLATE NOCASE))
            LIMIT 1",
         params![source_id,ticket_id,issue_key], |r| r.get(0),
     ).optional().map_err(|e| e.to_string())?;
@@ -4320,11 +4323,24 @@ fn verified_issue_pull_preflight(
     let linked: bool = store.db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM sa_source_thread_links l
-            JOIN sa_event_sources s ON s.id=l.source_id
-            WHERE l.ticket_id=?1 AND l.subject_key=?2
-              AND s.orchestration_id=?3 AND s.repository=?4 COLLATE NOCASE
+            JOIN sa_event_sources initial ON initial.id=l.source_id
+            JOIN sa_event_sources target ON target.id=?1
+            JOIN sa_tickets t ON t.id=l.ticket_id
+            LEFT JOIN sa_source_repository_identity initial_identity ON initial_identity.source_id=initial.id
+            LEFT JOIN sa_source_repository_identity target_identity ON target_identity.source_id=target.id
+            WHERE l.ticket_id=?2 AND l.subject_key=?3
+              AND initial.orchestration_id=t.orchestration_id
+              AND target.orchestration_id=t.orchestration_id
+              -- An alias must already have the same attested identity. A
+              -- same-name legacy source may still undergo verification;
+              -- the final write requires exact identity after attestation.
+              AND ((initial_identity.repository_id>0
+                    AND initial_identity.repository_id=target_identity.repository_id)
+                OR (initial.repository=target.repository COLLATE NOCASE
+                    AND (initial_identity.repository_id IS NULL
+                         OR target_identity.repository_id IS NULL)))
         )",
-        params![ticket_id,issue_key,&src.orchestration_id,&src.repository],
+        params![source_id,ticket_id,issue_key],
         |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if !linked {
@@ -10896,6 +10912,75 @@ mod tests {
         assert_eq!(reopened.db.query_row(
             "SELECT repository_id FROM sa_source_repository_identity WHERE source_id=?1",
             [&pull.id],|row|row.get::<_,i64>(0)).unwrap(),900);
+    }
+
+    #[test]
+    fn issue_pull_association_survives_repository_rename_without_widening_context() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "ticket-one", "orch");
+        insert_manual_ticket(&store, "ticket-two", "orch");
+        let issue = create_source(&store, "orch", "old/fixture",
+            "trusted-bot", "issues.opened").unwrap();
+        let renamed = create_source(&store, "orch", "new/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let reused = create_source(&store, "orch", "old/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let unrelated = create_source(&store, "orch", "other/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        link_thread(&store, &issue.id, "ticket-one", "issue:42").unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        pin_authenticated_repository_identity(&tx, &issue.id, 900).unwrap();
+        pin_authenticated_repository_identity(&tx, &reused.id, 901).unwrap();
+        pin_authenticated_repository_identity(&tx, &unrelated.id, 902).unwrap();
+        tx.commit().unwrap();
+
+        // A different display name without an attested identity is not proof.
+        assert!(verified_issue_pull_preflight(&store, &renamed.id, "ticket-one",
+            "issue:42", "pull:99").is_err());
+        assert!(link_issue_to_pull(&store, &renamed.id, "ticket-one",
+            "issue:42", "pull:99").is_err());
+        for foreign in [&reused, &unrelated] {
+            assert!(verified_issue_pull_preflight(&store, &foreign.id, "ticket-one",
+                "issue:42", "pull:99").is_err());
+            assert!(link_issue_to_pull(&store, &foreign.id, "ticket-one",
+                "issue:42", "pull:99").is_err());
+        }
+        let tx = store.db.unchecked_transaction().unwrap();
+        pin_authenticated_repository_identity(&tx, &renamed.id, 900).unwrap();
+        tx.commit().unwrap();
+
+        let manual: serde_json::Value = serde_json::from_str(
+            &headless_link_issue_pull(&path, &renamed.id, "ticket-one",
+                "issue:42", "pull:98").unwrap(),
+        ).unwrap();
+        assert_eq!(manual["sourceId"], renamed.id);
+        assert_eq!(manual["authorizationIssued"], false);
+        assert_eq!(manual["authenticatedRelationship"], false);
+        assert!(verified_issue_pull_preflight(&store, &renamed.id, "ticket-two",
+            "issue:42", "pull:99").is_err());
+        let (repo, revision, context) = verified_issue_pull_preflight(
+            &store, &renamed.id, "ticket-one", "issue:42", "pull:99",
+        ).unwrap();
+        assert_eq!(repo, "new/fixture");
+        assert!(link_issue_to_pull_scoped(
+            &store, &renamed.id, "ticket-one", "issue:42", "pull:99",
+            Some((&repo, revision, 901, context)),
+        ).is_err());
+        let verified = link_issue_to_pull_scoped(
+            &store, &renamed.id, "ticket-one", "issue:42", "pull:99",
+            Some((&repo, revision, 900, context)),
+        ).unwrap();
+        assert_eq!(verified.repository, "new/fixture");
+        assert_eq!(verified.subject_key, "pull:99");
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(list_thread_links(&reopened, "ticket-one").unwrap().len(), 3);
+        assert!(list_thread_links(&reopened, "ticket-two").unwrap().is_empty());
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(source(&reopened, &renamed.id).unwrap().mode, "off");
     }
 
     #[test]

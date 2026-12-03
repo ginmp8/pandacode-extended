@@ -994,7 +994,13 @@ let demandArchived = false;
             threadLinks.filter(link => link.subjectKey.startsWith('issue:')).map(link =>
               '<option value="' + safe(link.sourceId + '|' + link.subjectKey) + '">' +
               safe(link.repository) + ' / ' + safe(link.subjectKey) + '</option>').join('') +
-            '</select></label><label>Exact PR thread key<input name="pullKey" required ' +
+            '</select></label><label>PR event source<select name="pullSourceId">' +
+            '<option value="">Use linked Issue source</option>' +
+            sources.map(src => '<option value="' + safe(src.id) + '">' +
+              safe(src.repository) + ' · ' + safe(src.eventKind) + '</option>').join('') +
+            '</select></label><p>A different repository name requires matching native GitHub repository identities. ' +
+            'Observe both configured sources first to attest a renamed repository.</p>' +
+            '<label>Exact PR thread key<input name="pullKey" required ' +
             'maxlength="24" placeholder="pull:123"></label>' +
             '<label><input type="checkbox" name="verifyGitHub">' +
             'Verify Issue and PR objects with signed-in GitHub before associating</label>' +
@@ -4017,13 +4023,19 @@ let demandArchived = false;
         link.subjectKey.startsWith('issue:') &&
         link.sourceId+'|'+link.subjectKey===selectedLink);
       const pullKey=String(data.get('pullKey') ?? '').trim();
-      if (!ticketId || !issueLink || !/^pull:[1-9][0-9]{0,11}$/.test(pullKey)) return;
+      if (!ticketId || !issueLink || !ticketDetails ||
+          ticketDetails.ticket.id !== ticketId || ticketDetails.ticket.orchestrationId !== selected ||
+          !/^pull:[1-9][0-9]{0,11}$/.test(pullKey)) return;
+      const explicitSource = String(data.get('pullSourceId') ?? '');
+      if (explicitSource && !sources.some(src => src.id === explicitSource &&
+          src.orchestrationId === selected)) return;
+      const sourceId = explicitSource || issueLink.sourceId;
       const verifyGitHub = data.get('verifyGitHub') === 'on';
       void work(async () => {
         await call(verifyGitHub
           ? 'superagent_source_verify_link_issue_pull'
           : 'superagent_source_link_issue_pull',{
-          sourceId:issueLink.sourceId,ticketId,issueKey:issueLink.subjectKey,pullKey,
+          sourceId,ticketId,issueKey:issueLink.subjectKey,pullKey,
         });
         await refreshTicketDetails();
         feedback=verifyGitHub

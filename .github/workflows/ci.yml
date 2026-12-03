@@ -170,7 +170,7 @@ jobs:
         if: ${{ !cancelled() && (success() || steps.pandaos_relay_drift.outcome == 'failure') }}
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts --trace=off --retries=1
 
   relay:
     name: Connect relay typecheck and tests

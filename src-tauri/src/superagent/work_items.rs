@@ -1002,8 +1002,13 @@ pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id
             SELECT dependency_id FROM edges WHERE item_id=?2
             UNION
             SELECT e.dependency_id FROM edges e JOIN ancestors p ON e.item_id=p.id
+         ), reach(origin,id) AS (
+            SELECT e.item_id,e.dependency_id FROM edges e JOIN ancestors p ON e.item_id=p.id
+            UNION
+            SELECT r.origin,e.dependency_id FROM reach r JOIN edges e ON e.item_id=r.id
          )
-         SELECT p.id,a.result,v.evidence_sha256 FROM ancestors p
+         SELECT p.id,a.result,v.evidence_sha256,
+                EXISTS(SELECT 1 FROM reach r WHERE r.origin=r.id) FROM ancestors p
          LEFT JOIN sa_work_items w ON w.id=p.id AND w.ticket_id=?1
            AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)
          LEFT JOIN sa_work_item_acceptances v ON v.item_id=w.id
@@ -1013,11 +1018,12 @@ pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id
            AND a.state='finished' AND length(trim(a.result))>0",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![ticket_id, item_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?, row.get::<_, bool>(3)?))
     }).map_err(|e| e.to_string())?;
     for row in rows {
-        let (ancestor, result, digest) = row.map_err(|e| e.to_string())?;
-        if ancestor == item_id || !result.as_deref().is_some_and(|evidence| evidence_matches(evidence, digest.as_deref())) {
+        let (ancestor, result, digest, cyclic) = row.map_err(|e| e.to_string())?;
+        if cyclic || ancestor == item_id || !result.as_deref().is_some_and(|evidence| evidence_matches(evidence, digest.as_deref())) {
             return Ok(false);
         }
     }
@@ -1311,7 +1317,13 @@ mod headless_tests {
         ).unwrap();
         // Even with all individual result digests intact, an already accepted
         // branch with a missing or cyclic predecessor is not a valid delivery.
-        // Simulate a malformed persisted legacy dependency set after acceptance.
+        // First prove the live schema rejects mutation. Only the disposable
+        // fixture may bypass this trigger to model a damaged legacy database.
+        assert!(store.db.execute(
+            "UPDATE sa_work_item_dependency_sets SET dependencies_json='[]' WHERE item_id=?1",
+            [&accepted_item.id],
+        ).unwrap_err().to_string().contains("WorkItem dependencies are immutable"));
+        store.db.execute_batch("DROP TRIGGER sa_work_item_dependencies_immutable_update;").unwrap();
         for dependency in ["missing-predecessor", accepted_item.id.as_str()] {
             let dependencies = serde_json::to_string(&[dependency]).unwrap();
             assert_eq!(store.db.execute(
@@ -1334,6 +1346,11 @@ mod headless_tests {
         store.db.execute(
             "UPDATE sa_work_item_dependency_sets SET dependencies_json='[]' WHERE item_id=?1",
             [&accepted_item.id],
+        ).unwrap();
+        store.db.execute_batch(
+            "CREATE TRIGGER sa_work_item_dependencies_immutable_update
+             BEFORE UPDATE ON sa_work_item_dependency_sets
+             BEGIN SELECT RAISE(ABORT,'WorkItem dependencies are immutable'); END;",
         ).unwrap();
         assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
         assert_eq!(superagent::assignments(&store, &ticket.id, 10).unwrap().len(), 2);
@@ -1411,6 +1428,33 @@ mod headless_tests {
                 "UPDATE sa_assignments SET result='Root evidence' WHERE id=?1", [assignment],
             ).unwrap(), 1);
         }
+        // A cycle wholly among accepted predecessors must also block this
+        // join, even though the join is not itself part of the cycle and each
+        // predecessor still has its original native evidence.
+        store.db.execute_batch("DROP TRIGGER sa_work_item_dependencies_immutable_update;").unwrap();
+        for (from, to) in [(&items[0].id, &items[1].id), (&items[1].id, &items[0].id)] {
+            assert_eq!(store.db.execute(
+                "UPDATE sa_work_item_dependency_sets SET dependencies_json=?2 WHERE item_id=?1",
+                params![from, serde_json::to_string(&[to]).unwrap()],
+            ).unwrap(), 1);
+        }
+        assert!(!dependencies_have_evidence(&store, &ticket.id, &items[2].id).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("WorkItem dependency has no correlated native evidence"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        assert_eq!(list(&store, &ticket.id, 100).unwrap().0.iter()
+            .filter(|item| item.state == "accepted").count(), 2);
+        for item in &items[..2] {
+            store.db.execute(
+                "UPDATE sa_work_item_dependency_sets SET dependencies_json='[]' WHERE item_id=?1",
+                [&item.id],
+            ).unwrap();
+        }
+        store.db.execute_batch(
+            "CREATE TRIGGER sa_work_item_dependencies_immutable_update
+             BEFORE UPDATE ON sa_work_item_dependency_sets
+             BEGIN SELECT RAISE(ABORT,'WorkItem dependencies are immutable'); END;",
+        ).unwrap();
         let blocked = superagent::accept(&store, &ticket.id, waiting.revision).unwrap();
         assert_eq!(blocked.state, "blocked");
         let accepted = list(&store, &ticket.id, 100).unwrap().0;

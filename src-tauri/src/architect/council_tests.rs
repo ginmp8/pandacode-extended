@@ -13779,6 +13779,179 @@ fn child_only_parallel_root_finishes_from_real_revalidated_composite_seats() {
 }
 
 
+#[test]
+fn nested_parallel_admits_complete_root_roster_and_runs_root_while_children_pending() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('parallel-child','parallel-child',?1,'codex','default','plan',?2,?2)",
+            rusqlite::params![project, storage::now()],
+        ).unwrap();
+        let mut root = load(&store, &sid).unwrap().unwrap();
+        let mut config = on(9.0, 3, 0);
+        config.automatic_reviewers = 2;
+        config.nested_bot_reviewers.push(council::CouncilNestedReviewer {
+            escalation_policy: Default::default(),
+            bot_id: "parallel-child".into(), child_reviewers: 2,
+            child_target: 9.0, child_max_rounds: 2,
+        });
+        root.config.council = Some(config);
+        root.status = "ready".into();
+        root.round = 0;
+        save(&store, &mut root).unwrap();
+    }
+    let (started, _) = start_state(
+        &state, &sid, "Review the frozen artifact concurrently", None, None,
+    ).unwrap();
+    call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [reviewer_assignment("parallel-root-a", "correctness")]
+    })).unwrap();
+    let denied = dispatch_state(
+        &state, &sid, started.generation, "pandacode_finish_team",
+        json!({"summary":"Do not admit an incomplete root roster"}),
+        &std::sync::atomic::AtomicBool::new(false),
+    ).unwrap_err();
+    assert!(denied.contains("Every worker must complete"), "{denied}");
+    {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        assert_eq!(child_council::inspect(&store, &root).unwrap()[0].status,
+            "blocked_until_native_child_review");
+    }
+    call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [reviewer_assignment("parallel-root-b", "security")]
+    })).unwrap();
+    let (pending, _) = dispatch_state(
+        &state, &sid, started.generation, "pandacode_finish_team",
+        json!({"summary":"Admit the complete parallel review roster"}),
+        &std::sync::atomic::AtomicBool::new(false),
+    ).unwrap();
+    assert_eq!(pending["completed"], false);
+    let duplicate = call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [reviewer_assignment("parallel-root-b", "security")]
+    }));
+    assert!(duplicate.is_ok(), "an exact retry must not create a new reviewer");
+    let denied = call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [{"key":"parallel-writer","profileId":"fast","name":"Writer",
+            "prompt":"Change the reviewed artifact","files":[]}]
+    })).unwrap_err();
+    assert!(denied.contains("child_council_reviewing"), "{denied}");
+    let first = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    let second = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert_ne!(first.admission.parent, sid);
+    assert_eq!(first.admission.parent, second.admission.parent);
+    assert_ne!(first.sid, second.sid);
+    let root_a = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    let root_b = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert_eq!(root_a.admission.parent, sid);
+    assert_eq!(root_b.admission.parent, sid);
+    assert_ne!(root_a.sid, root_b.sid);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none(),
+        "the root lead must remain parked while its independent child leaves run");
+    {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        assert!(!verified_council_pass(&store, &root));
+        let child = load(&store, &first.admission.parent).unwrap().unwrap();
+        assert!(child.workers.iter().all(|leaf| leaf.status == "running"));
+    }
+    for launch in [root_a, root_b] {
+        let (run, _) = claim(&state, launch);
+        assert!(run.config.reviewer_boundary);
+        finish(&state, &run, "Independent root report.\nCouncil score: 9.5/10", true);
+    }
+    for launch in [first, second] {
+        {
+            let store = state.store.lock().unwrap();
+            store.message(&launch.sid, "assistant",
+                "Independent child report.\nCouncil score: 9.5/10").unwrap();
+        }
+        completed_state(&state, &launch.sid, Some(&launch.admission), true, false, &mut |_| {});
+    }
+    let (finished, _) = dispatch_state(
+        &state, &sid, started.generation, "pandacode_finish_team",
+        json!({"summary":"Both native reviewer sources independently settled"}),
+        &std::sync::atomic::AtomicBool::new(false),
+    ).unwrap();
+    assert_eq!(finished["completed"], true);
+    let store = state.store.lock().unwrap();
+    let root = load(&store, &sid).unwrap().unwrap();
+    assert!(verified_council_pass(&store, &root));
+}
+
+#[test]
+fn nested_parallel_capacity_counts_live_native_sessions_after_snapshot_settles() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        for bot in ["capacity-child-a", "capacity-child-b"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                rusqlite::params![bot, project, storage::now()],
+            ).unwrap();
+        }
+        let mut root = load(&store, &sid).unwrap().unwrap();
+        let mut config = on(9.0, 3, 0);
+        config.nested_bot_reviewers = ["capacity-child-a", "capacity-child-b"]
+            .into_iter().map(|bot| council::CouncilNestedReviewer {
+                escalation_policy: Default::default(),
+                bot_id: bot.into(), child_reviewers: 5,
+                child_target: 9.0, child_max_rounds: 2,
+            }).collect();
+        root.config.council = Some(config);
+        root.status = "ready".into();
+        root.round = 0;
+        save(&store, &mut root).unwrap();
+    }
+    let (started, _) = start_state(&state, &sid, "Bound parallel review capacity", None, None).unwrap();
+    dispatch_state(
+        &state, &sid, started.generation, "pandacode_finish_team",
+        json!({"summary":"Admit both isolated child rosters"}),
+        &std::sync::atomic::AtomicBool::new(false),
+    ).unwrap();
+    let store = state.store.lock().unwrap();
+    let root = load(&store, &sid).unwrap().unwrap();
+    let views = child_council::inspect(&store, &root).unwrap();
+    let first_id = &views[0].child_session_id;
+    let second_id = &views[1].child_session_id;
+    let agents = std::collections::HashMap::new();
+    let mark_live = |launch: &Launch| {
+        store.db.execute("UPDATE sessions SET status='running' WHERE id=?1",
+            [&launch.sid]).unwrap();
+    };
+    for _ in 0..4 {
+        let launch = child_council::next_leaf_launch(&store, &agents, &root).unwrap().unwrap();
+        assert_eq!(&launch.admission.parent, first_id);
+        mark_live(&launch);
+    }
+    // Simulate a settled worker snapshot before the underlying provider session
+    // has stopped. This is deliberately not an authenticated completed review.
+    let mut first = load(&store, first_id).unwrap().unwrap();
+    first.workers[0].status = "completed".into();
+    save(&store, &mut first).unwrap();
+    for _ in 0..4 {
+        let launch = child_council::next_leaf_launch(&store, &agents, &root).unwrap().unwrap();
+        assert_eq!(&launch.admission.parent, second_id,
+            "a live native session still consumes the first child's four slots");
+        mark_live(&launch);
+    }
+    assert!(child_council::next_leaf_launch(&store, &agents, &root).unwrap().is_none(),
+        "eight live native sessions exhaust the hierarchy budget despite the settled snapshot");
+    let mut second = load(&store, second_id).unwrap().unwrap();
+    second.workers[0].status = "completed".into();
+    store.db.execute("UPDATE sessions SET status='completed' WHERE id=?1",
+        [&second.workers[0].session_id]).unwrap();
+    save(&store, &mut second).unwrap();
+    let next = child_council::next_leaf_launch(&store, &agents, &root).unwrap().unwrap();
+    assert_eq!(&next.admission.parent, second_id,
+        "a genuinely released native slot is available without exceeding either bound");
+}
+
 fn assert_nested_m5_root_and_child_callbacks(strategy: council::CouncilExecutionStrategy) {
     let (state, sid) = state_fixture();
     {

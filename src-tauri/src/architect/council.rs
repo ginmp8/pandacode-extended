@@ -3707,6 +3707,9 @@ pub(super) fn lead_rules(team: &TeamSnapshot, routed: bool) -> String {
     let nested_note = if nested {
         " Each nested bot coordinates one task-owned child Council through native child admission, never through an ordinary root worker assignment. Dispatch only the explicitly enabled direct/automatic root reviewer seats, without counting child leaves as additional root votes. No root pass is possible until every child emits an independently verified, artifact-bound composite receipt and all root reviewer authority is revalidated."
     } else { "" };
+    let parallel_note = if nested && config.strategy == CouncilExecutionStrategy::Parallel {
+        " S1 parallel only: after all writers settle and the complete configured first root reviewer roster is dispatched, call finish_team to admit the child Councils even while those root reviewers are pending. A child_council_reviewing response is not completion. End the lead turn and wait for the native root and child results; no correction or new writing work may begin across that review barrier."
+    } else { "" };
     let criteria_note = match config.criteria_source {
         CouncilCriteriaSource::Architect => String::new(),
         CouncilCriteriaSource::User | CouncilCriteriaSource::Hybrid => {
@@ -3726,7 +3729,7 @@ pub(super) fn lead_rules(team: &TeamSnapshot, routed: bool) -> String {
     } else {
         ""
     };
-    format!(" Council is on, target {}/10. Before finishing work that changed anything, convene a council: you decide the reviewers, choosing distinct lenses that fit this work (correctness, security, UX, performance, visual quality, pacing, overall senior review, whatever matters here; round 1 fixes the lenses: each sits again in every later round under its name, and no new lens joins later), {count}, dispatched in one batch with councilLens and {models}, after writers settle. Give each reviewer the user's goal, where the work is and its lens; never prior scores, and never the score you want. The bar is every reviewer at or above the target, not the average. After a round below it, read the reports, fix real blockers through workers, verify, and convene FRESH reviewers. {limit} If the user says to accept the current scores, tell them to press Accept and finish on the Council card. End your final message with a table of each lens's first and final score.{selected_note}{nested_note}{criteria_note}{phase_note}", config.target)
+    format!(" Council is on, target {}/10. Before finishing work that changed anything, convene a council: you decide the reviewers, choosing distinct lenses that fit this work (correctness, security, UX, performance, visual quality, pacing, overall senior review, whatever matters here; round 1 fixes the lenses: each sits again in every later round under its name, and no new lens joins later), {count}, dispatched in one batch with councilLens and {models}, after writers settle. Give each reviewer the user's goal, where the work is and its lens; never prior scores, and never the score you want. The bar is every reviewer at or above the target, not the average. After a round below it, read the reports, fix real blockers through workers, verify, and convene FRESH reviewers. {limit} If the user says to accept the current scores, tell them to press Accept and finish on the Council card. End your final message with a table of each lens's first and final score.{selected_note}{nested_note}{parallel_note}{criteria_note}{phase_note}", config.target)
 }
 
 /// A reviewer's rules. They never carry the target or earlier scores.

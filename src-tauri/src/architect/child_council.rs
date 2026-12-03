@@ -3441,6 +3441,126 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
     Ok(())
 }
 
+/// Count occupied slots from the union of native ownership, live agents and
+/// scheduled snapshots. A provider that has not stopped still consumes a
+/// slot even if its worker snapshot has already settled; count it once.
+fn occupied_worker_sessions(
+    store: &Store, agents: &HashMap<String, crate::RunningAgent>,
+    root: &TeamSnapshot, children: &[TeamSnapshot],
+) -> Result<HashSet<String>> {
+    let mut statement = store.db.prepare(
+        "SELECT native.id,native.status FROM sessions AS native
+         WHERE native.id IN (
+             SELECT session_id FROM architect_workers WHERE parent_session_id=?1
+             UNION
+             SELECT leaf.session_id FROM architect_workers AS child
+             JOIN architect_workers AS leaf ON leaf.parent_session_id=child.session_id
+             WHERE child.parent_session_id=?1
+         )",
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([&root.session_id], |row|
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut occupied = HashSet::new();
+    for row in rows {
+        let (id, status) = row.map_err(|e| e.to_string())?;
+        if super::active(&status) || agents.contains_key(&id) {
+            occupied.insert(id);
+        }
+    }
+    for team in std::iter::once(root).chain(children.iter()) {
+        for worker in &team.workers {
+            if super::active(&worker.status) || agents.contains_key(&worker.session_id) {
+                occupied.insert(worker.session_id.clone());
+            }
+        }
+    }
+    Ok(occupied)
+}
+
+/// S1 may admit child leaves before the root reviewer wave settles, but only
+/// when the complete, native-authorized first root roster has been issued.
+/// This does not allow writers, incomplete rosters or another strategy to
+/// cross the artifact review barrier.
+pub(super) fn parallel_root_review_ready(
+    store: &Store, agents: &HashMap<String, crate::RunningAgent>, root: &TeamSnapshot,
+) -> Result<bool> {
+    let Some(config) = root.config.council.as_ref() else { return Ok(false) };
+    if config.strategy != super::council::CouncilExecutionStrategy::Parallel
+        || config.nested_bot_reviewers.is_empty() || root.council_since <= 0
+        || root.council_accepted == Some(root.council_since)
+    {
+        return Ok(false);
+    }
+    require_live_root_session(store, &root.session_id)?;
+    crate::bots::shared_channels::validate_delivery_council(store, &root.session_id, config)?;
+    let mut direct = HashSet::new();
+    let mut automatic = 0;
+    let mut pending = false;
+    for worker in &root.workers {
+        let current = !worker.abandoned && worker.created_at >= root.council_since
+            && worker.council.is_some();
+        if !current {
+            if (!worker.abandoned && worker.status != "completed")
+                || agents.contains_key(&worker.session_id)
+            {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !worker.read_only || worker.wrote_at != 0 || worker.parent_worker.is_some()
+            || worker.council.as_ref().is_none_or(|seat| seat.round != 1)
+            || !matches!(worker.status.as_str(), "queued" | "running" | "waiting" | "completed")
+        {
+            return Ok(false);
+        }
+        super::require_composed_root_reviewer_authority(store, root, worker)?;
+        if !super::native_root_reviewer_session_is_current(store, &root.session_id, worker) {
+            return Ok(false);
+        }
+        // A queued snapshot is not permission to relaunch a native process
+        // that already started or settled independently.
+        if worker.status == "queued"
+            && (agents.contains_key(&worker.session_id)
+                || matches!(store.session(&worker.session_id)?.status.as_str(),
+                    "running" | "waiting" | "completed"))
+        {
+            return Ok(false);
+        }
+        match worker.reviewer_binding.as_ref().and_then(|binding| binding.reviewer_bot_id.as_deref()) {
+            Some(bot) if config.reviewer_bot_ids.iter().any(|id| id == bot)
+                && direct.insert(bot) => {}
+            Some(_) => return Ok(false),
+            None => automatic += 1,
+        }
+        pending |= worker.status != "completed";
+    }
+    Ok(pending && direct.len() == config.reviewer_bot_ids.len()
+        && automatic == config.automatic_reviewers)
+}
+
+/// The root may schedule only its already-issued S1 reviewers while the
+/// child barrier is active. Both directions share the same hierarchy limit.
+pub(super) fn parallel_root_review_has_capacity(
+    store: &Store, agents: &HashMap<String, crate::RunningAgent>, root: &TeamSnapshot,
+) -> Result<bool> {
+    if !parallel_root_review_ready(store, agents, root)? { return Ok(false); }
+    require_pinned_root_artifact(store, root)?;
+    let config = root.config.council.as_ref().ok_or("Council is off.")?;
+    let mut children = Vec::new();
+    for choice in &config.nested_bot_reviewers {
+        let record = read(store, root, choice)?
+            .ok_or("child_council_stale: child reservation is missing.")?;
+        children.push(super::load(store, &record.child_session_id)?
+            .ok_or("child_council_stale: child review is missing.")?);
+    }
+    let occupied = occupied_worker_sessions(store, agents, root, &children)?;
+    let root_occupied = root.workers.iter().filter(|worker|
+        occupied.contains(&worker.session_id)).count();
+    Ok(occupied.len() < super::MAX_COMPOSED_ROOT_PARALLEL
+        && root_occupied < super::effective_parallel_limit(root))
+}
+
 /// Dedicated read-only leaf scheduler: no child lead turn, dispatcher, tools,
 /// extra reviewer source or recursive Council is ever launched.
 pub(super) fn next_leaf_launch(
@@ -3480,8 +3600,6 @@ pub(super) fn next_leaf_launch(
     // review. Only the native scheduler can issue the second wave.
     require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;
     let _ = admit_triggered_s2_leaves(store, root)?;
-    let mut global_running = root.workers.iter().filter(|w|
-        super::active(&w.status) || agents.contains_key(&w.session_id)).count();
     let mut children = Vec::new();
     for choice in &config.nested_bot_reviewers {
         let Some(record) = read(store, root, choice)? else {
@@ -3489,14 +3607,13 @@ pub(super) fn next_leaf_launch(
         };
         let child = super::load(store, &record.child_session_id)?
             .ok_or("child_council_stale: child review is missing.")?;
-        global_running += child.workers.iter().filter(|w|
-            super::active(&w.status) || agents.contains_key(&w.session_id)).count();
         children.push(child);
     }
     if children.iter().any(|child| child.status == "running") {
         require_pinned_root_artifact(store, root)?;
     }
-    if global_running >= 8 {
+    let occupied = occupied_worker_sessions(store, agents, root, &children)?;
+    if occupied.len() >= super::MAX_COMPOSED_ROOT_PARALLEL {
         // The freshly admitted wave remains queued when capacity is exhausted.
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok(None);
@@ -3509,7 +3626,7 @@ pub(super) fn next_leaf_launch(
         for child in &mut children {
             if child.status != "running" { continue; }
             let local_running = child.workers.iter().filter(|w|
-                super::active(&w.status) || agents.contains_key(&w.session_id)).count();
+                occupied.contains(&w.session_id)).count();
             if local_running >= child.config.max_parallel { continue; }
             let Some(leaf) = child.workers.iter_mut().find(|w|
                 w.status == "queued" && !w.abandoned

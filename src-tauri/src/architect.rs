@@ -2956,6 +2956,14 @@ fn dispatch_as(
                     ids.push(id);
                     continue;
                 }
+                // An admitted hierarchical S1 wave must review one frozen
+                // artifact. Exact duplicate requests above remain idempotent.
+                if team.config.council.as_ref().is_some_and(|config|
+                    config.strategy == council::CouncilExecutionStrategy::Parallel)
+                    && child_council::has_pending_leaves(&store, &team)?
+                {
+                    return Err("child_council_reviewing: wait for the frozen review wave before dispatching new work.".into());
+                }
                 // Old requests canonicalized omitted scopes to the whole checkout.
                 // Preserve their retries, while requiring an explicit scope for new work.
                 if !has_files {
@@ -3240,6 +3248,12 @@ fn dispatch_as(
             if let Some(id) = request_duplicate(&store, sid, &request_key(&follow.key), "followup", &request)? {
                 json!({"workerId":id,"duplicate":true})
             } else {
+                if team.config.council.as_ref().is_some_and(|config|
+                    config.strategy == council::CouncilExecutionStrategy::Parallel)
+                    && child_council::has_pending_leaves(&store, &team)?
+                {
+                    return Err("child_council_reviewing: wait for the frozen review wave before following up.".into());
+                }
                 let worker = team
                     .workers
                     .iter_mut()
@@ -3323,7 +3337,10 @@ fn dispatch_as(
             {
                 return Err("A cancelled worker is still stopping. End your turn without retrying; PandaCode returns to you once it has stopped.".into());
             }
-            if team.workers.iter().any(|w| w.status != "completed" && !w.abandoned) {
+            let unfinished = team.workers.iter().any(|w| w.status != "completed" && !w.abandoned);
+            let parallel_review_pending = unfinished
+                && child_council::parallel_root_review_ready(&store, &agents, &team)?;
+            if unfinished && !parallel_review_pending {
                 return Err("Every worker must complete or be explicitly abandoned before finishing. Follow up or cancel failed work with a reason.".into());
             }
             if team.config.council.as_ref()
@@ -3332,10 +3349,11 @@ fn dispatch_as(
             {
                 // Admit real child leaf reviews, then consume only revalidated
                 // composite receipts through the existing native root gate.
-                // Mixed modes and S2/S3 cannot pass this partial integration.
+                // An S1 review barrier may start both sources but cannot finish
+                // the task while its independent root reviewer wave is pending.
                 let admitted = child_council::admit_leaves(&store, &team)?;
                 refresh_council(&store, &mut team);
-                if verified_council_pass(&store, &team) {
+                if !parallel_review_pending && verified_council_pass(&store, &team) {
                     team.status = "completed".into();
                     team.summary = Some(finish.summary);
                     team.error = None;
@@ -3660,18 +3678,27 @@ fn next_action_state(
         if reject_task_owned_child_lead(&store, &original.session_id).is_err() {
             continue;
         }
-        // Do not settle or pause the root before its native independent leaf
-        // reviews have returned. A corrupt child blocks only this task.
-        match child_council::has_pending_leaves(&store, original) {
-            Ok(true) => continue,
-            Ok(false) => {}
+        // Child review parks the lead, not an already-admitted S1 root
+        // reviewer. A corrupt child blocks only this task.
+        let child_pending = match child_council::has_pending_leaves(&store, original) {
+            Ok(pending) => pending,
             Err(error) => {
                 eprintln!("Architect child Council {}: {error}", original.session_id);
                 continue;
             }
+        };
+        if child_pending {
+            match child_council::parallel_root_review_has_capacity(&store, &agents, original) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("Architect child Council {}: {error}", original.session_id);
+                    continue;
+                }
+            }
         }
         // One team's bad state or failed save must not stop scheduling for every other team.
-        match team_action(&store, &agents, &teams, &roots, original, notify) {
+        match team_action(&store, &agents, &teams, &roots, original, child_pending, notify) {
             Ok(Some(action)) => return Ok(Some(action)),
             Ok(None) => {}
             Err(error) => eprintln!("Architect scheduler: team {}: {error}", original.session_id),
@@ -3692,13 +3719,14 @@ fn team_action<'a>(
     teams: &'a [TeamSnapshot],
     roots: &std::cell::OnceCell<std::collections::HashMap<&'a str, std::path::PathBuf>>,
     original: &TeamSnapshot,
+    child_pending: bool,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<Launch>> {
     let mut team = original.clone();
     // One team's missing folder or bad setup must not stop scheduling for every other team.
     let mut folder_step = false;
     let prepared = (|| -> Result<std::path::PathBuf> {
-        if !agents.contains_key(&team.session_id) && apply_pending_setup(store, &mut team)? {
+        if !child_pending && !agents.contains_key(&team.session_id) && apply_pending_setup(store, &mut team)? {
             notify(&team);
         }
         folder_step = true;
@@ -3710,7 +3738,7 @@ fn team_action<'a>(
         Err(error) => {
             // A folder can vanish for a moment (a volume remounting after sleep): live work keeps
             // going and the next pass tries again. A launch that needs the folder fails on its own.
-            if folder_step && (agents.contains_key(&team.session_id) || team.workers.iter().any(|w| active(&w.status) || agents.contains_key(&w.session_id))) {
+            if child_pending || (folder_step && (agents.contains_key(&team.session_id) || team.workers.iter().any(|w| active(&w.status) || agents.contains_key(&w.session_id)))) {
                 eprintln!("Architect scheduler: team {} skipped this pass: {error}", team.session_id);
                 return Ok(None);
             }
@@ -3720,7 +3748,7 @@ fn team_action<'a>(
             return Ok(None);
         }
     };
-    if fail_blocked(&mut team, false) {
+    if !child_pending && fail_blocked(&mut team, false) {
         save(store, &mut team)?;
         notify(&team);
     }
@@ -3731,7 +3759,14 @@ fn team_action<'a>(
         .count();
     if running < effective_parallel_limit(&team) {
         if let Some(index) = (0..team.workers.len()).find(|i| {
-            (eligible(&team, *i) || resumable(&team, *i))
+            (if child_pending {
+                let worker = &team.workers[*i];
+                eligible(&team, *i) && worker.read_only
+                    && worker.created_at >= team.council_since
+                    && worker.council.as_ref().is_some_and(|seat| seat.round == 1)
+            } else {
+                eligible(&team, *i) || resumable(&team, *i)
+            })
                 && !teams.iter().any(|other| {
                     other.session_id != team.session_id
                         && roots.get_or_init(|| read_roots(store, teams)).get(other.session_id.as_str()) == Some(&root)
@@ -3778,6 +3813,9 @@ fn team_action<'a>(
             return Ok(Some(action));
         }
     }
+    // Only the already-issued read-only root reviewers may run across this
+    // barrier. Pending lead turns, setup, correction and settlement stay parked.
+    if child_pending { return Ok(None); }
     if !agents.contains_key(&team.session_id) {
         if let Some(pending) = &mut team.pending_turn {
             if pending.reserved {

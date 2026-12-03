@@ -5277,6 +5277,16 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&task_id])
             .map_err(|e| e.to_string())?;
     }
+    // Budget failure is an additional audit cause, not a replacement for
+    // the established callback-rejected/effect/timeout settlement outcome.
+    if worker_budget_invalid {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'worker_budget_invalid',
+               'Worker attempt budget missing, invalid or exceeded; Mandate revoked',?2)",
+            params![task_id,now],
+        ).map_err(|e| e.to_string())?;
+    }
     let authorized = authorized && !recovery_invalid && !worker_budget_invalid;
     let next = if !authorized || recoverable_plan_failure { "blocked" }
         else if !successful { "failed" }
@@ -5315,14 +5325,12 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         params![task_id,if unresolved_effects { "callback_effect_unresolved" }
             else if !within_budget { "assignment_timed_out" }
             else if recovery_invalid { "reviewed_recovery_invalid" }
-            else if worker_budget_invalid { "worker_budget_invalid" }
             else if !authorized { "callback_rejected" }
             else if recoverable_plan_failure { "reviewed_work_item_failed" }
             else if coordinator && next == "queued" { "coordinator_planned" }
             else if coordinator { "coordinator_settled" } else { "turn_settled" },
             if !unique_running { "blocked: conflicting running Assignments require native recovery" }
             else if recovery_invalid { "Worker failed; reviewed recovery metadata could not be verified; Mandate revoked" }
-            else if worker_budget_invalid { "Worker attempt budget missing, invalid or exceeded; Mandate revoked" }
             else if recoverable_plan_failure { "Worker failed; inspect the attempt and explicitly confirm independent work or bounded repair" }
             else { next },now],
     ).map_err(|e| e.to_string())?;
@@ -15021,8 +15029,13 @@ mod tests {
             let blocked = get_ticket(&store, &ticket.id).unwrap();
             assert_eq!(blocked.state, "blocked", "{scenario}");
             assert!(accept(&store, &ticket.id, blocked.revision).is_err());
-            assert!(history(&store, &ticket.id, 20).unwrap().iter()
-                .any(|event| event.kind == "callback_rejected"));
+            let history = history(&store, &ticket.id, 20).unwrap();
+            assert!(history.iter().any(|event| event.kind == "callback_rejected"));
+            if scenario == "ticket-revision" {
+                assert!(mandate(&store, &ticket.id).unwrap().revoked);
+                assert_eq!(history.iter().filter(|event| event.kind == "worker_budget_invalid").count(), 1);
+            }
+            assert!(blocked.evidence.is_none());
             assert!(!on_run_finished(&store, &sid, true, "Duplicate").unwrap());
         }
     }

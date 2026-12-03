@@ -21,7 +21,7 @@ pub(crate) async fn assignment_task_usage(
         let keep = |actual, path: &Path| assignment_log_matches(agent, &links, actual, path);
         let changed = refresh_matching(cache, &agent_roots(), since_scan, &keep);
         let since_hour = since_ms.map_or(0, |ms| ms.div_euclid(3_600_000));
-        (changed, task_usage_from_matching_cache(cache, since_hour, &keep))
+        (changed, native_assignment_usage_from_cache(cache, since_hour, &keep))
     }).await
 }
 
@@ -612,6 +612,50 @@ fn demand_log_identities(assignments: &[(Agent, Vec<String>)]) -> HashSet<(Agent
     }).collect()
 }
 
+/// Select one path per provider/session identity only when all parsed copies
+/// agree. A rollout can briefly exist in both active and archived roots.
+/// Conflicting copies are not a verified token total; exclude their identity
+/// rather than choosing a convenient file or summing the same session twice.
+fn native_usage_paths<'a>(
+    cache: &'a Cache, keep: &dyn Fn(Agent, &Path) -> bool,
+) -> (HashSet<&'a str>, bool) {
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    for (path, entry) in &cache.files {
+        let Some(agent) = entry.agent else { continue };
+        let file = Path::new(path);
+        if !keep(agent, file) { continue; }
+        let Some(id) = demand_log_identity(agent, file) else { continue };
+        groups.entry((agent, id)).or_default().push((path.as_str(), entry));
+    }
+    let mut paths = HashSet::new();
+    let mut ambiguous = false;
+    for candidates in groups.into_values() {
+        let (_, first) = candidates[0];
+        if candidates.iter().all(|(_, entry)| {
+            entry.records == first.records && entry.codex == first.codex
+        }) {
+            paths.extend(candidates.iter().map(|(path, _)| *path).min());
+        } else {
+            ambiguous = true;
+        }
+    }
+    (paths, ambiguous)
+}
+
+fn native_assignment_usage_from_cache(
+    cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
+) -> TaskUsage {
+    let (paths, ambiguous) = native_usage_paths(cache, keep);
+    // Individual chat totals have no partial-coverage field. An ambiguous
+    // owned session must not be displayed as an apparently complete total.
+    if ambiguous {
+        return TaskUsage::default();
+    }
+    task_usage_from_matching_cache(cache, since_hour, &|_, path| {
+        path.to_str().is_some_and(|path| paths.contains(path))
+    })
+}
+
 /// Sum the union of all exclusively attributed Assignment log identities.
 /// Do not add independent Assignment totals: resumed Claude replies may be
 /// present in more than one log. The existing ledger deduplicates reply keys.
@@ -619,13 +663,16 @@ fn demand_usage_from_cache(
     cache: &Cache, assignments: &[(Agent, Vec<String>)], book: &pricing::PriceBook,
 ) -> (TaskUsage, usize) {
     let identities = demand_log_identities(assignments);
-    let usage = task_usage_from_matching_cache_with_prices(cache, 0, &|agent, path| {
+    let (paths, _) = native_usage_paths(cache, &|agent, path| {
         demand_log_identity(agent, path).is_some_and(|id| identities.contains(&(agent, id)))
+    });
+    let usage = task_usage_from_matching_cache_with_prices(cache, 0, &|_, path| {
+        path.to_str().is_some_and(|path| paths.contains(path))
     }, Some(book));
     let observed_links: HashSet<_> = cache.files.iter().filter_map(|(path, entry)| {
         let agent = entry.agent?;
         let id = demand_log_identity(agent, Path::new(path))?;
-        (identities.contains(&(agent, id)) && entry.records.iter().any(|record| record.hour >= 0))
+        (paths.contains(path.as_str()) && entry.records.iter().any(|record| record.hour >= 0))
             .then_some((agent, id))
     }).collect();
     let observed = assignments.iter().filter(|(expected, links)| {

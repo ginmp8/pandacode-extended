@@ -353,6 +353,57 @@ fn detached_demand_usage_reads_native_logs_without_persisting_shared_cache() {
 }
 
 #[test]
+fn native_usage_deduplicates_archived_copies_and_excludes_conflicting_log_identity() {
+    let root = std::env::temp_dir().join(format!("pandacode-native-usage-copies-{}", uuid::Uuid::new_v4()));
+    let (mut roots, links, _) = sample_logs(&root);
+    let assignments = vec![
+        (Agent::Claude, vec![links[0].clone()]),
+        (Agent::Codex, vec![links[1].clone()]),
+    ];
+    // Binary-exact fixture prices keep equality assertions independent of
+    // HashMap traversal order and public price-list revisions.
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "claude-opus-5-5": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5},
+        "gpt-6-astra": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (baseline, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!(baseline.input, 830);
+    let filename = format!("rollout-2026-09-20T10-00-00-{}.jsonl", links[1]);
+    let original = roots[1].1[0].join("2026").join("09").join("20").join(&filename);
+    let archive = root.join("codex").join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    let copy = archive.join(&filename);
+    std::fs::copy(&original, &copy).unwrap();
+    roots[1].1.push(archive);
+    let (duplicated, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!(duplicated, baseline, "Identical archived usage must not be billed twice");
+
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (baseline.clone(), 2));
+    let keep = |agent, path: &Path| assignment_log_matches(Agent::Codex, &links[1..], agent, path);
+    assert_eq!(native_assignment_usage_from_cache(&cache, 0, &keep).input, 800);
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&copy).unwrap();
+    writeln!(file, "{}", codex_tokens("2026-09-20T12:05:00Z", 3_000, 300, 0, 40)).unwrap();
+    drop(file);
+    let (partial, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 1, "Conflicting copies cannot establish complete attribution");
+    assert_eq!(partial.input, 30, "The independent Claude assignment remains observable");
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (partial, 1));
+    assert!(native_assignment_usage_from_cache(&cache, 0, &keep).last_used.is_none());
+
+    std::fs::remove_file(&copy).unwrap();
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (baseline.clone(), 2));
+    assert_eq!(scan_detached_demand_usage(&roots, 0, &assignments, &book), (baseline, 2));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn linked_refresh_matches_a_full_scan_through_appends_and_deletes() {
     let root = std::env::temp_dir().join(format!("pandacode-ledger-{}", uuid::Uuid::new_v4()));
     let (roots, links, linked) = sample_logs(&root);

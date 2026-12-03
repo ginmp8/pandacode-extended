@@ -3232,7 +3232,7 @@ test('pending native Coordinator keeps WorkItem planning unavailable', async ({p
     .pendingCoordinatorCalls.filter(command=>command.includes('plan_work_item')))).toEqual([]);
 });
 
-test('initial plan and dispatch require explicit confirmation and one native command', async ({page}) => {
+for (const continueOnFailure of [false,true]) test(`initial plan and dispatch require explicit confirmation and one native command (failure continuation: ${continueOnFailure})`, async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -3270,7 +3270,7 @@ test('initial plan and dispatch require explicit confirmation and one native com
         revision+=items.length;
         dispatch={id:'request',ticketId:'ticket',requestKey:'plan-create.'+request.requestKey,
           expectedRevision:revision,state:'pending',kind:'retry'};
-        return {items,dispatchRequest:dispatch} as never;
+        return {items,dispatchRequest:dispatch,continueOnFailure:request.continueOnFailure} as never;
       }
       throw Error('Unexpected native command: '+command);
     });
@@ -3284,23 +3284,25 @@ test('initial plan and dispatch require explicit confirmation and one native com
     {requestKey:'child',summary:'Verify results',parentRequestKey:'root',
       workerBotId:'worker',routingReason:'Verify backend evidence'}]);
   await plans.getByLabel('Reviewed dependency plan (JSON)').fill(valid);
-  await plans.getByRole('button',{name:'Save and authorize read-only dispatch'}).click();
+  await plans.getByRole('button',{name:continueOnFailure ? 'Save plan and continue independent work after failure' : 'Save and authorize read-only dispatch',exact:true}).click();
   await expect(host).toContainText('Each result still requires human acceptance');
+  await expect(host).toContainText(continueOnFailure ? 'failed items are not retried' : 'Progression stops on provider failure');
   const before=await page.evaluate(()=>(window as unknown as {combinedPlanEvidence:()=> {calls:unknown[]}}).combinedPlanEvidence());
   expect(before.calls).toHaveLength(0);
   await host.locator('[data-sa-cancel]').click();
   await expect(plans.getByLabel('Reviewed dependency plan (JSON)')).toHaveValue(valid);
-  await plans.getByRole('button',{name:'Save and authorize read-only dispatch'}).click();
+  await plans.getByRole('button',{name:continueOnFailure ? 'Save plan and continue independent work after failure' : 'Save and authorize read-only dispatch',exact:true}).click();
   await host.locator('[data-sa-confirm]').click();
   await expect(host).toContainText('Reviewed read-only plan saved and dispatch authorization recorded');
   await expect(plans).toContainText('Pending dispatch · Not admitted');
-  await expect(plans.getByRole('button',{name:'Save and authorize read-only dispatch'})).toHaveCount(0);
+  await expect(plans.getByRole('button',{name:continueOnFailure ? 'Save plan and continue independent work after failure' : 'Save and authorize read-only dispatch',exact:true})).toHaveCount(0);
   const result=await page.evaluate(()=>(window as unknown as {combinedPlanEvidence:()=> {
     calls:Array<Record<string,unknown>>;revision:number;
   }}).combinedPlanEvidence());
   expect(result.calls).toHaveLength(1);
   expect(result.calls[0].expectedRevision).toBe(3);
   expect(result.calls[0].planJson).toBe(valid);
+  expect(result.calls[0].continueOnFailure).toBe(continueOnFailure);
   expect(result.revision).toBe(5);
 });
 

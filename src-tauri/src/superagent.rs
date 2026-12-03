@@ -6515,14 +6515,16 @@ pub async fn superagent_plan_work_items(
 pub async fn superagent_plan_and_dispatch(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     ticket_id: String, expected_revision: i64, request_key: String, plan_json: String,
+    continue_on_failure: Option<bool>,
 ) -> Result<serde_json::Value> {
     require_main_window(&window)?;
     let inputs = work_items::decode_plan(&plan_json)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    let failure_policy = continue_on_failure.unwrap_or(false);
     let (items, request) = work_items::plan_and_dispatch(
-        &store, &ticket_id, expected_revision, &request_key, &inputs, true,
+        &store, &ticket_id, expected_revision, &request_key, &inputs, true, failure_policy,
     )?;
-    Ok(serde_json::json!({"items": items, "dispatchRequest": request}))
+    Ok(serde_json::json!({"items": items, "dispatchRequest": request, "continueOnFailure": failure_policy}))
 }
 
 /// Trusted Desktop-only cancellation of an unexecuted operator plan.
@@ -20356,28 +20358,33 @@ mod tests {
             let id = &ticket.id;
             let inputs = work_items::decode_plan(r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"child","summary":"Inspect child","parentRequestKey":"root"}]"#).unwrap();
             let bad = work_items::decode_plan(r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"child","summary":"Inspect child","parentRequestKey":"foreign"}]"#).unwrap();
-            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &bad, desktop).is_err());
+            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &bad, desktop, false).is_err());
             store.db.execute_batch("CREATE TRIGGER fail_combined_plan_audit BEFORE INSERT ON sa_audit
                 WHEN NEW.kind='headless_plan_dispatch_requested'
                 BEGIN SELECT RAISE(ABORT,'test queue audit failure'); END;").unwrap();
-            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &inputs, desktop).is_err());
-            assert!(work_items::list(&store, id, 100).unwrap().0.is_empty());
-            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
-            assert_eq!(get_ticket(&store, id).unwrap().revision, ticket.revision);
+            for failure_policy in [false, true] {
+                assert!(work_items::plan_and_dispatch(
+                    &store, id, ticket.revision, "one", &inputs, desktop, failure_policy,
+                ).is_err());
+                assert!(work_items::list(&store, id, 100).unwrap().0.is_empty());
+                assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+                assert_eq!(get_ticket(&store, id).unwrap().revision, ticket.revision);
+            }
             store.db.execute_batch("DROP TRIGGER fail_combined_plan_audit").unwrap();
             let (items, request) = work_items::plan_and_dispatch(
-                &store, id, ticket.revision, "one", &inputs, desktop,
+                &store, id, ticket.revision, "one", &inputs, desktop, false,
             ).unwrap();
             assert_eq!(items[1].parent_id.as_deref(), Some(items[0].id.as_str()));
             assert_eq!(request.expected_revision, ticket.revision + 2);
             assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(),
                 if desktop { 1 } else { 0 });
             assert!(assignments(&store, id, 10).unwrap().is_empty());
-            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &inputs, !desktop).is_err());
-            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "other", &inputs, desktop).is_err());
-            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &bad, desktop).is_err());
+            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &inputs, !desktop, false).is_err());
+            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &inputs, desktop, true).is_err());
+            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "other", &inputs, desktop, false).is_err());
+            assert!(work_items::plan_and_dispatch(&store, id, ticket.revision, "one", &bad, desktop, false).is_err());
             let (replayed, same) = work_items::plan_and_dispatch(
-                &store, id, ticket.revision, "one", &inputs, desktop,
+                &store, id, ticket.revision, "one", &inputs, desktop, false,
             ).unwrap();
             assert_eq!(same.id, request.id);
             assert_eq!(replayed[0].id, items[0].id);
@@ -20837,9 +20844,11 @@ mod tests {
 
     #[test]
     fn opted_in_provider_failure_continues_only_new_independent_reviewed_work() {
-        for (desktop, revoke, fail_binding) in [
-            (true, false, false), (false, false, false),
-            (true, true, false), (false, false, true),
+        for (desktop, revoke, fail_binding, combined) in [
+            (true, false, false, false), (false, false, false, false),
+            (true, true, false, false), (false, false, true, false),
+            (true, false, false, true), (false, false, false, true),
+            (true, true, false, true), (false, false, true, true),
         ] {
             let mut store = fixture();
             let initial = enabled(&store);
@@ -20857,21 +20866,36 @@ mod tests {
             let plan = work_items::decode_plan(
                 r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"},{"requestKey":"join","summary":"Inspect join","parentRequestKey":"root","dependencyRequestKeys":["peer"]}]"#,
             ).unwrap();
-            let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+            let (items, request) = if combined {
+                let (items, request) = work_items::plan_and_dispatch(
+                    &store, id, ticket.revision, "first", &plan, desktop, true,
+                ).unwrap();
+                assert!(work_items::plan_and_dispatch(
+                    &store, id, ticket.revision, "first", &plan, desktop, false,
+                ).is_err());
+                assert_eq!(work_items::plan_and_dispatch(
+                    &store, id, ticket.revision, "first", &plan, desktop, true,
+                ).unwrap().1.id, request.id);
+                (items, request)
+            } else {
+                let items = work_items::plan_batch(&store, id, ticket.revision, &plan).unwrap();
+                let revision = get_ticket(&store, id).unwrap().revision;
+                let request = headless_dispatch::enqueue_plan_continuing_independent(
+                    &store, id, revision, "first", desktop,
+                ).unwrap();
+                let legacy = if desktop {
+                    headless_dispatch::enqueue_desktop_plan(&store, id, revision, "first")
+                } else {
+                    headless_dispatch::enqueue_plan(&store, id, revision, "first")
+                };
+                assert!(legacy.is_err(), "an existing request cannot change its failure policy");
+                assert_eq!(headless_dispatch::enqueue_plan_continuing_independent(
+                    &store, id, revision, "first", desktop,
+                ).unwrap().id, request.id);
+                (items, request)
+            };
             let join = items.iter().find(|item| item.request_key == "join").unwrap();
             let revision = get_ticket(&store, id).unwrap().revision;
-            let request = headless_dispatch::enqueue_plan_continuing_independent(
-                &store, id, revision, "first", desktop,
-            ).unwrap();
-            let legacy = if desktop {
-                headless_dispatch::enqueue_desktop_plan(&store, id, revision, "first")
-            } else {
-                headless_dispatch::enqueue_plan(&store, id, revision, "first")
-            };
-            assert!(legacy.is_err(), "an existing request cannot change its failure policy");
-            assert_eq!(headless_dispatch::enqueue_plan_continuing_independent(
-                &store, id, revision, "first", desktop,
-            ).unwrap().id, request.id);
             let (running, _, _, packet) = retry_blocked_with_request(
                 &mut store, id, revision, false, Some(&request),
             ).unwrap();

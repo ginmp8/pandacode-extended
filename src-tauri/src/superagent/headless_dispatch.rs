@@ -494,8 +494,8 @@ pub(super) fn enqueue_desktop_plan(
     })
 }
 
-/// A separate, explicit local operator opt-in. Legacy requests and the
-/// combined initial-plan operation keep stopping after a provider failure.
+/// A separate, explicit local operator opt-in for an existing reviewed plan.
+/// Requests without opt-in keep stopping after a provider failure.
 pub(super) fn enqueue_plan_continuing_independent(
     store: &Store, ticket_id: &str, revision: i64, key: &str, desktop: bool,
 ) -> Result<DispatchRequest> {
@@ -706,7 +706,7 @@ pub(super) fn combined_plan_key(key: &str) -> Result<String> {
 
 pub(super) fn existing_combined_plan(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
-    key: &str, desktop: bool,
+    key: &str, desktop: bool, failure_policy: bool,
 ) -> Result<Option<DispatchRequest>> {
     let Some(prior) = by_key(store, ticket_id, key)? else { return Ok(None); };
     let combined: bool = tx.query_row(
@@ -716,7 +716,7 @@ pub(super) fn existing_combined_plan(
     ).map_err(|e| e.to_string())?;
     if !combined || prior.expected_revision != revision || binding(tx, &prior.id)?.is_none()
         || desktop_authorized(tx, &prior.id)? != desktop
-        || continue_on_failure(tx, &prior.id)?
+        || continue_on_failure(tx, &prior.id)? != failure_policy
     {
         return Err("Initial plan request key is bound to another authorization.".into());
     }
@@ -725,13 +725,13 @@ pub(super) fn existing_combined_plan(
 
 pub(super) fn enqueue_combined_plan(
     store: &Store, tx: &Transaction<'_>, ticket_id: &str, revision: i64,
-    key: &str, desktop: bool,
+    key: &str, desktop: bool, failure_policy: bool,
 ) -> Result<DispatchRequest> {
     if !key.starts_with("plan-create.") || !valid_key(key) || by_key(store, ticket_id, key)?.is_some() {
         return Err("Invalid or previously used initial plan request key.".into());
     }
     let request = enqueue_mode_in_transaction(store, tx, ticket_id, revision, key, DispatchMode {
-        reviewed: true, desktop, continue_on_failure: false,
+        reviewed: true, desktop, continue_on_failure: failure_policy,
     })?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'initial_plan_dispatch_authorized',?2,?3)",

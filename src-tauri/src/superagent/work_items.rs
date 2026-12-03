@@ -781,7 +781,7 @@ fn plan_batch_in_transaction(
 /// existing receipts. Existing plans use the separate progression operation.
 pub(super) fn plan_and_dispatch(
     store: &Store, ticket_id: &str, expected_revision: i64, request_key: &str,
-    inputs: &[PlannedWorkItemInput], desktop: bool,
+    inputs: &[PlannedWorkItemInput], desktop: bool, continue_on_failure: bool,
 ) -> Result<(Vec<WorkItem>, super::headless_dispatch::DispatchRequest)> {
     if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0
         || ticket_id.is_empty() || ticket_id.len() > 128
@@ -799,7 +799,7 @@ pub(super) fn plan_and_dispatch(
         "SELECT COUNT(*) FROM sa_work_items WHERE ticket_id=?1", [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     let request = if let Some(prior) = super::headless_dispatch::existing_combined_plan(
-        store, &tx, ticket_id, planned_revision, &key, desktop,
+        store, &tx, ticket_id, planned_revision, &key, desktop, continue_on_failure,
     )? {
         if count != inputs.len() as i64 {
             return Err("Initial plan changed; inspect its existing dispatch receipt.".into());
@@ -825,7 +825,7 @@ pub(super) fn plan_and_dispatch(
             return Err("Initial plan revision did not advance for every item.".into());
         }
         let request = super::headless_dispatch::enqueue_combined_plan(
-            store, &tx, ticket_id, revision, &key, desktop,
+            store, &tx, ticket_id, revision, &key, desktop, continue_on_failure,
         )?;
         (items, request)
     };
@@ -835,12 +835,13 @@ pub(super) fn plan_and_dispatch(
 
 pub(crate) fn headless_plan_and_dispatch(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
-    request_key: &str, inputs: &[PlannedWorkItemInput],
+    request_key: &str, inputs: &[PlannedWorkItemInput], continue_on_failure: bool,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
-    let (items, request) = plan_and_dispatch(&store, ticket_id, expected_revision, request_key, inputs, false)?;
+    let (items, request) = plan_and_dispatch(&store, ticket_id, expected_revision, request_key, inputs, false, continue_on_failure)?;
     serde_json::to_string_pretty(&serde_json::json!({
         "items": items, "dispatchRequest": request,
+        "continueOnFailure": continue_on_failure,
         "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
         "grantIssued": false, "externalEffectReplayed": false,
     })).map_err(|e| e.to_string())

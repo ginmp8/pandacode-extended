@@ -225,7 +225,7 @@ export function mountSuperagent(
   let bots: Bot[] = [], presets: Config[] = [], tickets: Ticket[] = [];
   let pendingWorkItem: {ticketId:string;summary:string;parentId:string|null;key:string}|null=null;
   let batchPlanDraft: {ticketId:string;json:string}|null=null;
-  let pendingCombinedPlan: {ticketId:string;revision:number;json:string;key:string}|null=null;
+  let pendingCombinedPlan: {ticketId:string;revision:number;json:string;key:string;continueOnFailure:boolean}|null=null;
   let pendingCancelWorkItem: {ticketId:string;itemId:string;key:string}|null=null;
   let pendingDesktopPlan: {ticketId:string;revision:number;key:string;continueOnFailure:boolean}|null=null;
   let allDemands: DemandIndex[] = [], allDemandsLoaded = false, allDemandsHasMore = false;
@@ -887,7 +887,8 @@ let demandArchived = false;
             'Review the entire plan before saving. Save without dispatch does not authorize a Worker; the separate dispatch option requires confirmation.</p>' +
             '<button type="submit">Save dependency plan without dispatch</button>' +
             (!ticketDetails.pendingDispatch && !ticketDetails.truncatedWorkItems && plannedWorkItems.length===0
-              ? '<button type="submit" data-sa-combined-plan>Save and authorize read-only dispatch</button>' : '') +
+              ? '<button type="submit" data-sa-combined-plan>Save and authorize read-only dispatch</button>' +
+                '<button type="submit" data-sa-combined-plan data-sa-continue-on-failure>Save plan and continue independent work after failure</button>' : '') +
             '</form>' : '') +
         '</section>' +
         '<h5>Assignment attempts</h5><ul>' +
@@ -4079,11 +4080,14 @@ let demandArchived = false;
       if (!detail || ticketId!==detail.ticket.id || detail.ticket.orchestrationId!==selected ||
           !['blocked','queued'].includes(detail.ticket.state)) return;
       batchPlanDraft={ticketId:detail.ticket.id,json:planJson};
-      const combined=(event as SubmitEvent).submitter?.hasAttribute('data-sa-combined-plan')===true;
+      const submitter=(event as SubmitEvent).submitter;
+      const combined=submitter?.hasAttribute('data-sa-combined-plan')===true;
+      const continueOnFailure=combined && submitter?.hasAttribute('data-sa-continue-on-failure')===true;
       if (combined && (detail.pendingDispatch || detail.truncatedWorkItems || detail.workItems?.length)) return;
       if (combined && (!pendingCombinedPlan || pendingCombinedPlan.ticketId!==ticketId ||
-          pendingCombinedPlan.revision!==detail.ticket.revision || pendingCombinedPlan.json!==planJson)) {
-        pendingCombinedPlan={ticketId,revision:detail.ticket.revision,json:planJson,key:crypto.randomUUID()};
+          pendingCombinedPlan.revision!==detail.ticket.revision || pendingCombinedPlan.json!==planJson ||
+          pendingCombinedPlan.continueOnFailure!==continueOnFailure)) {
+        pendingCombinedPlan={ticketId,revision:detail.ticket.revision,json:planJson,key:crypto.randomUUID(),continueOnFailure};
       }
       const pending=combined ? pendingCombinedPlan : null;
       const action=async () => {
@@ -4126,10 +4130,12 @@ let demandArchived = false;
         }
         const result=pending ? await call<{items:PlannedWorkItem[];dispatchRequest:{
           id:string;ticketId:string;expectedRevision:number;requestKey:string;state:string;
-        }}>('superagent_plan_and_dispatch',{
+        };continueOnFailure:boolean}>('superagent_plan_and_dispatch',{
           ticketId,expectedRevision:detail.ticket.revision,planJson,requestKey:pending.key,
+          continueOnFailure:pending.continueOnFailure,
         }) : null;
-        if (pending && (!result?.dispatchRequest?.id || result.dispatchRequest.ticketId!==ticketId ||
+        if (pending && (!result?.dispatchRequest?.id || result.continueOnFailure!==pending.continueOnFailure ||
+            result.dispatchRequest.ticketId!==ticketId ||
             result.dispatchRequest.expectedRevision!==detail.ticket.revision+parsed.length ||
             result.dispatchRequest.requestKey!=='plan-create.'+pending.key ||
             !['pending','admitted','rejected'].includes(result.dispatchRequest.state)))
@@ -4168,8 +4174,9 @@ let demandArchived = false;
       };
       if (combined) {
         ask('Save this entire reviewed initial plan and authorize sequential read-only dispatch at revision '+
-          detail.ticket.revision+'? Each result still requires human acceptance. No write grant or Council verdict is issued.',
-          action, () => host.querySelector<HTMLElement>('[data-sa-combined-plan]'));
+          detail.ticket.revision+'? Each result still requires human acceptance. No write grant or Council verdict is issued.'+
+          (continueOnFailure ? ' After a recoverable provider failure, only new independent WorkItems may continue; failed items are not retried.' : ' Progression stops on provider failure.'),
+          action, () => host.querySelector<HTMLElement>(continueOnFailure ? '[data-sa-combined-plan][data-sa-continue-on-failure]' : '[data-sa-combined-plan]:not([data-sa-continue-on-failure])'));
       } else void work(action);
       return;
     }

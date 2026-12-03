@@ -2476,17 +2476,14 @@ fn poll_authenticated_events_with_repository_id_scoped(
     // Newer-first provider pages are normalized before recording, without
     // claiming that a single finite page is a durable subscription cursor.
     let mut parsed = Vec::new();
-    let mut skipped_before_activation = 0;
+    let mut unmatched = Vec::new();
     for raw_event in events {
         if let Some((event, at)) = authenticated_event(&source_now, raw_event)? {
-            if at < since {
-                skipped_before_activation += 1;
-            } else {
-                let review = if operator_id.is_some() {
-                    review_observation(&event, raw_event)?
-                } else { None };
-                parsed.push((event, at, review));
-            }
+            parsed.push((event, at, raw_event));
+        } else if operator_id.is_some() {
+            // A previously recorded delivery must not silently disappear
+            // behind a changed actor or event class in the same feed.
+            unmatched.push(github_event_sequence(raw_event)?.to_string());
         }
     }
     parsed.sort_by_key(|(event, _, _)| event.sequence);
@@ -2536,6 +2533,16 @@ fn poll_authenticated_events_with_repository_id_scoped(
             }.into());
         }
     }
+    for delivery_id in &unmatched {
+        let recorded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_event_decisions
+             WHERE source_id=?1 AND delivery_id=?2)",
+            params![&current_policy.id, delivery_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if recorded {
+            return Err("Reused source delivery ID no longer matches its recorded actor or event class.".into());
+        }
+    }
     pin_authenticated_repository_identity(&tx, &current_policy.id, repository_id)?;
     if let Some(actor_id) = actor_id {
         pin_authenticated_actor_identity(&tx, &current_policy.id, actor_id)?;
@@ -2547,13 +2554,31 @@ fn poll_authenticated_events_with_repository_id_scoped(
     let mut recorded = 0;
     let mut duplicates = 0;
     let mut self_ignored = 0;
-    for (event, occurred_at, review) in &parsed {
+    let mut skipped_before_activation = 0;
+    for (event, occurred_at, raw_event) in &parsed {
+        // Reactivation excludes previously unseen history, not immutable
+        // replay validation. Decide inside the same receipt transaction so
+        // a conflicting historical anchor cannot advance the durable cursor.
+        if *occurred_at < since {
+            let recorded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_event_decisions
+                 WHERE source_id=?1 AND delivery_id=?2)",
+                params![&current_policy.id, &event.delivery_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !recorded {
+                skipped_before_activation += 1;
+                continue;
+            }
+        }
+        let review = if operator_id.is_some() {
+            review_observation(event, raw_event)?
+        } else { None };
         let result = observe_authenticated_in_tx(
             &tx, &current_policy, event, signed_in, verified_self_actor,
         )?;
         record_authenticated_event_occurrence(&tx, event, *occurred_at, result.duplicate)?;
         if result.decision == "observed_permitted" {
-            if let Some(review) = review {
+            if let Some(review) = &review {
                 record_review_observation(&tx, event, review, result.duplicate)?;
             }
         }
@@ -8148,6 +8173,72 @@ mod tests {
         assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
             |row| row.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn github_event_reactivation_validates_historical_receipts_before_advancing() {
+        let (store, path) = fixture();
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
+            "pull_request_review.submitted").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        let old_time = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let original = serde_json::json!({
+            "id":"5000085001", "type":"PullRequestReviewEvent", "created_at":old_time,
+            "repo":{"name":"owner/repo","id":73}, "actor":{"login":"trusted-bot","id":101},
+            "payload":{"action":"created","pull_request":{"number":42},
+                "review":{"id":9001,"state":"approved",
+                    "commit_id":"0123456789012345678901234567890123456789"}}
+        });
+        let identity = ObserveFeedContext {
+            repository_id: 73, operator_id: Some(303), background_team_revision: None,
+        };
+        let first = poll_authenticated_events_with_repository_id_scoped(
+            &store, &on, 0, &serde_json::json!([original.clone()]), "operator", 1, identity,
+        ).unwrap();
+        assert_eq!(first.recorded, 1);
+        let disabled = set_mode(&store, &on.id, on.policy_revision, "off").unwrap();
+        let enabled = set_mode(&store, &disabled.id, disabled.policy_revision, "observe").unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let (current, since, _, _) = observe_request_snapshot(
+            &reopened, &enabled.id, None, false,
+        ).unwrap();
+        assert!(verified_github_event_timestamp(original["created_at"].as_str().unwrap()).unwrap() < since);
+
+        let mut unseen = original.clone();
+        unseen["id"] = serde_json::json!("5000085002");
+        unseen["payload"]["review"]["id"] = serde_json::json!(9002);
+        let mut fresh = original.clone();
+        fresh["id"] = serde_json::json!("5000085003");
+        fresh["created_at"] = serde_json::json!((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339());
+        fresh["payload"]["review"]["id"] = serde_json::json!(9003);
+        for variation in 0..5 {
+            let mut conflicting = original.clone();
+            match variation {
+                0 => conflicting["payload"]["pull_request"]["number"] = serde_json::json!(99),
+                1 => conflicting["payload"]["review"]["state"] = serde_json::json!("changes_requested"),
+                2 => conflicting["created_at"] = serde_json::json!("2026-11-12T08:59:00Z"),
+                3 => conflicting["actor"] = serde_json::json!({"login":"other-bot","id":202}),
+                _ => conflicting["payload"]["action"] = serde_json::json!("updated"),
+            }
+            let window = serde_json::json!([fresh.clone(), unseen.clone(), conflicting]);
+            assert!(poll_authenticated_events_with_repository_id_scoped(
+                &reopened, &current, since, &window, "operator", 1, identity,
+            ).is_err(), "conflicting recorded anchor variation {variation} must not advance");
+            assert_eq!(source(&reopened, &current.id).unwrap().last_sequence, first.last_sequence);
+            assert_eq!(list_decisions(&reopened, &current.id, 10).unwrap().len(), 1);
+        }
+        let window = serde_json::json!([fresh, unseen, original]);
+        let settled = poll_authenticated_events_with_repository_id_scoped(
+            &reopened, &current, since, &window, "operator", 1, identity,
+        ).unwrap();
+        assert_eq!((settled.recorded, settled.duplicates, settled.skipped_before_activation), (1, 1, 1));
+        assert_eq!(settled.last_sequence, 5_000_085_003);
+        let receipts = list_decisions(&reopened, &current.id, 10).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[1].policy_revision, on.policy_revision);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
             |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 

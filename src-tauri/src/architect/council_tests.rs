@@ -5677,6 +5677,15 @@ fn frozen_selected_roster_cannot_admit_removed_or_duplicate_direct_seats() {
 
 #[test]
 fn selected_reviewer_skills_are_frozen_with_native_round_without_global_activation() {
+    selected_reviewer_skill_round_case(false);
+}
+
+#[test]
+fn composed_direct_reviewer_skills_reject_foreign_round_scope_and_replacement() {
+    selected_reviewer_skill_round_case(true);
+}
+
+fn selected_reviewer_skill_round_case(composed: bool) {
     use crate::skills::{Kind, Library, Source};
     let (store, mut team) = fixture();
     let root = std::env::temp_dir().join(format!("council-s3-{}", uuid::Uuid::new_v4()));
@@ -5698,6 +5707,8 @@ fn selected_reviewer_skills_are_frozen_with_native_round_without_global_activati
     }
     let mut config = on(9.0, 10, 0);
     config.reviewer_bot_ids = vec!["bot-a".into(), "bot-b".into()];
+    if composed { config.automatic_reviewers = 1; }
+    let quorum = config.needed();
     team.config.council = Some(config);
     team.council_since = SINCE;
     let first = bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, None, &library).unwrap().unwrap();
@@ -5709,18 +5720,19 @@ fn selected_reviewer_skills_are_frozen_with_native_round_without_global_activati
     assert!(initial.verify().is_ok());
     assert!(library.list().unwrap().iter().all(|entry| entry.meta.activations.is_empty()));
 
-    let worker = seat("first", 1, None, SINCE + 1);
+    let mut worker = seat("first", 1, None, SINCE + 1);
+    worker.provider = first.profile.provider.clone();
+    worker.model = first.profile.model.clone();
     let mut binding = reviewer_security::ReviewerBinding::native(
         &team, &worker.id, worker.created_at, &worker.provider, &worker.model, worker.council.as_ref().unwrap(),
     );
     binding.reviewer_bot_id = Some(first.id.clone());
     binding.roster_bot_ids = first.roster_bot_ids.clone();
-    binding.required_reviewers = Some(first.roster_bot_ids.len());
+    binding.required_reviewers = Some(quorum);
     binding.snapshot.bot_context = Some(first.context.clone());
     binding.snapshot.tool_policy = first.tool_policy.clone();
     binding.snapshot.skills = first.skills.clone();
     reviewer_security::record_native_authority(&store, &team.session_id, &binding).unwrap();
-    let mut worker = worker;
     worker.reviewer_binding = Some(binding);
     team.workers.push(worker);
     let issued = team.workers[0].reviewer_binding.as_ref().unwrap().clone();
@@ -5749,6 +5761,47 @@ fn selected_reviewer_skills_are_frozen_with_native_round_without_global_activati
     assert!(second_skills.verify().is_ok());
     assert!(second_skills.prompt.contains("source-linked checklist"));
     assert!(!second.skills.as_ref().unwrap().prompt.contains("new revision"));
+
+    let key = format!("native-reviewer-round:{}:1", team.council_since);
+    let original: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        params![team.session_id, key], |row| row.get(0),
+    ).unwrap();
+    let update = |value: &str| {
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            params![team.session_id, key, value],
+        ).unwrap();
+    };
+    let mut foreign: Value = serde_json::from_str(&original).unwrap();
+    foreign[0]["skills"] = serde_json::to_value(second_skills).unwrap();
+    update(&foreign.to_string());
+    let error = bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, Some("first"), &library).unwrap_err();
+    assert!(error.contains(if composed { "another reviewer round" } else { "replacement differs" }), "{error}");
+
+    let mut changed_prompt: Value = serde_json::from_str(&original).unwrap();
+    changed_prompt[0]["skills"]["prompt"] = json!("Different frozen instructions");
+    update(&changed_prompt.to_string());
+    assert!(bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, Some("first"), &library)
+        .unwrap_err().contains("replacement differs"));
+
+    if composed {
+        // The second bot has no issued worker yet. Its own scoped pin is
+        // still required; package integrity alone cannot authorize reuse.
+        let mut foreign: Value = serde_json::from_str(&original).unwrap();
+        foreign[1]["skills"] = serde_json::to_value(initial).unwrap();
+        update(&foreign.to_string());
+        assert!(bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, None, &library)
+            .unwrap_err().contains("another reviewer round"));
+        let mut missing: Value = serde_json::from_str(&original).unwrap();
+        missing[1]["skills"]["pins"][0]["stagedPath"] = Value::Null;
+        update(&missing.to_string());
+        assert!(bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, None, &library)
+            .unwrap_err().contains("inconsistent frozen skill delivery mode"));
+    }
+    update(&original);
+    assert_eq!(bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, Some("first"), &library).unwrap().unwrap(), first);
+    assert_eq!(bot_reviewers::seat_bot_inner_with_skills(&store, &team, 1, None, &library).unwrap().unwrap(), second);
     assert!(library.list().unwrap().iter().all(|entry| entry.meta.activations.is_empty()));
     let staged = initial.pins[0].staged_path.as_ref().unwrap();
     let file = std::path::Path::new(staged).join("SKILL.md");

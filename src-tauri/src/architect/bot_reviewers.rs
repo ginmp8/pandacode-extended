@@ -233,7 +233,14 @@ fn round_reviewers(store: &Store, team: &TeamSnapshot, round: usize, check_execu
             return Err("reviewer_skill_unavailable: legacy round has assigned skills without immutable pins; start a new round.".into());
         }
         for reviewer in &frozen {
-            if let Some(skills) = &reviewer.skills { skills.verify()?; }
+            if let Some(skills) = &reviewer.skills {
+                if config.requires_bounded_report() {
+                    let scope = format!("{}:{}:{round}:{}", team.session_id, team.council_since, reviewer.id);
+                    skills.verify_round_scope(&scope, library)?;
+                } else {
+                    skills.verify()?;
+                }
+            }
         }
         return Ok(frozen);
     }
@@ -331,7 +338,8 @@ fn seat_bot_with_skills(store: &Store, team: &TeamSnapshot, round: usize, replac
         super::reviewer_security::validate_issued_authority(store, &team.session_id, binding)?;
         if binding.round == round && (binding.snapshot.provider != frozen.profile.provider || binding.snapshot.model != frozen.profile.model
             || binding.snapshot.bot_context.as_ref() != Some(&frozen.context)
-            || binding.snapshot.tool_policy != frozen.tool_policy || binding.roster_bot_ids != frozen.roster_bot_ids)
+            || binding.snapshot.tool_policy != frozen.tool_policy || binding.roster_bot_ids != frozen.roster_bot_ids
+            || binding.snapshot.skills != frozen.skills)
         {
             return Err("reviewer_session_mismatch: replacement differs from its frozen round.".into());
         }

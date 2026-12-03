@@ -4034,7 +4034,7 @@ fn manual_preflight_worker(
     let worker=direct_team_member(store,&config,worker_id)?;
     let reason=if !execution_permitted(config.enabled,headless_dispatch::globally_paused(store)?) {
         Some("Team is disabled or bots are globally paused.".to_owned())
-    } else if let Some(reason)=manual_enable_blocker(store,&config)? {
+    } else if let Some(reason)=manual_configuration_blocker(store,&config,Some(&worker.id))? {
         Some(reason)
     } else if busy || manual_candidate_occupied(store,&worker.id,&config.project_id,&worker.project_id)? {
         Some("Selected Worker or checkout is occupied; no implicit queue is created.".into())
@@ -5984,6 +5984,16 @@ pub async fn superagent_set_enabled(window: tauri::WebviewWindow,
 /// This is an explanation of current local eligibility, never a grant or
 /// reservation. The same native checks are repeated when enabling with CAS.
 fn manual_enable_blocker(store: &Store, current: &Orchestration) -> Result<Option<String>> {
+    manual_configuration_blocker(store, current, None)
+}
+
+/// Enabling a Team requires a ready roster. An already-enabled Team may
+/// preflight an explicitly selected Worker while an unrelated member is
+/// paused, matching native admission. All identities, profiles, project scope
+/// and reviewer restrictions remain checked; no implicit fallback is allowed.
+fn manual_configuration_blocker(
+    store: &Store, current: &Orchestration, selected_worker: Option<&str>,
+) -> Result<Option<String>> {
     // A disabled Team may be left with an unfinished Ticket or a running
     // orphan Assignment after a legacy or interrupted policy write. Enabling
     // it must not admit fresh work beside the unreconciled provider/lease.
@@ -6022,7 +6032,8 @@ fn manual_enable_blocker(store: &Store, current: &Orchestration) -> Result<Optio
         Ok(bot) => bot,
         Err(_) => return Ok(Some("Configured Worker bot is unavailable.".into())),
     };
-    if coordinator.paused || worker.paused
+    if coordinator.paused
+        || (worker.paused && selected_worker.is_none_or(|id| id == worker.id.as_str()))
         || worker.project_id != current.project_id
         || headless_dispatch::globally_paused(store)?
     {
@@ -6038,7 +6049,8 @@ fn manual_enable_blocker(store: &Store, current: &Orchestration) -> Result<Optio
             Ok(bot)=>bot,
             Err(_)=>return Ok(Some("Configured Team Worker bot is unavailable.".into())),
         };
-        if candidate.paused || candidate.project_id!=current.project_id {
+        if (candidate.paused && selected_worker.is_none_or(|selected| selected == id.as_str()))
+            || candidate.project_id!=current.project_id {
             return Ok(Some("Configured Team Worker is paused or outside its project scope.".into()));
         }
         if let Some(issue)=roster::member_execution_issue(&candidate) {
@@ -6698,7 +6710,7 @@ fn manual_preflight_selected_coordination(
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
     let reason = if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         Some("Team is disabled or bots are globally paused.".into())
-    } else if let Some(reason) = manual_enable_blocker(store, config)? {
+    } else if let Some(reason) = manual_configuration_blocker(store, config, Some(worker_id))? {
         Some(reason)
     } else if busy || manual_candidate_occupied(store, &coordinator.id, &config.project_id, &coordinator.project_id)? {
         Some("Coordinator is occupied; this request cannot be admitted yet.".into())
@@ -17781,6 +17793,87 @@ mod tests {
         for table in ["sa_tickets", "sa_assignments", "sa_mandates", "sa_ticket_profiles"] {
             let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
             assert_eq!(count, 0, "failed admission retained rows in {table}");
+        }
+    }
+
+    #[test]
+    fn explicit_demand_preflight_and_admission_allow_only_available_selected_worker() {
+        for (paused, selected) in [("worker", "second"), ("second", "worker")] {
+            for coordinated in [false, true] {
+                let mut store = fixture();
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES('second','Second','project','codex','default','plan',?1,?1)",
+                    [storage::now()],
+                ).unwrap();
+                let team = create_configuration(&store, NewOrchestration {
+                    name: "Independent member admission".into(),
+                    coordinator_bot_id: "router".into(),
+                    worker_bot_id: "worker".into(),
+                }).unwrap();
+                let roles = roster::set(&store, &team.id, team.policy_revision, &roster::RosterInput {
+                    worker_bot_ids: vec!["worker".into(), "second".into()],
+                    reviewer_bot_ids: vec![],
+                }).unwrap();
+                let team = change_enabled(&store, &team.id, roles.policy_revision, true).unwrap();
+                store.db.execute("UPDATE bots SET paused=1 WHERE id=?1", [paused]).unwrap();
+
+                // Enabling remains a full-roster check. An already-enabled
+                // Team's selected Demand is not a request to enable the roster.
+                assert!(manual_enable_blocker(&store, &team).unwrap().is_some());
+                let preview = |store: &Store, worker: &str, busy| {
+                    if coordinated {
+                        manual_preflight_selected_coordination(store, &team, "Inspect safely", worker, busy)
+                    } else {
+                        manual_preflight_worker(store, &team.id, "Inspect safely", worker, busy)
+                    }
+                };
+                let allowed = preview(&store, selected, false).unwrap();
+                assert!(allowed.eligible);
+                assert_eq!(allowed.selected_bot_id, if coordinated { "router" } else { selected });
+                assert!(allowed.allowed_tools.is_empty());
+                assert!(!allowed.allowed_side_effects);
+                assert!(preview(&store, paused, false).is_err());
+                assert!(!preview(&store, selected, true).unwrap().eligible);
+                if !coordinated {
+                    let json = inspect_headless_worker_demand_preflight(
+                        &store.path, &team.id, selected, "Inspect safely",
+                    ).unwrap();
+                    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    assert_eq!(value["eligibleAtSnapshot"], true);
+                    assert_eq!(value["mandateIssued"], false);
+                }
+                store.db.execute("UPDATE bots SET paused=1 WHERE id='router'", []).unwrap();
+                assert!(!preview(&store, selected, false).unwrap().eligible);
+                store.db.execute("UPDATE bots SET paused=0 WHERE id='router'", []).unwrap();
+                assert_eq!(store.db.query_row(
+                    "SELECT COUNT(*) FROM sa_tickets", [], |row| row.get::<_, i64>(0),
+                ).unwrap(), 0);
+
+                let options = |worker| ManualAdmissionOptions {
+                    coordinate: coordinated, headless_staging: false, selected_worker_id: Some(worker),
+                };
+                assert!(admit_role_with_staging_member(
+                    &mut store, &team.id, "Inspect safely", "denied-paused", false, options(paused),
+                ).is_err());
+                let (ticket, launched) = admit_role_with_staging_member(
+                    &mut store, &team.id, "Inspect safely", "selected-demand", false, options(selected),
+                ).unwrap();
+                assert!(launched);
+                assert_eq!(ticket_worker(&store, &ticket.id).unwrap(), selected);
+                let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+                assert!(read_only_policy(&store, &session).unwrap().is_some());
+                assert_eq!(assignments(&store, &ticket.id, 10).unwrap()[0].bot_id,
+                    if coordinated { "router" } else { selected });
+                if coordinated {
+                    let packet = coordinator_capability_packet(&store, &ticket).unwrap();
+                    assert!(packet.contains("admitted_profile_unavailable"));
+                }
+                stop(&store, &ticket.id).unwrap();
+                assert!(read_only_policy(&store, &session).is_err());
+                assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+                assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+            }
         }
     }
 

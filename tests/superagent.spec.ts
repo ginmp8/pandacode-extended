@@ -3944,26 +3944,36 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
     host.id='sa-member-activity-test'; document.body.appendChild(host);
     const seen: {command:string;args?:Record<string,unknown>}[]=[];
     const routes: unknown[]=[];
-    let staleChatLink = false;
+    let staleChatLink = false, failNextDirectoryRead = false, holdEffectiveRead = false;
+    let releaseEffectiveRead: (()=>void)|undefined;
     (window as unknown as {saRejectChatLink:()=>void}).saRejectChatLink = () => { staleChatLink = true; };
     (window as unknown as {saMemberActivityEvidence:()=>unknown}).saMemberActivityEvidence=
       ()=>({seen,routes});
-    mountSuperagent(host, async(command,args) => {
+    const mounted = mountSuperagent(host, async(command,args) => {
       seen.push({command,args});
       if (command==='bots_list') return [
         {id:'lead',name:'Lead',paused:false},
         {id:'worker',name:'Worker',paused:false}
       ] as never;
-      if (command==='superagent_list') return [
-        {id:'team',name:'Scoped Team',coordinatorBotId:'lead',
-          workerBotId:'worker',enabled:false,policyRevision:3,ticketCount:2}
-      ] as never;
+      if (command==='superagent_list') {
+        if (failNextDirectoryRead) {
+          failNextDirectoryRead = false;
+          throw Error('Native Team directory unavailable');
+        }
+        return [{id:'team',name:'Scoped Team',coordinatorBotId:'lead',
+          workerBotId:'worker',enabled:false,policyRevision:3,ticketCount:2}] as never;
+      }
       if (command==='superagent_tickets') return [] as never;
       if (command==='superagent_roster') return {
         orchestrationId:'team',policyRevision:3,coordinatorBotId:'lead',
         workerBotIds:['worker'],reviewerBotIds:[],executionReady:true
       } as never;
-      if (command==='superagent_effective_team') return {
+      if (command==='superagent_effective_team') {
+        if (holdEffectiveRead) {
+          holdEffectiveRead = false;
+          await new Promise<void>(resolve=>{releaseEffectiveRead=resolve;});
+        }
+        return {
         orchestrationId:'team',policyRevision:3,enabled:false,executionReady:true,
         grantsIssued:false,manualAdmissionBlockers:[],members:[
           {role:'coordinator',position:0,botId:'lead',name:'Lead',
@@ -3973,7 +3983,8 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
             provider:'codex',model:'model',mode:'plan',reasoningEffort:'',
             projectId:'worker-project',paused:false,skills:[],configurationIssues:[]}
         ]
-      } as never;
+        } as never;
+      }
       if (command==='superagent_member_activity_page') {
         if (args?.orchestrationId!=='team') throw Error('wrong Team requested');
         if (args?.demandId==='ticket-old') return {
@@ -4048,8 +4059,98 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
       }
       throw Error('Unexpected command: '+command);
     }, async route => { routes.push(route); });
+    (window as unknown as {saMemberRefreshControl:unknown}).saMemberRefreshControl = {
+      fail: async()=>{failNextDirectoryRead=true;await mounted.refresh();},
+      refresh: ()=>mounted.refresh(),
+      hold: ()=>{holdEffectiveRead=true;},
+      waiting: ()=>Boolean(releaseEffectiveRead),
+      release: ()=>{if(!releaseEffectiveRead)throw Error('No pending effective policy read');
+        releaseEffectiveRead();releaseEffectiveRead=undefined;},
+    };
   }, archived);
 }
+
+
+test('final native chat navigation resolves exact historical Assignment without a paged Ticket snapshot', async ({page}) => {
+  await page.goto('/?bots=sample');
+  const proof=await page.evaluate(async()=>{
+    const {verifyNativeAssignmentChatRoute}=await import('/src/superagent-ui.ts');
+    const route={teamId:'team',ticketId:'old-demand',assignmentId:'old-attempt',
+      botId:'worker',sessionId:'original-session'};
+    const seen:Array<{command:string;args?:Record<string,unknown>}>=[];
+    let response={orchestrationId:route.teamId,ticketId:route.ticketId,
+      assignmentId:route.assignmentId,botId:route.botId,sessionId:route.sessionId};
+    const call=async<T>(command:string,args?:Record<string,unknown>):Promise<T>=>{
+      seen.push({command,args});
+      if(command!=='superagent_member_assignment_chat_link')
+        throw Error('Historical navigation cannot depend on a bounded snapshot');
+      return response as unknown as T;
+    };
+    await verifyNativeAssignmentChatRoute(call,route);
+    const valid={...response};
+    const rejected:string[]=[];
+    for(const key of ['orchestrationId','ticketId','assignmentId','botId','sessionId'] as const){
+      response={...valid,[key]:'foreign'};
+      try { await verifyNativeAssignmentChatRoute(call,route); }
+      catch { rejected.push(key); }
+    }
+    return {seen,rejected};
+  });
+  expect(proof.rejected).toEqual(['orchestrationId','ticketId','assignmentId','botId','sessionId']);
+  expect(proof.seen).toHaveLength(6);
+  expect(proof.seen.every(item=>item.command==='superagent_member_assignment_chat_link')).toBe(true);
+  expect(proof.seen[0].args).toEqual({orchestrationId:'team',ticketId:'old-demand',
+    assignmentId:'old-attempt',botId:'worker'});
+});
+
+test('failed native directory refresh removes obsolete Team member activity until reinspection', async ({page}) => {
+  test.setTimeout(60_000);
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await roles.getByRole('button',{name:'View activity for Worker'}).click();
+  await expect(roles.getByRole('region',{name:'Team member activity'})).toContainText('ticket-new');
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{fail:()=>Promise<void>}})
+      .saMemberRefreshControl.fail());
+  await expect(host.getByRole('alert')).toContainText('Native Team directory unavailable');
+  await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toHaveCount(0);
+  await expect(roles.getByRole('region',{name:'Team member activity'})).toHaveCount(0);
+  await expect(roles.getByRole('button',{name:'Open demand for assignment a-new'})).toHaveCount(0);
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{refresh:()=>Promise<void>}})
+      .saMemberRefreshControl.refresh());
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await roles.getByRole('button',{name:'View activity for Worker'}).click();
+  await expect(roles.getByRole('region',{name:'Team member activity'})).toContainText('ticket-new');
+});
+
+test('late effective Team policy response cannot restore history across native refresh', async ({page}) => {
+  test.setTimeout(60_000);
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{hold:()=>void}})
+      .saMemberRefreshControl.hold());
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await expect.poll(()=>page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{waiting:()=>boolean}})
+      .saMemberRefreshControl.waiting())).toBe(true);
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{refresh:()=>Promise<void>}})
+      .saMemberRefreshControl.refresh());
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{release:()=>void}})
+      .saMemberRefreshControl.release());
+  await expect(host.getByRole('alert')).toContainText('Team policy changed during inspection');
+  await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toHaveCount(0);
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toBeVisible();
+});
 
 test('Team member Activity pages are native-backed, Team-scoped and open the original bot chat only after recheck', async ({page}) => {
   await mountMemberActivityFixture(page);

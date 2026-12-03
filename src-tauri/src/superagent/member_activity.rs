@@ -558,6 +558,23 @@ fn assignment_chat_link(
     assignment_id: &str,
     bot_id: &str,
 ) -> Result<AssignmentChatLink> {
+    // The desktop mutex cannot exclude detached SQLite writers. Bind the
+    // Team, Assignment and surviving thread checks to one read snapshot.
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let link = assignment_chat_link_in_snapshot(
+        store, orchestration_id, ticket_id, assignment_id, bot_id,
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(link)
+}
+
+fn assignment_chat_link_in_snapshot(
+    store: &Store,
+    orchestration_id: &str,
+    ticket_id: &str,
+    assignment_id: &str,
+    bot_id: &str,
+) -> Result<AssignmentChatLink> {
     configuration(store, orchestration_id)?;
     let session_id: Option<String> = store.db.query_row(
         "SELECT a.session_id FROM sa_assignments a
@@ -952,10 +969,30 @@ mod tests {
         assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(),
             AssignmentUsageScope::Unknown, "Mutable provider cannot replace the frozen one");
         store.db.execute("UPDATE sessions SET provider='codex' WHERE id=?1", [&session_id]).unwrap();
+        // A separate host can remap a thread while navigation evidence is
+        // being read. The pinned read sees one coherent identity; the next
+        // fresh native request must deny the remapped thread.
+        let reader = Store::open_read_only(&store.path).unwrap();
+        let snapshot = reader.db.unchecked_transaction().unwrap();
+        let pinned_session: String = snapshot.query_row(
+            "SELECT session_id FROM sa_assignments WHERE id=?1",
+            [&assignment_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(pinned_session, session_id);
         store.db.execute(
             "UPDATE bot_threads SET external_id='unrelated-ticket' WHERE session_id=?1",
             [&session_id],
         ).unwrap();
+        let pinned = assignment_chat_link_in_snapshot(
+            &reader, &team.id, &ticket.id, &assignment_id, "chat-worker",
+        ).unwrap();
+        assert_eq!(pinned.session_id, session_id);
+        snapshot.commit().unwrap();
+        assert!(assignment_chat_link(
+            &reader, &team.id, &ticket.id, &assignment_id, "chat-worker",
+        ).is_err(), "Fresh navigation must reject a detached remap");
+        assert!(reader.db.is_autocommit(), "Rejected navigation releases its snapshot");
+        drop(reader);
         assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(),
             AssignmentUsageScope::Unknown, "A remapped native thread cannot report usage");
         assert!(!page(&store, &team.id, "chat-worker", None, 25).unwrap()

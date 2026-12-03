@@ -203,6 +203,22 @@ type NativeAssignmentChatRoute = {
 };
 type OpenNativeAssignmentChat = (route: NativeAssignmentChatRoute) => Promise<void>;
 
+// A historical Assignment may be outside any bounded Ticket inspector page.
+// Resolve its exact native identity again immediately before opening the chat.
+export async function verifyNativeAssignmentChatRoute(
+  call: Call, route: NativeAssignmentChatRoute,
+): Promise<void> {
+  const link = await call<AssignmentChatLink>('superagent_member_assignment_chat_link', {
+    orchestrationId:route.teamId, ticketId:route.ticketId,
+    assignmentId:route.assignmentId, botId:route.botId,
+  });
+  if (!link || link.orchestrationId !== route.teamId ||
+      link.ticketId !== route.ticketId || link.assignmentId !== route.assignmentId ||
+      link.botId !== route.botId || link.sessionId !== route.sessionId) {
+    throw new Error('The native Ticket assignment or bot conversation changed. Refresh its evidence.');
+  }
+}
+
 export function mountSuperagent(
   host: HTMLElement, call: Call, openAssignmentChat?: OpenNativeAssignmentChat,
 ): { refresh(): Promise<void> } {
@@ -260,6 +276,7 @@ let demandArchived = false;
   // Keep unsaved reviewer choices across Worker selection and reorder renders.
   let reviewerDraft: string[] = [];
   let effectiveTeam: EffectiveTeam | null = null;
+  let nativeSnapshotGeneration = 0;
   let memberActivityTeamId = '', memberActivityBotId = '';
   let memberActivityItems: MemberActivityItem[] = [];
   let memberActivityCounts: Pick<MemberActivityPage, 'assignmentCount' | 'demandCount' | 'attentionDemandCount'> | null = null;
@@ -1956,6 +1973,11 @@ let demandArchived = false;
   }
 
   async function loadNativeSnapshot(): Promise<void> {
+    nativeSnapshotGeneration++;
+    // Invalidate the time-bound native policy and activity before the first
+    // read. A rejected directory or Ticket request must not retain chat links
+    // from the previous successful observation.
+    effectiveTeam = null; clearMemberActivity();
     teamUsage = null;
     loading = true;
     // Mutations invalidate the cross-Team index. Never show stale global
@@ -2025,7 +2047,10 @@ let demandArchived = false;
         sourceIntegrity = null;
       }
       error = '';
-    } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
+    } catch (cause) {
+      effectiveTeam = null; clearMemberActivity();
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
     finally { loading = false; if (!busy) render(); }
   }
   async function work(action: () => Promise<void>, freezeTeamDraft = false): Promise<void> {
@@ -3185,11 +3210,14 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-effective-load')) {
       const cfg=current();
       if (cfg && roleRoster?.orchestrationId===cfg.id) void work(async () => {
+        const generation = nativeSnapshotGeneration;
         const snapshot=await call<EffectiveTeam>('superagent_effective_team',
           {orchestrationId:cfg.id});
-        if (snapshot.orchestrationId!==cfg.id ||
+        if (generation !== nativeSnapshotGeneration || loading ||
+            selected !== cfg.id || current()?.policyRevision !== cfg.policyRevision ||
+            snapshot.orchestrationId!==cfg.id ||
             snapshot.policyRevision!==cfg.policyRevision) {
-          effectiveTeam=null;
+          effectiveTeam=null; clearMemberActivity();
           throw new Error('Team policy changed during inspection; reload before using this view.');
         }
         effectiveTeam=snapshot;

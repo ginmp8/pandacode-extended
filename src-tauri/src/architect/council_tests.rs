@@ -16063,6 +16063,29 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
         {
             let store = state.store.lock().unwrap();
             assert_child_second_wave_rechecks_first_report(&store, &launch);
+            // A valid local receipt must not authorize a second-wave callback
+            // when a different child's authenticated first-wave report changed.
+            let root = load(&store, &sid).unwrap().unwrap();
+            let sibling_id = child_council::inspect(&store, &root).unwrap()
+                .into_iter().find(|child| child.child_session_id != launch.admission.parent)
+                .unwrap().child_session_id;
+            let sibling = load(&store, &sibling_id).unwrap().unwrap();
+            let leaf = sibling.workers.iter().find(|worker|
+                worker.council.as_ref().is_some_and(|seat| seat.round == 1)).unwrap();
+            let (message_id, report): (i64, String) = store.db.query_row(
+                "SELECT id, content FROM messages WHERE session_id=?1 AND role='assistant'
+                 ORDER BY id DESC LIMIT 1", [&leaf.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let altered = report.replace("Council score:", "Changed sibling evidence.\nCouncil score:");
+            assert_ne!(altered, report);
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, &altered]).unwrap();
+            let denial = child_council::authorize_leaf(&store, &launch.sid, &launch.admission);
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, &report]).unwrap();
+            assert!(denial.unwrap_err().contains("forced S2 root escalation authority was revoked"));
+            assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission).is_ok());
             store.message(&launch.sid, "assistant",
                 "Fresh second-wave child evidence.\nCouncil score: 9.7/10").unwrap();
         }

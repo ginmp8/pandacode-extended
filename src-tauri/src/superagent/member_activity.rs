@@ -185,8 +185,9 @@ fn page_in_snapshot(
     // provider admission. A session merely linked to this bot is not enough
     // to offer historical chat navigation.
     for item in &mut items {
-        item.chat_available =
-            super::assignment_thread_current(store, &item.session_id, &item.ticket_id)?;
+        item.chat_available = assignment_chat_scope_current(
+            store, &item.session_id, &item.ticket_id, &item.bot_id,
+        )?;
     }
     let next_cursor = if has_more {
         items.last().map(|item| MemberActivityCursor {
@@ -209,6 +210,31 @@ fn page_in_snapshot(
 }
 
 
+/// Historical navigation is not execution authority. Nevertheless, the surviving
+/// thread must still belong to the original admitted project. A Coordinator may
+/// have a separate checkout; do not substitute the Worker's Ticket project.
+fn assignment_chat_scope_current(
+    store: &Store, session_id: &str, ticket_id: &str, bot_id: &str,
+) -> Result<bool> {
+    if !super::assignment_thread_current(store, session_id, ticket_id)? {
+        return Ok(false);
+    }
+    let project: String = store.db.query_row(
+        "SELECT project_id FROM sessions WHERE id=?1", [session_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if let Some(profile) = super::roster::ticket_profile(store, ticket_id)? {
+        return Ok(profile.members.iter().any(|member|
+            member.bot_id == bot_id && matches!(member.role.as_str(), "worker" | "coordinator")
+                && member.project_id == project));
+    }
+    // Legacy same-project Tickets have no per-member snapshot. Their
+    // immutable Ticket project is the only available original scope.
+    let ticket_project: String = store.db.query_row(
+        "SELECT project_id FROM sa_tickets WHERE id=?1", [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(project == ticket_project)
+}
+
 /// A provider log may be reported for a native Assignment only while its
 /// original thread, frozen provider and exclusively owned harness IDs agree.
 /// Unknown is deliberately distinct from an ordinary, non-SuperAgent session.
@@ -228,14 +254,14 @@ pub(crate) fn assignment_usage_scope(
     store: &Store, session_id: &str,
 ) -> Result<AssignmentUsageScope> {
     use crate::usage_ledger::Agent;
-    let assignment: Option<(String, String, String, Option<String>)> = store.db.query_row(
-        "SELECT a.id,a.ticket_id,a.bot_id,s.provider
+    let assignment: Option<(String, String, String, Option<String>, Option<String>)> = store.db.query_row(
+        "SELECT a.id,a.ticket_id,a.bot_id,s.provider,s.project_id
          FROM sa_assignments a LEFT JOIN sessions s ON s.id=a.session_id
          WHERE a.session_id=?1",
         [session_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let Some((assignment_id, ticket_id, bot_id, provider)) = assignment else {
+    let Some((assignment_id, ticket_id, bot_id, provider, project)) = assignment else {
         return Ok(AssignmentUsageScope::Ordinary);
     };
     if !super::assignment_thread_current(store, session_id, &ticket_id)? {
@@ -247,7 +273,10 @@ pub(crate) fn assignment_usage_scope(
     let Some(member) = profile.members.iter().find(|member| member.bot_id == bot_id) else {
         return Ok(AssignmentUsageScope::Unknown);
     };
-    if provider.as_deref() != Some(member.provider.as_str()) {
+    if provider.as_deref() != Some(member.provider.as_str())
+        || project.as_deref() != Some(member.project_id.as_str())
+        || !matches!(member.role.as_str(), "worker" | "coordinator")
+    {
         return Ok(AssignmentUsageScope::Unknown);
     }
     let agent = match member.provider.as_str() {
@@ -587,7 +616,7 @@ fn assignment_chat_link_in_snapshot(
     let session_id = session_id.ok_or(
         "Native Team Demand/Assignment identity changed; refresh activity.",
     )?;
-    if !super::assignment_thread_current(store, &session_id, ticket_id)? {
+    if !assignment_chat_scope_current(store, &session_id, ticket_id, bot_id)? {
         return Err(
             "Native assignment chat thread is missing or no longer task-bound; refresh activity."
                 .into(),
@@ -836,6 +865,51 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_history_uses_its_own_admitted_project_not_worker_project() {
+        let path = std::env::temp_dir()
+            .join(format!("sa-coordinator-chat-scope-{}.db", storage::id()));
+        let mut store = Store::open(&path).unwrap();
+        for project in ["lead-project", "worker-project"] {
+            store.db.execute(
+                "INSERT INTO projects(id,name,path) VALUES(?1,?1,?2)",
+                params![project, format!("/tmp/sa-coordinator-chat-{project}")],
+            ).unwrap();
+        }
+        for (bot, project) in [("lead", "lead-project"), ("worker", "worker-project")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                params![bot, project, storage::now()],
+            ).unwrap();
+        }
+        let team = superagent::create_configuration(&store, NewOrchestration {
+            name: "Separate coordinator checkout".into(),
+            coordinator_bot_id: "lead".into(), worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&team.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit_role(
+            &mut store, &team.id, "Plan authorized work", "separate-coordinator-chat", false, true,
+        ).unwrap();
+        assert!(launched);
+        let activity = page(&store, &team.id, "lead", None, 25).unwrap();
+        let item = &activity.items[0];
+        assert_eq!(item.role, "coordinator");
+        assert!(item.chat_available, "A distinct admitted Coordinator checkout is valid");
+        assert!(assignment_chat_link(
+            &store, &team.id, &ticket.id, &item.assignment_id, "lead",
+        ).is_ok());
+        store.db.execute("UPDATE sessions SET project_id='worker-project' WHERE id=?1",
+            [&item.session_id]).unwrap();
+        assert!(!page(&store, &team.id, "lead", None, 25).unwrap().items[0].chat_available);
+        assert!(assignment_chat_link(
+            &store, &team.id, &ticket.id, &item.assignment_id, "lead",
+        ).is_err(), "The Ticket's Worker project cannot replace its Coordinator's project");
+    }
+
+    #[test]
     fn assignment_chat_navigation_rechecks_original_thread_and_surviving_session() {
         let path = std::env::temp_dir()
             .join(format!("sa-chat-link-{}.db", storage::id()));
@@ -969,6 +1043,33 @@ mod tests {
         assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(),
             AssignmentUsageScope::Unknown, "Mutable provider cannot replace the frozen one");
         store.db.execute("UPDATE sessions SET provider='codex' WHERE id=?1", [&session_id]).unwrap();
+        // The original thread can survive an unrelated project reassignment.
+        // Neither chat navigation nor attribution may follow that new scope.
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('foreign-project','Foreign','/tmp/sa-chat-foreign')",
+            [],
+        ).unwrap();
+        store.db.execute("UPDATE sessions SET project_id='foreign-project' WHERE id=?1",
+            [&session_id]).unwrap();
+        assert!(superagent::assignment_thread_current(&store, &session_id, &ticket.id).unwrap());
+        let moved = page(&store, &team.id, "chat-worker", None, 25).unwrap();
+        assert_eq!(moved.assignment_count, 1, "History must remain visible");
+        assert!(!moved.items[0].chat_available, "A moved session is not a navigable task chat");
+        assert!(assignment_chat_link(
+            &store, &team.id, &ticket.id, &assignment_id, "chat-worker",
+        ).is_err());
+        assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(),
+            AssignmentUsageScope::Unknown, "A foreign project cannot supply task usage");
+        assert_ne!(demand_usage_snapshot(&store, &team.id, &ticket.id).unwrap(), usage_snapshot);
+        assert_ne!(team_usage_snapshot(&store, &team.id).unwrap(), team_snapshot);
+        store.db.execute("UPDATE sessions SET project_id='chat-project' WHERE id=?1",
+            [&session_id]).unwrap();
+        assert!(page(&store, &team.id, "chat-worker", None, 25).unwrap().items[0].chat_available);
+        assert!(assignment_chat_link(
+            &store, &team.id, &ticket.id, &assignment_id, "chat-worker",
+        ).is_ok());
+        assert_eq!(assignment_usage_scope(&store, &session_id).unwrap(), expected_scope);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, before.revision);
         // A separate host can remap a thread while navigation evidence is
         // being read. The pinned read sees one coherent identity; the next
         // fresh native request must deny the remapped thread.

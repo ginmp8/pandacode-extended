@@ -4203,6 +4203,8 @@ test('Team member Activity pages are native-backed, Team-scoped and open the ori
       routes: unknown[]
     }}).saMemberActivityEvidence().routes.length);
   expect(blocked).toBe(1, 'Stale native links cannot dispatch chat navigation');
+  await expect(activity.getByRole('button',{name:'Open chat for assignment a-old'})).toHaveCount(0);
+  await expect(activity).toContainText('Native chat unavailable');
   // page.evaluate returns a snapshot: re-read the command log after the denied
   // second click so the assertion cannot accidentally inspect stale evidence.
   const refreshedEvidence = await page.evaluate(() =>
@@ -4217,6 +4219,14 @@ test('Team member Activity pages are native-backed, Team-scoped and open the ori
     call.args?.demandId==='ticket-old')).toBe(true);
   expect(evidence.seen.some(call => /submit|dispatch|accept|grant|enable|reserve/.test(call.command)))
     .toBe(false);
+});
+
+test('Team member activity rejects a foreign history page before displaying its rows', async ({page}) => {
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
   await roles.getByRole('button',{name:'View activity for Lead'}).click();
   await expect(host).toContainText('invalid or out-of-scope history');
   await expect(roles.getByRole('region',{name:'Team member activity'}))

@@ -3185,20 +3185,30 @@ let demandArchived = false;
       void work(async () => {
         // Recheck the native task thread at navigation time. An immutable
         // Assignment alone cannot authorize a remapped bot conversation.
-        const link = await call<AssignmentChatLink>(
-          'superagent_member_assignment_chat_link', {
-            orchestrationId:item.orchestrationId, ticketId:item.ticketId,
-            assignmentId:item.assignmentId, botId:item.botId,
-          });
-        if (!link || selected !== item.orchestrationId ||
-            memberActivityTeamId !== item.orchestrationId ||
-            memberActivityBotId !== item.botId ||
-            link.orchestrationId !== item.orchestrationId ||
-            link.ticketId !== item.ticketId ||
-            link.assignmentId !== item.assignmentId ||
-            link.botId !== item.botId ||
-            link.sessionId !== item.sessionId) {
-          throw new Error('Native assignment chat identity changed; refresh Team activity before opening chat.');
+        let link: AssignmentChatLink;
+        try {
+          link = await call<AssignmentChatLink>(
+            'superagent_member_assignment_chat_link', {
+              orchestrationId:item.orchestrationId, ticketId:item.ticketId,
+              assignmentId:item.assignmentId, botId:item.botId,
+            });
+          if (!link || selected !== item.orchestrationId ||
+              memberActivityTeamId !== item.orchestrationId ||
+              memberActivityBotId !== item.botId ||
+              link.orchestrationId !== item.orchestrationId ||
+              link.ticketId !== item.ticketId ||
+              link.assignmentId !== item.assignmentId ||
+              link.botId !== item.botId ||
+              link.sessionId !== item.sessionId) {
+            throw new Error('Native assignment chat identity changed; refresh Team activity before opening chat.');
+          }
+        } catch (cause) {
+          // A rejected native link is no longer an available chat. Preserve
+          // the exact historical row and require a new activity observation.
+          // Object identity avoids changing a refreshed or different Team row.
+          memberActivityItems = memberActivityItems.map(entry =>
+            entry === item ? {...entry, chatAvailable:false} : entry);
+          throw cause;
         }
         await openAssignmentChat({
           teamId: link.orchestrationId, ticketId: link.ticketId,

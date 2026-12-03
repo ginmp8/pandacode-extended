@@ -21,7 +21,7 @@ const modelButton = (page: Page) => page.getByRole('button', { name: /^Model: / 
 // Preview startup includes loading the application and selecting a task. Give that
 // bounded setup its own budget; the scenario and its immediate-feedback checks
 // keep their original deadlines.
-const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeamPreview: void }>({
+const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeamPreview: void; namedTeamPreview: { lead: string; other: string } }>({
   teamPreview: [async ({ page }, use) => {
     await install(page);
     await use();
@@ -29,6 +29,15 @@ const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeam
   coldTeamPreview: [async ({ page }, use) => {
     await install(page, '/?teams', true);
     await use();
+  }, { timeout: 30_000 }],
+  // Create the named team through the real Settings UI before exercising its model-picker transitions.
+  // The assertions and their order are unchanged; only the setup has a separate bounded budget.
+  namedTeamPreview: [async ({ page, teamPreview: _teamPreview }, use) => {
+    await openAgents(page);
+    const { lead, other } = await createTeam(page, 'Reviewers');
+    await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
+    await closeSettings(page);
+    await use({ lead, other });
   }, { timeout: 30_000 }],
   // Enable the classic switch through the real UI before the persistence scenario.
   classicTeamPreview: [async ({ page }, use) => {
@@ -335,11 +344,7 @@ test('the classic team setup choice persists across reload and can be switched o
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
 });
 
-test('a named agent team is a choice in the model picker and lists only its models', async ({ page, teamPreview: _teamPreview }) => {
-  await openAgents(page);
-  const { lead, other } = await createTeam(page, 'Reviewers');
-  await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
-  await closeSettings(page);
+test('a named agent team is a choice in the model picker and lists only its models', async ({ page, namedTeamPreview: { lead, other } }) => {
 
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();

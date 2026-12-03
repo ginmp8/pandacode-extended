@@ -340,11 +340,12 @@ struct Request {
     message: Value,
     key: crypto::Key,
     queued_at: Instant,
+    access: Option<ReplayAccess>,
 }
 
 impl Request {
     fn new(message: Value, key: crypto::Key) -> Self {
-        Self { message, key, queued_at: Instant::now() }
+        Self { message, key, queued_at: Instant::now(), access: None }
     }
 }
 
@@ -511,10 +512,45 @@ const ANSWERED: Duration = Duration::from_secs(60);
 const MAX_ANSWERED: usize = 512;
 const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayAccess {
+    scope: Option<&'static str>,
+    grant_revision: u64,
+    full_access: bool,
+}
+
+fn replay_access(app: &tauri::AppHandle, from: &str) -> ReplayAccess {
+    let (scope, grant_revision) = super::grants::scope_revision(app, from);
+    ReplayAccess {
+        scope,
+        grant_revision,
+        full_access: super::full_access_for_remote_tasks(app),
+    }
+}
+
+/// The direct-to-relay retry carries the same sealed request, including its nonce.
+fn request_fingerprint(request: &Request) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(request.key);
+    hash.update(request.message.to_string().as_bytes());
+    hash.finalize().into()
+}
+
+struct CachedAnswer {
+    value: Value,
+    access: ReplayAccess,
+}
+
 enum Seen {
     Running,
-    /// The answer sent, or None when it was too large to keep.
-    Answered(Option<Value>, usize),
+    Answered(Option<CachedAnswer>, usize),
+}
+
+struct SeenRequest {
+    at: Instant,
+    fingerprint: [u8; 32],
+    seen: Seen,
 }
 
 enum Repeat {
@@ -524,68 +560,56 @@ enum Repeat {
     Conflict,
 }
 
-// Bind a cached answer to the authenticated request, not merely its caller-supplied id.
-fn request_fingerprint(request: &Request) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(request.key);
-    hash.update(request.message.to_string().as_bytes());
-    hash.finalize().into()
-}
-
-/// Requests by (device, id) for a minute. A viewer retries a request on the relay after its
-/// direct link failed (the identical sealed frame); the copy is answered again from here, or
-/// dropped while the first one runs, so a request never runs twice whichever route carried it.
+/// Requests by (device, id) for a minute. Only an identical request under the same
+/// authorization can reuse a reply; changing the method, parameters or peer key cannot
+/// reveal a previous response or make a second state-changing request run.
 #[derive(Default)]
 struct Answers {
-    seen: HashMap<(String, String), (Instant, [u8; 32], Seen)>,
+    seen: HashMap<(String, String), SeenRequest>,
     bytes: usize,
 }
 
 impl Answers {
     fn prune(&mut self, now: Instant) {
         let bytes = &mut self.bytes;
-        self.seen.retain(|_, (at, _, seen)| {
-            let keep = now.saturating_duration_since(*at) < ANSWERED;
-            if let (false, Seen::Answered(Some(_), size)) = (keep, seen) {
+        self.seen.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.at) < ANSWERED;
+            if let (false, Seen::Answered(Some(_), size)) = (keep, &entry.seen) {
                 *bytes -= *size;
             }
             keep
         });
     }
 
-    fn arrive(&mut self, from: &str, id: &str, now: Instant, fingerprint: [u8; 32]) -> Repeat {
+    fn arrive(&mut self, from: &str, id: &str, now: Instant, fingerprint: [u8; 32], access: ReplayAccess) -> Repeat {
         self.prune(now);
         let key = (from.to_owned(), id.to_owned());
-        match self.seen.get(&key) {
-            Some((_, previous, _)) if *previous != fingerprint => return Repeat::Conflict,
-            Some((_, _, Seen::Running)) => return Repeat::Running,
-            Some((_, _, Seen::Answered(Some(answer), _))) => return Repeat::Answered(answer.clone()),
-            // Not kept: refuse without running the same request again.
-            Some((_, _, Seen::Answered(None, _))) => return Repeat::Conflict,
-            None => {}
+        if let Some(entry) = self.seen.get(&key) {
+            if entry.fingerprint != fingerprint { return Repeat::Conflict; }
+            return match &entry.seen {
+                Seen::Running => Repeat::Running,
+                Seen::Answered(Some(answer), _) if answer.access == access => Repeat::Answered(answer.value.clone()),
+                // A reply was not retained, or the device's scope changed. Never run the same id again.
+                Seen::Answered(_, _) => Repeat::Conflict,
+            };
         }
         if self.seen.len() >= MAX_ANSWERED {
-            if let Some(oldest) = self.seen.iter().min_by_key(|(_, (at, _, _))| *at).map(|(key, _)| key.clone()) {
-                if let Some((_, _, Seen::Answered(Some(_), size))) = self.seen.remove(&oldest) {
+            if let Some(oldest) = self.seen.iter().min_by_key(|(_, entry)| entry.at).map(|(key, _)| key.clone()) {
+                if let Some(SeenRequest { seen: Seen::Answered(Some(_), size), .. }) = self.seen.remove(&oldest) {
                     self.bytes -= size;
                 }
             }
         }
-        self.seen.insert(key, (now, fingerprint, Seen::Running));
+        self.seen.insert(key, SeenRequest { at: now, fingerprint, seen: Seen::Running });
         Repeat::New
     }
 
-    fn answered(&mut self, to: &str, id: &str, fingerprint: [u8; 32], answer: &Value, size: usize) {
-        let Some((_, previous, seen)) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
-        if *previous != fingerprint || !matches!(seen, Seen::Running) {
-            return;
-        }
-        let kept = self.bytes + size <= MAX_ANSWER_BYTES;
-        if kept {
-            self.bytes += size;
-        }
-        *seen = Seen::Answered(kept.then(|| answer.clone()), size);
+    fn answered(&mut self, to: &str, id: &str, fingerprint: [u8; 32], answer: &Value, size: usize, access: Option<ReplayAccess>) {
+        let Some(entry) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
+        if entry.fingerprint != fingerprint || !matches!(entry.seen, Seen::Running) { return; }
+        let cached = access.filter(|_| self.bytes + size <= MAX_ANSWER_BYTES).map(|access| CachedAnswer { value: answer.clone(), access });
+        if cached.is_some() { self.bytes += size; }
+        entry.seen = Seen::Answered(cached, size);
     }
 }
 
@@ -631,17 +655,21 @@ fn peers() -> std::sync::MutexGuard<'static, (u64, HashMap<String, mpsc::Sender<
 /// Queues a request for its peer. Freshness and replays are checked here, on arrival, so
 /// time spent waiting in the queue never makes a valid request expire.
 fn queue(app: &tauri::AppHandle, from: &str, (message, key): (Value, crypto::Key)) {
-    let request = Request::new(message, key);
+    let mut request = Request::new(message, key);
+    let access = replay_access(app, from);
+    request.access = Some(access);
     if let Some(id) = request.message["id"].as_str().filter(|id| host::valid_id(id).is_ok()) {
-        let repeat = answers().arrive(from, id, Instant::now(), request_fingerprint(&request));
+        let repeat = answers().arrive(from, id, Instant::now(), request_fingerprint(&request), access);
         match repeat {
             Repeat::New => {}
             Repeat::Running => return,
-            Repeat::Conflict => return refuse(app, from, request, "That request id has already been used."),
+            Repeat::Conflict => return refuse(app, from, request, "This request cannot be replayed. Send a new request."),
             Repeat::Answered(answer) => {
                 // The device may have lost access since: check as a new request would be.
                 let answer = cached_reply(id, answer, still_allowed(app, from, &request.message));
-                let _ = send_reply(app, from, &request, &answer);
+                if let Err(error) = send_reply(app, from, &request, &answer) {
+                    refuse(app, from, request, &error);
+                }
                 return;
             }
         }
@@ -810,7 +838,7 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
     }
 }
 
-async fn answer(app: &tauri::AppHandle, from: &str, request: Request) {
+async fn answer(app: &tauri::AppHandle, from: &str, mut request: Request) {
     let method = request.message["method"].as_str().unwrap_or("unknown").to_owned();
     let queue_wait = request.queued_at.elapsed();
     if expired(&method, queue_wait) {
@@ -825,7 +853,12 @@ async fn answer(app: &tauri::AppHandle, from: &str, request: Request) {
     };
     let start_slot_wait = if method == "task.start" { start_waiting.elapsed() } else { Duration::ZERO };
     let handling = Instant::now();
+    if request.access != Some(replay_access(app, from)) {
+        return refuse(app, from, request, "Device authorization changed. Send a new request.");
+    }
     let response = host::handle(app, from, &request.message).await;
+    // Redeeming a pairing code deliberately changes the approved scope.
+    if method == super::grants::REDEEM { request.access = Some(replay_access(app, from)); }
     let handle_time = handling.elapsed();
     let mut send_stats = None;
     if let Some(response) = response {
@@ -972,11 +1005,22 @@ fn send_sealed(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Va
 }
 
 /// [`send_sealed`] for a reply to `request`, packed exactly when the request said `"z": 1`.
-fn send_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<SendStats> {
-    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1), Some(request_fingerprint(request)))
+fn check_successful_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<()> {
+    if message["ok"] == true {
+        if request.access != Some(replay_access(app, to)) || peer_key(app, to)? != request.key {
+            return Err("Device authorization changed. Send a new request.".into());
+        }
+        still_allowed(app, to, &request.message)?;
+    }
+    Ok(())
 }
 
-fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>, fingerprint: Option<[u8; 32]>) -> Result<SendStats> {
+fn send_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<SendStats> {
+    check_successful_reply(app, to, request, message)?;
+    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1), Some(request))
+}
+
+fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>, request: Option<&Request>) -> Result<SendStats> {
     let me = remote(app).device_id();
     let json_started = Instant::now();
     let plain = stamp(message, chrono::Utc::now().timestamp_millis()).to_string();
@@ -998,8 +1042,15 @@ fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &
     let frame_bytes = frame.len();
     let stats = SendStats { payload_bytes, frame_bytes, json_micros, seal_micros };
     let id = message["id"].as_str();
-    if let (Some("res"), Some(id), Some(fingerprint)) = (message["type"].as_str(), id, fingerprint) {
-        answers().answered(to, id, fingerprint, message, payload_bytes);
+    // Recheck after serialization and sealing; do not send a successful response merely
+    // because it was authorized when execution began. The transport enqueue is a separate
+    // operation and still requires a cross-process authorization boundary review.
+    if let Some(request) = request {
+        check_successful_reply(app, to, request, message)?;
+    }
+    if let (Some("res"), Some(id), Some(request)) = (message["type"].as_str(), id, request) {
+        let access = request.access.filter(|access| *access == replay_access(app, to));
+        answers().answered(to, id, request_fingerprint(request), message, payload_bytes, access);
     }
     if !direct {
         return relay(app, frame).map(|_| stats);
@@ -1042,31 +1093,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_cache_binds_answer_to_authenticated_request_and_preserves_original() {
-        let now = Instant::now();
-        let original = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"one"}}), [1; 32]);
-        let changed = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"two"}}), [1; 32]);
-        let rekeyed = Request::new(original.message.clone(), [2; 32]);
-        let a = request_fingerprint(&original);
-        let b = request_fingerprint(&changed);
-        let c = request_fingerprint(&rekeyed);
-        let mut cache = Answers::default();
-        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::New));
-        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Running));
-        assert!(matches!(cache.arrive("peer", "same", now, b), Repeat::Conflict));
-        cache.answered("peer", "same", b, &json!({"error":"conflict"}), 20);
-        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Running));
-        let answer = json!({"result":"original"});
-        cache.answered("peer", "same", a, &answer, 20);
-        assert!(matches!(cache.arrive("peer", "same", now, b), Repeat::Conflict));
-        assert!(matches!(cache.arrive("peer", "same", now, c), Repeat::Conflict));
-        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Answered(value) if value == answer));
-        assert!(matches!(cache.arrive("other", "same", now, a), Repeat::New));
-        cache.answered("other", "same", a, &answer, MAX_ANSWER_BYTES + 1);
-        assert!(matches!(cache.arrive("other", "same", now, a), Repeat::Conflict));
-    }
-
-    #[test]
     fn only_peers_that_ask_get_packed_frames() {
         let event = json!({"type": "event", "name": "agent.events", "data": {"events": vec!["same text"; 500]}});
         let plain = event.to_string();
@@ -1094,7 +1120,7 @@ mod tests {
     fn state_changing_requests_keep_arrival_order_while_reads_use_a_separate_lane() {
         let mut pending = PendingRequests::default();
         for method in ["task.send", "task.messages", "task.stop", "task.start", "task.diff"] {
-            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
         }
         let ordered = pending.ordered.iter().map(|request| request.message["method"].as_str().unwrap()).collect::<Vec<_>>();
         let reads = pending.reads.iter().map(|request| request.message["method"].as_str().unwrap()).collect::<Vec<_>>();
@@ -1106,8 +1132,61 @@ mod tests {
         assert!(pending.next_ordered(&mut active).is_none(), "ordered calls never overlap");
         active = false;
         assert_eq!(pending.next_ordered(&mut active).unwrap().message["method"], "task.stop");
-        pending.push(Request { message: json!({"method": "batch"}), key: [0; 32], queued_at: Instant::now() });
+        pending.push(Request { message: json!({"method": "batch"}), key: [0; 32], queued_at: Instant::now(), access: None });
         assert_eq!(pending.reads.back().unwrap().message["method"], "batch");
+    }
+
+    #[test]
+    fn replay_cache_binds_answer_to_authenticated_request_and_preserves_original() {
+        let now = Instant::now();
+        let access = ReplayAccess { scope: Some("full"), grant_revision: 1, full_access: true };
+        let original = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"one"}}), [1; 32]);
+        let changed = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"two"}}), [1; 32]);
+        let rekeyed = Request::new(original.message.clone(), [2; 32]);
+        let a = request_fingerprint(&original);
+        let b = request_fingerprint(&changed);
+        let c = request_fingerprint(&rekeyed);
+        let mut cache = Answers::default();
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::New));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Running));
+        assert!(matches!(cache.arrive("peer", "same", now, b, access), Repeat::Conflict));
+        cache.answered("peer", "same", b, &json!({"error":"conflict"}), 20, Some(access));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Running));
+        let answer = json!({"result":"original"});
+        cache.answered("peer", "same", a, &answer, 20, Some(access));
+        assert!(matches!(cache.arrive("peer", "same", now, b, access), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, c, access), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Answered(value) if value == answer));
+        assert!(matches!(cache.arrive("other", "same", now, a, access), Repeat::New));
+        cache.answered("other", "same", a, &answer, MAX_ANSWER_BYTES + 1, Some(access));
+        assert!(matches!(cache.arrive("other", "same", now, a, access), Repeat::Conflict));
+    }
+
+    #[test]
+    fn replay_cache_rejects_changed_request_key_and_scope() {
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        let full = ReplayAccess { scope: Some("full"), grant_revision: 1, full_access: true };
+        let view = ReplayAccess { scope: Some("view"), grant_revision: 2, full_access: true };
+        let original = Request::new(json!({"method":"task.messages","params":{"id":"one"},"nonce":"same"}), [1;32]);
+        let altered = Request::new(json!({"method":"tasks.list","params":{},"nonce":"same"}), [1;32]);
+        let replaced_key = Request::new(original.message.clone(), [2;32]);
+        let fingerprint = request_fingerprint(&original);
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::New));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Running));
+        let reply = json!({"ok":true,"result":"private"});
+        let wrong = request_fingerprint(&altered);
+        assert!(matches!(answers.arrive("peer","r",now,wrong,full), Repeat::Conflict));
+        answers.answered("peer","r",wrong,&json!({"ok":false}),32,Some(full));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Running));
+        answers.answered("peer","r",fingerprint,&reply,32,Some(full));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Answered(value) if value == reply));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,view), Repeat::Conflict));
+        let regranted = ReplayAccess { grant_revision: 3, ..full };
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,regranted), Repeat::Conflict));
+        assert!(matches!(answers.arrive("peer","r",now,request_fingerprint(&replaced_key),full), Repeat::Conflict));
+        let off = ReplayAccess { full_access:false, ..full };
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,off), Repeat::Conflict));
     }
 
     #[test]
@@ -1154,7 +1233,7 @@ mod tests {
     fn slow_merges_are_bounded_and_do_not_delay_a_stop() {
         let mut pending = PendingRequests::default();
         for method in ["task.pullMerge", "task.pullMerge", "task.pullMerge", "task.stop"] {
-            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
         }
         let (mut background, mut ordered) = (0, false);
         assert_eq!(pending.len(), 4);
@@ -1173,7 +1252,7 @@ mod tests {
     fn slow_reads_leave_the_reconnect_reads_free() {
         let mut pending = PendingRequests::default();
         for method in ["usage.get", "slash.list", "usage.get", "subscribe", "tasks.list", "task.messages"] {
-            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
         }
         let mut active = 0;
         assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "usage.get");

@@ -140,6 +140,8 @@ struct Grants {
     code: Option<Code>,
     /// `id|fingerprint` pairs already announced in this run.
     announced: HashSet<String>,
+    // Process-local grant epochs distinguish revoke/regrant at the same scope.
+    revisions: BTreeMap<String, u64>,
     dirty: bool,
 }
 
@@ -162,7 +164,17 @@ impl Grants {
         }
     }
 
+    fn revision(&self, device: &str) -> u64 {
+        self.revisions.get(device).copied().unwrap_or_default()
+    }
+
+    fn advance_revision(&mut self, device: &str) {
+        let revision = self.revisions.entry(device.to_owned()).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+
     fn set(&mut self, peer: &Peer, scope: Scope) {
+        self.advance_revision(&peer.id);
         self.store.devices.insert(peer.id.clone(), Entry { scope, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
         self.announced.remove(&format!("{}|{}", peer.id, peer.fingerprint));
         self.dirty = true;
@@ -172,6 +184,7 @@ impl Grants {
     fn note_pending(&mut self, peer: &Peer) -> bool {
         let waiting = self.store.devices.get(&peer.id).is_some_and(|entry| entry.scope == Scope::Pending && entry.fingerprint == peer.fingerprint && entry.name == peer.name);
         if !waiting {
+            self.advance_revision(&peer.id);
             self.store.devices.insert(peer.id.clone(), Entry { scope: Scope::Pending, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
             self.dirty = true;
         }
@@ -195,7 +208,9 @@ impl Grants {
             return;
         }
         for peer in peers.iter().filter(|peer| !peer.fingerprint.is_empty()) {
-            self.store.devices.entry(peer.id.clone()).or_insert_with(|| Entry { scope: Scope::Full, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
+            if !self.store.devices.contains_key(&peer.id) {
+                self.set(peer, Scope::Full);
+            }
         }
         self.store.adopt = false;
         self.dirty = true;
@@ -344,9 +359,16 @@ pub(crate) fn check(app: &tauri::AppHandle, device: &str, method: &str) -> Resul
 /// The approved scope `device` holds here as `host.hello` reports it (`view`, `control` or
 /// `full`); `None` for a pending, blocked or unknown device. Never announces a pending one.
 pub(crate) fn scope_name(app: &tauri::AppHandle, device: &str) -> Option<&'static str> {
+    scope_revision(app, device).0
+}
+
+/// Scope and local grant epoch from the same grant-store read.
+pub(super) fn scope_revision(app: &tauri::AppHandle, device: &str) -> (Option<&'static str>, u64) {
     let snap = snapshot(app);
-    let peer = snap.peers.iter().find(|peer| peer.id == device)?;
-    approved_name(with(&snap.dir, |grants| grants.scope_of(peer)))
+    let peer = snap.peers.iter().find(|peer| peer.id == device);
+    with(&snap.dir, |grants| {
+        (peer.and_then(|peer| approved_name(grants.scope_of(peer))), grants.revision(device))
+    })
 }
 
 fn approved_name(scope: Scope) -> Option<&'static str> {
@@ -451,6 +473,20 @@ mod tests {
         let peer = peer(id, fingerprint);
         grants.set(&peer, scope);
         peer
+    }
+
+    #[test]
+    fn grant_revision_changes_after_revoke_and_regrant_without_affecting_other_devices() {
+        let mut grants = Grants::default();
+        let phone = granted(&mut grants, "phone", "aa11", Scope::Full);
+        let laptop = granted(&mut grants, "laptop", "bb22", Scope::View);
+        let original = grants.revision(&phone.id);
+        let other = grants.revision(&laptop.id);
+        grants.set(&phone, Scope::Blocked);
+        grants.set(&phone, Scope::Full);
+        assert_eq!(grants.scope_of(&phone), Scope::Full);
+        assert_ne!(grants.revision(&phone.id), original);
+        assert_eq!(grants.revision(&laptop.id), other);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -28,8 +29,10 @@ test.beforeEach(async ({ page }) => {
     await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
-  await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/');
+    await expect(prompt(page)).toBeEnabled();
+  });
 });
 
 async function startRun(page: Page): Promise<void> {

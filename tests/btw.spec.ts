@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
+import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const side = (page: Page) => page.getByRole('textbox', { name: 'Message the side thread', exact: true });
@@ -22,15 +23,17 @@ test.beforeEach(async ({ page }) => {
       if (command === 'resolve_slash_command' && window.__holdBtwSlash) await new Promise(resolve => { window.__releaseBtwSlash = resolve; });
       switch (command) {`);
     await route.fulfill({ response, body: body + `
-window.__btwNote = (sessionId, text) => { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'note', text, data: { accountPool: { connectionId: null } } }); };\nwindow.__btwEmit = emit; window.__btwSession = session; window.__btwSaveConnection = previewSaveConnection;
+window.__btwNote = (sessionId, text) => { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'note', text, data: { accountPool: { connectionId: null } } }); };\nwindow.__btwEmit = emit; window.__btwSession = session; window.__btwSaveConnection = previewSaveConnection; window.__btwInvoke = invoke;
 window.__btwBindMainAccount = sessionId => { previewConnections.tasks[sessionId] = previewConnections.connections[0].id; previewConnections.pools = ['claude']; };
 window.__btwAccountSnapshot = () => structuredClone(previewConnections);
 window.__btwFinish = (sessionId, text) => { const task = session(sessionId); task.status = 'idle'; messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'done', text: '' }); };
 window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id === id), 1); emit('sessions-changed', null); };
 ` });
   });
-  await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/');
+    await expect(prompt(page)).toBeEnabled();
+  });
   await page.evaluate(() => { (window as any).__mainId = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId; });
   await prompt(page).fill('Build the feature');
   await prompt(page).press('Enter');
@@ -268,7 +271,7 @@ test('model picker on a side thread with a named team does not configure the mai
   const sideId = await openSide(page), main = await mainId(page);
   await page.evaluate(async id => {
     const w = window as any, task = w.__btwSession(id);
-    await w.__TAURI_INTERNALS__.invoke('architect_configure', {
+    await w.__btwInvoke('architect_configure', {
       sessionId: id,
       config: { auto: true, rosterOnly: true, name: 'Side crew',
         workers: [{ id: 'side-worker', name: 'Side worker', provider: task.provider, model: task.model }],
@@ -277,7 +280,7 @@ test('model picker on a side thread with a named team does not configure the mai
     });
   }, sideId);
   await expect.poll(async () => Boolean(await page.evaluate(id =>
-    (window as any).__TAURI_INTERNALS__.invoke('architect_get', { sessionId: id }), sideId))).toBe(true);
+    (window as any).__btwInvoke('architect_get', { sessionId: id }), sideId))).toBe(true);
   await sideModel(page).click();
   await expect(page.getByText('Open the side thread as a full thread to configure its team.')).toBeVisible();
   expect((await calls(page, 'architect_configure')).some(call => call.args.sessionId === main)).toBe(false);
@@ -348,8 +351,8 @@ test('model, effort and permissions change the side thread only and survive reop
   await expect(sideModel(page)).toContainText('Claude Opus 5');
   await expect(sideModel(page)).toContainText('High');
   await expect(sideMode(page)).toContainText(chosen.split('\n')[0].trim().slice(0, 8));
-  const saved = await page.evaluate(id => (window as any).__TAURI_INTERNALS__.invoke('get_task', { sessionId: id }), sideId).catch(() => null);
-  if (saved) expect(saved).toMatchObject({ model: 'opus', reasoningEffort: 'high' });
+  const saved = await page.evaluate(id => (window as any).__btwInvoke('get_task', { sessionId: id }), sideId);
+  expect(saved).toMatchObject({ model: 'opus', reasoningEffort: 'high' });
 });
 
 test('Enter queues, Cmd/Ctrl+Enter steers and Stop stops the side thread, never the main one', async ({ page }) => {

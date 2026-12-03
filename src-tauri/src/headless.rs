@@ -506,6 +506,15 @@ fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue
     if crate::bots::owner_of(&store, session_id).ok()?.is_some() {
         return None;
     }
+    // The team owns the task between lead turns, and a worker can still be live
+    // after a saved team settles. Check both while retaining the agent and store
+    // guards through the claim; a malformed snapshot must not admit a prompt.
+    if crate::architect::load(&store, session_id).ok()?.is_some_and(|team| {
+        matches!(team.status.as_str(), "running" | "waiting")
+            || team.workers.iter().any(|worker| agents.contains_key(&worker.session_id))
+    }) {
+        return None;
+    }
     let task = store.session(session_id).ok()?;
     if !can_drain(task.archived, task.limited_at, task.limited_until, crate::storage::now()) {
         return None;
@@ -934,6 +943,80 @@ mod tests {
         }
         assert_eq!(claim_next_queued(&state, &sid).unwrap().id, second.id);
         assert!(claim_next_queued(&state, &sid).is_none());
+    }
+
+    #[test]
+    fn native_claim_waits_for_team_and_live_worker_then_releases_in_order() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let (sid, worker_sid, first, second, mut team) = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project_id, "codex", "default", "ask").unwrap().id;
+            let worker_sid = store.create_session(&project_id, "codex", "default", "ask").unwrap().id;
+            let attachments = serde_json::json!([]);
+            let first = message_queue::add(&store, &sid, "first", &attachments).unwrap();
+            let second = message_queue::add(&store, &sid, "second", &attachments).unwrap();
+            let config = serde_json::from_value(serde_json::json!({
+                "workers": [], "maxParallel": 2, "maxRounds": 4,
+                "maxAssignments": 10, "workspace": "shared", "summaryLimit": 1000
+            })).unwrap();
+            let mut team = crate::architect::new_team(sid.clone(), config);
+            let worker = serde_json::from_value(serde_json::json!({
+                "id": crate::storage::id(), "sessionId": worker_sid, "name": "worker",
+                "profileId": "worker", "provider": "codex", "model": "default",
+                "status": "completed", "assignment": "work", "summary": "",
+                "dependsOn": [], "files": [], "attempt": 1, "createdAt": 0, "updatedAt": 0
+            })).unwrap();
+            team.workers.push(worker);
+            (sid, worker_sid, first, second, team)
+        };
+        let persist = |team: &crate::architect::TeamSnapshot| {
+            let store = state.store.lock().unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                rusqlite::params![sid, serde_json::to_string(team).unwrap()],
+            ).unwrap();
+        };
+        for status in ["running", "waiting"] {
+            team.status = status.into();
+            persist(&team);
+            assert!(claim_next_queued(&state, &sid).is_none(), "active team: {status}");
+        }
+        team.status = "completed".into();
+        persist(&team);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.agents.lock().unwrap().insert(
+            worker_sid.clone(),
+            crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        );
+        assert!(claim_next_queued(&state, &sid).is_none(), "worker process still live");
+        state.agents.lock().unwrap().remove(&worker_sid);
+        {
+            let store = state.store.lock().unwrap();
+            let queued = message_queue::list(&store, Some(&sid)).unwrap();
+            assert_eq!(queued.len(), 2);
+            assert_eq!(queued[0].id, first.id);
+        }
+        assert_eq!(claim_next_queued(&state, &sid).unwrap().id, first.id);
+        assert_eq!(claim_next_queued(&state, &sid).unwrap().id, second.id);
+        assert!(claim_next_queued(&state, &sid).is_none());
+    }
+
+    #[test]
+    fn native_claim_keeps_queue_when_team_snapshot_cannot_be_loaded() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project_id, "codex", "default", "ask").unwrap().id;
+            message_queue::add(&store, &sid, "keep", &serde_json::json!([])).unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![sid, r#"{"status":"ready"}"#],
+            ).unwrap();
+            sid
+        };
+        assert!(claim_next_queued(&state, &sid).is_none());
+        let store = state.store.lock().unwrap();
+        assert_eq!(message_queue::list(&store, Some(&sid)).unwrap().len(), 1);
     }
 
     #[test]

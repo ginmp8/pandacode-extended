@@ -15765,6 +15765,26 @@ fn nested_m4_s3_admits_fresh_child_challengers_without_approving_unverified_phas
         {
             let store = state.store.lock().unwrap();
             assert_child_second_wave_rechecks_first_report(&store, &launch);
+            let root = load(&store, &sid).unwrap().unwrap();
+            let sibling = child_council::inspect(&store, &root).unwrap().into_iter()
+                .find(|child| child.child_session_id != launch.admission.parent).unwrap();
+            let sibling = load(&store, &sibling.child_session_id).unwrap().unwrap();
+            let first = sibling.workers.iter().find(|leaf|
+                leaf.council.as_ref().is_some_and(|seat| seat.round == 1)).unwrap();
+            let (message_id, original): (i64, String) = store.db.query_row(
+                "SELECT id, content FROM messages WHERE session_id=?1 AND role='assistant'
+                 ORDER BY id DESC LIMIT 1", [&first.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let changed = original.replace("Council score: 9.6/10", "Council score: 8.0/10");
+            assert_ne!(original, changed);
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, &changed]).unwrap();
+            assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission).is_err(),
+                "revoked sibling first-phase evidence must deny an existing S3 challenge");
+            store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                rusqlite::params![message_id, &original]).unwrap();
+            child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
             store.message(&launch.sid, "assistant",
                 "Independent challenge, still awaiting a native phase-two receipt.\nCouncil score: 9.7/10").unwrap();
         }
@@ -16734,6 +16754,26 @@ fn assert_nested_mixed_s3_callbacks(include_automatic: bool) {
             let leaf = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
             {
                 let store = state.store.lock().unwrap();
+                let root = load(&store, &sid).unwrap().unwrap();
+                for first in root.workers.iter().filter(|worker|
+                    worker.council.as_ref().is_some_and(|seat| seat.round == 1))
+                {
+                    let (message_id, original): (i64, String) = store.db.query_row(
+                        "SELECT id, content FROM messages WHERE session_id=?1 AND role='assistant'
+                         ORDER BY id DESC LIMIT 1", [&first.session_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).unwrap();
+                    let changed = original.replace("Council score: 9.7/10", "Council score: 8.0/10");
+                    assert_ne!(original, changed);
+                    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                        rusqlite::params![message_id, &changed]).unwrap();
+                    let denied = child_council::authorize_leaf(&store, &leaf.sid, &leaf.admission)
+                        .expect_err("revoked root first-phase evidence cannot authorize a child challenge");
+                    assert!(denied.contains("S3 root first-phase authority was revoked"), "{denied}");
+                    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                        rusqlite::params![message_id, &original]).unwrap();
+                    child_council::authorize_leaf(&store, &leaf.sid, &leaf.admission).unwrap();
+                }
                 store.message(&leaf.sid, "assistant",
                     "Fresh independent child S3 challenge.\nCouncil score: 9.8/10").unwrap();
             }

@@ -3449,6 +3449,14 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
                 {
                     return Err("child_council_revoked: forced S2 root escalation authority was revoked.".into());
                 }
+                // S3 challenges also depend on the complete authenticated first
+                // phase, not just this child's receipt. A sibling or root
+                // reviewer can lose its authority after challenge admission.
+                if config.strategy == super::council::CouncilExecutionStrategy::TwoPhase
+                    && !eligible_s3_child_challenge(store, &root)?
+                {
+                    return Err("child_council_revoked: S3 root first-phase authority was revoked.".into());
+                }
             }
             super::council::CouncilExecutionStrategy::Parallel => {
                 return Err("child_council_denied: parallel child Council cannot launch a second-wave leaf.".into());

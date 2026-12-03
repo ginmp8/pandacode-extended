@@ -547,12 +547,16 @@ pub(crate) struct CouncilLogObservation {
     pub provider: Agent,
     pub token_count: u64,
     pub source: &'static str,
+    /// Standard API-rate estimate for all observed records, never actual billing.
+    pub estimated_api_cost_usd: Option<f64>,
+    pub price_source: Option<&'static str>,
 }
 
-fn council_log_sample(scope: &CouncilLogScope, records: &[Record]) -> Option<(CouncilLogObservation, HashSet<u64>)> {
+fn council_log_sample(scope: &CouncilLogScope, records: &[Record], book: &pricing::PriceBook) -> Option<(CouncilLogObservation, HashSet<u64>)> {
     if records.is_empty() || records.len() > 16_384 { return None; }
     let mut replies = HashMap::new();
     let mut total = 0u64;
+    let mut estimated_cost = Some(0.0_f64);
     for record in records {
         // The shared parser retains hourly buckets. Omit the whole session when
         // any recorded usage is outside the native attempt's hours.
@@ -566,11 +570,18 @@ fn council_log_sample(scope: &CouncilLogScope, records: &[Record]) -> Option<(Co
             }
         }
         total = total.checked_add(record.checked_tokens()?)?;
+        // Never report a partially priced reviewer as fully priced. The same
+        // deduplicated records drive tokens and estimated cost.
+        estimated_cost = estimated_cost.zip(book.cost(record))
+            .map(|(sum, (cost, _))| sum + cost)
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
     }
     if total == 0 || total > 9_007_199_254_740_991 { return None; }
     Some((CouncilLogObservation {
         worker_id: scope.worker_id.clone(), provider: scope.agent,
         token_count: total, source: "local_harness_log",
+        estimated_api_cost_usd: estimated_cost,
+        price_source: estimated_cost.map(|_| "bundled_litellm"),
     }, replies.into_keys().collect()))
 }
 
@@ -604,6 +615,9 @@ pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Re
         }
         let mut remaining = MAX_TOTAL;
         let mut samples = Vec::new();
+        // Inspector refresh is read-only and offline. Use the bundled rate
+        // snapshot, not a new external request or an account-specific price.
+        let book = pricing::PriceBook::bundled();
         for scope in &scopes {
             let mut files = matching.iter().filter(|(agent, path, _)|
                 *agent == scope.agent && file_belongs_to(&scope.link, *agent, path));
@@ -636,7 +650,7 @@ pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Re
                 if let Some(record) = record { records.push(record); }
                 if records.len() > 16_384 { break; }
             }
-            if let Some(sample) = council_log_sample(scope, &records) { samples.push(sample); }
+            if let Some(sample) = council_log_sample(scope, &records, &book) { samples.push(sample); }
         }
         // A copied Claude reply shared by two reviewers is ambiguous.
         let mut counts = HashMap::new();

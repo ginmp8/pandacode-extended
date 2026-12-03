@@ -110,8 +110,8 @@ test('native Council inspector displays unknown usage and never trusts a display
       cumulativeQueueWaitMs: 1000, cumulativeObservedSpanMs: 8000, settledReviewWindowMs: 6400,
       tokenCount: null, costAmount: null, costCurrency: null, usageProvenance: 'unknown' },
     localLogObservations: [
-      { workerId: 'a', provider: 'codex', tokenCount: 123, source: 'local_harness_log' },
-      { workerId: 'foreign-worker', provider: 'codex', tokenCount: 99999, source: 'local_harness_log' },
+      { workerId: 'a', provider: 'codex', tokenCount: 123, source: 'local_harness_log', estimatedApiCostUsd: 0.0123, priceSource: 'bundled_litellm' },
+      { workerId: 'foreign-worker', provider: 'codex', tokenCount: 99999, source: 'local_harness_log', estimatedApiCostUsd: 98765, priceSource: 'bundled_litellm' },
     ],
     criteria: [{ id: 'security', lens: 'Security', target: 9, required: true }],
     attempts: [{ workerId: 'a', name: '<img src=x onerror=alert(1)>', lens: 'Security',
@@ -128,6 +128,10 @@ test('native Council inspector displays unknown usage and never trusts a display
   const localUsage = panel(page).getByRole('region', { name: 'Local reviewer usage logs' });
   await expect(localUsage).toContainText('123 observed tokens');
   await expect(localUsage).not.toContainText('99999');
+  await expect(localUsage).not.toContainText('98,765');
+  await expect(localUsage).toContainText('Estimated API cost USD 0.0123');
+  await expect(localUsage).toContainText('Root · Round 1: Estimated API cost for priced observations: USD 0.0123 (1/1 observed reviewers priced)');
+  await expect(localUsage).toContainText('bundled LiteLLM standard rates');
   await expect(localUsage).toContainText('not provider billing or approval');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Provider tokens unknown');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Cost unknown');

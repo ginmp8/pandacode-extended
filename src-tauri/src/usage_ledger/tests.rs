@@ -320,33 +320,46 @@ fn live_local_logs() {
 
 #[test]
 fn council_log_observation_requires_exclusive_window_and_deduplicates_identical_replies() {
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "test-model": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        "free-model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+    })));
     let scope = CouncilLogScope {
         worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
         link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
         started_at: 3_600_000, ended_at: 7_200_000,
     };
-    let record = Record { key: Some(7), hour: 1, input: 10, output: 5, ..Record::default() };
-    let sample = council_log_sample(&scope, &[record.clone(), record.clone()]).unwrap();
+    let record = Record { key: Some(7), hour: 1, model: "test-model".into(), input: 10, output: 5, ..Record::default() };
+    let sample = council_log_sample(&scope, &[record.clone(), record.clone()], &book).unwrap();
     assert_eq!(sample.0.token_count, 15);
     assert_eq!(sample.0.source, "local_harness_log");
+    assert_eq!(sample.0.price_source, Some("bundled_litellm"));
+    assert!((sample.0.estimated_api_cost_usd.unwrap() - 0.02).abs() < 1e-10);
+    let unknown = Record { key: Some(8), model: "unlisted-model".into(), ..record.clone() };
+    let partial = council_log_sample(&scope, &[record.clone(), unknown], &book).unwrap().0;
+    assert_eq!(partial.token_count, 30);
+    assert_eq!(partial.estimated_api_cost_usd, None);
+    assert_eq!(partial.price_source, None);
+    let free = Record { model: "free-model".into(), ..record.clone() };
+    assert_eq!(council_log_sample(&scope, &[free], &book).unwrap().0.estimated_api_cost_usd, Some(0.0));
     let all_counters = Record {
         cache_read: 2, cache_write: 3, cache_write_1h: 4, ..record.clone()
     };
-    assert_eq!(council_log_sample(&scope, &[all_counters]).unwrap().0.token_count, 24);
+    assert_eq!(council_log_sample(&scope, &[all_counters], &book).unwrap().0.token_count, 24);
     let mut conflicting = record.clone();
     conflicting.output = 8;
-    assert!(council_log_sample(&scope, &[record.clone(), conflicting]).is_none());
+    assert!(council_log_sample(&scope, &[record.clone(), conflicting], &book).is_none());
     let mut outside = record.clone();
     outside.hour = 0;
-    assert!(council_log_sample(&scope, &[record.clone(), outside]).is_none());
+    assert!(council_log_sample(&scope, &[record.clone(), outside], &book).is_none());
     let mut missing = record.clone();
     missing.key = None;
-    assert!(council_log_sample(&scope, &[missing]).is_none());
+    assert!(council_log_sample(&scope, &[missing], &book).is_none());
     let mut overflow = record.clone();
     overflow.input = u64::MAX;
-    assert!(council_log_sample(&scope, &[overflow]).is_none());
-    assert!(council_log_sample(&scope, &[]).is_none());
+    assert!(council_log_sample(&scope, &[overflow], &book).is_none());
+    assert!(council_log_sample(&scope, &[], &book).is_none());
     let codex = CouncilLogScope { agent: Agent::Codex, ..scope.clone() };
     let codex_record = Record { key: None, ..record };
-    assert_eq!(council_log_sample(&codex, &[codex_record.clone(), codex_record]).unwrap().0.token_count, 30);
+    assert_eq!(council_log_sample(&codex, &[codex_record.clone(), codex_record], &book).unwrap().0.token_count, 30);
 }

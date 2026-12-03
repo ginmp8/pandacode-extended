@@ -17,6 +17,10 @@ function nonNegativeCount(value: number | null | undefined): string {
 // numeric field nor a model claim is a verified provider billing receipt.
 const UNKNOWN_PROVIDER_USAGE = 'Provider tokens unknown · Cost unknown';
 
+function apiEstimate(amount: number): string {
+  return 'USD ' + amount.toLocaleString('en-US', { maximumSignificantDigits: 4 });
+}
+
 /** The native aggregate includes retired attempts, but only current reservations may expose leaves. */
 function composedAttemptBreakdown(total: number, retired: number | null | undefined): string {
   if (!Number.isSafeInteger(total) || total < 0 || typeof retired !== 'number'
@@ -545,13 +549,36 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     const { attempt, location } = matches[0];
     if (attempt.provider !== sample.provider || !['completed', 'failed', 'stopped'].includes(attempt.status)
       || !Number.isSafeInteger(attempt.round) || attempt.round < 1) return [];
-    return ['<li>' + escape(location + ' · Round ' + attempt.round + ' · ' + attempt.name
-      + ' · ' + sample.provider + ' · ' + sample.tokenCount + ' observed tokens') + '</li>'];
-  });
+    const estimate = sample.priceSource === 'bundled_litellm'
+      && typeof sample.estimatedApiCostUsd === 'number'
+      && Number.isFinite(sample.estimatedApiCostUsd) && sample.estimatedApiCostUsd >= 0
+      ? sample.estimatedApiCostUsd : null;
+    return [{ location, round: attempt.round, estimate, html: '<li>' + escape(location + ' · Round ' + attempt.round + ' · ' + attempt.name
+      + ' · ' + sample.provider + ' · ' + sample.tokenCount + ' observed tokens'
+      + (estimate === null ? ' · API cost estimate unknown' : ' · Estimated API cost ' + apiEstimate(estimate))) + '</li>' }];
+  }).slice(0, 128);
+  const costSummary = (rows: typeof logRows): string => {
+    const priced = rows.flatMap(row => row.estimate === null ? [] : [row.estimate]);
+    const sum = priced.reduce((total, cost) => total + cost, 0);
+    return (priced.length && Number.isFinite(sum) ? 'Estimated API cost for priced observations: ' + apiEstimate(sum)
+      : 'API cost estimate unknown') + ' (' + priced.length + '/' + rows.length + ' observed reviewers priced)';
+  };
+  const locationGroups = new Map<string, typeof logRows>();
+  const roundGroups = new Map<string, typeof logRows>();
+  for (const row of logRows) {
+    for (const [groups, key] of [[locationGroups, row.location], [roundGroups, row.location + ' · Round ' + row.round]] as const) {
+      const group = groups.get(key) ?? [];
+      group.push(row);
+      groups.set(key, group);
+    }
+  }
+  const costGroupsHtml = [locationGroups, roundGroups].map(groups =>
+    '<ul>' + Array.from(groups, ([name, rows]) => '<li>' + escape(name + ': ' + costSummary(rows)) + '</li>').join('') + '</ul>').join('');
   const localUsageHtml = logInputs === null ? '' :
     '<section aria-label="Local reviewer usage logs"><h4>Local harness log token observations (not provider billing or approval)</h4>'
     + '<p>Partial current-cycle coverage; hourly log records, not authenticated receipts. Missing or ambiguous usage stays unknown.</p>'
-    + (logRows.length ? '<ul>' + logRows.slice(0, 128).join('') + '</ul>'
+    + '<p>API cost estimates use bundled LiteLLM standard rates, not actual charges or subscription pricing. Unpriced and unobserved attempts are excluded.</p>'
+    + (logRows.length ? '<p>' + escape(costSummary(logRows)) + '</p>' + costGroupsHtml + '<ul>' + logRows.map(row => row.html).join('') + '</ul>'
       : '<p>Local usage unavailable for current reviewers.</p>') + '</section>';
   const usage = inspection.usage;
   const usageHtml = usage

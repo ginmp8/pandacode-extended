@@ -138,7 +138,8 @@ export interface CouncilChildReservation {
 }
 export interface CouncilInspection {
   /** Optional local session log observations; never provider receipts or billing. */
-  localLogObservations?: { workerId: string; provider: 'claude' | 'codex'; tokenCount: number; source: 'local_harness_log' }[];
+  localLogObservations?: { workerId: string; provider: 'claude' | 'codex'; tokenCount: number; source: 'local_harness_log';
+    estimatedApiCostUsd?: number | null; priceSource?: 'bundled_litellm' | null }[];
   /** Native root task identity. Older builds may omit it; that disables verified-pass display. */
   sessionId?: string;
   mode: 'm1' | 'm2' | 'm3' | 'm4' | 'm5' | 'm6' | 'm7';

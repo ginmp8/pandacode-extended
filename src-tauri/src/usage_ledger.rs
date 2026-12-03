@@ -585,6 +585,49 @@ fn council_log_sample(scope: &CouncilLogScope, records: &[Record], book: &pricin
     }, replies.into_keys().collect()))
 }
 
+// Filename correlation is only a discovery hint. Validate the embedded
+// session identity and the exact native attempt window before attribution.
+// The general usage ledger still uses hourly records; Council observations
+// must not import earlier/later turns in the same hour.
+fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut codex = CodexState::default();
+    let mut codex_identity = false;
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+        if scope.agent == Agent::Codex {
+            if entry["type"] == "session_meta" {
+                if codex_identity || entry["payload"]["id"].as_str() != Some(scope.link.as_str()) {
+                    return None;
+                }
+                codex_identity = true;
+                continue;
+            }
+            if !codex_identity { return None; }
+        }
+        let record = match scope.agent {
+            Agent::Claude => parse::claude_line(line),
+            Agent::Codex => parse::codex_line(line, &mut codex),
+        };
+        if let Some(record) = record {
+            if scope.agent == Agent::Claude
+                && entry["sessionId"].as_str() != Some(scope.link.as_str())
+            {
+                return None;
+            }
+            let timestamp = chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str()?)
+                .ok()?.timestamp_millis();
+            if timestamp < scope.started_at || timestamp > scope.ended_at {
+                return None;
+            }
+            records.push(record);
+            if records.len() > 16_384 { return None; }
+        }
+    }
+    if scope.agent == Agent::Codex && !codex_identity { return None; }
+    Some(records)
+}
+
 // Explicit inspector refresh only. Reuse provider log discovery and parsers
 // without reading unrelated sessions or publishing paths or text.
 pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Result<Vec<CouncilLogObservation>> {
@@ -640,16 +683,7 @@ pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Re
             if !after.is_file() || after.len() != metadata.len()
                 || modified_ms(&after) != modified_ms(metadata) { continue; }
             let Ok(content) = std::str::from_utf8(&bytes) else { continue };
-            let mut records = Vec::new();
-            let mut codex = CodexState::default();
-            for line in content.lines() {
-                let record = match scope.agent {
-                    Agent::Claude => parse::claude_line(line),
-                    Agent::Codex => parse::codex_line(line, &mut codex),
-                };
-                if let Some(record) = record { records.push(record); }
-                if records.len() > 16_384 { break; }
-            }
+            let Some(records) = council_log_records(scope, content) else { continue };
             if let Some(sample) = council_log_sample(scope, &records, &book) { samples.push(sample); }
         }
         // A copied Claude reply shared by two reviewers is ambiguous.

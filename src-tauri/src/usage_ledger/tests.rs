@@ -363,3 +363,43 @@ fn council_log_observation_requires_exclusive_window_and_deduplicates_identical_
     let codex_record = Record { key: None, ..record };
     assert_eq!(council_log_sample(&codex, &[codex_record.clone(), codex_record], &book).unwrap().0.token_count, 30);
 }
+
+#[test]
+fn council_log_records_require_embedded_identity_and_exact_attempt_window() {
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_610_000, ended_at: 3_620_000,
+    };
+    let reply = |id: &str, timestamp: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(&claude(
+            "message", "request", timestamp, json!({"input_tokens": 10, "output_tokens": 5}),
+        )).unwrap();
+        value["sessionId"] = json!(id);
+        value.to_string()
+    };
+    let valid = reply(&scope.link, "1970-01-01T01:00:15.000Z");
+    assert_eq!(council_log_records(&scope, &valid).unwrap().len(), 1);
+    // Filename correlation alone must not attribute a copied foreign reply.
+    let foreign = reply("foreign", "1970-01-01T01:00:15.000Z");
+    assert!(council_log_records(&scope, &format!("{valid}\n{foreign}")).is_none());
+    for timestamp in ["1970-01-01T01:00:09.999Z", "1970-01-01T01:00:20.001Z"] {
+        assert!(council_log_records(&scope, &reply(&scope.link, timestamp)).is_none());
+    }
+    let missing = claude("message", "request", "1970-01-01T01:00:15Z",
+        json!({"input_tokens": 10, "output_tokens": 5}));
+    assert!(council_log_records(&scope, &missing).is_none());
+
+    let scope = CouncilLogScope { agent: Agent::Codex, ..scope };
+    let header = |id: &str| json!({"type": "session_meta", "payload": {"id": id}}).to_string();
+    let own = header(&scope.link);
+    let context = codex_context("test-model");
+    let token = codex_tokens("1970-01-01T01:00:15Z", 15, 10, 0, 5);
+    let valid = format!("{own}\n{context}\n{token}");
+    assert_eq!(council_log_records(&scope, &valid).unwrap().len(), 1);
+    assert!(council_log_records(&scope, &format!("{}\n{context}\n{token}", header("foreign"))).is_none());
+    assert!(council_log_records(&scope, &format!("{context}\n{token}")).is_none());
+    assert!(council_log_records(&scope, &format!("{valid}\n{own}")).is_none());
+    let outside = codex_tokens("1970-01-01T01:00:20.001Z", 30, 10, 0, 5);
+    assert!(council_log_records(&scope, &format!("{valid}\n{outside}")).is_none());
+}

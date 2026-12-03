@@ -230,11 +230,18 @@ test('cold team edit stays usable while another provider catalog is pending', as
   }
 });
 
-test('Team recovers from a failed save without changing its state or losing the prompt', async ({ page, teamPreview: _teamPreview }) => {
+for (const [pick, enabled] of [['Balanced team', false], ['No team', true]] as const) {
+  test(`Team recovers from a failed ${pick} save without changing its state or losing the prompt`, async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
   await page.locator('#prompt').fill('Keep this draft');
   const expectOn = (on: boolean) => on ? expect(team).toHaveAttribute('data-on', '') : expect(team).not.toHaveAttribute('data-on');
-  for (const [pick, enabled] of [['Balanced team', false], ['No team', true]] as const) {
+    // Establish the enabled state through the same UI before testing a failed disable.
+    if (enabled) {
+      await chooseTeam(page, 'Balanced team');
+      await expect(teamItem(page, 'Balanced team')).toBeHidden();
+      await expectOn(true);
+    }
+    await expectOn(enabled);
     await page.evaluate(() => { (window as any).__agentTeams.configureError = 'Team save failed'; });
     await chooseTeam(page, pick);
     await expect(page.locator('.floating-menu')).toContainText('Team save failed');
@@ -248,8 +255,8 @@ test('Team recovers from a failed save without changing its state or losing the 
     await chooseTeam(page, pick);
     await expect(teamItem(page, pick)).toBeHidden();
     await expectOn(!enabled);
-  }
-});
+  });
+}
 
 test('Team pending feedback belongs to its task and leaving cancels unsaved setup', async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
@@ -380,6 +387,9 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
   await expect(page.locator('#team-trigger')).not.toHaveAttribute('data-on');
   await expect(modelButton(page)).not.toContainText('Reviewers');
+});
+
+test('a named agent team can be removed using the Team menu', async ({ page, namedTeamPreview: _namedTeamPreview }) => {
   // No team in the Team menu removes an agent team too.
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();
@@ -390,6 +400,9 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
   expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ config: null });
   await expect(modelButton(page)).not.toContainText('Reviewers');
+});
+
+test('a named agent team can be replaced with an automatic team', async ({ page, namedTeamPreview: _namedTeamPreview }) => {
   // A team kind replaces the named team with an automatic one.
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();

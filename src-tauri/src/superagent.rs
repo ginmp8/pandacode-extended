@@ -5059,23 +5059,41 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
     }
     // A failed gateway reservation still consumes its immutable Worker attempt.
     // Do not advertise a retry when admission can never authorize another one.
-    let worker_budget_exhausted: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_tickets t
+    let (worker_budget_invalid, worker_budget_exhausted): (bool, bool) = tx.query_row(
+        "SELECT a.bot_id<>o.coordinator_bot_id
+                   AND (l.max_worker_attempts IS NULL OR l.max_worker_attempts NOT BETWEEN 1 AND 4),
+                COALESCE(a.bot_id<>o.coordinator_bot_id AND l.max_worker_attempts BETWEEN 1 AND 4
+                   AND (SELECT COUNT(*) FROM sa_assignments other
+                        WHERE other.ticket_id=t.id AND other.bot_id<>o.coordinator_bot_id)>=l.max_worker_attempts,0)
+           FROM sa_tickets t
            JOIN sa_orchestrations o ON o.id=t.orchestration_id
            JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
-           JOIN sa_ticket_attempt_limits l ON l.ticket_id=t.id AND l.policy_revision=t.policy_revision
-           WHERE t.id=?1 AND a.id=?2 AND a.bot_id<>o.coordinator_bot_id
-             AND l.max_worker_attempts BETWEEN 1 AND 4
-             AND (SELECT COUNT(*) FROM sa_assignments other
-                  WHERE other.ticket_id=t.id AND other.bot_id<>o.coordinator_bot_id)>=l.max_worker_attempts)",
-        params![ticket_id,assignment_id], |row| row.get(0),
+           LEFT JOIN sa_ticket_attempt_limits l ON l.ticket_id=t.id AND l.policy_revision=t.policy_revision
+           WHERE t.id=?1 AND a.id=?2",
+        params![ticket_id,assignment_id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).map_err(|e| e.to_string())?;
     let unresolved_effects = quarantine_assignment_effects(&tx, ticket_id, now)?;
     let other_running: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_assignments WHERE ticket_id=?1 AND state='running')",
         [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    let recovery_required = unresolved_effects || other_running;
+    // Match callback settlement: a damaged immutable budget or competing
+    // live Assignment is not a retry grant. Keep the conflicting lease
+    // visible for recovery, and revoke the Mandate before clearing the pointer.
+    if worker_budget_invalid || other_running {
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [ticket_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'launch_recovery_invalid',?2,?3)",
+            params![ticket_id, if other_running {
+                "Competing native Assignment remains unsettled; Mandate revoked"
+            } else {
+                "Missing or invalid admitted Worker attempt budget; Mandate revoked"
+            }, now],
+        ).map_err(|e| e.to_string())?;
+    }
+    let recovery_required = unresolved_effects || other_running || worker_budget_invalid;
     let ticket = tx.execute(
         "UPDATE sa_tickets SET state=CASE WHEN ?4 THEN 'blocked' WHEN ?5 OR EXISTS(
              SELECT 1 FROM sa_audit retry WHERE retry.ticket_id=?1
@@ -19046,6 +19064,89 @@ mod tests {
         let (retried, _, _) = retry_blocked(&mut store, &ticket.id, false).unwrap();
         assert_eq!(retried.state, "running");
         assert_ne!(assignment_session(&store, &ticket.id).unwrap(), Some(session));
+    }
+
+    #[test]
+    fn gateway_launch_failure_revokes_invalid_worker_budget_and_denies_recovery() {
+        for (reviewed, desktop) in [(false, false), (true, false), (true, true)] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let running = if reviewed {
+                let (ticket, launched) = admit_role_with_staging(
+                    &mut store, &cfg.id, "Inspect independent components", "invalid-launch-budget",
+                    false, false, true,
+                ).unwrap();
+                assert!(!launched);
+                let plan = work_items::decode_plan(
+                    r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"}]"#,
+                ).unwrap();
+                work_items::plan_batch(&store, &ticket.id, ticket.revision, &plan).unwrap();
+                let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+                let request = if desktop {
+                    headless_dispatch::enqueue_desktop_plan(&store, &ticket.id, revision, "first")
+                } else {
+                    headless_dispatch::enqueue_plan(&store, &ticket.id, revision, "first")
+                }.unwrap();
+                retry_blocked_with_request(&mut store, &ticket.id, revision, false, Some(&request))
+                    .unwrap().0
+            } else {
+                admit(&mut store, &cfg.id, "Inspect checkout", "invalid-launch-budget", false)
+                    .unwrap().0
+            };
+            let id = &running.id;
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert_eq!(store.db.execute(
+                "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1", [id],
+            ).unwrap(), 1);
+            // A known failed gateway reservation must settle, but cannot leave
+            // a damaged immutable grant looking usable for another attempt.
+            fail_launch(&store, &running, "Provider launch failed").unwrap();
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert_eq!(blocked.revision, running.revision + 1);
+            assert!(blocked.active_assignment_id.is_none());
+            assert!(mandate(&store, id).unwrap().revoked);
+            assert_eq!(assignments(&store, id, 10).unwrap()[0].state, "failed");
+            assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert!(headless_dispatch::enqueue(&store, id, blocked.revision, "retry").is_err());
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            assert!(mandate(&reopened, id).unwrap().revoked);
+            assert_eq!(history(&reopened, id, 100).unwrap().iter()
+                .filter(|event| event.kind == "launch_recovery_invalid").count(), 1);
+        }
+    }
+
+    #[test]
+    fn gateway_launch_failure_revokes_conflicting_native_assignments_without_losing_lease() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (running, launched) = admit(
+            &mut store, &cfg.id, "Inspect checkout", "conflicting-launch-failure", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &running.id).unwrap().unwrap();
+        store.db.execute_batch(
+            "DROP TRIGGER sa_project_lease_insert;
+             DROP TRIGGER sa_project_lease_update;",
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_assignments
+             (id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+             VALUES(?1,?2,'router','conflicting-legacy-session','running',2,?3,?3)",
+            params![storage::id(), &running.id, storage::now()],
+        ).unwrap();
+        fail_launch(&store, &running, "Provider launch failed").unwrap();
+        let blocked = get_ticket(&store, &running.id).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert!(blocked.active_assignment_id.is_none());
+        assert!(mandate(&store, &running.id).unwrap().revoked);
+        assert!(has_unsettled_assignment(&store, &blocked).unwrap());
+        assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+        assert!(!on_run_finished(&store, "conflicting-legacy-session", true, "Late result").unwrap());
+        assert!(headless_dispatch::enqueue(&store, &running.id, blocked.revision, "retry").is_err());
+        assert_eq!(history(&store, &running.id, 100).unwrap().iter()
+            .filter(|event| event.kind == "launch_recovery_invalid").count(), 1);
     }
 
     #[test]

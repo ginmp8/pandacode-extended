@@ -1033,6 +1033,12 @@ fn require_complete_accepted_evidence(store: &Store, ticket_id: &str) -> Result<
         if super::accepted_work_item_evidence(store, ticket_id, &item.id)?.is_none() {
             return Err("An accepted WorkItem has no correlated native evidence; recover it before completing the Demand.".into());
         }
+        // A previous acceptance does not prove that the persisted dependency
+        // graph is still valid. Recheck every accepted branch, including
+        // branches unrelated to the last Worker, before final settlement.
+        if !dependencies_have_evidence(store, ticket_id, &item.id)? {
+            return Err("An accepted WorkItem has invalid dependency evidence; recover it before completing the Demand.".into());
+        }
     }
     Ok(())
 }
@@ -1302,6 +1308,32 @@ mod headless_tests {
         // the same explicit operator approval, without replaying either Worker.
         store.db.execute(
             "UPDATE sa_assignments SET result='First evidence' WHERE session_id=?1", [&first_session],
+        ).unwrap();
+        // Even with all individual result digests intact, an already accepted
+        // branch with a missing or cyclic predecessor is not a valid delivery.
+        // Simulate a malformed persisted legacy dependency set after acceptance.
+        for dependency in ["missing-predecessor", accepted_item.id.as_str()] {
+            let dependencies = serde_json::to_string(&[dependency]).unwrap();
+            assert_eq!(store.db.execute(
+                "UPDATE sa_work_item_dependency_sets SET dependencies_json=?2 WHERE item_id=?1",
+                params![&accepted_item.id, dependencies],
+            ).unwrap(), 1);
+            assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+                .contains("An accepted WorkItem has invalid dependency evidence"));
+            let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(unchanged.revision, waiting.revision);
+            assert_eq!(unchanged.state, "waiting_approval");
+            assert_eq!(list(&store, &ticket.id, 100).unwrap().0.iter()
+                .filter(|item| item.state == "accepted").count(), 1);
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",
+                [&ticket.id], |row| row.get::<_, i64>(0),
+            ).unwrap(), 0);
+        }
+        // Restore the original graph, not a replacement acceptance receipt.
+        store.db.execute(
+            "UPDATE sa_work_item_dependency_sets SET dependencies_json='[]' WHERE item_id=?1",
+            [&accepted_item.id],
         ).unwrap();
         assert_eq!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
         assert_eq!(superagent::assignments(&store, &ticket.id, 10).unwrap().len(), 2);

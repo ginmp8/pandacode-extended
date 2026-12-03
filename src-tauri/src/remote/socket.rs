@@ -521,6 +521,16 @@ enum Repeat {
     New,
     Running,
     Answered(Value),
+    Conflict,
+}
+
+// Bind a cached answer to the authenticated request, not merely its caller-supplied id.
+fn request_fingerprint(request: &Request) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(request.key);
+    hash.update(request.message.to_string().as_bytes());
+    hash.finalize().into()
 }
 
 /// Requests by (device, id) for a minute. A viewer retries a request on the relay after its
@@ -528,14 +538,14 @@ enum Repeat {
 /// dropped while the first one runs, so a request never runs twice whichever route carried it.
 #[derive(Default)]
 struct Answers {
-    seen: HashMap<(String, String), (Instant, Seen)>,
+    seen: HashMap<(String, String), (Instant, [u8; 32], Seen)>,
     bytes: usize,
 }
 
 impl Answers {
     fn prune(&mut self, now: Instant) {
         let bytes = &mut self.bytes;
-        self.seen.retain(|_, (at, seen)| {
+        self.seen.retain(|_, (at, _, seen)| {
             let keep = now.saturating_duration_since(*at) < ANSWERED;
             if let (false, Seen::Answered(Some(_), size)) = (keep, seen) {
                 *bytes -= *size;
@@ -544,30 +554,31 @@ impl Answers {
         });
     }
 
-    fn arrive(&mut self, from: &str, id: &str, now: Instant) -> Repeat {
+    fn arrive(&mut self, from: &str, id: &str, now: Instant, fingerprint: [u8; 32]) -> Repeat {
         self.prune(now);
         let key = (from.to_owned(), id.to_owned());
         match self.seen.get(&key) {
-            Some((_, Seen::Running)) => return Repeat::Running,
-            Some((_, Seen::Answered(Some(answer), _))) => return Repeat::Answered(answer.clone()),
-            // Not kept: the copy goes on, and its repeated nonce gets it refused.
-            Some((_, Seen::Answered(None, _))) => return Repeat::New,
+            Some((_, previous, _)) if *previous != fingerprint => return Repeat::Conflict,
+            Some((_, _, Seen::Running)) => return Repeat::Running,
+            Some((_, _, Seen::Answered(Some(answer), _))) => return Repeat::Answered(answer.clone()),
+            // Not kept: refuse without running the same request again.
+            Some((_, _, Seen::Answered(None, _))) => return Repeat::Conflict,
             None => {}
         }
         if self.seen.len() >= MAX_ANSWERED {
-            if let Some(oldest) = self.seen.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
-                if let Some((_, Seen::Answered(Some(_), size))) = self.seen.remove(&oldest) {
+            if let Some(oldest) = self.seen.iter().min_by_key(|(_, (at, _, _))| *at).map(|(key, _)| key.clone()) {
+                if let Some((_, _, Seen::Answered(Some(_), size))) = self.seen.remove(&oldest) {
                     self.bytes -= size;
                 }
             }
         }
-        self.seen.insert(key, (now, Seen::Running));
+        self.seen.insert(key, (now, fingerprint, Seen::Running));
         Repeat::New
     }
 
-    fn answered(&mut self, to: &str, id: &str, answer: &Value, size: usize) {
-        let Some((_, seen)) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
-        if !matches!(seen, Seen::Running) {
+    fn answered(&mut self, to: &str, id: &str, fingerprint: [u8; 32], answer: &Value, size: usize) {
+        let Some((_, previous, seen)) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
+        if *previous != fingerprint || !matches!(seen, Seen::Running) {
             return;
         }
         let kept = self.bytes + size <= MAX_ANSWER_BYTES;
@@ -622,10 +633,11 @@ fn peers() -> std::sync::MutexGuard<'static, (u64, HashMap<String, mpsc::Sender<
 fn queue(app: &tauri::AppHandle, from: &str, (message, key): (Value, crypto::Key)) {
     let request = Request::new(message, key);
     if let Some(id) = request.message["id"].as_str().filter(|id| host::valid_id(id).is_ok()) {
-        let repeat = answers().arrive(from, id, Instant::now());
+        let repeat = answers().arrive(from, id, Instant::now(), request_fingerprint(&request));
         match repeat {
             Repeat::New => {}
             Repeat::Running => return,
+            Repeat::Conflict => return refuse(app, from, request, "That request id has already been used."),
             Repeat::Answered(answer) => {
                 // The device may have lost access since: check as a new request would be.
                 let answer = cached_reply(id, answer, still_allowed(app, from, &request.message));
@@ -956,15 +968,15 @@ fn stamp(message: &Value, now_ms: i64) -> Value {
 /// device's direct link when one is up, else on the relay socket. Replies go straight out;
 /// only mirrored event frames use the 100 ms flush.
 fn send_sealed(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value) -> Result<SendStats> {
-    seal_and_send(app, to, key, message, true, None)
+    seal_and_send(app, to, key, message, true, None, None)
 }
 
 /// [`send_sealed`] for a reply to `request`, packed exactly when the request said `"z": 1`.
 fn send_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<SendStats> {
-    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1))
+    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1), Some(request_fingerprint(request)))
 }
 
-fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>) -> Result<SendStats> {
+fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>, fingerprint: Option<[u8; 32]>) -> Result<SendStats> {
     let me = remote(app).device_id();
     let json_started = Instant::now();
     let plain = stamp(message, chrono::Utc::now().timestamp_millis()).to_string();
@@ -986,8 +998,8 @@ fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &
     let frame_bytes = frame.len();
     let stats = SendStats { payload_bytes, frame_bytes, json_micros, seal_micros };
     let id = message["id"].as_str();
-    if let (Some("res"), Some(id)) = (message["type"].as_str(), id) {
-        answers().answered(to, id, message, payload_bytes);
+    if let (Some("res"), Some(id), Some(fingerprint)) = (message["type"].as_str(), id, fingerprint) {
+        answers().answered(to, id, fingerprint, message, payload_bytes);
     }
     if !direct {
         return relay(app, frame).map(|_| stats);
@@ -1022,12 +1034,37 @@ pub(crate) fn send_to_device(app: &tauri::AppHandle, to: &str, message: &Value) 
 pub(super) fn send_relay(app: &tauri::AppHandle, to: &str, message: &Value) -> Result<()> {
     remote(app).lock().callable(to)?;
     let key = peer_key(app, to)?;
-    seal_and_send(app, to, &key, message, false, None).map(|_| ())
+    seal_and_send(app, to, &key, message, false, None, None).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_cache_binds_answer_to_authenticated_request_and_preserves_original() {
+        let now = Instant::now();
+        let original = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"one"}}), [1; 32]);
+        let changed = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"two"}}), [1; 32]);
+        let rekeyed = Request::new(original.message.clone(), [2; 32]);
+        let a = request_fingerprint(&original);
+        let b = request_fingerprint(&changed);
+        let c = request_fingerprint(&rekeyed);
+        let mut cache = Answers::default();
+        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::New));
+        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Running));
+        assert!(matches!(cache.arrive("peer", "same", now, b), Repeat::Conflict));
+        cache.answered("peer", "same", b, &json!({"error":"conflict"}), 20);
+        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Running));
+        let answer = json!({"result":"original"});
+        cache.answered("peer", "same", a, &answer, 20);
+        assert!(matches!(cache.arrive("peer", "same", now, b), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, c), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, a), Repeat::Answered(value) if value == answer));
+        assert!(matches!(cache.arrive("other", "same", now, a), Repeat::New));
+        cache.answered("other", "same", a, &answer, MAX_ANSWER_BYTES + 1);
+        assert!(matches!(cache.arrive("other", "same", now, a), Repeat::Conflict));
+    }
 
     #[test]
     fn only_peers_that_ask_get_packed_frames() {

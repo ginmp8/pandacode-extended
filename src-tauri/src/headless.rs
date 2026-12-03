@@ -3219,9 +3219,10 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --restore-demand <id> <revision>
                          Restore the archived Demand to native history with revision protection.
   --quarantine-detached-ticket <id> <revision>
+                         Interrupt a running Ticket whose sole active Assignment lost its
+                         provider session or exact native task thread; never replay effects.
   --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256>
-                         Interrupt a running Ticket whose sole active Assignment has a
-                         missing provider session; never replay effects.
+                         Quarantine one exact pending effect; its remote outcome is unknown.
   --quarantine-expired-ticket <id> <revision>
                          Revoke one expired or invalid-clock running native assignment;
                          the live server handles provider cancellation. No replay.

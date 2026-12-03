@@ -156,24 +156,28 @@ requires no such live-host check. The returned Ticket revision and unresolved
 effect count describe the Stop transaction itself, not a subsequent archive or
 reconciliation by another process.
 
-### Quarantine a running Ticket's detached native session
+### Quarantine a running Ticket's detached native session or task thread
 
 When recovery inspection reports one running native Assignment whose `sessions`
-record is missing, a local operator can explicitly quarantine that anomaly at
-the current Ticket revision:
+record is missing or whose exact native task thread was detached or remapped
+(`activeNativeThreadDetached: true`), a local operator can explicitly quarantine
+that anomaly at the current Ticket revision:
 
 ```sh
 pandacode serve --list-recovery-inbox
 pandacode serve --quarantine-detached-ticket <ticket-id> <expected-revision>
 ```
 
-The transaction requires exactly one linked running Assignment with a missing
-session record. It revokes its Mandate, interrupts the Ticket and Assignment,
-marks pending external effects `uncertain`, increments the Ticket revision
-and records an audit. Healthy sessions, multiple attempts, stale revisions
-and audit failures abort without a partial transition. The CLI does **not**
-stop a live external provider, launch work, acknowledge a remote effect or
-allow automatic replay. Uncertain effects need independent reconciliation.
+The write transaction requires exactly one linked running Assignment with a
+missing session record or a failed exact task-thread identity check. It revokes
+its Mandate, interrupts the Ticket and Assignment, marks pending external
+effects `uncertain`, increments the Ticket revision and records an audit.
+Healthy or repaired threads, multiple active attempts, stale revisions and
+audit failures abort without a partial transition. The response distinguishes
+`missing_native_session` from `detached_native_thread` and requires live-host
+verification. The CLI does **not** stop a live external provider, launch work,
+acknowledge a remote effect or allow automatic replay. Uncertain effects need
+independent reconciliation.
 
 ### Quarantine an orphaned running Ticket
 

@@ -1587,18 +1587,24 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
     // provider/tool authority (disabled Team, paused bot, stale role/profile,
     // changed policy or detached task thread). Reuse admission enforcement
     // rather than presenting an invalid provider as healthy.
-    let active_read_only_authorized = if ticket.state == "running" && consistent {
-        let session_id: Option<String> = store.db.query_row(
-            "SELECT session_id FROM sa_assignments
-             WHERE ticket_id=?1 AND id=?2 AND state='running'",
-            params![&ticket.id, ticket.active_assignment_id.as_deref()],
-            |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        session_id.as_deref().is_some_and(|id|
-            matches!(read_only_policy(store, id), Ok(Some(_))))
-    } else {
-        false
-    };
+    let (active_read_only_authorized, active_native_thread_detached) =
+        if ticket.state == "running" && consistent {
+            let session_id: Option<String> = store.db.query_row(
+                "SELECT session_id FROM sa_assignments
+                 WHERE ticket_id=?1 AND id=?2 AND state='running'",
+                params![&ticket.id, ticket.active_assignment_id.as_deref()],
+                |row| row.get(0),
+            ).optional().map_err(|e| e.to_string())?;
+            match session_id.as_deref() {
+                Some(id) => (
+                    matches!(read_only_policy(store, id), Ok(Some(_))),
+                    !assignment_thread_current(store, id, &ticket.id)?,
+                ),
+                None => (false, false),
+            }
+        } else {
+            (false, false)
+        };
     // Detached operator quarantine revokes durable authority, but cannot
     // confirm that a provider in another process has actually stopped.
     let unverified_effect_host = pending + uncertain > 0
@@ -1668,6 +1674,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         "activeAssignmentLinked": active_linked == 1,
         "assignmentStateConsistent": consistent,
         "activeNativeReadOnlyAdmissionValid": active_read_only_authorized,
+        "activeNativeThreadDetached": active_native_thread_detached,
         "pendingExternalEffects": pending,
         "uncertainExternalEffects": uncertain,
         "requiresIndependentRemoteReconciliation": pending + uncertain > 0,
@@ -3015,13 +3022,18 @@ pub(crate) fn headless_quarantine_orphan_running_ticket(
 }
 
 /// Quarantine an explicit, revisioned running Ticket whose single active native
-/// Assignment has no SQLite provider session. The detached process never
-/// claims a provider was stopped, replays a remote effect or grants a retry.
+/// Assignment lost its SQLite provider session or exact native task thread.
+/// The detached process never claims a provider was stopped, replays a remote
+/// effect or grants a retry.
 pub(crate) fn headless_quarantine_detached_ticket(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
-    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    // A detached operator may compete with the owning host restoring a
+    // thread. Hold the write transaction before verifying either identity.
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e| e.to_string())?;
     let (state, revision, active): (String, i64, Option<String>) = tx.query_row(
         "SELECT state,revision,active_assignment_id FROM sa_tickets WHERE id=?1",
         [ticket_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
@@ -3031,21 +3043,32 @@ pub(crate) fn headless_quarantine_detached_ticket(
         return Err("SuperAgent Ticket revision changed before quarantine.".into());
     }
     if state != "running" {
-        return Err("Only a running Ticket with a detached session may be quarantined.".into());
+        return Err("Only a running Ticket with a detached session or thread may be quarantined.".into());
     }
     let active = active.ok_or("Missing active Assignment; inspect recovery state first.")?;
-    let (running, linked, missing): (i64,i64,i64) = tx.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN a.id=?2 THEN 1 ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN a.id=?2 AND s.id IS NULL THEN 1 ELSE 0 END),0)
-         FROM sa_assignments a LEFT JOIN sessions s ON s.id=a.session_id
-         WHERE a.ticket_id=?1 AND a.state='running'",
-        params![ticket_id,&active],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    let running: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1 AND state='running'",
+        [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    if running != 1 || linked != 1 || missing != 1 {
-        return Err("Expected exactly one linked running Assignment with a missing native session.".into());
+    let linked: Option<(String, bool)> = tx.query_row(
+        "SELECT a.session_id,s.id IS NULL
+         FROM sa_assignments a LEFT JOIN sessions s ON s.id=a.session_id
+         WHERE a.ticket_id=?1 AND a.id=?2 AND a.state='running'",
+        params![ticket_id,&active], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((session_id, missing_session)) = linked else {
+        return Err("Expected exactly one linked running Assignment.".into());
+    };
+    if running != 1 {
+        return Err("Expected exactly one linked running Assignment.".into());
     }
+    let detachment_reason = if missing_session {
+        "missing_native_session"
+    } else if !assignment_thread_current(&store, &session_id, ticket_id)? {
+        "detached_native_thread"
+    } else {
+        return Err("Native session and task thread are still linked; quarantine denied.".into());
+    };
     let now=storage::now();
     if tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",[ticket_id])
         .map_err(|e| e.to_string())? != 1 {
@@ -3073,16 +3096,19 @@ pub(crate) fn headless_quarantine_detached_ticket(
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-         VALUES(?1,'headless_detached_quarantined',
-           'Missing native session; revoked without provider or effect replay',?2)",
-        params![ticket_id,now],
+         VALUES(?1,'headless_detached_quarantined',?2,?3)",
+        params![ticket_id,
+            format!("{detachment_reason}; revoked without provider or effect replay"),
+            now],
     ).map_err(|e| e.to_string())?;
     headless_dispatch::reject_stale_pending(&tx, ticket_id, now)?;
     tx.commit().map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId":ticket_id,"state":"interrupted","revision":revision+1,
         "quarantinedAssignments":1,"pendingEffectsMarkedUncertain":uncertain,
+        "detachmentReason":detachment_reason,
         "providerStoppedByCommand":false,"liveProviderState":"unknown",
+        "requiresLiveHostVerification":true,
         "externalEffectReplayAllowed":false
     })).map_err(|e| e.to_string())
 }
@@ -11092,6 +11118,82 @@ mod tests {
             [&ticket.id],|r|r.get::<_,String>(0),
         ).unwrap(),"uncertain");
         assert!(!list_headless_recovery_inbox(&path).unwrap().contains("Private detached objective"));
+    }
+
+    #[test]
+    fn headless_detached_thread_quarantine_rechecks_restored_identity_and_revokes_atomically() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &cfg.id, "Inspect workspace",
+            "headless-detached-thread", false).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let original: String = store.db.query_row(
+            "SELECT external_id FROM bot_threads WHERE session_id=?1 AND channel_id=?2",
+            params![&session,CHANNEL], |row| row.get(0),
+        ).unwrap();
+        let remap = |store: &Store, external_id: &str| {
+            assert_eq!(store.db.execute(
+                "UPDATE bot_threads SET external_id=?2 WHERE session_id=?1 AND channel_id=?3",
+                params![&session,external_id,CHANNEL],
+            ).unwrap(), 1);
+        };
+        remap(&store, "unrelated-ticket");
+        let observed = headless_recovery_summary(
+            &store, &get_ticket(&store,&ticket.id).unwrap(), storage::now(),
+        ).unwrap();
+        assert_eq!(observed["missingNativeSessions"], 0);
+        assert_eq!(observed["activeNativeThreadDetached"], true);
+        assert_eq!(observed["activeNativeReadOnlyAdmissionValid"], false);
+        assert!(list_headless_recovery_inbox(&store.path).unwrap().contains(&ticket.id));
+        // A stale observation cannot revoke a thread that the owner repaired.
+        remap(&store, &original);
+        assert!(headless_quarantine_detached_ticket(&store.path,&ticket.id,revision).is_err());
+        assert!(!mandate(&store,&ticket.id).unwrap().revoked);
+        remap(&store, "unrelated-ticket");
+        assert!(headless_quarantine_detached_ticket(&store.path,&ticket.id,revision+1).is_err());
+        let now = storage::now();
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts
+             (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'thread-effect',?2,'pending',?3,?3)",
+            params![&ticket.id,"a".repeat(64),now],
+        ).unwrap();
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_detached_thread_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_detached_quarantined'
+             BEGIN SELECT RAISE(ABORT,'test audit unavailable'); END;",
+        ).unwrap();
+        assert!(headless_quarantine_detached_ticket(&store.path,&ticket.id,revision).is_err());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"running");
+        assert_eq!(assignments(&store,&ticket.id,10).unwrap()[0].state,"running");
+        assert!(!mandate(&store,&ticket.id).unwrap().revoked);
+        assert_eq!(effects::receipt_history(&store,&ticket.id,10).unwrap()[0].state,"pending");
+        store.db.execute_batch("DROP TRIGGER reject_detached_thread_audit").unwrap();
+        let result: serde_json::Value = serde_json::from_str(
+            &headless_quarantine_detached_ticket(&store.path,&ticket.id,revision).unwrap(),
+        ).unwrap();
+        assert_eq!(result["detachmentReason"],"detached_native_thread");
+        assert_eq!(result["requiresLiveHostVerification"],true);
+        assert_eq!(result["providerStoppedByCommand"],false);
+        assert_eq!(result["pendingEffectsMarkedUncertain"],1);
+        assert_eq!(result["externalEffectReplayAllowed"],false);
+        assert!(headless_quarantine_detached_ticket(&store.path,&ticket.id,revision).is_err());
+        assert!(headless_cancelled_assignments(&store,std::slice::from_ref(&session))
+            .unwrap().contains(&session));
+        assert!(read_only_policy(&store,&session).is_err());
+        let _ = on_run_finished(&store,&session,true,"Late result");
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"interrupted");
+        assert_eq!(history(&store,&ticket.id,20).unwrap().iter()
+            .filter(|entry| entry.kind=="headless_detached_quarantined").count(),1);
+        let path = store.path.clone();
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert!(mandate(&reopened,&ticket.id).unwrap().revoked);
+        assert_eq!(assignments(&reopened,&ticket.id,10).unwrap()[0].state,"interrupted");
+        assert_eq!(effects::receipt_history(&reopened,&ticket.id,10).unwrap()[0].state,"uncertain");
+        assert!(read_only_policy(&reopened,&session).is_err());
     }
 
     #[test]

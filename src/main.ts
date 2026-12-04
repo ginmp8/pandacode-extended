@@ -7366,7 +7366,21 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const expectedSessionId = element.closest<HTMLElement>('.bc-council-summary')
         ?.querySelector<HTMLButtonElement>('[data-action="channel-council-report"]')
         ?.dataset.sessionId?.trim();
-      if (!deliveryId || !channelId || !expectedSessionId) break;
+      const row = element.closest<HTMLElement>('.bc-assigned[data-message-id]');
+      const detail = state.sharedChannelDetail;
+      const matches = detail?.messages.filter(message => message.id === deliveryId) ?? [];
+      const message = matches[0];
+      // DOM data only identifies the user's intent. The current native Channel
+      // projection must independently corroborate the delivery, cycle and artifact.
+      // Native inspection still performs its own authorization on every read.
+      if (!deliveryId || !channelId || !expectedSessionId
+        || !element.isConnected || row?.dataset.messageId !== deliveryId
+        || row.closest<HTMLElement>('.bc-channel')?.dataset.channelId !== channelId
+        || detail?.id !== channelId || detail.councilEvidenceUnavailable || matches.length !== 1
+        || (message.kind !== 'assigned' && message.kind !== 'direct_delegation')
+        || !message.council || message.council.sessionId !== expectedSessionId
+        || !message.council.cycleId || message.council.cycleId !== row.dataset.councilCycleId
+        || !message.council.artifactRevision || message.council.artifactRevision !== row.dataset.councilArtifactRevision) break;
       // Native resolves and revalidates the delivery's owning channel, policy,
       // isolated task and frozen cycle. DOM-provided task ids have no authority.
       const dialog = modal('Council inspection',

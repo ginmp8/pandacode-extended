@@ -41,6 +41,10 @@ async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | '
     council: { cycleId: 'cycle-one', sessionId, state,
       round: 1, target: 9, lowest, artifactRevision: 'artifact', acceptanceRevision, reviewers: [] },
   };
+  await seedPreviewChannelDelivery(page, delivery);
+}
+
+async function seedPreviewChannelDelivery(page: Page, delivery: object): Promise<void> {
   await page.route('**/src/preview-bots.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
@@ -2115,6 +2119,30 @@ test.describe('shared bot channels', () => {
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
+    const inspect = page.getByRole('button', { name: 'Inspect Council evidence' });
+    const dialogLocator = page.getByRole('dialog', { name: 'Council inspection' });
+    // A stale or altered DOM row must not initiate a native evidence request.
+    // Check each identity field before exercising the legitimate read below.
+    for (const [attribute, replacement] of [
+      ['data-delivery-id', 'other-delivery'],
+      ['data-council-cycle-id', 'other-cycle'],
+      ['data-council-artifact-revision', 'other-revision'],
+      ['data-session-id', 'other-channel-root'],
+    ]) {
+      const opened = await inspect.evaluate((button, [key, value]) => {
+        const row = button.closest('.bc-assigned')!;
+        const target = key === 'data-delivery-id' ? button : key === 'data-session-id'
+          ? row.querySelector('[data-action="channel-council-report"]')! : row;
+        const original = target.getAttribute(key)!;
+        target.setAttribute(key, value);
+        (button as HTMLButtonElement).click();
+        const visible = !!document.querySelector('#dialog[open][aria-label="Council inspection"]');
+        target.setAttribute(key, original);
+        return visible;
+      }, [attribute, replacement]);
+      expect(opened, attribute).toBe(false);
+      await expect(dialogLocator).toBeHidden();
+    }
     // A foreign response on the FIRST native read must never become the bound
     // Channel task or display its private findings/approval.
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);
@@ -2191,36 +2219,25 @@ test.describe('shared bot channels', () => {
   test('bot collaboration: narrow Channel Council keeps long reviewer identities and inspection actions within the thread', async ({ page }) => {
     test.setTimeout(60_000);
     await page.setViewportSize({ width: 320, height: 640 });
+    const longName = 'SpecialistSecurityReviewerWithAnUnbrokenDisplayName'.repeat(4);
+    // Seed the preview's authoritative delivery, rather than appending a DOM
+    // row that the next legitimate Channel refresh must remove.
+    await seedPreviewChannelDelivery(page, {
+      id: 'long-council-delivery', kind: 'assigned', authorBotId: null,
+      text: '', status: 'Completed', createdAt: 1,
+      council: {
+        cycleId: 'cycle-one', sessionId: 'task-owned-channel-session',
+        state: 'Reviewing', round: 1, target: 9, lowest: null,
+        artifactRevision: 'frozen-revision', reviewers: [{
+          botId: 'security-bot', name: longName, lens: longName,
+          round: 1, score: null, skills: [],
+        }],
+      },
+    });
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
-    // Channel rendering is async at narrow widths; fixture insertion must
-    // target the real, visible thread rather than racing the navigation.
     await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
-    await page.evaluate(async () => {
-      const { sharedChannelThreadHtml } = await import('/src/bot-shared-channels.ts');
-      const longName = 'SpecialistSecurityReviewerWithAnUnbrokenDisplayName'.repeat(4);
-      const wrapper = document.createElement('div');
-      wrapper.innerHTML = sharedChannelThreadHtml({
-        id: 'channel-one', name: 'launch', memberIds: [], leadBotId: null,
-        archived: false, updatedAt: 1, activeBotIds: [],
-        messages: [{
-          id: 'long-council-delivery', kind: 'assigned', authorBotId: null,
-          text: '', status: 'Completed', createdAt: 1,
-          council: {
-            cycleId: 'cycle-one', sessionId: 'task-owned-channel-session',
-            state: 'Reviewing', round: 1, target: 9, lowest: null,
-            artifactRevision: 'frozen-revision', reviewers: [{
-              botId: 'security-bot', name: longName, lens: longName,
-              round: 1, score: null, skills: [],
-            }],
-          },
-        }],
-      }, []);
-      const assignment = wrapper.querySelector('.bc-assigned');
-      const history = document.querySelector('.bc-history');
-      if (!assignment || !history) throw new Error('Channel assignment fixture is missing');
-      history.append(assignment);
-    });
+    await refreshUnchangedChannel(page, 'sample-launch');
     const assignment = page.locator('.bc-history .bc-assigned[data-message-id="long-council-delivery"]');
     const inspector = assignment.getByRole('button', { name: 'Inspect Council evidence' });
     await expect(assignment.locator('.bc-council-reviewers')).toContainText('SpecialistSecurityReviewer');

@@ -176,6 +176,20 @@ const state = {
 };
 // A pending Channel settings read belongs to one navigation/modal intent.
 let sharedChannelSettingsIntent = 0;
+type ChannelInspectionBinding = { channelId: string; deliveryId: string; sessionId: string; cycleId: string; artifactRevision: string };
+const channelInspectionBindings = new WeakMap<HTMLElement, ChannelInspectionBinding>();
+
+/** The current native detail, not mutable DOM attributes, corroborates a bound review. */
+function channelInspectionMatches(detail: SharedChannelDetail | null, binding: ChannelInspectionBinding): boolean {
+  if (detail?.id !== binding.channelId || detail.councilEvidenceUnavailable) return false;
+  const matches = detail.messages.filter(message => message.id === binding.deliveryId);
+  if (matches.length !== 1) return false;
+  const message = matches[0];
+  return (message.kind === 'assigned' || message.kind === 'direct_delegation')
+    && message.council?.sessionId === binding.sessionId
+    && message.council.cycleId === binding.cycleId
+    && message.council.artifactRevision === binding.artifactRevision;
+}
 let renderFrame = 0;
 /** Shows the open thread's scene behind the conversation (set once the sky mounts; `renderTranscript` calls it). */
 let showThreadScene: (id: string | null) => void = () => {};
@@ -6987,6 +7001,15 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     const detail = await readSharedChannelDetail(call, channelId, state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE);
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
     state.sharedChannelDetail = detail;
+    const dialog = document.querySelector<HTMLDialogElement>('#dialog[open]');
+    const inspectorHost = dialog?.querySelector<HTMLElement>('.bc-council-inspector-host');
+    const inspection = inspectorHost && channelInspectionBindings.get(inspectorHost);
+    if (inspectorHost && inspection?.channelId === channelId && !channelInspectionMatches(detail, inspection)) {
+      // A valid detail can revoke a previous cycle or delivery, too. Detach
+      // its evidence immediately so an older native read cannot restore it.
+      inspectorHost.replaceChildren();
+      closeModal();
+    }
     const acceptance = document.querySelector<HTMLFormElement>('#dialog[open] .bc-council-accept-form');
     if (acceptance?.dataset.channelId === channelId
       && !sharedChannelCouncilAcceptanceIsCurrent(detail, acceptance.dataset.deliveryId ?? '', acceptance.dataset.acceptanceRevision ?? '')) {
@@ -7417,11 +7440,23 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const dialog = modal('Council inspection',
         '<div class="bc-council-inspector-host" role="region" aria-label="Native Council evidence"></div>',
         'bc-council-inspector-dialog');
-      const inspector = createCouncilInspector(includeLocalUsage =>
-        call<import('./architect-types').CouncilInspection>('bot_shared_channel_council_inspect',
-          { channelId, deliveryId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) }), expectedSessionId);
+      const binding: ChannelInspectionBinding = { channelId, deliveryId, sessionId: expectedSessionId,
+        cycleId: message.council.cycleId, artifactRevision: message.council.artifactRevision };
+      const inspector = createCouncilInspector(async includeLocalUsage => {
+        const stillCurrent = () => state.sharedChannelId !== channelId
+          || channelInspectionMatches(state.sharedChannelDetail, binding);
+        if (!stillCurrent()) throw new Error('Council delivery changed.');
+        const result = await call<import('./architect-types').CouncilInspection>('bot_shared_channel_council_inspect',
+          { channelId, deliveryId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) });
+        if (!stillCurrent()) throw new Error('Council delivery changed.');
+        return result;
+      }, expectedSessionId);
       const host = dialog.querySelector<HTMLElement>('.bc-council-inspector-host');
-      if (host) { host.dataset.channelId = channelId; host.append(inspector); }
+      if (host) {
+        host.dataset.channelId = channelId;
+        channelInspectionBindings.set(host, binding);
+        host.append(inspector);
+      }
       const summary = inspector.querySelector<HTMLElement>('summary');
       summary?.focus();
       summary?.click();
@@ -7435,15 +7470,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const cycleId = row?.dataset.councilCycleId;
       const revision = row?.dataset.councilArtifactRevision;
       if (!channelId || !deliveryId || !taskId || !cycleId || !revision) break;
-      const matchesDelivery = (detail: SharedChannelDetail | null): boolean => {
-        if (detail?.id !== channelId || detail.councilEvidenceUnavailable) return false;
-        const matches = detail.messages.filter(message => message.id === deliveryId);
-        if (matches.length !== 1) return false;
-        const message = matches[0];
-        return (message.kind === 'assigned' || message.kind === 'direct_delegation')
-          && message.council?.sessionId === taskId && message.council.cycleId === cycleId
-          && message.council.artifactRevision === revision;
-      };
+      const binding: ChannelInspectionBinding = { channelId, deliveryId, sessionId: taskId, cycleId, artifactRevision: revision };
+      const matchesDelivery = (detail: SharedChannelDetail | null): boolean => channelInspectionMatches(detail, binding);
       // Validate the live DOM only when capturing the click. A native refresh
       // may replace the row while the report's authority check is in flight.
       // After that point the frozen intent and current native delivery, not

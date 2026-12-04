@@ -1839,6 +1839,50 @@ test.describe('shared bot channels', () => {
     await expect(prompt).toHaveValue('Keep this unsent message.');
   });
 
+  test('valid Channel refresh revokes a superseded Council inspection and fences late evidence', async ({ page }) => {
+    test.setTimeout(60_000);
+    await seedCouncilDelivery(page, 'Reviewing', null);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_detail' && window.__replacementInspectionDetail) return structuredClone(window.__replacementInspectionDetail);\n"
+          + "if (command === 'bot_shared_channel_council_inspect') return await new Promise(resolve => { (window.__inspectionResolvers ??= []).push(resolve); window.__releaseOldInspection = value => window.__inspectionResolvers.splice(0).forEach(release => release(value)); });\n" + match,
+      );
+      if (body === source) throw new Error('Channel inspection replacement interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const channel = page.locator('.bc-channel');
+    await channel.getByRole('button', { name: 'Inspect Council evidence' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Council inspection' });
+    await expect(dialog).toBeVisible();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseOldInspection)).toBe('function');
+    // The same root session is no longer the same frozen delivery revision.
+    // Return a valid detail while the previous inspection remains pending.
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__replacementInspectionDetail = { id: 'sample-launch', name: 'launch', memberIds: [],
+        leadBotId: null, archived: false, updatedAt: 2, activeBotIds: [], messages: [{
+          id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'In progress', createdAt: 1,
+          council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Reviewing', round: 2,
+            target: 9, lowest: null, artifactRevision: 'artifact-two', reviewers: [] },
+        }] };
+      w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+    });
+    await expect(channel.locator('.bc-assigned')).toHaveAttribute('data-council-artifact-revision', 'artifact-two');
+    await expect(dialog).toBeHidden();
+    await page.evaluate(() => {
+      (window as any).__releaseOldInspection({ sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
+        status: { state: 'passed', round: 1, lowest: 9.9, target: 9, stale: false },
+        verifiedPass: true, criteria: [], attempts: [], reservedChildren: [] });
+    });
+    await expect(page.locator('#dialog .bc-council-inspector-host .council-inspection')).toHaveCount(0);
+    await expect(channel.getByRole('button', { name: 'Inspect Council evidence' })).toBeVisible();
+  });
+
   test('valid Channel refresh revokes a superseded Council exception without accepting it', async ({ page }) => {
     test.setTimeout(60_000);
     await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');

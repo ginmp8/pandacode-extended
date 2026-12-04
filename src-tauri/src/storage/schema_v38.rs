@@ -107,8 +107,8 @@ macro_rules! team_meta_upsert {
 /// sync fires first, sees `skip_sync=1` and skips, and clear then resets it to 0. Any other write
 /// (raw SQL, `INSERT`, a remote import) leaves `skip_sync=0` and is parsed by the triggers.
 ///
-/// Current-schema repair recreates all triggers and resynchronizes the tracker rows.
-/// Prunes probe base rows by primary key. Backfill is the only full pass over the base tables.
+/// Repair recreates every mismatched tracker core and backfills from the base tables, including
+/// rows missing from the 0.3.161–0.3.164 trackers. Recovery starts only after this commits.
 macro_rules! running_tools_objects {
     () => {
         concat!("
@@ -184,7 +184,12 @@ macro_rules! resync_architect_team_meta {
         concat!("
 DELETE FROM architect_team_meta WHERE NOT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=architect_team_meta.session_id);
 INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync)
-  SELECT session_id,", team_meta_values!("content"), " FROM architect_teams WHERE true", team_meta_upsert!(), ";")
+  SELECT session_id,", team_meta_values!("content"), " FROM architect_teams WHERE true", team_meta_upsert!(), "
+  WHERE architect_team_meta.status IS NOT excluded.status
+    OR typeof(architect_team_meta.status) <> typeof(excluded.status)
+    OR architect_team_meta.valid_json IS NOT excluded.valid_json
+    OR architect_team_meta.needs_legacy_cutoff IS NOT excluded.needs_legacy_cutoff
+    OR architect_team_meta.skip_sync IS NOT 0;")
     };
 }
 
@@ -202,6 +207,7 @@ const UPDATE_TRIGGER_ORDER: [(&str, &str); 3] = [
     ("architect_team_meta_update_clear", "architect_team_meta_update_sync"),
 ];
 
+/// Reinstall the triggers in their canonical order and rebuild all tracker rows from source.
 const SCHEMA_38_RUNNING: &str = concat!("
 DROP TRIGGER IF EXISTS running_tools_insert;
 DROP TRIGGER IF EXISTS running_tools_update_start;
@@ -361,7 +367,7 @@ macro_rules! settle_tool_update {
     };
 }
 macro_rules! settle_tool_set {
-    ($sessions:literal) => {
+    ($sessions:expr) => {
         // `NOT INDEXED` keeps the lookup on the message IDs supplied by the tracker.
         settle_tool_update!(" NOT INDEXED", concat!("id IN (SELECT message_id FROM running_tools WHERE ", $sessions, ") AND ", $sessions))
     };
@@ -382,17 +388,44 @@ macro_rules! settle_subagent_set {
 // row itself, so a stale tracker entry (left by a write that bypassed the triggers) never fails a
 // finished tool, a non-tool row or a snapshot missing `$.type`/`$.version`, nor stops a settled
 // subagent.
+//
+// The startup passes (`*_ACTIVE`, `*_ALL`, tracked or on the base tables) apply the same machine
+// exception as `settle_restarting_sessions`: a retained task (`sql::retained_session!`, a machine
+// thread or an unreadable `remote_device`) keeps its running tools and subagents, since its host
+// still runs them. Tools are settled only for restarting tasks; subagents of idle tasks too.
 const SETTLE_TOOLS_ONE: &str = settle_tool_set!("session_id=?1");
-const SETTLE_TOOLS_ACTIVE: &str = settle_tool_set!("session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))");
+const SETTLE_TOOLS_ACTIVE: &str = settle_tool_set!(super::sql::restarting_sources!());
 const SETTLE_SUBAGENTS_ONE: &str = concat!(settle_subagent_set!(), "session_id=?1 AND id IN (SELECT id FROM running_subagents WHERE session_id=?1) AND ", running_subagent!(""));
-const SETTLE_SUBAGENTS_ALL: &str = concat!(settle_subagent_set!(), "(session_id,id) IN (SELECT session_id,id FROM running_subagents) AND ", running_subagent!(""));
+const SETTLE_SUBAGENTS_ALL: &str = concat!(settle_subagent_set!(), "(session_id,id) IN (SELECT session_id,id FROM running_subagents) AND ", super::sql::unretained_sources!(), " AND ", running_subagent!(""));
 // The same updates on the base tables, for a newer schema without a usable tracker.
 const SETTLE_TOOLS_ONE_BASE: &str = settle_tool_update!("", "session_id=?1");
-const SETTLE_TOOLS_ACTIVE_BASE: &str = settle_tool_update!("", "session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))");
+const SETTLE_TOOLS_ACTIVE_BASE: &str = SETTLE_TOOLS_RESTARTING;
 const SETTLE_SUBAGENTS_ONE_BASE: &str = concat!(settle_subagent_set!(), "session_id=?1 AND ", running_subagent!(""));
-const SETTLE_SUBAGENTS_ALL_BASE: &str = concat!(settle_subagent_set!(), running_subagent!(""));
+const SETTLE_SUBAGENTS_ALL_BASE: &str = concat!(settle_subagent_set!(), super::sql::unretained_sources!(), " AND ", running_subagent!(""));
 
-/// Fails running tools for one task or for all running and waiting tasks at startup.
+// Even canonical triggers can have missing tracker entries. Look up source rows only
+// for sessions this transaction will interrupt, before changing their status.
+const SETTLE_TOOLS_RESTARTING: &str = settle_tool_update!("", super::sql::restarting_sources!());
+const SETTLE_SUBAGENTS_RESTARTING: &str = concat!(settle_subagent_set!(), super::sql::restarting_sources!(), " AND ", running_subagent!(""));
+
+pub(super) fn settle_restarting_sessions(db: &Connection, notice: &str) -> rusqlite::Result<()> {
+    db.execute(SETTLE_TOOLS_RESTARTING, params![None::<&str>, notice])?;
+    db.execute(SETTLE_SUBAGENTS_RESTARTING, params![None::<&str>, "stopped", now()])?;
+    db.execute(super::sql::INTERRUPT_TEAMS_RESTARTING, [])?;
+    Ok(())
+}
+
+// A stale tracker row can carry any status, even with canonical triggers and skip_sync=0.
+const RECONCILE_TEAM_META: &str = resync_architect_team_meta!();
+
+/// Reconciles the team tracker with the snapshots on every writable open of a supported schema,
+/// before any recovery step reads it (`recover_after_restart`).
+pub(super) fn reconcile_team_meta(db: &Connection) -> Result<()> {
+    db.execute_batch(RECONCILE_TEAM_META).map_err(|e| e.to_string())
+}
+
+/// Fails running tools for one task, or at startup for every restarting task (running or waiting,
+/// and not retained).
 pub(super) fn settle_unfinished_tools(db: &Connection, sid: Option<&str>, notice: &str, tracked: bool) -> Result<()> {
     let sql = match (sid.is_some(), tracked) {
         (true, true) => SETTLE_TOOLS_ONE,
@@ -406,7 +439,7 @@ pub(super) fn settle_unfinished_tools(db: &Connection, sid: Option<&str>, notice
     Ok(())
 }
 
-/// Settles unfinished subagents for one task or for every task at startup.
+/// Settles unfinished subagents for one task, or at startup for every task but a retained one.
 pub(super) fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, status: &str, tracked: bool) -> Result<()> {
     let sql = match (sid.is_some(), tracked) {
         (true, true) => SETTLE_SUBAGENTS_ONE,
@@ -541,9 +574,9 @@ fn repair_v38_objects_with(
     if version > SCHEMA_VERSION {
         return Ok(());
     }
-    let V38Objects { found, trackers: trackers_found, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
+    let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
     // Avoid the write lock when only unbuildable indexes are missing.
-    let fatal = legacy || missing_base || trackers_found < V38_TRACKER_OBJECTS;
+    let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
     if found >= V38_OBJECTS && !fatal {
         return Ok(());
     }
@@ -582,8 +615,8 @@ fn repair_v38_objects_in_transaction(
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
     if stale_goal_index {
-        // Replace the stale index atomically before planning other repairs. An optional
-        // failure retains the old index; a rolled-back outer transaction must not continue.
+        // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
+        // keeps the old index (it still counts as present) and the rest of the repair goes on.
         let Some(()) = or_skip(rebuild_goal_index(&repair), fatal, version)? else { return Ok(()) };
     }
     let Some(missing) = or_skip(plan_v38_repair(&repair, rebuild_trackers), fatal, version)? else { return Ok(()) };
@@ -623,8 +656,12 @@ use goal_index::rebuild_goal_index;
 use objects::{v38_objects_present, V38Objects};
 
 #[cfg(test)]
-mod tests_goal_index;
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod repair_tests;
+#[cfg(test)]
+mod tests_released_trackers;
+#[cfg(test)]
+mod tests_goal_index;
+#[cfg(test)]
+mod tests_recovery;

@@ -768,3 +768,36 @@ test('PandaOS connect at 1024×600: the HTTPS waiting step scrolls its body whil
   await close.click();
   await expect(box).toBeHidden();
 });
+
+for (const reject of [false, true]) {
+  test(`PandaOS Remote access preserves a newer Connect-off event when an older status read ${reject ? 'fails' : 'resolves'}`, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async reject => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, (value: unknown) => void>();
+      const enabled = { configured: true, signedIn: false, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: false,
+        device: { id: 'local', name: 'Local', fingerprint: 'fixture-key' } };
+      let resolveStatus!: (value: typeof enabled) => void, rejectStatus!: (reason: Error) => void;
+      const pending = new Promise<typeof enabled>((resolve, reject) => { resolveStatus = resolve; rejectStatus = reject; });
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => command === 'remote_status' ? pending : Promise.resolve([]),
+        listen: async (name: string, listener: (value: unknown) => void) => { listeners.set(name, listener); return () => { listeners.delete(name); }; },
+        notify() {}, openUrl: async () => {},
+      });
+      try {
+        listeners.get('remote://status')!({ ...enabled, connectionEnabled: false });
+        if (reject) rejectStatus(new Error('obsolete status error')); else resolveStatus(enabled);
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        return {
+          checked: root.querySelector<HTMLInputElement>('#remote-connection')?.checked,
+          paused: root.textContent?.includes('Connect is off. Turn it on to sign in.'),
+          staleError: root.textContent?.includes('obsolete status error'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, reject);
+    expect(observed).toEqual({ checked: false, paused: true, staleError: false });
+  });
+}

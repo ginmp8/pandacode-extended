@@ -1,5 +1,10 @@
 # Extended 0.12.0 — feature-control continuity
 
+### Remote access status-read ordering (0.3.172)
+
+The initial/retry Remote access status read no longer replaces a newer Connect status event; stale failures are ignored too. The native control and enabled behavior are unchanged. Two isolated projections passed after the guard; two browser regressions are added, with full candidate CI pending.
+
+
 ### Connect state consistency (0.3.172)
 
 The PandaOS UI now rejects stale device-list results, stale initial status replies and presence events that arrive after Connect is disabled or signed out. Newer presence and status revisions supersede older async results, and a superseded sign-in cannot announce success or focus its stale flow. The existing enabled path remains available; native authorization, defaults and dependency pins are unchanged. Nine focused regression cases are added in `tests/pandaos-connect-state.test.mjs`. An isolated projection of the exact affected action bodies with mocked UI/native boundaries reproduced eight failures before the change and passed all nine after it. Full-module Node, browser and native validation on the published SHA remains pending.

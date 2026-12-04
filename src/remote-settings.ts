@@ -31,6 +31,8 @@ const groupCode = (code: string) => code.length > 3 ? `${code.slice(0, 3)} ${cod
 
 export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => void {
   let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', errorTarget = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
+  // A status event or a newer load supersedes an outstanding status read.
+  let statusRevision = 0;
   let pairCode: PairCode | undefined, codeScope: GrantScope = 'control', pairTarget = '', pairInput = '', pairing = false, expiry: number | undefined;
   /** Switch back to PandaCode Connect: the inline question is open / the reset is running. */
   let confirmReset = false, resetting = false;
@@ -126,7 +128,7 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (status?.signedIn && status.connectionEnabled && !unmountOrchestration) unmountOrchestration = mountOrchestrationSettings(orchestration, host);
     else if ((!status?.signedIn || !status.connectionEnabled) && unmountOrchestration) { unmountOrchestration(); unmountOrchestration = undefined; orchestration.innerHTML = ''; }
   }
-  const apply = (next: RemoteStatus) => { status = next; if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; pairCode = undefined; window.clearTimeout(expiry); grants = []; devices = []; devicesLoaded = true; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
+  const apply = (next: RemoteStatus) => { statusRevision++; status = next; if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; pairCode = undefined; window.clearTimeout(expiry); grants = []; devices = []; devicesLoaded = true; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
   async function loadGrants(): Promise<void> {
     grantsError = '';
     if (!status?.signedIn || !status.connectionEnabled) { grants = []; return; }
@@ -142,8 +144,9 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
   }
   async function load(): Promise<void> {
     loading = true; statusError = ''; devicesError = ''; error = ''; render();
-    try { apply(await host.call<RemoteStatus>('remote_status')); }
-    catch (e) { status = undefined; statusError = message(e); }
+    const mine = ++statusRevision;
+    try { const next = await host.call<RemoteStatus>('remote_status'); if (mine === statusRevision) apply(next); }
+    catch (e) { if (mine === statusRevision) { status = undefined; statusError = message(e); } }
     if (status) await loadDevices();
     loading = false; render();
   }

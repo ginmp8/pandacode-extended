@@ -1,5 +1,10 @@
 # Upstream functional parity contract — PandaCode Extended
 
+### 2026-12-04 — Remote access status-read ordering
+
+Frozen source 91b14f789d0ee92ea0bc5fa168e58a323f2091e2 (0.3.172), parent destination ab45d5938f943e02982a4953a9d478eef6e1afc6. No upstream delta or version change. In Remote access, a pending initial/retry status read could overwrite a newer Connect-off event, or erase that state on rejection. A monotonic local revision now rejects both stale outcomes, without changing native authorization, the enabled path, or the Settings defaults. Two isolated Node projections of the affected load/apply path failed before and passed after the guard; two real-browser regressions are added to the existing selected PandaOS Connect spec. The actual browser regression and full candidate checks are not yet executed locally (GitHub DNS unavailable, no checkout). This is a narrowly scoped status-read fix, not proof of all async device/grant or toggle ordering. Remaining review must include those paths. The prior exact-parent [Node/release job](https://github.com/ginmp8/pandacode-extended/actions/runs/47351113144/job/145103731851) passed all nine PandaOS state tests, 1,877 Node tests (two skipped) and 126 release tests. [WebKit](https://github.com/ginmp8/pandacode-extended/actions/runs/47351113144/job/145103732285) passed 255 browser tests but failed the external bundle equality check. Native and installer acceptance are still open.
+
+
 ### 2026-12-04 — Connect state race and storage adaptation review
 
 Frozen source: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); source tree `a07be662133fae8358f52e1e8edbffdef0118f68`. Parent destination: `898b5bd0b77074a4db90bb9485573ebf7e26ece3`. No new upstream delta; the registered structural baseline and all six app identity fields remain unchanged.

@@ -1,5 +1,10 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+### Remote access status-read acceptance
+
+The stale initial/retry status read is guarded; browser execution of the two new regressions and exact-SHA CI are pending. The separate device/grant snapshots and concurrent mutations still require review. The prior PandaOS nine-case module suite passed on ab45d5938f943e02982a4953a9d478eef6e1afc6. The external bundle checksum and Chromium instability remain open.
+
+
 ### Connect stale-state regression
 
 The stale Connect UI state race is addressed by revision guards; complete module and exact-SHA CI verification are outstanding. This is not evidence of unauthorized native remote operations. The BTW Chromium timing issue and external PandaOS bundle integrity failure remain unresolved. See the upstream parity contract for current evidence.

@@ -62,6 +62,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const known = !nativeDesktop ? Promise.resolve() : call<boolean>('app_update_install_supported')
     .then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); });
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
+  let manualCheckRequested = false;
   const set = (next: UpdateState) => { state = next; listeners.forEach(listener => listener()); };
   const message = (cause: unknown) => errorText(cause, 'An unexpected error occurred.');
 
@@ -77,11 +78,14 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
 
   async function run(): Promise<void> {
     if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
-    lastCheck = Date.now();
+    const previous = state;
     set({ kind: 'checking' });
     await known;
     try {
       const { check } = await import('@tauri-apps/plugin-updater');
+      // A background check waiting for native readiness is not permission to check after Off.
+      if (mode === 'off' && !manualCheckRequested) { set(previous); return; }
+      lastCheck = Date.now();
       const update = await check() as Pending | null;
       if (!update) { set({ kind: 'current', checkedAt: Date.now() }); return; }
       pending = update;
@@ -91,7 +95,10 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       set({ kind: 'error', message: message(cause) });
     }
   }
-  const check = () => (checking ??= run().finally(() => { checking = null; }));
+  const check = (automatic = false) => {
+    if (!automatic) manualCheckRequested = true;
+    return checking ??= run().finally(() => { checking = null; manualCheckRequested = false; });
+  };
 
   async function openReleases(): Promise<void> {
     try { await call('open_external_url', { url: PROJECT_LINKS.releases }); }
@@ -132,9 +139,9 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   if (nativeDesktop) {
     const input = () => { lastInput = Date.now(); };
     for (const name of ['pointerdown', 'keydown', 'wheel']) addEventListener(name, input, { passive: true, capture: true });
-    window.setTimeout(() => { if (mode !== 'off') void check(); }, FIRST_CHECK);
+    window.setTimeout(() => { if (mode !== 'off') void check(true); }, FIRST_CHECK);
     window.setInterval(() => {
-      if (mode !== 'off' && Date.now() - lastCheck >= CHECK_EVERY) void check();
+      if (mode !== 'off' && Date.now() - lastCheck >= CHECK_EVERY) void check(true);
       if (state.kind === 'ready' && restartNow(mode, approved, host.busy(), lastInput)) void restart(true);
     }, 30_000);
   }
@@ -149,10 +156,10 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       mode = next;
       try { localStorage.setItem(KEY, next); } catch { /* A per-device preference only. */ }
       if (next === 'off') approved = false;
-      if (next !== 'off' && state.kind !== 'ready') void check();
+      if (next !== 'off' && state.kind !== 'ready') void check(true);
       listeners.forEach(listener => listener());
     },
-    check,
+    check: () => check(),
     restart,
     openReleases,
   };

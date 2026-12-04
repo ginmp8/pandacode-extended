@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-03 — Side-thread team picker regression contract
+
+Exact parent `8b1053054b9abe2b55631da6d69658c85ab1ed4c`, [push Chromium](https://github.com/ginmp8/pandacode-extended/actions/runs/47213988497/job/144652519825) and [PR WebKit](https://github.com/ginmp8/pandacode-extended/actions/runs/47214000977/job/144638789856) fail the named-team picker regression. The assertion expects the classic setup refusal even though its fixture sets `auto: true, rosterOnly: true`. The pinned upstream model picker supports named teams, and the agent reference documents that selecting a plain model leaves a named team. Preserve the classic refusal and main-task isolation assertion in a separate classic-team fixture; test the named-team flow by actually selecting a model and asserting that only the side task's team is removed and model updated, with the main model and task configuration untouched. No production behavior, timeout, retry, selection filter, or integrity check changes. Static source-contract inspection and syntax/registration of the proposed two test callbacks are not Playwright execution. Local checkout is unavailable (GitHub DNS); exact-candidate browser CI is pending. Other BTW failures, external PandaOS relay integrity and native acceptance remain unresolved. Application 0.3.171, source baseline `20a00a40a1ccb9a9de9806e709911d04f92cdddf` and planned Extended 0.12.0 DRAFT unchanged. No release approval.
+
 ## 2026-12-03 — Desktop DOMPurify dependency remediation
 
 The parent desktop audit fails on DOMPurify <3.4.18; a targeted manifest/lock update is included, with fresh installation and audit acceptance pending. WebKit now executes BTW cases and reports two failures and one flaky test; Chromium reports five failures and three flaky tests in the push browser suite. The PandaOS relay integrity guard still fails. See [dependency tracking](dependency-security.md). No release acceptance.

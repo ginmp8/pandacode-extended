@@ -21,8 +21,12 @@ use tokio::sync::{Mutex, Semaphore};
 #[path = "agent_updates_install.rs"]
 mod install;
 
-/// The existing v38 partial-index predicate is retained until its atomic repair is reconciled.
-pub(crate) const ACTIVE_GOAL_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active')";
+/// Use the same guarded predicate as the active-goal partial index.
+pub(crate) const ACTIVE_GOAL_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE ",
+    crate::storage::active_goal_pred!(),
+    ")"
+);
 
 /// Refuse an install if a saved goal's whole value cannot be read.
 const UNREADABLE_GOAL_SQL: &str = "SELECT title,id FROM sessions

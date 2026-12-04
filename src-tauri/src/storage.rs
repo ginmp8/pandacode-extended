@@ -193,6 +193,7 @@ pub(crate) use helpers::{
     resolve_workspace_root, run_savepoint, serialize_subagent, ImmediateTxError, RollbackGuard,
 };
 use schema_v38::{log_slow_upgrade, repair_v38_objects, upgrade_v38};
+pub(crate) use sql::active_goal_pred;
 use sql::{BASE_SCHEMA, LEGACY_PROMPT_CUTOFF_SCAN_SQL, LEGACY_PROMPT_CUTOFF_SQL, SIDEBAR_ORDER};
 // `storage_bench` (test-only) reads these.
 #[cfg(test)]

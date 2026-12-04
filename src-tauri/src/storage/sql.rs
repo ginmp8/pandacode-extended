@@ -98,9 +98,18 @@ pub(super) const LEGACY_PROMPT_CUTOFF_SCAN_SQL: &str = concat!(legacy_prompt_cut
 pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))";
 /// Through `sessions_remote_pending`.
 pub(super) const RESET_REMOTE_STARTS_SQL: &str = "UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads)";
-/// Through `sessions_active_goal`.
-pub(super) const PAUSE_GOALS_SQL: &str = "UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
-            WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'";
+/// A task's goal is active. Keep the index and every active-goal query on this exact
+/// predicate, so malformed JSON is never passed to json_extract.
+macro_rules! active_goal_pred {
+    () => {
+        "CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'"
+    };
+}
+pub(crate) use active_goal_pred;
+
+/// Through `sessions_active_goal`. Reject an unreadable suffix before rewriting a goal.
+pub(super) const PAUSE_GOALS_SQL: &str = concat!("UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
+            WHERE ", active_goal_pred!(), " AND pandacode_valid_utf8(goal_state,1)");
 macro_rules! interrupt_team_set {
     () => {
         "json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1"

@@ -42,7 +42,7 @@ pub(super) fn current_database(tag: &str) -> (TempDir, std::path::PathBuf) {
 
 /// Counts of version 38 objects: every object, tracker objects, and bot indexes.
 pub(super) fn v38_counts(db: &Connection) -> (i64, i64, i64) {
-    let (found, trackers, bot_indexes, _, _) = v38_objects_present(db).unwrap();
+    let V38Objects { found, trackers, bot_indexes, .. } = v38_objects_present(db).unwrap();
     (found, trackers, bot_indexes)
 }
 

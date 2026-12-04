@@ -12,6 +12,7 @@ use sha2::{Digest,Sha256};
 const MAX_REQUEST_AGE_MS: i64 = 5 * 60 * 1000;
 const MAX_DISPATCH_SLOTS: i64 = 200;
 const OBSERVED_INITIAL_KEY: &str = "source-create.initial";
+const MANUAL_INITIAL_KEY: &str = "manual-create.initial";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sa_headless_dispatch_requests (
@@ -217,6 +218,42 @@ pub(super) fn enqueue_initial_observed(
         tx.execute("INSERT INTO sa_desktop_source_dispatch(request_id) VALUES(?1)",
             [&request.id]).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// Only the original combined local request owns this marker. A later
+/// independently authorized dispatch must never be mistaken for initial intake.
+pub(super) fn initial_manual_request(store: &Store, ticket_id: &str) -> Result<Option<DispatchRequest>> {
+    let marker: Option<String> = store.db.query_row(
+        "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='manual_dispatch_authorized'
+         ORDER BY id LIMIT 1",
+        [ticket_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some(id) = marker else { return Ok(None); };
+    let request = by_key(store, ticket_id, MANUAL_INITIAL_KEY)?
+        .ok_or("Manual Demand initial dispatch receipt missing.")?;
+    if request.id != id {
+        return Err("Manual Demand initial dispatch receipt identity changed.".into());
+    }
+    Ok(Some(request))
+}
+
+/// Called only inside the fresh manual Ticket admission transaction.
+/// Capacity failure or a failed audit insertion rolls back the entire intake.
+pub(super) fn enqueue_initial_manual(
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+) -> Result<()> {
+    if by_key(store, &ticket.id, MANUAL_INITIAL_KEY)?.is_some() {
+        return Err("Manual Demand initial dispatch already exists.".into());
+    }
+    let now = storage::now();
+    let request = enqueue_in_transaction(
+        store, tx, &ticket.id, ticket.revision, MANUAL_INITIAL_KEY, now, None,
+    )?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'manual_dispatch_authorized',?2,?3)",
+        params![&ticket.id,&request.id,now],
+    ).map_err(|e| e.to_string())?;
     Ok(())
 }
 

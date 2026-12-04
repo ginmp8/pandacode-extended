@@ -98,7 +98,7 @@ enum Command {
     PlanAndDispatch { ticket_id: String, expected_revision: i64, request_key: String, plan_file: PathBuf, continue_on_failure: bool },
     CancelPlannedWorkItem { ticket_id: String, expected_revision: i64,
         item_id: String, request_key: String, include_dependents: bool },
-    QueueSelectedWorkerDemand { orchestration_id: String, worker_bot_id: String, request_key: String, objective_file: PathBuf, coordinated: bool },
+    QueueSelectedWorkerDemand { orchestration_id: String, worker_bot_id: String, request_key: String, objective_file: PathBuf, coordinated: bool, dispatch_revision: Option<i64> },
     AcceptTicket { ticket_id: String, expected_revision: i64 },
     RejectTicket { ticket_id: String, expected_revision: i64, reason: String, continue_independent: bool },
     StopTicket { ticket_id: String },
@@ -1012,14 +1012,19 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 }
             }
             if let Command::QueueSelectedWorkerDemand {
-                orchestration_id, worker_bot_id, request_key, objective_file, coordinated,
+                orchestration_id, worker_bot_id, request_key, objective_file, coordinated, dispatch_revision,
             } = &command {
                 // A named secondary Worker is pinned by native Ticket admission,
                 // but this detached command must never start a provider session.
                 let result = (|| -> Result<String, String> {
                     let objective = read_bounded_objective(objective_file)?;
                     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-                    if *coordinated {
+                    if let Some(revision) = dispatch_revision {
+                        crate::superagent::headless_queue_manual_and_dispatch(
+                            &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
+                            &objective, request_key, *coordinated, *revision,
+                        )
+                    } else if *coordinated {
                         crate::superagent::headless_queue_coordinated_demand(
                             &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
                             &objective, request_key,
@@ -2258,8 +2263,12 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 ops += 1;
                 index += 8;
             }
-            "--queue-worker-demand" | "--queue-coordinated-demand" => {
-                let coordinated = args[index] == "--queue-coordinated-demand";
+            "--queue-worker-demand" | "--queue-coordinated-demand"
+            | "--queue-and-dispatch-worker-demand" | "--queue-and-dispatch-coordinated-demand" => {
+                let coordinated = matches!(args[index].as_str(),
+                    "--queue-coordinated-demand" | "--queue-and-dispatch-coordinated-demand");
+                let combined = matches!(args[index].as_str(),
+                    "--queue-and-dispatch-worker-demand" | "--queue-and-dispatch-coordinated-demand");
                 let orchestration_id = args.get(index + 1)
                     .ok_or("--queue-worker-demand needs a Team ID, Worker ID, request key and objective file.")?;
                 validate_orchestration_id(orchestration_id)?;
@@ -2267,14 +2276,20 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                     .ok_or("--queue-worker-demand needs a configured Worker bot ID.")?;
                 validate_ticket_id(worker_bot_id)
                     .map_err(|_| "Provide a bounded exact Worker bot ID.".to_owned())?;
-                let request_key = args.get(index + 3)
+                let dispatch_revision = if combined {
+                    let revision = args.get(index + 3)
+                        .ok_or("Combined manual dispatch requires the reviewed Team revision.")?;
+                    Some(parse_ticket_revision(revision)?)
+                } else { None };
+                let offset = if combined { 1 } else { 0 };
+                let request_key = args.get(index + 3 + offset)
                     .ok_or("--queue-worker-demand needs a stable request key.")?;
                 if request_key.is_empty() || request_key.len() > 128
                     || !request_key.bytes().all(|c| c.is_ascii_alphanumeric()
                         || matches!(c, b'-' | b'_' | b'.')) {
                     return Err("Provide a bounded alphanumeric request key.".into());
                 }
-                let path = args.get(index + 4)
+                let path = args.get(index + 4 + offset)
                     .ok_or("--queue-worker-demand needs a local UTF-8 objective file.")?;
                 if path.is_empty() || path.starts_with("--") {
                     return Err("Provide an objective file path, not another command.".into());
@@ -2283,10 +2298,10 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                     orchestration_id: orchestration_id.clone(),
                     worker_bot_id: worker_bot_id.clone(),
                     request_key: request_key.clone(), objective_file: PathBuf::from(path),
-                    coordinated,
+                    coordinated, dispatch_revision,
                 };
                 ops += 1;
-                index += 4;
+                index += 4 + offset;
             }
             "--dispatch-ticket" => {
                 let ticket_id = args.get(index + 1)
@@ -3211,6 +3226,10 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Stage an initial read-only Coordinator Demand with a selected
                          Worker. Confirm with --dispatch-ticket at the staged revision;
                          only the live serve host may admit the Coordinator.
+  --queue-and-dispatch-worker-demand <team-id> <worker-id> <team-revision> <key> <objective-file>
+  --queue-and-dispatch-coordinated-demand <team-id> <worker-id> <team-revision> <key> <objective-file>
+                         Atomically stage and authorize the initial read-only serve
+                         dispatch for the reviewed Team revision; no provider launch by this command.
   --inspect-ticket <id>  Inspect redacted native Ticket/mandate/attempt metadata; exit.
   --inspect-coordinator-plan <id>
                          Inspect the exact validated pending Coordinator proposal without dispatch or recovery.
@@ -4196,7 +4215,7 @@ mod tests {
                 worker_bot_id: "secondary-worker".into(),
                 request_key: "request.2".into(),
                 objective_file: PathBuf::from("/tmp/objective.txt"),
-                coordinated: false,
+                coordinated: false, dispatch_revision: None,
             }));
         assert_eq!(parsed("--queue-coordinated-demand team_123 secondary-worker request.2 /tmp/objective.txt"),
             Ok(Command::QueueSelectedWorkerDemand {
@@ -4204,9 +4223,25 @@ mod tests {
                 worker_bot_id: "secondary-worker".into(),
                 request_key: "request.2".into(),
                 objective_file: PathBuf::from("/tmp/objective.txt"),
-                coordinated: true,
+                coordinated: true, dispatch_revision: None,
             }));
+        for (flag, coordinated) in [
+            ("--queue-and-dispatch-worker-demand", false),
+            ("--queue-and-dispatch-coordinated-demand", true),
+        ] {
+            assert_eq!(parsed(&format!("{flag} team_123 secondary-worker 3 request.2 /tmp/objective.txt")),
+                Ok(Command::QueueSelectedWorkerDemand {
+                    orchestration_id: "team_123".into(),
+                    worker_bot_id: "secondary-worker".into(),
+                    request_key: "request.2".into(),
+                    objective_file: PathBuf::from("/tmp/objective.txt"),
+                    coordinated, dispatch_revision: Some(3),
+                }));
+        }
         for invalid in [
+            "--queue-and-dispatch-worker-demand team worker -1 key /tmp/objective.txt",
+            "--queue-and-dispatch-coordinated-demand team worker key /tmp/objective.txt",
+            "--queue-and-dispatch-worker-demand team worker 3 key --stop-ticket",
             "--queue-coordinated-demand team_123 worker key",
             "--queue-coordinated-demand team_123 ../worker key /tmp/objective.txt",
             "--queue-coordinated-demand team_123 worker key /tmp/objective.txt --stop-ticket ticket",

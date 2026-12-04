@@ -2554,6 +2554,39 @@ pub(crate) fn headless_queue_coordinated_demand(
     })).map_err(|e| e.to_string())
 }
 
+/// One explicitly confirmed local request creates both a manual Demand and
+/// its initial serve-only dispatch intent. The detached command never starts
+/// a provider, and replay cannot upgrade stage-only or expired authorization.
+pub(crate) fn headless_queue_manual_and_dispatch(
+    database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, coordinated: bool, team_revision: i64,
+) -> Result<String> {
+    let mut store = open_headless_transition_store(database_path)?;
+    let (ticket, launched) = admit_role_with_observed_issue(
+        &mut store, orchestration_id, objective, request_key, true,
+        ManualAdmissionOptions {
+            coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
+        },
+        (None, ObservedDispatch::ManualServe(team_revision)),
+    )?;
+    debug_assert!(!launched);
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ticket = get_ticket(&store, &ticket.id)?;
+    let request = headless_dispatch::initial_manual_request(&store, &ticket.id)?
+        .ok_or("Manual Demand initial dispatch receipt missing.")?;
+    tx.commit().map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ticketId": ticket.id,
+        "state": ticket.state,
+        "revision": ticket.revision,
+        "initialRole": if coordinated { "coordinator" } else { "worker" },
+        "providerDispatchedByCommand": false,
+        "dispatchRequest": request,
+        "allowedTools": [],
+        "allowedSideEffects": false,
+    })).map_err(|e| e.to_string())
+}
+
 /// Shared explicit staging operation for local desktop and detached CLI.
 fn stage_observed_issue(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -2565,7 +2598,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop }
+enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -2577,7 +2610,7 @@ fn stage_observed_issue_with_mode(
         ManualAdmissionOptions {
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
-        Some(observed),
+        (Some(observed.0), observed.1),
     )?;
     debug_assert!(!launched);
     Ok(ticket)
@@ -4133,19 +4166,24 @@ fn admit_role_with_staging_member(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, busy: bool, options: ManualAdmissionOptions<'_>,
 ) -> Result<(Ticket, bool)> {
-    admit_role_with_observed_issue(store, config_id, objective, request_key, busy, options, None)
+    admit_role_with_observed_issue(store, config_id, objective, request_key, busy, options, (None, ObservedDispatch::StageOnly))
 }
 
 fn admit_role_with_observed_issue(
     store: &mut Store, config_id: &str, objective: &str, request_key: &str,
     busy: bool, options: ManualAdmissionOptions<'_>,
-    observed: Option<(&events::ObservedIssueSelection, ObservedDispatch)>,
+    intake: (Option<&events::ObservedIssueSelection>, ObservedDispatch),
 ) -> Result<(Ticket, bool)> {
-    let (selection, dispatch_observed) = match observed {
-        Some((selection, dispatch)) => (Some(selection), dispatch),
-        None => (None, ObservedDispatch::StageOnly),
-    };
+    let (selection, dispatch_observed) = intake;
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id } = options;
+    if matches!(dispatch_observed, ObservedDispatch::ManualServe(_))
+        && (selection.is_some() || !headless_staging || selected_worker_id.is_none())
+    {
+        return Err("Initial manual dispatch requires explicit staging with a selected Worker.".into());
+    }
+    if selection.is_none() && matches!(dispatch_observed, ObservedDispatch::Serve | ObservedDispatch::Desktop) {
+        return Err("Observed dispatch requires an authenticated source selection.".into());
+    }
     if selection.is_some() && (!headless_staging || selected_worker_id.is_none()) {
         return Err("Observed issues require explicit staging with a selected Worker.".into());
     }
@@ -4183,6 +4221,23 @@ fn admit_role_with_observed_issue(
             };
             if original != dispatch_observed {
                 return Err("Manual request key cannot change its initial source dispatch authorization or host.".into());
+            }
+        }
+        if selection.is_none() {
+            let original = headless_dispatch::initial_manual_request(store, &ticket.id)?;
+            let same_authority = match dispatch_observed {
+                ObservedDispatch::ManualServe(revision) => {
+                    let admitted_revision: i64 = tx.query_row(
+                        "SELECT policy_revision FROM sa_tickets WHERE id=?1",
+                        [&ticket.id], |row| row.get(0),
+                    ).map_err(|e| e.to_string())?;
+                    original.is_some() && admitted_revision == revision
+                }
+                ObservedDispatch::StageOnly => original.is_none(),
+                _ => false,
+            };
+            if !same_authority {
+                return Err("Manual request key cannot change its original dispatch authorization or Team revision.".into());
             }
         }
         if ticket.objective != objective {
@@ -4251,6 +4306,11 @@ fn admit_role_with_observed_issue(
         return Ok((ticket, false));
     }
     let config = configuration(store, config_id)?;
+    if let ObservedDispatch::ManualServe(revision) = dispatch_observed {
+        if config.policy_revision != revision {
+            return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
+        }
+    }
     if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         return Err("Orchestration is disabled or bots are globally paused.".into());
     }
@@ -4339,9 +4399,15 @@ fn admit_role_with_observed_issue(
         // capability inventory may reach the Coordinator.
         coordinator_capability_packet(store, &ticket)?;
     }
-    if dispatch_observed != ObservedDispatch::StageOnly {
-        headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
-            dispatch_observed == ObservedDispatch::Desktop)?;
+    match dispatch_observed {
+        ObservedDispatch::StageOnly => {}
+        ObservedDispatch::ManualServe(_) => {
+            headless_dispatch::enqueue_initial_manual(store, &tx, &ticket)?;
+        }
+        ObservedDispatch::Serve | ObservedDispatch::Desktop => {
+            headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
+                dispatch_observed == ObservedDispatch::Desktop)?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok((ticket, !blocked))
@@ -9054,6 +9120,87 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn combined_manual_intake_binds_team_revision_role_and_original_dispatch() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let objective = "Inspect selected checkout";
+        let revision = cfg.policy_revision;
+        for coordinated in [false, true] {
+            let key = if coordinated { "combined-coordinator" } else { "combined-worker" };
+            assert!(headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+                objective, key, coordinated, revision + 1).is_err());
+            let raw = headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+                objective, key, coordinated, revision).unwrap();
+            let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let id = view["ticketId"].as_str().unwrap();
+            assert_eq!(view["state"], "blocked");
+            assert_eq!(view["providerDispatchedByCommand"], false);
+            assert_eq!(view["allowedSideEffects"], false);
+            assert_eq!(view["allowedTools"], serde_json::json!([]));
+            assert!(assignment_session(&store, id).unwrap().is_none());
+            let request = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            assert_eq!(raw, headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+                objective, key, coordinated, revision).unwrap());
+            assert!(headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+                objective, key, !coordinated, revision).is_err());
+            assert!(headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+                objective, key, coordinated, revision + 1).is_err());
+            if coordinated {
+                assert!(headless_queue_coordinated_demand(&store.path, &cfg.id, "worker", objective, key).is_err());
+                assert!(retry_blocked_at_revision(&mut store, id, request.expected_revision, false).is_err());
+                let (ticket, recipient, _) = prepare_initial_coordinator(&mut store, &request, false).unwrap();
+                assert_eq!(ticket.state, "running");
+                assert_eq!(recipient, "router");
+            } else {
+                assert!(headless_queue_selected_worker_demand(&store.path, &cfg.id, "worker", objective, key).is_err());
+                let (ticket, _, recipient, _) = retry_blocked_with_request(
+                    &mut store, id, request.expected_revision, false, Some(&request)).unwrap();
+                assert_eq!(ticket.state, "running");
+                assert_eq!(recipient, "worker");
+            }
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+            let stopped: serde_json::Value = serde_json::from_str(&headless_stop_ticket(&store.path, id).unwrap()).unwrap();
+            assert_eq!(stopped["state"], "stopped");
+            let replay: serde_json::Value = serde_json::from_str(&headless_queue_manual_and_dispatch(
+                &store.path, &cfg.id, "worker", objective, key, coordinated, revision).unwrap()).unwrap();
+            assert_eq!(replay["ticketId"], id);
+            assert_eq!(replay["state"], "stopped");
+            assert_eq!(replay["dispatchRequest"]["state"], "admitted");
+            assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+        }
+        let staged = headless_queue_selected_worker_demand(&store.path, &cfg.id, "worker",
+            objective, "stage-only").unwrap();
+        let staged: serde_json::Value = serde_json::from_str(&staged).unwrap();
+        let id = staged["ticketId"].as_str().unwrap();
+        assert!(headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+            objective, "stage-only", false, revision).is_err());
+        assert!(headless_dispatch::initial_manual_request(&store, id).unwrap().is_none());
+
+        store.db.execute_batch(
+            "CREATE TRIGGER deny_manual_intake_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='manual_dispatch_authorized' BEGIN SELECT RAISE(ABORT,'test rollback'); END;"
+        ).unwrap();
+        assert!(headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+            objective, "atomic-rollback", false, revision).is_err());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets WHERE request_key='atomic-rollback'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+        store.db.execute_batch("DROP TRIGGER deny_manual_intake_audit;").unwrap();
+        let raw = headless_queue_manual_and_dispatch(&store.path, &cfg.id, "worker",
+            objective, "atomic-rollback", false, revision).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let path = store.path.clone();
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(headless_dispatch::initial_manual_request(&reopened,
+            view["ticketId"].as_str().unwrap()).unwrap().unwrap().state, "pending");
+    }
 
     #[test]
     fn headless_secondary_worker_demand_is_staged_and_retried_only_with_native_admission() {

@@ -1407,3 +1407,14 @@ pandacode serve --retry-planned-item <ticket-id> <revision> <request-key> <previ
 ```
 
 The command authorizes the exact native attempt of that item and its original Worker, using the existing reviewed-plan digest, dependency evidence, immutable Mandate, budget and revision. It persists a dispatch intent; it does not launch a provider in the detached command, grant writes, or accept evidence. After human acceptance, the reviewed plan may continue with unattempted ready items. A failed retry requires fresh authorization. The returned receipt key is `plan-retry.<request-key>`; use that exact key and original revision for `--cancel-dispatch-ticket`. Reusing the original input key with another Assignment, revision or operator surface is rejected. Desktop's **Retry this WorkItem** uses the same native operation.
+
+### Explicit one-command manual intake and initial dispatch
+
+After inspecting the Team and its current policy revision, a local operator can atomically stage a selected Worker Demand and authorize the initial serve-only dispatch:
+
+```sh
+pandacode serve --queue-and-dispatch-worker-demand TEAM WORKER TEAM_REVISION REQUEST_KEY objective.txt
+pandacode serve --queue-and-dispatch-coordinated-demand TEAM WORKER TEAM_REVISION REQUEST_KEY objective.txt
+```
+
+The coordinated form authorizes the Coordinator's initial read-only turn, not later Worker turns. Both commands require the reviewed Team revision and retain the original request key, objective, selected Worker and role. A stale revision, changed replay mode or unavailable queue fails without creating new work. An exact replay returns the original receipt (including rejected or admitted state), never refreshes its expiry, and cannot upgrade a stage-only Demand. Only the live serve host may consume the request using normal native admission and checkout guards; Desktop does not consume these CLI-only intents. This does not enable GitHub Auto, writable provider tools, automatic approval or Council finalization.

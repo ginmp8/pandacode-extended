@@ -1408,6 +1408,10 @@ fn require_current_initial_source_dispatch(
            AND d.actor=src.actor_filter COLLATE NOCASE AND d.event_kind=src.event_kind
            AND d.at>=repo.attested_at AND d.at>=actor.attested_at
            AND occurrence.occurred_at>0 AND src.last_sequence>=d.sequence
+           AND EXISTS(SELECT 1 FROM sa_source_thread_links link
+             WHERE link.source_id=src.id AND link.ticket_id=t.id AND link.subject_key=d.subject_key)
+           AND NOT EXISTS(SELECT 1 FROM sa_event_decisions newer
+             WHERE newer.source_id=src.id AND newer.sequence>src.last_sequence)
            AND NOT EXISTS(SELECT 1 FROM sa_source_history_gaps gap
              WHERE gap.source_id=src.id AND gap.cursor_sequence=src.last_sequence
                AND gap.verified_at IS NULL))",
@@ -1419,31 +1423,41 @@ fn require_current_initial_source_dispatch(
     Ok(())
 }
 
-/// Reject only unconsumed initial dispatches tied to the changed source.
-/// The source CAS, request settlement and audit share one transaction.
+/// Reject unconsumed initial dispatches on source policy revocation, or
+/// only the exact admitted thread on explicit unlink. The caller owns the
+/// transaction; relinking context never restores a consumed authorization.
 pub(super) fn reject_initial_source_pending(
-    tx: &Transaction<'_>, source_id: &str, now: i64,
+    tx: &Transaction<'_>, source_id: &str, link_scope: Option<(&str, &str)>, now: i64,
 ) -> Result<()> {
-    let predicate = "state='pending' AND request_key=?3 AND EXISTS(
+    let (ticket_id, subject, reason) = match link_scope {
+        Some((ticket, subject)) => (Some(ticket), Some(subject), "Source thread unlinked"),
+        None => (None, None, "Source policy changed"),
+    };
+    let predicate = "state='pending' AND request_key=?3
+      AND (?4 IS NULL OR ticket_id=?4) AND EXISTS(
         SELECT 1 FROM sa_audit marker
         JOIN sa_audit selection ON selection.ticket_id=marker.ticket_id
         WHERE marker.ticket_id=sa_headless_dispatch_requests.ticket_id
           AND marker.kind='source_dispatch_authorized'
           AND marker.detail=sa_headless_dispatch_requests.id
           AND selection.kind IN ('source_issue_admitted','source_pull_admitted')
-          AND substr(selection.detail,1,length(?1)+3)=?1||' / ')";
+          AND substr(selection.detail,1,length(?1)+3)=?1||' / '
+          AND (?5 IS NULL OR EXISTS(
+            SELECT 1 FROM sa_event_decisions d JOIN sa_tickets t ON t.id=marker.ticket_id
+            WHERE d.source_id=?1 AND d.subject_key=?5
+              AND selection.detail=?1||' / '||d.delivery_id||' / '||d.policy_revision||' / '||t.policy_revision)))";
     tx.execute(
         &format!("INSERT INTO sa_audit(ticket_id,kind,detail,at)
           SELECT ticket_id,'headless_dispatch_rejected',
-            'Dispatch request '||id||' rejected: Source policy changed',?2
+            'Dispatch request '||id||' rejected: '||?6,?2
           FROM sa_headless_dispatch_requests WHERE {predicate}"),
-        params![source_id,now,OBSERVED_INITIAL_KEY],
+        params![source_id,now,OBSERVED_INITIAL_KEY,ticket_id,subject,reason],
     ).map_err(|e| e.to_string())?;
     tx.execute(
         &format!("UPDATE sa_headless_dispatch_requests
-          SET state='rejected',rejection='Source policy changed',updated_at=?2
+          SET state='rejected',rejection=?6,updated_at=?2
           WHERE {predicate}"),
-        params![source_id,now,OBSERVED_INITIAL_KEY],
+        params![source_id,now,OBSERVED_INITIAL_KEY,ticket_id,subject,reason],
     ).map_err(|e| e.to_string())?;
     Ok(())
 }

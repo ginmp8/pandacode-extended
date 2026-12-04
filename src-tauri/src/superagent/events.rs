@@ -998,6 +998,11 @@ fn unlink_thread(store: &Store, source_id: &str, ticket_id: &str, subject_key: &
     if removed != 1 {
         return Err("Source thread link is missing or belongs to another Ticket.".into());
     }
+    // An unconsumed initial launch is authorized for the exact source
+    // thread, not an arbitrary later subscription on the same Ticket.
+    super::headless_dispatch::reject_initial_source_pending(
+        &tx, source_id, Some((ticket_id, subject_key)), storage::now(),
+    )?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'source_thread_unlinked',?2,?3)",
@@ -1684,7 +1689,7 @@ fn set_mode(store: &Store, id: &str, expected_revision: i64, mode: &str) -> Resu
         params![id,mode,now,expected_revision],
     ).map_err(|e| e.to_string())?;
     if updated != 1 { return Err("Concurrent source policy change; update rejected.".into()); }
-    super::headless_dispatch::reject_initial_source_pending(&tx,id,now)?;
+    super::headless_dispatch::reject_initial_source_pending(&tx,id,None,now)?;
     let receipt = source(store,id)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(receipt)
@@ -4661,6 +4666,99 @@ mod tests {
     use super::*;
 
 
+
+    #[test]
+    fn observed_initial_dispatch_requires_current_thread_and_receipt_watermark() {
+        let (mut store, path) = fixture();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('link-project','Disposable','/tmp/sa-source-link')",
+            [],
+        ).unwrap();
+        for (id,name) in [("link-router","Router"),("link-worker","Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'link-project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let team = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Source link Team".into(), coordinator_bot_id:"link-router".into(),
+            worker_bot_id:"link-worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&team.id],
+        ).unwrap();
+        let off = create_source(&store,&team.id,"owner/repo","trusted-bot","issues.opened").unwrap();
+        let on = set_mode(&store,&off.id,off.policy_revision,"observe").unwrap();
+        let raw = serde_json::json!([
+            {"id":"5000099202","type":"IssuesEvent","created_at":"2026-11-12T09:02:00Z",
+             "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+             "payload":{"action":"opened","issue":{"number":52}}},
+            {"id":"5000099201","type":"IssuesEvent","created_at":"2026-11-12T09:01:00Z",
+             "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+             "payload":{"action":"opened","issue":{"number":51}}}
+        ]);
+        poll_authenticated_events_with_repository_id_scoped(
+            &store,&on,0,&raw,"operator",1,
+            ObserveFeedContext {repository_id:456,operator_id:Some(999),background_team_revision:None},
+        ).unwrap();
+        let queue = |key: &str, delivery: &str| {
+            let selected = ObservedIssueSelection {
+                source_id:on.id.clone(), delivery_id:delivery.into(),
+                source_revision:on.policy_revision, team_revision:team.policy_revision+1,
+            };
+            let receipt = super::super::headless_queue_observed_issue_and_dispatch(
+                &path,&team.id,"link-worker","Inspect checkout",key,&selected,true,
+            ).unwrap();
+            serde_json::from_str::<serde_json::Value>(&receipt).unwrap()["ticketId"]
+                .as_str().unwrap().to_owned()
+        };
+        let first = queue("link-first","5000099201");
+        let other = queue("link-other","5000099202");
+        let initial = super::super::headless_dispatch::initial_observed_request(&store,&first).unwrap().unwrap();
+        let peer = super::super::open_headless_transition_store(&path).unwrap();
+        // Selected delivery still fits the damaged cursor, but newer durable
+        // receipts do not. No native Assignment may survive the failed CAS.
+        peer.db.execute("UPDATE sa_event_sources SET last_sequence=5000099201 WHERE id=?1",[&on.id]).unwrap();
+        assert!(super::super::prepare_initial_coordinator(&mut store,&initial,false).is_err());
+        assert!(super::super::assignment_session(&store,&first).unwrap().is_none());
+        peer.db.execute("UPDATE sa_event_sources SET last_sequence=5000099202 WHERE id=?1",[&on.id]).unwrap();
+        // Simulate a missing legacy link independently of the normal unlink
+        // transaction, then restore it to exercise the real operator path.
+        peer.db.execute("DELETE FROM sa_source_thread_links WHERE source_id=?1 AND ticket_id=?2",
+            params![&on.id,&first]).unwrap();
+        assert!(super::super::prepare_initial_coordinator(&mut store,&initial,false).is_err());
+        link_thread(&peer,&on.id,&first,"issue:51").unwrap();
+        peer.db.execute_batch(
+            "CREATE TRIGGER reject_unlink_dispatch_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'dispatch audit unavailable'); END;"
+        ).unwrap();
+        assert!(unlink_thread(&peer,&on.id,&first,"issue:51").is_err());
+        assert_eq!(list_thread_links(&store,&first).unwrap().len(),1);
+        let pending = super::super::headless_dispatch::initial_observed_request(&store,&first).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(pending).unwrap()["state"],"pending");
+        peer.db.execute_batch("DROP TRIGGER reject_unlink_dispatch_audit;").unwrap();
+        unlink_thread(&peer,&on.id,&first,"issue:51").unwrap();
+        link_thread(&peer,&on.id,&first,"issue:51").unwrap();
+        assert!(super::super::prepare_initial_coordinator(&mut store,&initial,false).is_err());
+        assert!(super::super::assignment_session(&store,&first).unwrap().is_none());
+        let rejected = super::super::headless_dispatch::initial_observed_request(&store,&first).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(rejected).unwrap()["rejection"],"Source thread unlinked");
+        let independent = super::super::headless_dispatch::initial_observed_request(&store,&other).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&independent).unwrap()["state"],"pending");
+        let (running,recipient,_) = super::super::prepare_initial_coordinator(&mut store,&independent,false).unwrap();
+        assert_eq!(running.state,"running");
+        assert_eq!(recipient,"link-router");
+        drop(peer);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        let persisted = super::super::headless_dispatch::initial_observed_request(&reopened,&first).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(persisted).unwrap()["state"],"rejected");
+        assert!(super::super::assignment_session(&reopened,&first).unwrap().is_none());
+        assert_eq!(list_decisions(&reopened,&on.id,10).unwrap().len(),2);
+    }
 
     #[test]
     fn observed_issue_staging_and_dispatch_are_one_explicit_operator_transaction() {

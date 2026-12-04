@@ -317,17 +317,36 @@ async function openSide(page: Page, question = 'first question'): Promise<string
   return (await calls(page, 'send_message')).at(-1).args.sessionId;
 }
 test('side /recap stays on its originating task when navigation overtakes slash resolution', async ({ page }) => {
+  // /recap is a Codex app command; the default preview task uses Claude.
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+  await expect(prompt(page)).toBeEnabled();
+  await page.evaluate(() => { (window as any).__mainId = 'session-2'; });
+  await prompt(page).fill('Build the Codex feature');
+  await prompt(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
   const originalSide = await openSide(page);
   const before = (await calls(page, 'send_message')).length;
-  await page.evaluate(() => { (window as any).__holdBtwSlash = true; });
+  expect(await page.evaluate(id => (window as any).__btwSession(id).provider, originalSide)).toBe('codex');
+
   await side(page).fill('/recap');
+  // While completion is open the textarea has role combobox; the first Enter inserts, not sends.
+  await expect(page.getByRole('dialog', { name: 'Slash commands' }).getByRole('option').filter({ hasText: '/recap' })).toBeVisible();
+  await page.getByRole('combobox', { name: 'Message the side thread', exact: true }).press('Enter');
+  await expect(side(page)).toHaveValue('/recap ');
+  expect(await calls(page, 'resolve_slash_command')).toHaveLength(0);
+  await page.evaluate(() => { (window as any).__holdBtwSlash = true; });
   await side(page).press('Enter');
   await expect.poll(() => calls(page, 'resolve_slash_command').then(list => list.length)).toBe(1);
+  expect((await calls(page, 'resolve_slash_command'))[0].args.sessionId).toBe(originalSide);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBtwSlash === 'function')).toBe(true);
   await page.getByRole('button', { name: 'Open side thread as a full thread', exact: true }).click();
   await expect(page.locator(`.task-item[data-id="${originalSide}"]`)).toHaveAttribute('aria-current', 'page');
   await page.evaluate(() => (window as any).__releaseBtwSlash());
   await expect.poll(() => calls(page, 'send_message').then(list => list.length)).toBe(before + 1);
-  expect((await calls(page, 'send_message')).at(-1).args.sessionId).toBe(originalSide);
+  const sent = (await calls(page, 'send_message')).at(-1);
+  expect(sent.args.sessionId).toBe(originalSide);
+  expect(sent.args.text).toContain('Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.');
   expect(await calls(page, 'create_session')).toHaveLength(1);
 });
 

@@ -1499,8 +1499,8 @@ async fn get_messages(
 async fn list_subagents(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<subagent_state::SubagentRow>> {
-    task_subagents(&state, &session_id)
+) -> Result<Vec<storage::ListedChildRow>> {
+    listed_task_subagents(&state, &session_id)
 }
 
 /// One child in full, for the row the user opened; `None` if it no longer exists.
@@ -1520,25 +1520,36 @@ fn live_subagents(state: &AppState, session_id: &str) -> Result<Option<Arc<Mutex
 /// A task's children as list rows. Live snapshots are read after the store, so stale disk data
 /// can't beat an in-memory update or the final flush, and neither lock waits on the other.
 fn task_subagents(state: &AppState, session_id: &str) -> Result<Vec<subagent_state::SubagentRow>> {
+    Ok(listed_task_subagents(state, session_id)?.into_iter().map(storage::ListedChildRow::into_row).collect())
+}
+
+fn listed_task_subagents(state: &AppState, session_id: &str) -> Result<Vec<storage::ListedChildRow>> {
     let live = {
         // Held only when no run owns the task, so none can start while its children are settled.
         let agents = state.agents.lock().map_err(|error| error.to_string())?;
         let live = agents.get(session_id).map(|agent| agent.subagents.clone());
         if live.is_none() {
             let store = state.store.lock().map_err(|error| error.to_string())?;
-            let task = store.session(session_id)?;
-            // A mirror's children run on its host: they settle there while its turn is open.
-            if task.remote_device.is_none() || !matches!(task.status.as_str(), "running" | "waiting") {
-                // Retry a completion write that may have failed without reviving old
-                // children just because their final snapshot could not reach disk.
-                store.finish_subagents(session_id, if task.status == "error" { "failed" } else { "stopped" })?;
-            }
+            store.in_transaction_immediate(|| {
+                match store.local_recovery_status(session_id) {
+                    Ok(Some(status)) => store.finish_subagents(session_id, if status == "error" { "failed" } else { "stopped" })?,
+                    Ok(None) => {}
+                    Err(error) => {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| eprintln!("Skipping child settlement with unreadable routing data: {error}"));
+                    }
+                }
+                Ok(())
+            })?;
         }
         live
     };
-    let history = state.store.lock().map_err(|error| error.to_string())?.subagent_rows(session_id)?;
+    let history = state.store.lock().map_err(|error| error.to_string())?.listed_subagent_rows(session_id)?;
     Ok(match live {
-        Some(live) => live.lock().map_err(|error| error.to_string())?.merge_rows(history),
+        Some(live) => {
+            let live = live.lock().map_err(|error| error.to_string())?;
+            storage::ListedChildRow::merge_live(&live, history)
+        }
         None => history,
     })
 }

@@ -6947,12 +6947,13 @@ pub async fn superagent_stage_observed_issue(
 
 #[tauri::command]
 pub async fn superagent_submit_to_worker(
-    window:tauri::WebviewWindow,app:tauri::AppHandle,
+    window:tauri::WebviewWindow,
     state:State<'_,AppState>,orchestration_id:String,
     objective:String,request_key:String,worker_bot_id:String,
     expected_team_revision: i64,
 )->Result<Ticket> {
     require_main_window(&window)?;
+    let app = window.app_handle().clone();
     let (ticket, launch, selected) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
@@ -7746,13 +7747,14 @@ fn prepare_coordinated_worker_with_active(
 }
 
 #[tauri::command]
-pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow, 
-    app: tauri::AppHandle, state: State<'_, AppState>,
+pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     orchestration_id: String, objective: String, request_key: String,
     worker_bot_id: Option<String>,
     expected_team_revision: i64,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    let app = window.app_handle().clone();
     let (ticket, launch, coordinator_id, packet) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();

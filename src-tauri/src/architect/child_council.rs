@@ -119,7 +119,7 @@ fn require_independent_coordinator(store: &Store, root_id: &str, bot_id: &str) -
 // A task-owned native child or leaf cannot also be a persistent bot's
 // ordinary conversation, assigned task or Channel delivery, even before it
 // has a transcript or an opt-in Council record.
-fn require_no_ordinary_bot_owner(store: &Store, session_id: &str) -> Result<()> {
+fn require_isolated_review_session(store: &Store, session_id: &str) -> Result<()> {
     let owned: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1
                        UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
@@ -128,6 +128,19 @@ fn require_no_ordinary_bot_owner(store: &Store, session_id: &str) -> Result<()> 
     ).map_err(|e| e.to_string())?;
     if owned {
         return Err("child_council_revoked: native child review session has ordinary bot ownership.".into());
+    }
+    // Native child and leaf sessions are created locally with independent
+    // read-only grants. A remote mirror, cloud task or machine-thread link
+    // is a different execution authority, even if its status is still idle.
+    // Check both directions: a leaf cannot own remote descendants either.
+    let foreign_execution: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
+             AND (remote_device IS NOT NULL OR remote_session IS NOT NULL OR cloud IS NOT NULL))
+         OR EXISTS(SELECT 1 FROM machine_threads WHERE session_id=?1 OR parent_session_id=?1)",
+        [session_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if foreign_execution {
+        return Err("child_council_revoked: native child review session has a foreign execution context.".into());
     }
     Ok(())
 }
@@ -150,7 +163,7 @@ fn frozen_with_recovery_status(
     require_independent_coordinator(store, &root.session_id, &child.bot_id)?;
     let parent = store.session(&root.session_id)?;
     let session = store.session(session_id)?;
-    require_no_ordinary_bot_owner(store, session_id)?;
+    require_isolated_review_session(store, session_id)?;
     // The task-owned coordinator is a native scheduling reservation, not a
     // provider conversation. A foreign resume token or active provider means
     // that this context is no longer isolated, even without any chat messages.
@@ -1203,7 +1216,7 @@ fn validate_admitted(
         // An unstarted native reviewer must begin with its own fresh provider
         // context. Do not silently resume an unrelated provider thread merely
         // because the queued session still belongs to the correct child.
-        require_no_ordinary_bot_owner(store, &leaf.session_id)?;
+        require_isolated_review_session(store, &leaf.session_id)?;
         if leaf.council.as_ref().is_some_and(|seat| seat.started_at == 0) {
             if session.resume_id.is_some() {
                 return Err("child_council_stale: unstarted native leaf has a provider resume context.".into());

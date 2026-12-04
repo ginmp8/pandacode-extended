@@ -10466,6 +10466,41 @@ fn settled_or_archived_root_revokes_native_child_launch_and_callback_after_admis
     let child_before = serde_json::to_value(
         load(&store, &launch.admission.parent).unwrap().unwrap()
     ).unwrap();
+    // A native child or leaf cannot become a mirror of another execution
+    // environment, or own an independent machine thread, after admission.
+    for target in [&launch.admission.parent, &launch.sid] {
+        for sql in [
+            "UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
+            "UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+            "UPDATE sessions SET cloud='{}' WHERE id=?1",
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+        ] {
+            store.db.execute_batch("SAVEPOINT foreign_review_context").unwrap();
+            let changed = if sql.contains("?2") {
+                store.db.execute(sql, rusqlite::params![target, &sid])
+            } else {
+                store.db.execute(sql, [target])
+            }.unwrap();
+            assert_eq!(changed, 1, "{sql}");
+            for denied in [
+                child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap_err(),
+                child_council::next_leaf_launch(&store, &Default::default(), &root)
+                    .err().expect("foreign execution context must block native child launch"),
+                child_council::admit_leaves(&store, &root).unwrap_err(),
+                child_council::inspect(&store, &root).unwrap_err(),
+            ] {
+                assert!(denied.contains("foreign execution context"), "{sql}: {denied}");
+            }
+            assert_eq!(serde_json::to_value(
+                load(&store, &launch.admission.parent).unwrap().unwrap()
+            ).unwrap(), child_before, "foreign context cannot mutate the child team");
+            store.db.execute_batch(
+                "ROLLBACK TO foreign_review_context; RELEASE foreign_review_context"
+            ).unwrap();
+            child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+        }
+    }
     // A stale running root team must not outlive the native root session.
     // Paused, stopped and completed sessions revoke new leaf dispatch just
     // as an interrupted provider session does.

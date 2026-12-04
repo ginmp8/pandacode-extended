@@ -1392,7 +1392,7 @@ let demandArchived = false;
       '<option value="direct"' + (demandMode === 'direct' ? ' selected' : '') +
       '>Worker directly</option></select></label>' +
       ((chosen.workerCount ?? 1) > 1
-        ? (roleRoster?.orchestrationId !== chosen.id
+        ? (roleRoster?.orchestrationId !== chosen.id || roleRoster.policyRevision !== chosen.policyRevision
           ? '<p>Load the native Team roster before choosing an executor.</p>' +
             '<button type="button" data-sa-role-load>Load configured Workers</button>'
           : '<label>Worker for this Demand<select name="demandWorkerId" required>' +
@@ -2050,8 +2050,39 @@ let demandArchived = false;
     selected = created.id;
   }
 
+  async function loadVerifiedRoster(team: Config): Promise<void> {
+    // A roster read is not an authorization grant. Reject a stale or
+    // cross-Team native projection before exposing any selectable bot IDs.
+    roleRoster = null; workerOrder = []; reviewerDraft = [];
+    const roster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
+    const members = roster && Array.isArray(roster.workerBotIds) &&
+      Array.isArray(roster.reviewerBotIds)
+      ? [roster.coordinatorBotId,...roster.workerBotIds,...roster.reviewerBotIds] : [];
+    if (selected !== team.id || current()?.policyRevision !== team.policyRevision ||
+        !roster || roster.orchestrationId !== team.id ||
+        roster.policyRevision !== team.policyRevision ||
+        roster.coordinatorBotId !== team.coordinatorBotId ||
+        !Array.isArray(roster.workerBotIds) || !Array.isArray(roster.reviewerBotIds) ||
+        roster.workerBotIds.length < 1 || roster.workerBotIds.length > 16 ||
+        roster.reviewerBotIds.length > 8 ||
+        (typeof team.workerCount === 'number' && roster.workerBotIds.length !== team.workerCount) ||
+        (typeof team.reviewerCount === 'number' && roster.reviewerBotIds.length !== team.reviewerCount) ||
+        members.some(id => typeof id !== 'string' || !id) ||
+        new Set(members).size !== members.length) {
+      throw new Error('Native Team roster identity, revision or members changed. Refresh this Team before selecting a Worker.');
+    }
+    roleRoster = roster;
+    workerOrder = [...roster.workerBotIds];
+    reviewerDraft = [...roster.reviewerBotIds];
+    if (!roster.workerBotIds.includes(selectedDemandWorkerId)) selectedDemandWorkerId = '';
+  }
+
   async function loadNativeSnapshot(): Promise<void> {
     nativeSnapshotGeneration++;
+    const reloadRosterFor = roleRoster?.orchestrationId;
+    // Retire the old roster even if a directory or Ticket read fails before
+    // reaching the membership read. A failed refresh cannot preserve authority.
+    roleRoster = null; workerOrder = []; reviewerDraft = [];
     // Invalidate the time-bound native policy and activity before the first
     // read. A rejected directory or Ticket request must not retain chat links
     // from the previous successful observation.
@@ -2105,10 +2136,9 @@ let demandArchived = false;
         tickets = [historical.ticket, ...tickets];
       }
       await refreshTicketDetails();
-      if (roleRoster && selected) {
-        roleRoster = await call<TeamRoster>('superagent_roster',{orchestrationId:selected});
-        workerOrder = [...roleRoster.workerBotIds];
-        reviewerDraft = [...roleRoster.reviewerBotIds];
+      const selectedTeam = current();
+      if (selectedTeam && reloadRosterFor === selectedTeam.id) {
+        await loadVerifiedRoster(selectedTeam);
       }
       // Any native refresh invalidates this non-authoritative, time-bound scan.
       effectiveTeam = null; clearMemberActivity();
@@ -3085,29 +3115,7 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-role-load')) {
       const team = current();
       if (team && !busy && !loading) void work(async () => {
-        // A roster read is not an authorization grant. Reject a stale or
-        // cross-Team native projection before exposing any selectable bot IDs.
-        roleRoster = null; workerOrder = []; reviewerDraft = [];
-        const roster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
-        const members = roster && Array.isArray(roster.workerBotIds) &&
-          Array.isArray(roster.reviewerBotIds)
-          ? [roster.coordinatorBotId,...roster.workerBotIds,...roster.reviewerBotIds] : [];
-        if (selected !== team.id || current()?.policyRevision !== team.policyRevision ||
-            !roster || roster.orchestrationId !== team.id ||
-            roster.policyRevision !== team.policyRevision ||
-            roster.coordinatorBotId !== team.coordinatorBotId ||
-            !Array.isArray(roster.workerBotIds) || !Array.isArray(roster.reviewerBotIds) ||
-            roster.workerBotIds.length < 1 || roster.workerBotIds.length > 16 ||
-            roster.reviewerBotIds.length > 8 ||
-            (typeof team.workerCount === 'number' && roster.workerBotIds.length !== team.workerCount) ||
-            (typeof team.reviewerCount === 'number' && roster.reviewerBotIds.length !== team.reviewerCount) ||
-            members.some(id => typeof id !== 'string' || !id) ||
-            new Set(members).size !== members.length) {
-          throw new Error('Native Team roster identity, revision or members changed. Refresh this Team before selecting a Worker.');
-        }
-        roleRoster = roster;
-        workerOrder = [...roster.workerBotIds];
-        reviewerDraft = [...roster.reviewerBotIds];
+        await loadVerifiedRoster(team);
       });
       return;
     }
@@ -3587,9 +3595,7 @@ let demandArchived = false;
         const team = current();
         if (team && (team.workerCount ?? 0) > 1 && team.reviewerCount === 0 &&
             sources.some(src => src.id === id && src.mode === 'observe' && isDemandIntakeKind(src.eventKind))) {
-          roleRoster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
-          workerOrder = [...roleRoster.workerBotIds];
-          reviewerDraft = [...roleRoster.reviewerBotIds];
+          await loadVerifiedRoster(team);
         }
       });
       return;

@@ -796,6 +796,24 @@ test('native Worker roster rejects foreign and stale Team policies before exposi
   await load.click();
   await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toBeVisible();
   await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toHaveValue('');
+  // A refreshed directory can remain at revision 2 while the separate roster
+  // read returns revision 3. Never expose that unreviewed membership.
+  await host.getByRole('combobox',{name:'Worker for this Demand'}).selectOption('worker-b');
+  await page.evaluate(() => {
+    (window as unknown as {saRosterIntegrity: {revision:number;teamId:string}})
+      .saRosterIntegrity.revision = 3;
+  });
+  await host.getByRole('button',{name:'Refresh',exact:true}).click();
+  await expect(host.getByRole('alert')).toContainText('Native Team roster identity');
+  await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toHaveCount(0);
+  await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
+  await page.evaluate(() => {
+    (window as unknown as {saRosterIntegrity: {revision:number;teamId:string}})
+      .saRosterIntegrity.revision = 2;
+  });
+  await load.click();
+  await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toBeVisible();
+  await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
 });
 
 test('native SuperAgent manual dispatch requires opt-in and supports explicit revocation',async ({page})=>{

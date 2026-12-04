@@ -1402,11 +1402,13 @@ pub(crate) fn inspect_headless_coordinator_plan(
     let store = Store::open_read_only(database_path)?;
     let snapshot = ticket_snapshot(&store, ticket_id, 50)?;
     let proposal = if snapshot.archived { None } else { snapshot.coordinator_plan_proposal };
+    let proposal_sha256 = proposal.as_ref().map(|p| work_items::evidence_digest(&p.plan_json));
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId": snapshot.ticket.id,
         "revision": snapshot.ticket.revision,
         "planReviewRequired": snapshot.coordinator_plan_review_required,
         "proposal": proposal,
+        "proposalSha256": proposal_sha256,
         "observationalOnly": true,
         "providerDispatchedByCommand": false,
         "grantIssued": false,
@@ -20400,6 +20402,60 @@ mod tests {
         assert_eq!(saved["revision"], revision + 1);
         assert!(saved["proposal"].is_null());
         assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn headless_reviewed_coordinator_proposal_dispatches_only_the_exact_reviewed_plan() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit_role(
+            &mut store, &cfg.id, "Inspect source", "reviewed-headless-plan", false, true,
+        ).unwrap();
+        assert!(started);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let raw = r#"[{"requestKey":"inspect","summary":"Inspect source","workerBotId":"worker","routingReason":"Admitted Worker"}]"#;
+        assert!(on_run_finished(&store, &session, true, raw).unwrap());
+        let path = store.path.clone();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let preview: serde_json::Value = serde_json::from_str(
+            &inspect_headless_coordinator_plan(&path, &ticket.id).unwrap(),
+        ).unwrap();
+        let assignment = preview["proposal"]["assignmentId"].as_str().unwrap();
+        let digest = preview["proposalSha256"].as_str().unwrap();
+        assert_eq!(digest, work_items::evidence_digest(raw));
+        let submit = |rev, key: &str, id: &str, hash: &str| {
+            work_items::headless_accept_coordinator_plan(&path, &ticket.id, rev, key, id, hash)
+        };
+        assert!(submit(revision - 1, "stale", assignment, digest).is_err());
+        assert!(submit(revision, "foreign", "foreign-assignment", digest).is_err());
+        assert!(submit(revision, "changed", assignment, &"0".repeat(64)).is_err());
+        store.db.execute("UPDATE bots SET paused=1 WHERE id='worker'", []).unwrap();
+        assert!(submit(revision, "paused", assignment, digest).is_err());
+        store.db.execute("UPDATE bots SET paused=0 WHERE id='worker'", []).unwrap();
+        assert!(work_items::list(&store, &ticket.id, 100).unwrap().0.is_empty());
+        assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, revision);
+        let result: serde_json::Value = serde_json::from_str(
+            &submit(revision, "reviewed", assignment, digest).unwrap(),
+        ).unwrap();
+        assert_eq!(result["humanAcceptanceStillRequired"], true);
+        assert_eq!(result["providerDispatchedByCommand"], false);
+        assert_eq!(result["grantIssued"], false);
+        assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+        let request = headless_dispatch::next_pending(&store).unwrap().unwrap();
+        assert!(submit(revision, "reviewed", assignment, digest).is_err());
+        assert_eq!(headless_dispatch::next_pending(&store).unwrap().unwrap().id, request.id);
+        let (_, _, worker, packet) = prepare_coordinated_worker_with_request(
+            &mut store, &ticket.id, request.expected_revision, false, Some(&request),
+        ).unwrap();
+        assert_eq!(worker, "worker");
+        assert!(packet.contains("Inspect source"));
+        let worker_session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &worker_session).unwrap().is_some());
+        assert!(on_run_finished(&store, &worker_session, true, "Worker evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+        assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
     }
 
     #[test]

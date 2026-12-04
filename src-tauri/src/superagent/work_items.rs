@@ -784,6 +784,21 @@ pub(super) fn plan_and_dispatch(
     store: &Store, ticket_id: &str, expected_revision: i64, request_key: &str,
     inputs: &[PlannedWorkItemInput], desktop: bool, continue_on_failure: bool,
 ) -> Result<(Vec<WorkItem>, super::headless_dispatch::DispatchRequest)> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e|e.to_string())?;
+    let result = plan_and_dispatch_in_transaction(
+        store, &tx, ticket_id, expected_revision, request_key, inputs, (desktop, continue_on_failure),
+    )?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+
+fn plan_and_dispatch_in_transaction(
+    store: &Store, tx: &rusqlite::Transaction<'_>, ticket_id: &str,
+    expected_revision: i64, request_key: &str, inputs: &[PlannedWorkItemInput],
+    (desktop, continue_on_failure): (bool, bool),
+) -> Result<(Vec<WorkItem>, super::headless_dispatch::DispatchRequest)> {
     if inputs.is_empty() || inputs.len() > 16 || expected_revision < 0
         || ticket_id.is_empty() || ticket_id.len() > 128
         || !ticket_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -793,14 +808,11 @@ pub(super) fn plan_and_dispatch(
     let planned_revision = expected_revision.checked_add(inputs.len() as i64)
         .ok_or("Invalid initial plan revision.")?;
     let key = super::headless_dispatch::combined_plan_key(request_key)?;
-    let tx = rusqlite::Transaction::new_unchecked(
-        &store.db, rusqlite::TransactionBehavior::Immediate,
-    ).map_err(|e|e.to_string())?;
     let count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM sa_work_items WHERE ticket_id=?1", [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     let request = if let Some(prior) = super::headless_dispatch::existing_combined_plan(
-        store, &tx, ticket_id, planned_revision, &key, desktop, continue_on_failure,
+        store, tx, ticket_id, planned_revision, &key, desktop, continue_on_failure,
     )? {
         if count != inputs.len() as i64 {
             return Err("Initial plan changed; inspect its existing dispatch receipt.".into());
@@ -812,8 +824,7 @@ pub(super) fn plan_and_dispatch(
             ).map_err(|e| e.to_string())?;
             if !exists { return Err("Initial plan replay does not match persisted keys.".into()); }
         }
-        let (items, _) = plan_batch_in_transaction(store, &tx, ticket_id, expected_revision, inputs)?;
-        tx.commit().map_err(|e|e.to_string())?;
+        let (items, _) = plan_batch_in_transaction(store, tx, ticket_id, expected_revision, inputs)?;
         return Ok((items, prior));
     } else {
         let ticket = super::get_ticket(store, ticket_id)?;
@@ -821,16 +832,15 @@ pub(super) fn plan_and_dispatch(
             return Err("Initial plan requires an empty plan at the exact observed Ticket revision.".into());
         }
         super::headless_dispatch::require_no_live_pending(store, &ticket)?;
-        let (items, revision) = plan_batch_in_transaction(store, &tx, ticket_id, expected_revision, inputs)?;
+        let (items, revision) = plan_batch_in_transaction(store, tx, ticket_id, expected_revision, inputs)?;
         if revision != planned_revision {
             return Err("Initial plan revision did not advance for every item.".into());
         }
         let request = super::headless_dispatch::enqueue_combined_plan(
-            store, &tx, ticket_id, revision, &key, desktop, continue_on_failure,
+            store, tx, ticket_id, revision, &key, desktop, continue_on_failure,
         )?;
         (items, request)
     };
-    tx.commit().map_err(|e|e.to_string())?;
     Ok(request)
 }
 
@@ -843,6 +853,49 @@ pub(crate) fn headless_plan_and_dispatch(
     serde_json::to_string_pretty(&serde_json::json!({
         "items": items, "dispatchRequest": request,
         "continueOnFailure": continue_on_failure,
+        "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
+        "grantIssued": false, "externalEffectReplayed": false,
+    })).map_err(|e| e.to_string())
+}
+
+/// Explicit local confirmation of the exact native Coordinator proposal.
+/// Re-read it under the write transaction that persists the WorkItems and
+/// dispatch intent. Stale confirmations must inspect the current Demand.
+pub(crate) fn headless_accept_coordinator_plan(
+    database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
+    request_key: &str, assignment_id: &str, proposal_sha256: &str,
+) -> Result<String> {
+    let store = super::open_headless_transition_store(database_path)?;
+    let tx = rusqlite::Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e| e.to_string())?;
+    let ticket = super::get_ticket(&store, ticket_id)?;
+    if ticket.revision != expected_revision {
+        return Err("Coordinator proposal revision changed; inspect the current Demand.".into());
+    }
+    let grant = super::mandate(&store, ticket_id)?;
+    let proposal = super::coordinator_plan_proposal(&store, &ticket, &grant)?
+        .ok_or("No current Coordinator proposal is available for confirmation.")?;
+    if proposal.assignment_id != assignment_id
+        || evidence_digest(&proposal.plan_json) != proposal_sha256
+    {
+        return Err("Coordinator proposal identity changed; inspect and review it again.".into());
+    }
+    let inputs = decode_plan(&proposal.plan_json)?;
+    let (items, request) = plan_and_dispatch_in_transaction(
+        &store, &tx, ticket_id, expected_revision, request_key, &inputs, (false, false),
+    )?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         VALUES(?1,'coordinator_proposal_confirmed',?2,?3)",
+        params![ticket_id, serde_json::json!({
+            "assignmentId": assignment_id, "ticketRevision": expected_revision,
+            "proposalSha256": proposal_sha256, "dispatchRequestId": &request.id,
+        }).to_string(), storage::now()],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "items": items, "dispatchRequest": request,
         "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
         "grantIssued": false, "externalEffectReplayed": false,
     })).map_err(|e| e.to_string())

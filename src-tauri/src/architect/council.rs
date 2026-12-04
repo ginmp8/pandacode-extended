@@ -1251,6 +1251,13 @@ pub(super) fn inspection(team: &TeamSnapshot, verified_pass: bool) -> Option<Cou
             );
         }
     }
+    if status.state == "accepted" {
+        if let Some(revoked) = team.council_status.as_ref()
+            .filter(|projected| projected.state == "blocked" && projected.stale)
+        {
+            status = revoked.clone();
+        }
+    }
     let verified_pass = verified_pass && status.state == "passed" && !status.stale;
     let verified_completion = if verified_pass && team.status == "completed" {
         status.lowest.map(|lowest| CouncilVerifiedCompletion {
@@ -1458,6 +1465,69 @@ fn finish_prompt(team: &TeamSnapshot, why: &str) -> String {
 fn accepted(team: &TeamSnapshot) -> bool {
     team.council_accepted == Some(team.council_since)
 }
+// Human acceptance is an exception for one observed artifact, not a reusable
+// Council pass. Keep the independent pin in the native request ledger.
+const DIRECT_ACCEPTANCE_STALE: &str = "The accepted Council artifact or policy is no longer current; inspect the current review or start a new task cycle.";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectAcceptancePin {
+    displayed_revision: u64,
+    artifact: String,
+    actor: String,
+}
+
+fn direct_acceptance_prefix(team: &TeamSnapshot) -> String {
+    format!("native-direct-council-acceptance:{}:", team.council_since)
+}
+
+fn direct_acceptance_artifact(store: &storage::Store, team: &TeamSnapshot) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut writers: Vec<_> = team.workers.iter()
+        .filter(|worker| worker.wrote_at != 0)
+        .map(|worker| (&worker.id, worker.wrote_at)).collect();
+    writers.sort_unstable();
+    let bytes = serde_json::to_vec(&(
+        &team.session_id, team.council_since, &team.objective,
+        &team.config.council, changed_at(store, team)?, writers,
+    )).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn latest_direct_acceptance(
+    store: &storage::Store, team: &TeamSnapshot,
+) -> Result<Option<(String, String, String, String)>> {
+    store.db.query_row(
+        "SELECT key,kind,content,worker_id FROM architect_requests WHERE parent_session_id=?1 AND substr(key,1,length(?2))=?2 ORDER BY key DESC LIMIT 1",
+        params![team.session_id, direct_acceptance_prefix(team)],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(|error| error.to_string())
+}
+
+pub(super) fn direct_acceptance_refusal(store: &storage::Store, team: &TeamSnapshot) -> Option<String> {
+    if !accepted(team) || team.config.council.is_none() {
+        return None;
+    }
+    let current = (|| -> Result<bool> {
+        if let Some((key, kind, content, owner)) = latest_direct_acceptance(store, team)? {
+            let pin: DirectAcceptancePin = serde_json::from_str(&content).map_err(|error| error.to_string())?;
+            return Ok(kind == "direct_council_acceptance" && owner == team.session_id
+                && pin.actor == "local_user"
+                && key == format!("{}{:020}", direct_acceptance_prefix(team), pin.displayed_revision)
+                && pin.displayed_revision < team.revision
+                && pin.artifact == direct_acceptance_artifact(store, team)?);
+        }
+        // Channel exceptions already have their own delivery-bound native gate.
+        let channel: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)",
+            [&team.session_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        let legacy = team.config.council.as_ref().is_some_and(|config|
+            !config.requires_bounded_report() && config.criteria_source == CouncilCriteriaSource::Architect);
+        Ok(channel || legacy)
+    })().unwrap_or(false);
+    (!current).then(|| DIRECT_ACCEPTANCE_STALE.to_string())
+}
+
 /// The user accepts this cycle's scores: the gate lets the lead finish, Council stays on, and the next
 /// cycle reviews as usual. An idle team's lead is woken once to finish.
 pub(super) fn accept(
@@ -1487,7 +1557,8 @@ fn accept_review(
     let config = team.config.council.as_ref().ok_or("Council is off for this team.")?;
     let revision_required = config.requires_bounded_report()
         || config.criteria_source != CouncilCriteriaSource::Architect;
-    if expected_revision.is_none() && (channel || revision_required) {
+    let pin_required = !channel && (revision_required || latest_direct_acceptance(&store, &team)?.is_some());
+    if expected_revision.is_none() && (channel || pin_required) {
         return Err("A current Council review revision is required before accepting.".into());
     }
     if let Some(expected_revision) = expected_revision {
@@ -1503,6 +1574,21 @@ fn accept_review(
             return Err("Council evidence changed after the last native review.".into());
         }
     }
+    let transaction = if pin_required {
+        let revision = expected_revision.ok_or("A current Council review revision is required before accepting.")?;
+        let transaction = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+        let pin = DirectAcceptancePin {
+            displayed_revision: revision,
+            artifact: direct_acceptance_artifact(&store, &team)?,
+            actor: "local_user".into(),
+        };
+        super::record_request(
+            &store, &team.session_id, &format!("{}{:020}", direct_acceptance_prefix(&team), revision),
+            "direct_council_acceptance", &serde_json::to_string(&pin).map_err(|error| error.to_string())?,
+            &team.session_id,
+        )?;
+        Some(transaction)
+    } else { None };
     let refusal = finish_refusal(&team);
     // A real user's explicit acceptance is a distinct exceptional result, not
     // a verified composite Council pass. Revoke any in-flight nested leaves
@@ -1526,6 +1612,9 @@ fn accept_review(
         super::lift_turn(&store, &mut team, &ask)?;
     }
     super::save(&store, &mut team)?;
+    if let Some(transaction) = transaction {
+        transaction.commit().map_err(|error| error.to_string())?;
+    }
     for sid in stops {
         if let Some(agent) = agents.get(&sid) {
             let _ = agent.send(crate::RunInput::Stop);

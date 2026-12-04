@@ -7765,6 +7765,55 @@ fn strategic_direct_acceptance_requires_current_displayed_revision() {
 }
 
 #[test]
+fn strategic_direct_acceptance_is_revoked_by_later_artifact_writes() {
+    let (state, sid) = state_fixture();
+    let mut team = saved(&state, &sid);
+    let mut policy = on(9.0, 3, 2);
+    policy.strategy = council::CouncilExecutionStrategy::TwoPhase;
+    team.config.council = Some(policy);
+    team.council_since = storage::now();
+    store_team(&state, &mut team);
+    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        assert!(council::direct_acceptance_refusal(&store, &accepted).is_none());
+        let report = council_inspection_state(&store, &sid).unwrap().unwrap();
+        assert_eq!(report.status.state, "accepted");
+        assert!(!report.verified_pass);
+    }
+    turn_change(&state, &sid, "after-direct-accept-write",
+        accepted.changed_at.max(accepted.council_since) + 1, &["src/after.rs"], &[]);
+    {
+        let store = state.store.lock().unwrap();
+        assert!(council::direct_acceptance_refusal(&store, &accepted).is_some());
+        let report = council_inspection_state(&store, &sid).unwrap().unwrap();
+        assert_eq!(report.status.state, "blocked");
+        assert!(report.status.stale);
+        assert!(!report.verified_pass);
+        let mut completed = accepted.clone();
+        completed.status = "completed".into();
+        assert!(reopen_for_council(&store, &mut completed));
+        assert_eq!(completed.status, "paused");
+        assert!(completed.summary.is_none());
+    }
+    // Refreshing the mutable snapshot cannot launder the original acceptance.
+    store_team(&state, &mut saved(&state, &sid));
+    let stale = saved(&state, &sid);
+    assert_eq!(stale.council_status.as_ref().unwrap().state, "blocked");
+    let fresh = council::accept(&state, &sid, Some(stale.revision)).unwrap();
+    let store = state.store.lock().unwrap();
+    assert!(council::direct_acceptance_refusal(&store, &fresh).is_none());
+    let report = council_inspection_state(&store, &sid).unwrap().unwrap();
+    assert_eq!(report.status.state, "accepted");
+    assert!(!report.verified_pass);
+    store.db.execute(
+        "DELETE FROM architect_requests WHERE parent_session_id=?1 AND kind='direct_council_acceptance'",
+        [&sid],
+    ).unwrap();
+    assert!(council::direct_acceptance_refusal(&store, &fresh).is_some());
+}
+
+#[test]
 fn user_accepted_root_council_cannot_recover_interrupted_child_reservations() {
     let (state, sid) = state_fixture();
     {

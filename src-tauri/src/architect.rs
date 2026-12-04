@@ -714,6 +714,15 @@ fn refresh_council(store: &Store, team: &mut TeamSnapshot) {
             );
         }
     }
+    if projected.as_ref().is_some_and(|status| status.state == "accepted") {
+        if let Some(refusal) = council::direct_acceptance_refusal(store, team) {
+            if let Some(status) = &mut projected {
+                status.state = "blocked".into();
+                status.stale = true;
+                status.notice = Some(refusal);
+            }
+        }
+    }
     team.council_status = projected;
 }
 /// A stored verdict cannot approve writes recorded after the last native
@@ -3335,6 +3344,9 @@ fn dispatch_as(
             }
             let finish: Finish = serde_json::from_value(args).map_err(|e| e.to_string())?;
             text(&finish.summary, "Summary")?;
+            if let Some(refusal) = council::direct_acceptance_refusal(&store, &team) {
+                return Err(refusal);
+            }
             if team.workers.iter().all(|w| w.status == "completed" || w.abandoned)
                 && team.workers.iter().any(|w| agents.contains_key(&w.session_id))
             {
@@ -4119,6 +4131,14 @@ fn settle_asking(store: &Store, team: &mut TeamSnapshot, refusal: String, notify
 /// review turn that follows carries it. Returns whether it reopened.
 fn reopen_for_council(store: &Store, team: &mut TeamSnapshot) -> bool {
     refresh_council(store, team);
+    // A final lead turn can record a write after the user accepted. Do not
+    // deliver or silently restart reviewers under the revoked exception.
+    if let Some(refusal) = council::direct_acceptance_refusal(store, team) {
+        team.summary = None;
+        team.status = "paused".into();
+        team.error = Some(refusal);
+        return true;
+    }
     let Some(refusal) = council::unreviewed(team) else {
         return false;
     };

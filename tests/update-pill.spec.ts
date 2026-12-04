@@ -46,3 +46,16 @@ test('ready offers restart and About remains independently accessible', async ({
   await settings.getByRole('tab', { name: 'About', exact: true }).click();
   await expect(settings.locator('.settings-about')).toBeVisible();
 });
+
+// Upstream 0.3.168 intentionally removed the sidebar banner. Keep the single-prompt
+// contract in CI and ensure the independent About route still works in every update state.
+for (const state of ['available', 'downloading']) {
+  test(`About remains accessible while an update is ${state}`, async ({ page }) => {
+    await open(page, state);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const settings = page.getByRole('region', { name: 'Settings', exact: true });
+    await settings.getByRole('tab', { name: 'About', exact: true }).click();
+    await expect(settings.locator('.settings-about')).toBeVisible();
+    await expect(page.locator('#sidebar-update-banner')).toHaveCount(0);
+  });
+}

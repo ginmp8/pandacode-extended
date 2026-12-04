@@ -1873,6 +1873,9 @@ pub(crate) fn inspect_headless_effect_receipts(
 /// operator marks its receipt uncertain. Inspect durable Ticket/Assignment
 /// state within the caller's read snapshot; this is a warning to verify the
 /// live host, never proof that a provider is running or has stopped.
+/// Team Off and bot reset/remove also revoke durable authority without
+/// proving that a detached provider stopped. Retain that conservative
+/// warning for unresolved receipts after the Assignment pointer is cleared.
 fn potentially_live_unresolved_tickets(
     store: &Store, ticket_id: Option<&str>, orchestration_id: Option<&str>,
 ) -> Result<i64> {
@@ -1892,7 +1895,11 @@ fn potentially_live_unresolved_tickets(
                           'headless_detached_quarantined',
                           'headless_expired_quarantined',
                           'headless_orphan_quarantined',
-                          'headless_inactive_orphan_quarantined')
+                          'headless_inactive_orphan_quarantined',
+                          'orchestration_disabled',
+                          'orchestration_disabled_effect_uncertain',
+                          'orchestration_disabled_terminal_orphan',
+                          'bot_reset','bot_removed')
                OR (q.kind='headless_effect_quarantined'
                    AND q.detail='Receipt ' || e.effect_key ||
                      ' quarantined; independently verify provider outcome before retry'))))",
@@ -18646,6 +18653,51 @@ mod tests {
             [&ticket.id], |row| row.get(0),
         ).unwrap();
         assert_eq!(all_uncertain, 2, "restart must not replay or bless remote effects");
+        let status: serde_json::Value = serde_json::from_str(
+            &inspect_headless_status(&path, Some(&ticket.id)).unwrap(),
+        ).unwrap();
+        assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
+        assert_eq!(status["recovery"]["nextOperatorAction"],
+            "verify_live_serve_provider_before_intervention");
+        assert_eq!(status["recovery"]["uncertainExternalEffects"], 2);
+    }
+
+    #[test]
+    fn bot_reset_preserves_live_host_warning_for_unresolved_effect() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &cfg.id, "Inspect reset recovery", "reset-effect-host", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts
+             (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'reset-remote-effect',?2,'pending',?3,?3)",
+            params![&ticket.id,"b".repeat(64),storage::now()],
+        ).unwrap();
+        invalidate_bot(&store, "worker", false).unwrap();
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+        let path = store.path.clone();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().revision, revision);
+        let status: serde_json::Value = serde_json::from_str(
+            &inspect_headless_status(&path, Some(&ticket.id)).unwrap(),
+        ).unwrap();
+        assert_eq!(status["recovery"]["activeNativeAssignments"], 0);
+        assert_eq!(status["recovery"]["uncertainExternalEffects"], 1);
+        assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
+        assert_eq!(status["recovery"]["nextOperatorAction"],
+            "verify_live_serve_provider_before_intervention");
+        let queue: serde_json::Value = serde_json::from_str(
+            &list_headless_unresolved_effects(&path, None, None, None).unwrap(),
+        ).unwrap();
+        assert_eq!(queue["potentiallyLiveUnresolvedTickets"], 1);
+        assert_eq!(queue["automaticReplayAllowed"], false);
     }
 
     #[test]
@@ -18787,6 +18839,13 @@ mod tests {
         ).unwrap();
         assert!(launched);
         let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let digest = "a".repeat(64);
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts
+             (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'off-remote-effect',?2,'pending',?3,?3)",
+            params![&ticket.id,&digest,storage::now()],
+        ).unwrap();
         assert!(headless_disable_orchestration(
             &store.path, &cfg.id, cfg.policy_revision + 1,
         ).is_err(), "stale revision must reject the entire policy mutation");
@@ -18809,6 +18868,30 @@ mod tests {
         assert!(read_only_policy(&store, &session).is_err());
         assert!(!on_run_finished(&store, &session, true, "Late provider success").unwrap());
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "interrupted");
+        let status: serde_json::Value = serde_json::from_str(
+            &inspect_headless_status(&store.path, Some(&ticket.id)).unwrap(),
+        ).unwrap();
+        assert_eq!(status["recovery"]["activeNativeAssignments"], 0);
+        assert_eq!(status["recovery"]["uncertainExternalEffects"], 1);
+        assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
+        assert_eq!(status["recovery"]["nextOperatorAction"],
+            "verify_live_serve_provider_before_intervention");
+        let history: serde_json::Value = serde_json::from_str(
+            &inspect_headless_effect_receipts(&store.path, &ticket.id).unwrap(),
+        ).unwrap();
+        assert_eq!(history["receipts"][0]["payloadSha256"], digest);
+        assert_eq!(history["receipts"][0]["state"], "uncertain");
+        assert_eq!(history["requiresLiveHostVerification"], true);
+        let queue: serde_json::Value = serde_json::from_str(
+            &list_headless_team_unresolved_effects(&store.path, &cfg.id, None, None, None).unwrap(),
+        ).unwrap();
+        assert_eq!(queue["potentiallyLiveUnresolvedTickets"], 1);
+        assert_eq!(queue["automaticReplayAllowed"], false);
+        let other_queue: serde_json::Value = serde_json::from_str(
+            &list_headless_team_unresolved_effects(&store.path, &unrelated.id, None, None, None).unwrap(),
+        ).unwrap();
+        assert_eq!(other_queue["unresolvedTotal"], 0);
+        assert_eq!(other_queue["requiresLiveHostVerification"], false);
         assert!(headless_disable_orchestration(
             &store.path, &cfg.id, cfg.policy_revision,
         ).is_err(), "replayed old revision cannot change policy");

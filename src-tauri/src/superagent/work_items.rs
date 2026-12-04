@@ -441,7 +441,8 @@ fn plan_in_transaction(
     ).optional().map_err(|e|e.to_string())?;
     if let Some(item)=previous {
         if item.summary!=summary || item.parent_id.as_deref()!=parent_id
-            || item.dependency_ids.as_slice()!=dependencies
+            || item.dependency_ids.len()!=dependencies.len()
+            || item.dependency_ids.iter().collect::<std::collections::BTreeSet<_>>()!=unique_dependencies
             || item.worker_bot_id.as_deref()!=route.map(|(worker, _)| worker)
             || item.routing_reason.as_deref()!=route.map(|(_, reason)| reason) {
             return Err("WorkItem request key is already bound to another plan.".into());
@@ -883,6 +884,11 @@ fn cancel_with_revision(
         || !request_key.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'))
     {
         return Err("WorkItem cancellation requires a valid item, request key and Ticket revision.".into());
+    }
+    // Branch cancellation owns these internal receipt namespaces. A leaf
+    // request must never impersonate an atomic branch or one of its children.
+    if request_key.starts_with("branch.") || request_key.starts_with("branch-child.") {
+        return Err("WorkItem cancellation request key uses a reserved branch receipt namespace.".into());
     }
     let tx=rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
@@ -1351,6 +1357,15 @@ mod headless_tests {
         let root = &items[0].id;
         assert!(cancel(&store, &ticket.id, revision, root, "leaf-only").is_err());
         assert!(headless_cancel_branch(&path, &ticket.id, revision-1, root, "branch").is_err());
+        // A detached leaf caller cannot reserve the internal branch receipt
+        // identities and later impersonate an atomic cancellation.
+        let branch_digest=evidence_digest("branch");
+        let root_key=format!("branch.{branch_digest}");
+        let child_key=format!("branch-child.{branch_digest}.0");
+        assert!(headless_cancel(&path,&ticket.id,revision,&items[2].id,&root_key).is_err());
+        assert!(cancel(&store,&ticket.id,revision,&items[3].id,&child_key).is_err());
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().revision,revision);
+        assert!(list(&store,&ticket.id,100).unwrap().0.iter().all(|i| i.state=="planned"));
         let pending=superagent::headless_dispatch::enqueue_plan(&store,&ticket.id,revision,"original-dispatch").unwrap();
         store.db.execute_batch(
             "CREATE TRIGGER test_cancel_branch_failure BEFORE INSERT ON sa_audit
@@ -1376,6 +1391,18 @@ mod headless_tests {
         }
         assert!(superagent::headless_dispatch::next_pending(&store).unwrap().is_none());
         assert!(headless_cancel_branch(&path, &ticket.id, revision+3, &items[2].id, "branch").is_err());
+        assert!(headless_cancel(&path,&ticket.id,revision,root,&root_key).is_err());
+        // Dependency sets are unordered for replay, just as they are for the
+        // reviewed native dispatch digest. No cancelled branch is reopened.
+        let reordered=decode_plan(r#"[{"requestKey":"root","summary":"Root"},{"requestKey":"child","summary":"Child","parentRequestKey":"root"},{"requestKey":"independent","summary":"Independent"},{"requestKey":"join","summary":"Join","dependencyRequestKeys":["independent","child"]}]"#).unwrap();
+        let replayed=plan_batch(&store,&ticket.id,revision,&reordered).unwrap();
+        assert_eq!(replayed[3].id,items[3].id);
+        assert_eq!(replayed[3].dependency_ids,items[3].dependency_ids);
+        assert_eq!(replayed[3].state,"cancelled");
+        let changed=decode_plan(r#"[{"requestKey":"join","summary":"Join","dependencyRequestKeys":["root","independent"]}]"#).unwrap();
+        assert!(plan_batch(&store,&ticket.id,revision+3,&changed).is_err());
+        let duplicate=decode_plan(r#"[{"requestKey":"join","summary":"Join","dependencyRequestKeys":["child","child"]}]"#).unwrap();
+        assert!(plan_batch(&store,&ticket.id,revision+3,&duplicate).is_err());
         assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, revision+3);
         assert!(superagent::assignments(&store, &ticket.id, 100).unwrap().is_empty());
         assert!(!superagent::mandate(&store, &ticket.id).unwrap().allowed_side_effects);

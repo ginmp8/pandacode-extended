@@ -915,3 +915,63 @@ fn only_a_real_write_dates_a_turn() {
     write_tool(&mut tracker, "reported:capture", "running", &[]);
     assert!(tracker.last_write() > 0, "a track_files capture is a real write");
 }
+
+#[test]
+fn readable_blob_snapshots_and_damaged_patches_keep_task_scope() {
+    let f = Fixture::new(false);
+    let store = Store::open(&f.base.join("state.sqlite")).unwrap();
+    let project = store.add_project(&f.root).unwrap();
+    let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+    let other = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+    let change = capture(&f, || f.write("a.txt", "saved\n"));
+    let id = change.summary.id.clone();
+    persist(&store, &task.id, change).unwrap();
+    store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
+    store.db.execute("UPDATE turn_changes SET summary=CAST(summary AS BLOB) WHERE id=?1", [&id]).unwrap();
+    store.db.execute("UPDATE turn_change_files SET detail=CAST(detail AS BLOB) WHERE change_id=?1", [&id]).unwrap();
+    store.db.execute_batch("PRAGMA ignore_check_constraints=OFF").unwrap();
+    assert_eq!(summary(&store, &task.id, &id).unwrap().files.len(), 1);
+    assert!(detail(&store, &task.id, &id, "a.txt").unwrap().patch.contains("+saved"));
+    assert!(summary(&store, &other.id, &id).is_err());
+    assert!(detail(&store, &other.id, &id, "a.txt").is_err());
+    assert!(detail(&store, &task.id, &id, "../a.txt").is_err());
+    assert!(detail(&store, &task.id, &id, "absent.txt").is_err());
+
+    // Simulate an unreadable persisted payload without changing production constraints.
+    store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
+    store.db.execute("UPDATE turn_change_files SET detail=CAST('{\"patch\":\"' || x'ff' || '\"}' AS BLOB) WHERE change_id=?1 AND path='a.txt'", [&id]).unwrap();
+    store.db.execute_batch("PRAGMA ignore_check_constraints=OFF").unwrap();
+    let damaged = detail(&store, &task.id, &id, "a.txt").unwrap();
+    assert!(damaged.truncated && damaged.patch.is_empty());
+    assert!(damaged.error.unwrap().contains("unreadable"));
+    assert_eq!(summary(&store, &task.id, &id).unwrap().files.len(), 1);
+}
+
+#[test]
+fn damaged_retention_rows_do_not_abort_or_evict_healthy_captures() {
+    let f = Fixture::new(false);
+    let store = Store::open(&f.base.join("state.sqlite")).unwrap();
+    let project = store.add_project(&f.root).unwrap();
+    let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+    let first = capture(&f, || f.write("a.txt", "first\n"));
+    let first_id = first.summary.id.clone();
+    persist(&store, &task.id, first).unwrap();
+    for (id, bytes) in [
+        (rusqlite::types::Value::Blob(vec![0xff]), rusqlite::types::Value::Integer(i64::MAX)),
+        ("odd-count".to_owned().into(), rusqlite::types::Value::Text("unknown".into())),
+    ] {
+        store.message(&task.id, "changes", "").unwrap();
+        let message_id = store.db.last_insert_rowid();
+        store.db.execute(
+            "INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,'{}',0,?4)",
+            params![id, task.id, message_id, bytes],
+        ).unwrap();
+    }
+    let next = capture(&f, || f.write("a.txt", "second\n"));
+    let next_id = next.summary.id.clone();
+    persist(&store, &task.id, next).unwrap();
+    assert!(detail(&store, &task.id, &first_id, "a.txt").unwrap().patch.contains("+first"));
+    assert!(detail(&store, &task.id, &next_id, "a.txt").unwrap().patch.contains("+second"));
+    assert_eq!(store.db.query_row("SELECT diff_bytes FROM turn_changes WHERE id=X'FF'", [], |r| r.get::<_, i64>(0)).unwrap(), i64::MAX);
+    assert_eq!(store.db.query_row("SELECT diff_bytes FROM turn_changes WHERE id='odd-count'", [], |r| r.get::<_, String>(0)).unwrap(), "unknown");
+}

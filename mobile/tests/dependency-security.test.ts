@@ -77,7 +77,7 @@ test('glob lock resolves the patched ignore-pattern implementation and required 
 test('cross-spawn is pinned to the patched Windows command and argument escaping release', () => {
   const manifest = require('../package.json') as { overrides: Record<string, unknown> };
   const lock = require('../package-lock.json') as { packages: Record<string, { version?: string }> };
-  const patched = '7.1.0';
+  const patched = '7.1.2';
   assert.equal(manifest.overrides['cross-spawn'], patched);
   const entries = Object.entries(lock.packages).filter(([path]) => path.endsWith('/cross-spawn'));
   assert.ok(entries.length > 0);
@@ -97,7 +97,7 @@ test('mobile lockfile retains the patched spawn and glob dependency chain', () =
   const manifest = require('../package.json');
   const lock = require('../package-lock.json');
   const fixed = {
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.2",
     "glob": "14.0.6",
     "minimatch": "11.0.8",
     "@isaacs/nonrecursive-glob-match": "1.1.0"

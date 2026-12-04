@@ -83,6 +83,6 @@
     },
     "node-forge": "1.4.4",
     "zod": "4.6.7",
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.2"
   }
 }

@@ -1193,6 +1193,17 @@ test(`explicit ${eventKind} intake confirms exact native source, Worker and disp
           decision:'observed_permitted',sequence:1,policyRevision:2,at:1794444000000},
       ] as never;
       if(command==='superagent_ticket' && args?.ticketId==='native-issue-demand') return tickets[0] as never;
+      if(command==='superagent_source_preflight_demand') {
+        const input=args?.input as {orchestrationId:string;teamRevision:number;sourceId:string;sourceRevision:number;
+          workerBotId:string;deliveryId:string;coordinated:boolean;objective:string};
+        host.dataset.preflight=JSON.stringify(input);
+        return {...input,teamRevision:host.dataset.stalePreflight==='true'?input.teamRevision-1:input.teamRevision,
+          repository:'owner/repo',subjectKey:prefix+':42',requestedWorkerBotId:input.workerBotId,
+          selectedBotId:input.coordinated?'router':'worker',initialRole:input.coordinated?'coordinator':'worker',
+          objectiveBytes:new TextEncoder().encode(input.objective).length,
+          observationalOnly:true,requiresLiveAdmissionRecheck:true,
+          mandateIssued:false,providerDispatched:false,allowedSideEffects:false} as never;
+      }
       if(command==='superagent_stage_observed_issue') {
         requests.push(args?.input);
         host.dataset.requests = JSON.stringify(requests);
@@ -1238,8 +1249,24 @@ test(`explicit ${eventKind} intake confirms exact native source, Worker and disp
   const dispatch = host.getByRole('checkbox',{name:'Authorize initial read-only dispatch'});
   await expect(dispatch).not.toBeChecked();
   if (authorizeDispatch) await dispatch.check();
+  if (eventKind==='issues.opened') {
+    await host.evaluate(el => {el.dataset.stalePreflight='true';});
+    await host.getByRole('button',{name:'Review '+label+' Demand'}).click();
+    await expect(host.getByText('Native observed Demand preflight is inconsistent.',{exact:false})).toBeVisible();
+    await expect(host.getByRole('button',{name:'Confirm',exact:true})).toHaveCount(0);
+    await expect(host).not.toHaveAttribute('data-requests',/./);
+    await host.evaluate(el => {delete el.dataset.stalePreflight;});
+    await issues.selectOption('5');
+    await host.getByRole('combobox',{name:titleLabel+' Worker'}).selectOption('worker');
+    await host.getByRole('combobox',{name:'Initial role'}).selectOption(coordinated?'coordinator':'worker');
+    await host.getByRole('textbox',{name:titleLabel+' Demand objective'}).fill('Inspect issue');
+    if (authorizeDispatch) await dispatch.check();
+  }
   await host.getByRole('button',{name:'Review '+label+' Demand'}).click();
   await expect(host.getByText((authorizeDispatch?'Stage and authorize dispatch for ':'Stage ')+'owner/repo '+(pull?'pull':'issue')+':42',{exact:false})).toBeVisible();
+  const preview=JSON.parse((await host.getAttribute('data-preflight'))!);
+  expect(preview).toMatchObject({orchestrationId:'team',workerBotId:'worker',sourceId:'source',
+    deliveryId:'5',sourceRevision:2,teamRevision:3,coordinated,objective:'Inspect issue'});
   await expect(host).not.toHaveAttribute('data-requests',/./);
   await host.getByRole('button',{name:'Confirm',exact:true}).click();
   await expect(host.getByText('Native '+label+' Demand native-issue-demand recorded',{exact:false})).toBeVisible();

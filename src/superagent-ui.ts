@@ -4345,11 +4345,11 @@ let demandArchived = false;
         sourceRevision:intake.source.policyRevision, teamRevision:intake.team.policyRevision,
       };
       const identity = JSON.stringify(input);
-      if (pendingObservedIssue?.identity !== identity) {
-        pendingObservedIssue = {identity,key:crypto.randomUUID()};
-      }
-      const request = pendingObservedIssue;
-      ask((input.authorizeDispatch ? 'Stage and authorize dispatch for ' : 'Stage ') + intake.source.repository + ' ' + receipt.subjectKey +
+      // A previously submitted key may have committed despite a lost ACK.
+      // Resolve that exact key through native idempotency, not fresh staging.
+      const previous = pendingObservedIssue?.identity === identity ? pendingObservedIssue : null;
+      const request = previous ?? {identity,key:crypto.randomUUID()};
+      const review = () => ask((input.authorizeDispatch ? 'Stage and authorize dispatch for ' : 'Stage ') + intake.source.repository + ' ' + receipt.subjectKey +
         ' for Team ' + intake.team.name + ' and Worker ' + botName(workerBotId) +
         (input.coordinated ? ' with Coordinator-first planning' : ' with direct Worker execution') +
         ' at Team revision ' + input.teamRevision + ' and source revision ' + input.sourceRevision +
@@ -4364,6 +4364,7 @@ let demandArchived = false;
               d.eventKind === receipt.eventKind)) {
           throw new Error('Observed thread selection changed. Review the current source again.');
         }
+        pendingObservedIssue = request;
         const saved = await call<Ticket>('superagent_stage_observed_issue',{
           input:{...input,requestKey:request.key},
         });
@@ -4387,6 +4388,42 @@ let demandArchived = false;
             ? '). Initial read-only dispatch authorized; inspect native Demand activity for admission and execution.'
             : '). No provider or external effect was started by staging.');
       });
+      if (previous) {
+        review();
+      } else {
+        let verified = false;
+        void work(async () => {
+          const preview = await call<{
+            orchestrationId:string;teamRevision:number;sourceId:string;sourceRevision:number;
+            repository:string;subjectKey:string;deliveryId:string;requestedWorkerBotId:string;
+            selectedBotId:string;initialRole:string;objectiveBytes:number;
+            observationalOnly:boolean;requiresLiveAdmissionRecheck:boolean;mandateIssued:boolean;
+            providerDispatched:boolean;allowedSideEffects:boolean;
+          }>('superagent_source_preflight_demand',{input:{...input,requestKey:request.key}});
+          if (!preview || preview.orchestrationId !== input.orchestrationId ||
+              preview.teamRevision !== input.teamRevision || preview.sourceId !== input.sourceId ||
+              preview.sourceRevision !== input.sourceRevision || preview.repository !== intake.source.repository ||
+              preview.subjectKey !== receipt.subjectKey || preview.deliveryId !== deliveryId ||
+              preview.requestedWorkerBotId !== workerBotId ||
+              preview.selectedBotId !== (input.coordinated ? intake.team.coordinatorBotId : workerBotId) ||
+              preview.initialRole !== initialRole ||
+              preview.objectiveBytes !== new TextEncoder().encode(objective).length ||
+              preview.observationalOnly !== true || preview.requiresLiveAdmissionRecheck !== true ||
+              preview.mandateIssued !== false || preview.providerDispatched !== false ||
+              preview.allowedSideEffects !== false) {
+            throw new Error('Native observed Demand preflight is inconsistent. No dispatch was authorized.');
+          }
+          const fresh = observedIssueIntake();
+          if (!fresh || fresh.team.id !== input.orchestrationId ||
+              fresh.team.policyRevision !== input.teamRevision || fresh.source.id !== input.sourceId ||
+              fresh.source.policyRevision !== input.sourceRevision || !fresh.workers.includes(workerBotId) ||
+              !fresh.receipts.some(d => d.deliveryId === deliveryId && d.subjectKey === receipt.subjectKey &&
+                d.eventKind === receipt.eventKind)) {
+            throw new Error('Observed thread selection changed during preflight. Review the current source again.');
+          }
+          verified = true;
+        }).then(() => { if (verified) review(); });
+      }
       return;
     }
     if (form.dataset.saForm === 'source') {

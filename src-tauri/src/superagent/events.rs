@@ -653,23 +653,22 @@ pub(super) fn validate_observed_issue(
 
 /// Read-only validation of fresh operator-selected intake. This is not a grant
 /// or a reservation; only the live native admission path can start a provider.
-pub(crate) fn headless_preflight_observed_issue(
-    path: &std::path::Path, team_id: &str, worker_id: &str, objective: &str,
+fn preflight_observed_issue(
+    store: &Store, team_id: &str, worker_id: &str, objective: &str,
     selection: &ObservedIssueSelection, coordinated: bool,
-) -> Result<String> {
+) -> Result<serde_json::Value> {
     let objective = objective.trim();
     if objective.is_empty() || objective.len() > super::MAX_OBJECTIVE_BYTES || objective.contains('\0') {
         return Err("A nonempty, bounded objective is required.".into());
     }
-    let store = Store::open_read_only(path)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let team = super::configuration(&store, team_id)?;
-    if !super::execution_permitted(team.enabled, super::headless_dispatch::globally_paused(&store)?) {
+    let team = super::configuration(store, team_id)?;
+    if !super::execution_permitted(team.enabled, super::headless_dispatch::globally_paused(store)?) {
         return Err("Team is disabled or bots are globally paused.".into());
     }
-    let issue = validate_observed_issue(&store, &tx, &team, selection)?;
-    let worker = super::direct_team_member(&store, &team, worker_id)?;
-    let coordinator = crate::bots::get(&store, &team.coordinator_bot_id)?;
+    let issue = validate_observed_issue(store, &tx, &team, selection)?;
+    let worker = super::direct_team_member(store, &team, worker_id)?;
+    let coordinator = crate::bots::get(store, &team.coordinator_bot_id)?;
     if coordinator.paused {
         return Err("Selected Coordinator is paused.".into());
     }
@@ -679,8 +678,8 @@ pub(crate) fn headless_preflight_observed_issue(
         }
     }
     let candidate = if coordinated { &coordinator } else { &worker };
-    let occupied = super::manual_candidate_occupied(&store, &candidate.id, &team.project_id, &candidate.project_id)?;
-    let src = source(&store, &selection.source_id)?;
+    let occupied = super::manual_candidate_occupied(store, &candidate.id, &team.project_id, &candidate.project_id)?;
+    let src = source(store, &selection.source_id)?;
     let receipt = serde_json::json!({
         "orchestrationId": team.id, "teamRevision": team.policy_revision,
         "sourceId": src.id, "sourceRevision": src.policy_revision,
@@ -693,7 +692,31 @@ pub(crate) fn headless_preflight_observed_issue(
         "mandateIssued": false, "providerDispatched": false, "allowedSideEffects": false,
     });
     tx.commit().map_err(|e| e.to_string())?;
+    Ok(receipt)
+}
+
+pub(crate) fn headless_preflight_observed_issue(
+    path: &std::path::Path, team_id: &str, worker_id: &str, objective: &str,
+    selection: &ObservedIssueSelection, coordinated: bool,
+) -> Result<String> {
+    let store = Store::open_read_only(path)?;
+    let receipt = preflight_observed_issue(&store, team_id, worker_id, objective, selection, coordinated)?;
     serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn superagent_source_preflight_demand(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    input: super::ObservedIssueDemandInput,
+) -> Result<serde_json::Value> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let selection = ObservedIssueSelection {
+        source_id: input.source_id, delivery_id: input.delivery_id,
+        source_revision: input.source_revision, team_revision: input.team_revision,
+    };
+    preflight_observed_issue(&store, &input.orchestration_id, &input.worker_bot_id,
+        &input.objective, &selection, input.coordinated)
 }
 
 pub(super) fn bind_observed_issue(

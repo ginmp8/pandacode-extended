@@ -1876,6 +1876,8 @@ pub(crate) fn inspect_headless_effect_receipts(
 /// Team Off and bot reset/remove also revoke durable authority without
 /// proving that a detached provider stopped. Retain that conservative
 /// warning for unresolved receipts after the Assignment pointer is cleared.
+/// Crash recovery and watchdog interruption also lack an authenticated
+/// provider-stop acknowledgement; neither may erase that warning.
 fn potentially_live_unresolved_tickets(
     store: &Store, ticket_id: Option<&str>, orchestration_id: Option<&str>,
 ) -> Result<i64> {
@@ -1899,7 +1901,12 @@ fn potentially_live_unresolved_tickets(
                           'orchestration_disabled',
                           'orchestration_disabled_effect_uncertain',
                           'orchestration_disabled_terminal_orphan',
-                          'bot_reset','bot_removed')
+                          'bot_reset','bot_removed',
+                          'restart_interrupted',
+                          'restart_inconsistent_assignment',
+                          'restart_effect_uncertain',
+                          'watchdog_interrupted',
+                          'watchdog_orphan_interrupted')
                OR (q.kind='headless_effect_quarantined'
                    AND q.detail='Receipt ' || e.effect_key ||
                      ' quarantined; independently verify provider outcome before retry'))))",
@@ -12588,6 +12595,66 @@ mod tests {
             assert_eq!(history(&reopened, &ticket.id, 30).unwrap().iter()
                 .filter(|a| a.kind == "headless_stop_provider_unverified").count(), 1);
             assert_eq!(effects::receipt_history(&reopened, &ticket.id, 1).unwrap()[0].state,
+                "uncertain");
+        }
+    }
+
+    #[test]
+    fn crash_and_watchdog_recovery_keep_unverified_effect_host_visible() {
+        for (receipt_state, watchdog) in [
+            ("pending", false), ("uncertain", false), ("pending", true),
+        ] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            let (ticket, launched) = admit(
+                &mut store, &team.id, "Private recovery objective",
+                "crash-effect-host-verification", false,
+            ).unwrap();
+            assert!(launched);
+            let now = storage::now();
+            store.db.execute(
+                "INSERT INTO sa_effect_receipts
+                 (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                 VALUES(?1,'remote-effect',?2,?3,?4,?4)",
+                params![&ticket.id, "a".repeat(64), receipt_state, now],
+            ).unwrap();
+            if watchdog {
+                store.db.execute("UPDATE bots SET paused=1 WHERE id='worker'", []).unwrap();
+                assert_eq!(watchdog_expired_assignments(&store, now).unwrap().len(), 1);
+            }
+            let path = store.path.clone();
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().state, "interrupted");
+            assert!(mandate(&reopened, &ticket.id).unwrap().revoked);
+            let audit_before = history(&reopened, &ticket.id, 100).unwrap().len();
+            for _ in 0..2 {
+                let status: serde_json::Value = serde_json::from_str(
+                    &inspect_headless_status(&path, Some(&ticket.id)).unwrap(),
+                ).unwrap();
+                assert_eq!(status["recovery"]["activeNativeAssignments"], 0);
+                assert_eq!(status["recovery"]["uncertainExternalEffects"], 1);
+                assert_eq!(status["recovery"]["nextOperatorAction"],
+                    "verify_live_serve_provider_before_intervention");
+                assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
+                assert_eq!(status["recovery"]["automaticReplayAllowed"], false);
+                let receipt: serde_json::Value = serde_json::from_str(
+                    &inspect_headless_effect_receipts(&path, &ticket.id).unwrap(),
+                ).unwrap();
+                let global: serde_json::Value = serde_json::from_str(
+                    &list_headless_unresolved_effects(&path, None, None, None).unwrap(),
+                ).unwrap();
+                let scoped: serde_json::Value = serde_json::from_str(
+                    &list_headless_team_unresolved_effects(&path, &team.id, None, None, None).unwrap(),
+                ).unwrap();
+                for projection in [receipt, global, scoped] {
+                    assert_eq!(projection["requiresLiveHostVerification"], true);
+                    assert_eq!(projection["requiresIndependentRemoteReconciliation"], true);
+                    assert_eq!(projection["potentiallyLiveUnresolvedTickets"], 1);
+                }
+            }
+            assert_eq!(history(&reopened, &ticket.id, 100).unwrap().len(), audit_before);
+            assert_eq!(effects::receipt_history(&reopened, &ticket.id, 10).unwrap()[0].state,
                 "uncertain");
         }
     }

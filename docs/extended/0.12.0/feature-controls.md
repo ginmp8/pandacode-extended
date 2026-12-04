@@ -1,5 +1,10 @@
 # Extended 0.12.0 — feature-control continuity
 
+### Pairing-code UI response ordering (0.3.172)
+
+Ignore late pairing-code replies from a retired Connect or hosting context, and superseded requests. Preserve native authorization and enabled behavior. Six isolated projection checks passed; browser and native acceptance remain pending.
+
+
 ### Remote access status-read ordering (0.3.172)
 
 The initial/retry Remote access status read no longer replaces a newer Connect status event; stale failures are ignored too. The native control and enabled behavior are unchanged. Two isolated projections passed after the guard; two browser regressions are added, with full candidate CI pending.

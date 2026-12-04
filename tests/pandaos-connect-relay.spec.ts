@@ -861,3 +861,60 @@ for (const scenario of ['devices-reply', 'devices-error', 'grants-reply', 'grant
     expect(observed).toEqual({ obsolete: false, current: scenario !== 'off-on', access: scenario.startsWith('grants') ? 'blocked' : null, staleError: false });
   });
 }
+
+for (const scenario of ['off-on', 'off-on-error', 'signout-signin', 'host-off-on', 'new-request', 'ordinary'] as const) {
+  test('PandaOS Remote access discards pairing-code replies from retired hosting contexts: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const enabled = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: true,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'fixture' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' } };
+      const pending: { resolve: (value: unknown) => void; reject: (reason: Error) => void }[] = [];
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === 'remote_pair_code') return new Promise<unknown>((resolve, reject) => pending.push({ resolve, reject }));
+          if (command === 'remote_status') return Promise.resolve(enabled);
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+      const request = () => root.querySelector<HTMLButtonElement>('[data-code-new]')!.click();
+      const value = (code: string) => ({ code, scope: 'control', expiresAt: Date.now() + 600_000 });
+      try {
+        await flush();
+        request();
+        if (scenario !== 'ordinary') {
+          const retired = scenario === 'signout-signin' ? { ...enabled, signedIn: false }
+            : scenario === 'host-off-on' ? { ...enabled, hostEnabled: false }
+            : { ...enabled, connectionEnabled: false };
+          emit('remote://status', retired);
+          emit('remote://status', enabled);
+        }
+        if (scenario === 'new-request') {
+          request();
+          pending[1].resolve(value('222222'));
+          await flush();
+        }
+        if (scenario === 'off-on-error') pending[0].reject(new Error('obsolete pairing error'));
+        else pending[0].resolve(value('111111'));
+        await flush();
+        return { code: root.querySelector('output[aria-label="Pairing code"]')?.textContent?.replace(/\s/g, '') ?? null,
+          staleError: root.textContent?.includes('obsolete pairing error') };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({ code: scenario === 'new-request' ? '222222' : scenario === 'ordinary' ? '111111' : null, staleError: false });
+  });
+}

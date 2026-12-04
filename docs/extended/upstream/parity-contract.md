@@ -1,5 +1,16 @@
 # Upstream functional parity contract — PandaCode Extended
 
+### 2026-12-04 — Retired pairing-code UI responses
+
+Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172), parent destination `7a4aaa7979ac855ae1dc782d9b9f4d4ba6c917ab`. No new upstream delta. A pending pairing-code response or error could restore obsolete UI state after Connect was switched off/on, after sign-out/sign-in, or after hosting was switched off/on. The local revision guard discards obsolete replies and preserves the enabled request path. No native pairing authorization, native code lifecycle, defaults, or dependency changes; concurrent native mutation ordering and pair-code-used event ordering are not proven.
+
+| Path | Source blob | Extended blob | Classification / evidence |
+|---|---|---|---|
+| src/remote-settings.ts | a1b5a9399765dc6bccc3654ce3a6b84181019347 | 888652d5e33e953e690dabda82e71b5f9e98d0c8 | EXTENDED_CONTROL: existing status/device/grant guards plus pairing-code reply revision. |
+
+Six Node checks on a projection of the affected source bodies (mocked host and render boundary): five failures before, six passes after; six browser regressions added to the existing selected PandaOS spec, not executed locally. Parent [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47383580591) confirmed all five previously added device/grant cases in Chromium; 253 browser tests passed, 15 BTW tests failed. WebKit reported 256 passed and one flaky queue test. Both external PandaOS digest guards fail. Pending macOS jobs and candidate CI are unverified. No gate changes. Strict current-pair evidence is incomplete; the 118 content divergences are not a count of missing features. Native functional parity and 0.3.172 installer acceptance remain open.
+
+
 ### 2026-12-04 — Remote device and grant read ordering
 
 Frozen source 91b14f789d0ee92ea0bc5fa168e58a323f2091e2 (0.3.172), destination parent b09c622dedfda8f17594cd219524b18bbd5db230. Complete recursive inventories: 2,784 source paths, 2,666 exact, 118 divergent, zero missing; 65 Extended-only paths. No source delta or version bump. Remote access now versions device and grant reads independently; newer presence/grant events supersede older successes and errors, and disabling or signing out invalidates both snapshots. Enabled normal reads remain available. Eight local Node tests of a typed projection of the affected methods (mocked host boundary) produced seven failures before and eight passes after; five real-browser regressions added but not run locally. Concurrent mutation ordering and delayed events across re-enrollment are not proven. Parent PR CI [47360851554](https://github.com/ginmp8/pandacode-extended/actions/runs/47360851554) completed 12/14, both browser jobs failing the PandaOS drift guard and Chromium also failing browser specs. No integrity or test gate changed. Full native and candidate browser acceptance and 0.3.172 installer validation remain open.

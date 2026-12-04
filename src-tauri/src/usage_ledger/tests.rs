@@ -425,3 +425,67 @@ fn council_log_records_require_embedded_identity_and_exact_attempt_window() {
     }
     assert!(council_log_records(&scope, &format!("{own}\n{context}\n{next}")).is_none());
 }
+
+#[test]
+fn council_log_observation_rejects_malformed_or_clamped_counters() {
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_610_000, ended_at: 3_620_000,
+    };
+    let reply = |id: &str, usage: serde_json::Value| {
+        let mut entry: serde_json::Value = serde_json::from_str(&claude(
+            id, id, "1970-01-01T01:00:15Z", usage,
+        )).unwrap();
+        entry["sessionId"] = json!(&scope.link);
+        entry.to_string()
+    };
+    let valid = reply("valid", json!({"input_tokens":10,"output_tokens":5}));
+    let split = reply("split", json!({
+        "input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2,
+        "cache_creation_input_tokens":3,"cache_creation":{
+            "ephemeral_1h_input_tokens":2,"ephemeral_5m_input_tokens":1
+        }
+    }));
+    let records = council_log_records(&scope, &format!("{valid}\n{split}")).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].checked_tokens(), Some(20));
+    assert_eq!(records[1].cache_write_1h, 2);
+    for malformed in [
+        json!({"input_tokens":-1,"output_tokens":5}),
+        json!({"input_tokens":10,"output_tokens":"5"}),
+        json!({"input_tokens":10}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":null}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":3,
+            "cache_creation":{"ephemeral_1h_input_tokens":4}}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":3,
+            "cache_creation":{"ephemeral_1h_input_tokens":1,"ephemeral_5m_input_tokens":1}}),
+        json!({"input_tokens":u64::MAX,"output_tokens":1}),
+    ] {
+        let bad = reply("malformed", malformed);
+        assert!(council_log_records(&scope, &format!("{valid}\n{bad}")).is_none());
+    }
+    // The tolerant parser skips placeholder models and overflows. A nonzero
+    // skipped reply must not leave a misleading partial Council observation.
+    let skipped = reply("skipped", json!({"input_tokens":10,"output_tokens":5}))
+        .replace("claude-opus-5-5", "<synthetic>");
+    assert!(council_log_records(&scope, &format!("{valid}\n{skipped}")).is_none());
+
+    let scope = CouncilLogScope { agent: Agent::Codex, ..scope };
+    let header = json!({"type":"session_meta","payload":{"id":&scope.link}});
+    let context = codex_context("test-model");
+    let turn = codex_tokens("1970-01-01T01:00:15Z", 15, 10, 3, 5);
+    let valid = format!("{header}\n{context}\n{turn}");
+    let records = council_log_records(&scope, &valid).unwrap();
+    assert_eq!(records[0].cache_read, 3);
+    for malformed in [
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":11"),
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":-1"),
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":3,\"cache_write_input_tokens\":8"),
+        turn.replace("\"reasoning_output_tokens\":2", "\"reasoning_output_tokens\":6"),
+        turn.replace("\"reasoning_output_tokens\":2", "\"reasoning_output_tokens\":\"2\""),
+    ] {
+        assert_ne!(malformed, turn);
+        assert!(council_log_records(&scope, &format!("{header}\n{context}\n{malformed}")).is_none());
+    }
+}

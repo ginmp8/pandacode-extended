@@ -585,6 +585,15 @@ fn council_log_sample(scope: &CouncilLogScope, records: &[Record], book: &pricin
     }, replies.into_keys().collect()))
 }
 
+// Optional counters may be absent in older log formats, but malformed
+// values must not be coerced to zero in a Council-specific observation.
+fn council_optional_counter(value: &serde_json::Value, key: &str) -> Option<u64> {
+    match value.get(key) {
+        None => Some(0),
+        Some(counter) => counter.as_u64(),
+    }
+}
+
 // Filename correlation is only a discovery hint. Validate the embedded
 // session identity and the exact native attempt window before attribution.
 // The general usage ledger still uses hourly records; Council observations
@@ -626,6 +635,15 @@ fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Rec
                 let output = last["output_tokens"].as_u64()?;
                 let count = input.checked_add(output)?;
                 if last["total_tokens"].as_u64() != Some(count) { return None; }
+                let cached = council_optional_counter(last, "cached_input_tokens")?;
+                let written = council_optional_counter(last, "cache_write_input_tokens")?;
+                let reasoning = council_optional_counter(last, "reasoning_output_tokens")?;
+                // The shared parser clamps these values for general usage.
+                // Reject inconsistent billing buckets rather than pricing a
+                // different set of counters from the observed reviewer turn.
+                if cached.checked_add(written)? > input || reasoning > output {
+                    return None;
+                }
                 let previous = codex.total.unwrap_or(0);
                 if codex.total == Some(total) {
                     if previous_codex_usage.as_ref() != Some(last) { return None; }
@@ -649,6 +667,32 @@ fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Rec
             if entry["sessionId"].as_str() != Some(scope.link.as_str()) || !in_window(&entry) {
                 return None;
             }
+            let usage = &entry["message"]["usage"];
+            let input = usage["input_tokens"].as_u64()?;
+            let output = usage["output_tokens"].as_u64()?;
+            let cached = council_optional_counter(usage, "cache_read_input_tokens")?;
+            let written = council_optional_counter(usage, "cache_creation_input_tokens")?;
+            if let Some(split) = usage.get("cache_creation").filter(|value| !value.is_null()) {
+                if !split.is_object() { return None; }
+                let hour = council_optional_counter(split, "ephemeral_1h_input_tokens")?;
+                let short = council_optional_counter(split, "ephemeral_5m_input_tokens")?;
+                let split_total = hour.checked_add(short)?;
+                if split_total > written || (split.get("ephemeral_1h_input_tokens").is_some()
+                    && split.get("ephemeral_5m_input_tokens").is_some() && split_total != written) {
+                    return None;
+                }
+            }
+            let count = input.checked_add(output)?.checked_add(cached)?.checked_add(written)?;
+            if count == 0 { continue; }
+            // A nonzero record dropped by the tolerant general parser cannot
+            // silently leave an apparently complete reviewer observation.
+            let record = parse::claude_line(line)?;
+            if record.checked_tokens() != Some(count) || record.key.is_none() {
+                return None;
+            }
+            records.push(record);
+            if records.len() > 16_384 { return None; }
+            continue;
         }
         let record = match scope.agent {
             Agent::Claude => parse::claude_line(line),

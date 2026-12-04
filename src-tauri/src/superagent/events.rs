@@ -4718,6 +4718,24 @@ mod tests {
         let other = queue("link-other","5000099202");
         let initial = super::super::headless_dispatch::initial_observed_request(&store,&first).unwrap().unwrap();
         let peer = super::super::open_headless_transition_store(&path).unwrap();
+        // A damaged independent source authorization must not downgrade
+        // this reserved request into ordinary manual execution. Exercise
+        // the live admission transaction from a separate database connection.
+        let marker: String = peer.db.query_row(
+            "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='source_dispatch_authorized'",
+            [&first], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(peer.db.execute(
+            "UPDATE sa_audit SET detail='damaged' WHERE ticket_id=?1 AND kind='source_dispatch_authorized'",
+            [&first],
+        ).unwrap(), 1);
+        assert!(super::super::headless_dispatch::initial_observed_request(&peer,&first).is_err());
+        assert!(super::super::prepare_initial_coordinator(&mut store,&initial,false).is_err());
+        assert!(super::super::assignment_session(&store,&first).unwrap().is_none());
+        assert_eq!(peer.db.execute(
+            "UPDATE sa_audit SET detail=?2 WHERE ticket_id=?1 AND kind='source_dispatch_authorized'",
+            params![&first,&marker],
+        ).unwrap(), 1);
         // Selected delivery still fits the damaged cursor, but newer durable
         // receipts do not. No native Assignment may survive the failed CAS.
         peer.db.execute("UPDATE sa_event_sources SET last_sequence=5000099201 WHERE id=?1",[&on.id]).unwrap();

@@ -189,7 +189,12 @@ pub(super) fn initial_observed_request(store: &Store, ticket_id: &str) -> Result
          ORDER BY id LIMIT 1",
         [ticket_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    let Some(id) = marker else { return Ok(None); };
+    let Some(id) = marker else {
+        if by_key(store, ticket_id, OBSERVED_INITIAL_KEY)?.is_some() {
+            return Err("Observed Demand dispatch authorization receipt missing.".into());
+        }
+        return Ok(None);
+    };
     let request = by_key(store, ticket_id, OBSERVED_INITIAL_KEY)?
         .ok_or("Observed Demand dispatch receipt missing.")?;
     if request.id != id {
@@ -1413,6 +1418,11 @@ fn require_current_initial_source_dispatch(
         params![ticket.id,request.id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if !bound {
+        // The reserved native key cannot become ordinary manual authority
+        // when its independent authorization receipt is missing or damaged.
+        if request.request_key == OBSERVED_INITIAL_KEY {
+            return Err("Initial source dispatch authorization receipt missing or changed; explicit recovery required.".into());
+        }
         return Ok(());
     }
     let current: bool = tx.query_row(
@@ -2303,9 +2313,19 @@ mod stale_capacity_tests {
         // manual dispatch or permit replay under a different mode. The audit
         // receipt survives the missing sidecar; no Assignment may be created.
         let lost = enqueue_plan(&store, &ticket.id, revision, "lost-binding").unwrap();
-        store.db.execute(
+        // The healthy schema must prevent this deletion. Then inject a
+        // damaged historical database in the disposable fixture only, and
+        // restore the production trigger before exercising native admission.
+        assert!(store.db.execute(
             "DELETE FROM sa_headless_plan_dispatch WHERE request_id=?1", [&lost.id],
-        ).unwrap();
+        ).is_err());
+        let damage = store.db.unchecked_transaction().unwrap();
+        damage.execute_batch("DROP TRIGGER sa_headless_plan_dispatch_immutable_delete;").unwrap();
+        assert_eq!(damage.execute(
+            "DELETE FROM sa_headless_plan_dispatch WHERE request_id=?1", [&lost.id],
+        ).unwrap(), 1);
+        damage.execute_batch(PLAN_SCHEMA).unwrap();
+        damage.commit().unwrap();
         assert!(reviewed_dispatch_scope(&store, Some(&lost)).is_err());
         assert!(enqueue(&store, &ticket.id, revision, "lost-binding").is_err());
         assert!(super::super::retry_blocked_with_request(

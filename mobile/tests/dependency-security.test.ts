@@ -66,7 +66,7 @@ test('mobile lockfile retains the patched spawn and glob dependency chain', () =
   const manifest = require('../package.json');
   const lock = require('../package-lock.json');
   const fixed = {
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.2",
     "glob": "14.0.6",
     "minimatch": "11.0.8",
     "@isaacs/nonrecursive-glob-match": "1.1.0"
@@ -108,4 +108,14 @@ test('mobile lockfile retains patched node-forge and terser dependencies', () =>
     assert.ok(entries.length > 0, `${name} must remain present`);
     for (const [path, record] of entries) assert.equal(record.version, version, path);
   }
+});
+
+
+test('cross-spawn security update preserves single-program invocation', () => {
+  const spawn = require('cross-spawn');
+  assert.equal(require('cross-spawn/package.json').version, '7.1.2');
+  const result = spawn.sync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', 'PandaCode Extended'], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'PandaCode Extended');
 });

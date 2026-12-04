@@ -1,5 +1,10 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-04 — Mobile dependency security checkpoint
+
+Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); destination parent `8e128d0f99f3d221bbe64264362690ab3e731fa4`. No upstream delta or application version change. Both exact-parent trees were complete: 2,784 source paths, 2,666 identical, 118 divergent, zero missing/type/mode gaps and 66 Extended-only paths. The mobile cross-spawn override and lock are deliberate EXTENDED_DEPENDENCY adaptations: 7.1.0 is vulnerable to GHSA-w3gc-668g-rf8f, and 7.1.2 preserves its dependency ranges while addressing the advisory and batch path compatibility. See [dependency evidence](../0.12.0/dependency-security.md). Existing mobile regression pins are updated and basic installed-package spawn behavior is covered by a new test. Candidate installation, audit and runtime checks remain pending (local npm/Git DNS unavailable). No reduction of audit thresholds or controls. Native Connect ordering, Chromium and PandaOS external bundle integrity remain open; application installer parity remains unverified. Next group: candidate mobile audit/Expo validation and native Connect ordering. No functional parity or distribution approval claim.
+
+
 ## 2026-12-04 — Update-control request intent and current blob review
 
 Frozen source: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172; tree `a07be662133fae8358f52e1e8edbffdef0118f68`). Destination parent: `816350efc4edfdd5c742dfc1e02c2db0eead74a9`. No upstream delta or version change. All 2,784 upstream non-tree paths are present; 2,666 are exact and 118 differ in content, with no mode/type gaps. The following current pairs were reviewed at the hunk level, not certified as full functional parity.

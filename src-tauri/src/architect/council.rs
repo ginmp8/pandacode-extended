@@ -612,6 +612,17 @@ pub struct CouncilVerifiedCompletion {
     pub lowest: f64,
 }
 
+/// A current, reasoned direct-task exception. This is not native pass evidence.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilDirectAcceptanceInspection {
+    pub session_id: String,
+    pub cycle_started_at: i64,
+    pub displayed_revision: u64,
+    pub actor: String,
+    pub reason: String,
+}
+
 /** A native read-only projection; never an approval token. */
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -630,6 +641,8 @@ pub struct CouncilInspection {
     pub verified_pass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_completion: Option<CouncilVerifiedCompletion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_acceptance: Option<CouncilDirectAcceptanceInspection>,
     pub criteria: Vec<CouncilCriterion>,
     /// Native root-seat observations only, never independently verified artifact evidence
     /// or a replacement for the actual root/child Council approval gate.
@@ -1327,7 +1340,7 @@ pub(super) fn inspection(team: &TeamSnapshot, verified_pass: bool) -> Option<Cou
         force_escalation: config.force_escalation, criteria_source: config.criteria_source,
         cycle_started_at: team.council_since, team_revision: team.revision,
         criterion_observations: criterion_observations(team, config, status.round),
-        status, verified_pass, verified_completion, criteria: config.criteria.clone(),
+        status, verified_pass, verified_completion, direct_acceptance: None, criteria: config.criteria.clone(),
         usage_by_round_source: usage_by_round_source(&attempts),
         composed_usage_by_round_source: Vec::new(),
         usage: usage_totals(&attempts), attempts, composed_usage: None,
@@ -1553,6 +1566,33 @@ pub(super) fn direct_acceptance_refusal(store: &storage::Store, team: &TeamSnaps
         Ok(channel || legacy)
     })().unwrap_or(false);
     (!current).then(|| DIRECT_ACCEPTANCE_STALE.to_string())
+}
+
+/// Expose only the authenticated current direct-task pin, never raw request rows
+/// or a reason from a Channel delivery (which owns a separate acceptance gate).
+pub(super) fn direct_acceptance_inspection(
+    store: &storage::Store, team: &TeamSnapshot,
+) -> Option<CouncilDirectAcceptanceInspection> {
+    if !accepted(team) || team.config.council.is_none() {
+        return None;
+    }
+    let channel_bound: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)
+         OR EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%')",
+        [&team.session_id], |row| row.get(0),
+    ).ok()?;
+    if channel_bound || direct_acceptance_refusal(store, team).is_some() {
+        return None;
+    }
+    let (_, _, content, _) = latest_direct_acceptance(store, team).ok()??;
+    let pin: DirectAcceptancePin = serde_json::from_str(&content).ok()?;
+    Some(CouncilDirectAcceptanceInspection {
+        session_id: team.session_id.clone(),
+        cycle_started_at: team.council_since,
+        displayed_revision: pin.displayed_revision,
+        actor: pin.actor,
+        reason: pin.reason,
+    })
 }
 
 /// The user accepts this cycle's scores: the gate lets the lead finish, Council stays on, and the next

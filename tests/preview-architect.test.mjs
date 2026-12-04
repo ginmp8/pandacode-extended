@@ -481,6 +481,24 @@ test('architect preview preserves task-scoped nested Council roles without manuf
   assert.equal(original.config.council.nestedBotReviewers, undefined);
 });
 
+test('preview preserves bounded task criterion descriptions through native-shaped configuration reloads', t => {
+  const { api, host } = fixture(t);
+  api.configure('parent', config());
+  const base = { target: 9, maxRounds: 3, reviewers: 2, criteriaSource: 'user' };
+  const criterion = { id: 'security', lens: 'Security', required: true, target: 9.8, evidenceRequired: true };
+  for (const description of ['Check denied access paths.', '<svg onload=alert(1)>', 'é'.repeat(512)]) {
+    const expected = { ...criterion, description };
+    assert.deepEqual(api.setCouncil('parent', { ...base, criteria: [expected] }).config.council.criteria, [expected]);
+    assert.deepEqual(createPreviewArchitect(host).get('parent').config.council.criteria, [expected]);
+  }
+  const previous = api.get('parent').config.council;
+  for (const description of [' padded ', 'bad\nvalue', 'é'.repeat(513), 42, null]) {
+    assert.throws(() => api.setCouncil('parent', { ...base, criteria: [{ ...criterion, description }] }), /description/);
+    assert.deepEqual(api.get('parent').config.council, previous);
+  }
+  assert.deepEqual(api.setCouncil('parent', { ...base, criteria: [{ ...criterion, description: '' }] }).config.council.criteria, [criterion]);
+});
+
 test('preview checks native composed review budgets without weakening legacy Councils', t => {
   const { api } = fixture(t);
   api.configure('parent', config());

@@ -138,8 +138,12 @@ export function createPreviewArchitect(host: PreviewHost) {
         || !Number.isFinite(item.target) || item.target < 1 || item.target > 10
         || criterionIds.has(item.id) || lenses.has(item.lens.trim().toLowerCase()))
         throw new Error('Council requires unique criterion IDs, lenses and targets from 1 to 10.');
+      const description = item.description === undefined ? '' : item.description;
+      if (typeof description !== 'string' || description !== description.trim()
+        || new TextEncoder().encode(description).length > 1024 || /\p{Cc}/u.test(description))
+        throw new Error('Council criterion descriptions must be trimmed plain text of at most 1024 UTF-8 bytes.');
       criterionIds.add(item.id); lenses.add(item.lens.trim().toLowerCase());
-      return { id: item.id, lens: item.lens, target: item.target,
+      return { id: item.id, lens: item.lens, ...(description ? { description } : {}), target: item.target,
         required: item.required !== false, evidenceRequired: item.evidenceRequired === true };
     });
     const required = criteria.filter(item => item.required).length;

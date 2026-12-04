@@ -7869,6 +7869,14 @@ fn strategic_direct_acceptance_requires_current_displayed_revision() {
     assert_eq!(pin["reason"], "User accepts the documented residual risk.");
     assert_eq!(pin["actor"], "local_user");
     assert_eq!(pin["displayed_revision"], current.revision);
+    let inspected = council_inspection_state(&store, &sid).unwrap().unwrap();
+    let exception = inspected.direct_acceptance.as_ref().unwrap();
+    assert_eq!(exception.session_id, sid);
+    assert_eq!(exception.cycle_started_at, accepted.council_since);
+    assert_eq!(exception.displayed_revision, current.revision);
+    assert_eq!(exception.actor, "local_user");
+    assert_eq!(exception.reason, "User accepts the documented residual risk.");
+    assert!(!inspected.verified_pass);
     for invalid in ["", "        ", "Invalid\nreason"] {
         let mut invalid_pin = pin.clone();
         invalid_pin["reason"] = json!(invalid);
@@ -7878,6 +7886,7 @@ fn strategic_direct_acceptance_requires_current_displayed_revision() {
         let inspected = council_inspection_state(&store, &sid).unwrap().unwrap();
         assert_eq!(inspected.status.state, "blocked");
         assert!(!inspected.verified_pass);
+        assert!(inspected.direct_acceptance.is_none());
     }
 }
 
@@ -7907,6 +7916,7 @@ fn strategic_direct_acceptance_is_revoked_by_later_artifact_writes() {
         assert_eq!(report.status.state, "blocked");
         assert!(report.status.stale);
         assert!(!report.verified_pass);
+        assert!(report.direct_acceptance.is_none());
         let mut completed = accepted.clone();
         completed.status = "completed".into();
         assert!(reopen_for_council(&store, &mut completed));

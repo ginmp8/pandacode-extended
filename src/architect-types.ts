@@ -147,6 +147,8 @@ export interface CouncilInspection {
   strategy?: CouncilExecutionStrategy; forceEscalation?: boolean; criteriaSource?: CouncilCriteriaSource;
   cycleStartedAt: number; teamRevision: number; status: CouncilStatus;
   verifiedPass: boolean; verifiedCompletion?: CouncilVerifiedCompletion | null;
+  /** Current direct user exception only; not a native pass or authorization token. */
+  directAcceptance?: { sessionId: string; cycleStartedAt: number; displayedRevision: number; actor: 'local_user'; reason: string };
   criteria: CouncilCriterion[];
   /** Host-observed root-only scored coverage. Never native evidence or root/child approval. */
   criterionObservations?: {

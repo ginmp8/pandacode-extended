@@ -1600,6 +1600,9 @@ pub(crate) fn council_inspection_state(
     refresh_council(store, &mut team);
     let mut inspection = council::inspection(&team, verified_pass);
     if let Some(result) = inspection.as_mut() {
+        if result.status.state == "accepted" && !result.status.stale {
+            result.direct_acceptance = council::direct_acceptance_inspection(store, &team);
+        }
         result.reserved_children = child_council::inspect(store, &team)?;
         if !result.reserved_children.is_empty() {
             let retired = child_council::retired_child_usage_attempts(

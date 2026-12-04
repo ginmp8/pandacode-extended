@@ -774,6 +774,26 @@ test('Council inspector identifies malformed native criterion scores without dis
   await expect(panel(page).getByText('Native pass not verified', { exact: false })).toBeVisible();
 });
 
+test('Council inspector shows only current task-bound direct user acceptance reasoning as plain text', async ({ page }) => {
+  const inspection = {
+    mode: 'm3', strategy: 'parallel', criteriaSource: 'hybrid',
+    sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 9,
+    status: { state: 'accepted', round: 1, lowest: 7, target: 9, stale: false },
+    verifiedPass: false, criteria: [], attempts: [],
+    directAcceptance: { sessionId: 'session-1', cycleStartedAt: 1000, displayedRevision: 8,
+      actor: 'local_user', reason: 'Reviewed residual risk <svg onload=alert(1)>' },
+  };
+  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  await button(page).click();
+  await panel(page).getByText('Review evidence and usage').click();
+  const exception = panel(page).getByRole('region', { name: 'Direct user acceptance record' });
+  await expect(exception).toContainText('Reviewed residual risk <svg onload=alert(1)>');
+  await expect(exception).toContainText('Accepted revision 8');
+  await expect(exception.locator('svg')).toHaveCount(0);
+  await expect(panel(page).getByText('Accepted by user (not a native pass)', { exact: false })).toBeVisible();
+  await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
+});
+
 test('Council inspector presents native TOML syntax evidence without promoting a Council pass', async ({ page }) => {
   const inspection = {
     mode: 'm3', strategy: 'parallel', criteriaSource: 'user',

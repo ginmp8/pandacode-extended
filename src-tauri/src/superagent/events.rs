@@ -1684,6 +1684,7 @@ fn set_mode(store: &Store, id: &str, expected_revision: i64, mode: &str) -> Resu
         params![id,mode,now,expected_revision],
     ).map_err(|e| e.to_string())?;
     if updated != 1 { return Err("Concurrent source policy change; update rejected.".into()); }
+    super::headless_dispatch::reject_initial_source_pending(&tx,id,now)?;
     let receipt = source(store,id)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(receipt)
@@ -4782,6 +4783,16 @@ mod tests {
         let page = super::super::list_all_demands(&store,10).unwrap();
         assert_eq!(page[0].source_origin.as_ref().unwrap().subject_key,"issue:52");
         let request = super::super::headless_dispatch::next_pending(&store).unwrap().unwrap();
+        // Simulate a legacy pending receipt surviving a source revision
+        // change. Native consumption must independently fence this stale
+        // request even when the retirement transaction was not available.
+        store.db.execute("UPDATE sa_event_sources SET policy_revision=policy_revision+1 WHERE id=?1",
+            [&on.id]).unwrap();
+        assert!(super::super::prepare_initial_coordinator(&mut store,&request,false).is_err());
+        assert_eq!(count(&store,"sa_assignments"),0);
+        assert!(super::super::assignment_session(&store,id).unwrap().is_none());
+        store.db.execute("UPDATE sa_event_sources SET policy_revision=?2 WHERE id=?1",
+            params![&on.id,on.policy_revision]).unwrap();
         let (running,recipient,packet) = super::super::prepare_initial_coordinator(
             &mut store,&request,false,
         ).unwrap();
@@ -4844,8 +4855,38 @@ mod tests {
             &mut store,direct_id,pending.expected_revision,false,Some(&pending),
         ).is_err());
         assert_eq!(count(&store,"sa_assignments"),1);
-        // Explicit stop revokes the queued local mandate without launching
-        // a Worker, and a replay may inspect but not resurrect the intent.
+        // Source revocation must retire an unconsumed initial dispatch,
+        // without cancelling the already admitted independent Assignment.
+        // A peer connection exercises the same native source CAS as Desktop.
+        let peer = super::super::open_headless_transition_store(&path).unwrap();
+        peer.db.execute_batch(
+            "CREATE TRIGGER reject_source_revocation_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'source revocation audit unavailable'); END;"
+        ).unwrap();
+        assert!(set_mode(&peer,&on.id,on.policy_revision,"off").is_err());
+        assert_eq!(source(&store,&on.id).unwrap().policy_revision,on.policy_revision);
+        assert_eq!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().len(),1);
+        peer.db.execute_batch("DROP TRIGGER reject_source_revocation_audit;").unwrap();
+        let revoked = set_mode(&peer,&on.id,on.policy_revision,"off").unwrap();
+        let rejected = super::super::headless_dispatch::initial_observed_request(&store,direct_id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&rejected).unwrap()["rejection"],"Source policy changed");
+        assert_eq!(serde_json::to_value(&rejected).unwrap()["state"],"rejected");
+        assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
+        assert_eq!(super::super::get_ticket(&store,id).unwrap().state,"running");
+        assert_eq!(count(&store,"sa_assignments"),1);
+        // Re-enabling does not refresh the original receipt or a stale
+        // in-memory dispatch request selected before the revocation.
+        let reactivated = set_mode(&peer,&on.id,revoked.policy_revision,"observe").unwrap();
+        assert!(super::super::retry_blocked_with_request(
+            &mut store,direct_id,pending.expected_revision,false,Some(&pending),
+        ).is_err());
+        assert_eq!(count(&store,"sa_assignments"),1);
+        assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
+        set_mode(&peer,&on.id,reactivated.policy_revision,"off").unwrap();
+        drop(peer);
+        // Explicit stop still revokes the local mandate without launching a
+        // Worker. Replay may inspect but cannot resurrect the rejected intent.
         assert_eq!(super::super::stop(&store,direct_id).unwrap().0.state,"stopped");
         let stopped = super::super::stage_observed_issue_with_mode(
             &mut store,&team.id,"combined-worker","Inspect checkout","direct",(&other,super::super::ObservedDispatch::Desktop),false,
@@ -4854,7 +4895,6 @@ mod tests {
         let receipt = super::super::headless_dispatch::initial_observed_request(&store,direct_id).unwrap().unwrap();
         assert_eq!(serde_json::to_value(receipt).unwrap()["state"],"rejected");
         assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
-        set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
         assert!(combined("revoked",&other,false).is_err());
         assert!(headless_preflight_observed_issue(&path, &team.id, "combined-worker",
             "Inspect checkout", &other, false).is_err());

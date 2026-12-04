@@ -1376,6 +1376,78 @@ pub(super) fn is_current(request: &DispatchRequest, now: i64) -> bool {
         && now.saturating_sub(request.created_at) < MAX_REQUEST_AGE_MS
 }
 
+/// Source-specific initial dispatch consent is bounded by its exact Observe
+/// activation until an Assignment is admitted. Historical provenance and a
+/// later, independently authorized manual dispatch are not source authority.
+fn require_current_initial_source_dispatch(
+    tx: &Transaction<'_>, request: &DispatchRequest, ticket: &Ticket,
+) -> Result<()> {
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_audit
+         WHERE ticket_id=?1 AND kind='source_dispatch_authorized' AND detail=?2)",
+        params![ticket.id,request.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !bound {
+        return Ok(());
+    }
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(
+         SELECT 1 FROM sa_audit a
+         JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sa_event_sources src ON src.orchestration_id=t.orchestration_id
+         JOIN sa_event_decisions d ON d.source_id=src.id
+           AND d.policy_revision=src.policy_revision
+         JOIN sa_event_occurrences occurrence ON occurrence.source_id=d.source_id
+           AND occurrence.delivery_id=d.delivery_id
+         JOIN sa_source_repository_identity repo ON repo.source_id=src.id
+         JOIN sa_source_actor_identity actor ON actor.source_id=src.id
+         WHERE a.ticket_id=?1 AND a.kind IN ('source_issue_admitted','source_pull_admitted')
+           AND a.detail=src.id||' / '||d.delivery_id||' / '||src.policy_revision||' / '||t.policy_revision
+           AND src.mode='observe' AND d.decision='observed_permitted'
+           AND d.repository=src.repository COLLATE NOCASE
+           AND d.actor=src.actor_filter COLLATE NOCASE AND d.event_kind=src.event_kind
+           AND d.at>=repo.attested_at AND d.at>=actor.attested_at
+           AND occurrence.occurred_at>0 AND src.last_sequence>=d.sequence
+           AND NOT EXISTS(SELECT 1 FROM sa_source_history_gaps gap
+             WHERE gap.source_id=src.id AND gap.cursor_sequence=src.last_sequence
+               AND gap.verified_at IS NULL))",
+        [&ticket.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if request.request_key != OBSERVED_INITIAL_KEY || !current {
+        return Err("Initial source dispatch authority changed; inspect the Demand before authorizing new work.".into());
+    }
+    Ok(())
+}
+
+/// Reject only unconsumed initial dispatches tied to the changed source.
+/// The source CAS, request settlement and audit share one transaction.
+pub(super) fn reject_initial_source_pending(
+    tx: &Transaction<'_>, source_id: &str, now: i64,
+) -> Result<()> {
+    let predicate = "state='pending' AND request_key=?3 AND EXISTS(
+        SELECT 1 FROM sa_audit marker
+        JOIN sa_audit selection ON selection.ticket_id=marker.ticket_id
+        WHERE marker.ticket_id=sa_headless_dispatch_requests.ticket_id
+          AND marker.kind='source_dispatch_authorized'
+          AND marker.detail=sa_headless_dispatch_requests.id
+          AND selection.kind IN ('source_issue_admitted','source_pull_admitted')
+          AND substr(selection.detail,1,length(?1)+3)=?1||' / ')";
+    tx.execute(
+        &format!("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+          SELECT ticket_id,'headless_dispatch_rejected',
+            'Dispatch request '||id||' rejected: Source policy changed',?2
+          FROM sa_headless_dispatch_requests WHERE {predicate}"),
+        params![source_id,now,OBSERVED_INITIAL_KEY],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        &format!("UPDATE sa_headless_dispatch_requests
+          SET state='rejected',rejection='Source policy changed',updated_at=?2
+          WHERE {predicate}"),
+        params![source_id,now,OBSERVED_INITIAL_KEY],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Called from inside native Assignment admission, after the Assignment and
 /// WorkItem binding have been inserted but before commit. A failed CAS rolls
 /// back the entire native reservation, not just this request.
@@ -1396,6 +1468,7 @@ pub(super) fn consume(
     {
         return Err("Headless dispatch request is stale, expired or bound to a different Demand.".into());
     }
+    require_current_initial_source_dispatch(tx, request, ticket)?;
     if let Some(digest)=binding(tx,&request.id)? {
         let previous=previous_item_attempt(tx,&ticket.id,assignment_id)?;
         if (previous.is_some() && expected_kind!="retry")

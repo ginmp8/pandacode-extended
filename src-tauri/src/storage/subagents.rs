@@ -1,28 +1,87 @@
 //! Subagent snapshots, run state transitions and remote cursors.
 
 use super::schema_v38::settle_unfinished_subagents;
+use super::helpers::optional_text;
 use super::sql::DUE_LIMIT_RESUMES_SQL;
 use super::{now, serialize_subagent, Result, Session, Store};
 use rusqlite::{params, OptionalExtension};
 
+/// How many (scope, count) pairs `first_skip_report` remembers before it starts over.
+const SKIP_REPORTS_REMEMBERED: usize = 256;
+
+/// Whether to log `skipped` unreadable records in `sid` (a task, or another named scope): once
+/// per process for each (scope, count) pair, so a persistently damaged row is not logged on every
+/// read, while a change in the count is. Bounded: a full set is cleared, so a pair may repeat.
+pub(super) fn first_skip_report(sid: &str, skipped: usize) -> bool {
+    static REPORTED: std::sync::Mutex<Option<std::collections::HashSet<(String, usize)>>> = std::sync::Mutex::new(None);
+    let mut reported = REPORTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reported = reported.get_or_insert_with(Default::default);
+    let key = (sid.to_owned(), skipped);
+    if reported.contains(&key) {
+        return false;
+    }
+    if reported.len() >= SKIP_REPORTS_REMEMBERED {
+        reported.clear();
+    }
+    reported.insert(key)
+}
+
 impl Store {
     /// Saved Connect viewer cursors: (host device, host task, journal epoch, newest seq seen).
+    /// All or nothing: an unreadable cursor fails the read, and the caller (`load_cursors`) then
+    /// restores none, so the viewer copies from the start instead of trusting a partial set.
     pub fn remote_cursors(&self) -> Result<Vec<(String, String, String, u64)>> {
         let mut statement = self.db.prepare("SELECT device,session,epoch,seq FROM remote_cursors").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as u64))).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+        let rows = statement.query_map([], |r| {
+            let stored: i64 = r.get(3)?;
+            let seq = u64::try_from(stored).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, stored))?;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, seq))
+        }).map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            row.map_err(|error| match error {
+                rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..)
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..) => "A saved Connect event position is unreadable.".to_string(),
+                error => error.to_string(),
+            })
+        }).collect()
     }
 
-    /// Replaces one host's saved cursors with `seqs` under `epoch`.
+    /// Replaces one host's saved cursors with `seqs` under `epoch`. An unreadable saved cursor
+    /// or a position SQLite cannot hold leaves that host's cursors intact.
     pub fn save_remote_cursors(&self, device: &str, epoch: &str, seqs: &[(String, u64)]) -> Result<()> {
-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        transaction.execute("DELETE FROM remote_cursors WHERE device=?1", [device]).map_err(|e| e.to_string())?;
-        let mut insert = transaction.prepare("INSERT INTO remote_cursors(device,session,epoch,seq) VALUES (?1,?2,?3,?4)").map_err(|e| e.to_string())?;
-        for (session, seq) in seqs {
-            insert.execute(params![device, session, epoch, i64::try_from(*seq).unwrap_or(i64::MAX)]).map_err(|e| e.to_string())?;
-        }
-        drop(insert);
-        transaction.commit().map_err(|e| e.to_string())
+        let positions = seqs
+            .iter()
+            .map(|(session, seq)| i64::try_from(*seq).map(|seq| (session, seq)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "A Connect event position is out of range.".to_string())?;
+        self.in_transaction_immediate(|| {
+            {
+                // Match even a device key stored as BLOB bytes before a TEXT replacement can
+                // hide the damaged key beside the new one.
+                let mut saved = self.db.prepare_cached(
+                    "SELECT device,session,epoch,seq FROM remote_cursors WHERE device=?1 OR (typeof(device)='blob' AND device=CAST(?1 AS BLOB))",
+                ).map_err(|e| e.to_string())?;
+                let rows = saved.query_map([device], |row| {
+                    Ok(optional_text(row, 0)?.is_some()
+                        && optional_text(row, 1)?.is_some()
+                        && optional_text(row, 2)?.is_some()
+                        && row.get_ref(3)?.as_i64().is_ok_and(|seq| seq >= 0))
+                }).map_err(|e| e.to_string())?;
+                for readable in rows {
+                    if !readable.map_err(|e| e.to_string())? {
+                        return Err("A saved Connect event position is unreadable.".into());
+                    }
+                }
+            }
+            self.db.execute("DELETE FROM remote_cursors WHERE device=?1", [device]).map_err(|e| e.to_string())?;
+            let mut insert = self.db.prepare_cached("INSERT INTO remote_cursors(device,session,epoch,seq) VALUES (?1,?2,?3,?4)").map_err(|e| e.to_string())?;
+            for (session, seq) in positions {
+                insert.execute(params![device, session, epoch, seq]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     /// Records a usage limit hit by the task's run.
@@ -48,14 +107,27 @@ impl Store {
     }
 
     /// Tasks set to resume at reset whose limit has lifted (`pandacode serve` resumes them;
-    /// the desktop window schedules the same sends from the frontend).
+    /// the desktop window schedules the same sends from the frontend). Each listed task is sent a
+    /// message, so a task whose id is unreadable is not resumed (it could not be addressed) and is
+    /// logged, while the other due tasks still resume. SQLite errors fail the read.
     pub fn due_limit_resumes(&self, now: i64) -> Result<Vec<String>> {
         let mut statement = self
             .db
             .prepare_cached(DUE_LIMIT_RESUMES_SQL)
             .map_err(|e| e.to_string())?;
-        let rows = statement.query_map([now], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+        let rows = statement.query_map([now], |r| Ok(optional_text(r, 0)?.map(str::to_owned))).map_err(|e| e.to_string())?;
+        let mut due = Vec::new();
+        let mut unreadable = 0;
+        for row in rows {
+            match row.map_err(|e| e.to_string())? {
+                Some(id) => due.push(id),
+                None => unreadable += 1,
+            }
+        }
+        if unreadable > 0 && first_skip_report("due usage-limit resumes", unreadable) {
+            eprintln!("Not resuming {unreadable} task(s) at their usage-limit reset: their saved task IDs are unreadable.");
+        }
+        Ok(due)
     }
 
     pub fn record_goal(

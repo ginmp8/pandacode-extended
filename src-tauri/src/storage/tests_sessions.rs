@@ -796,3 +796,48 @@ fn approval_behavior_cannot_change_during_a_running_turn() {
         .is_err());
     assert_eq!(store.session(&session.id).unwrap().mode, "plan");
 }
+
+#[test]
+fn connect_cursors_are_read_and_saved_all_or_nothing() {
+    let (store, _) = empty_session();
+    store.save_remote_cursors("host", "epoch", &[("a".into(), 7), ("b".into(), 9)]).unwrap();
+    let mut saved = store.remote_cursors().unwrap();
+    saved.sort();
+    assert_eq!(saved, [("host".into(), "a".into(), "epoch".into(), 7), ("host".into(), "b".into(), "epoch".into(), 9)]);
+    // Clamping an out-of-range position to i64::MAX would skip every later event.
+    let error = store.save_remote_cursors("host", "epoch", &[("a".into(), 8), ("b".into(), u64::MAX)]).unwrap_err();
+    assert!(error.contains("out of range"), "{error}");
+    let mut kept = store.remote_cursors().unwrap();
+    kept.sort();
+    assert_eq!(kept, saved, "nothing was written");
+    store.db.execute("INSERT INTO remote_cursors(device,session,epoch,seq) VALUES('other','c',X'FF',1)", []).unwrap();
+    let error = store.remote_cursors().unwrap_err();
+    assert!(error.contains("unreadable"), "a partial set is never restored: {error}");
+    assert!(store.save_remote_cursors("other", "new", &[]).unwrap_err().contains("unreadable"));
+    assert!(store.save_remote_cursors("host", "new", &[("a".into(), 2)]).is_ok(), "a corrupt host does not block another");
+    let epoch: Vec<u8> = store.db.query_row("SELECT epoch FROM remote_cursors WHERE device='other'", [], |row| row.get(0)).unwrap();
+    assert_eq!(epoch, [0xff]);
+    store.db.execute("DELETE FROM remote_cursors WHERE device='other'", []).unwrap();
+
+    store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
+    store.db.execute("UPDATE remote_cursors SET seq=-1 WHERE device='host'", []).unwrap();
+    store.db.execute_batch("PRAGMA ignore_check_constraints=OFF").unwrap();
+    assert!(store.remote_cursors().unwrap_err().contains("unreadable"));
+    assert!(store.save_remote_cursors("host", "new", &[("b".into(), 0)]).unwrap_err().contains("unreadable"));
+    let preserved: (String, String, i64) = store.db.query_row(
+        "SELECT session,epoch,seq FROM remote_cursors WHERE device='host'", [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(preserved, ("a".into(), "new".into(), -1));
+    store.db.execute("INSERT INTO remote_cursors(device,session,epoch,seq) VALUES(CAST('blob-host' AS BLOB),'a','e',1)", []).unwrap();
+    assert!(store.save_remote_cursors("blob-host", "new", &[("a".into(), 2)]).unwrap_err().contains("unreadable"));
+}
+
+#[test]
+fn due_resumes_leave_out_only_an_unaddressable_task() {
+    let (store, task) = empty_session();
+    store.db.execute("UPDATE sessions SET resume_at_reset=1,limited_until=1 WHERE id=?1", [&task.id]).unwrap();
+    store.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,resume_at_reset,limited_until)
+        VALUES(X'FE',?1,'Bad id','claude','model','ask','idle',1,1,1,1)", [&task.project_id]).unwrap();
+    assert_eq!(store.due_limit_resumes(2).unwrap(), [task.id.as_str()]);
+}

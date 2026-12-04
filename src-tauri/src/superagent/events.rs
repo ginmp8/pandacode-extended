@@ -770,8 +770,28 @@ fn issue_pull_context_fence(store: &Store, ticket_id: &str) -> Result<(i64, i64)
 fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
     issue_key: &str, pull_key: &str,
     attestation: Option<(&str, i64, u64, (i64, i64))>,
+) -> Result<SourceThreadLink> {
+    link_issue_to_pull_with_reference(store, source_id, ticket_id, issue_key, pull_key,
+        attestation, None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitHubCrossReference {
+    pull_issue_id: u64,
+    occurred_at: i64,
+}
+
+/// A positive provider reference is contextual evidence only. It is never a
+/// closing relationship, a mandate, or permission to dispatch.
+fn link_issue_to_pull_with_reference(store: &Store, source_id: &str, ticket_id: &str,
+    issue_key: &str, pull_key: &str,
+    attestation: Option<(&str, i64, u64, (i64, i64))>,
+    reference: Option<GitHubCrossReference>,
 ) -> Result<SourceThreadLink>
 {
+    if reference.is_some() && attestation.is_none() {
+        return Err("GitHub cross-reference requires authenticated object identities.".into());
+    }
     if !valid_thread_key(issue_key) || !issue_key.starts_with("issue:")
         || !valid_thread_key(pull_key) || !pull_key.starts_with("pull:") {
         return Err("Issue-to-PR association requires exact issue:123 and pull:123 keys.".into());
@@ -862,6 +882,17 @@ fn link_issue_to_pull_scoped(store: &Store, source_id: &str, ticket_id: &str,
                  AND kind='source_issue_pull_verified' AND detail=?2)",
             params![ticket_id, detail, storage::now()],
         ).map_err(|e| e.to_string())?;
+        if let Some(reference) = reference {
+            let detail = format!("{source_id} / {repository_id} / {issue_key} -> {pull_key} / source revision {source_revision} / Ticket revision {ticket_revision} / link generation {link_generation} / PR issue ID {} / occurred at {} (GitHub timeline cross-reference; context only)",
+                reference.pull_issue_id, reference.occurred_at);
+            tx.execute(
+                "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                 SELECT ?1,'source_issue_pull_cross_reference',?2,?3
+                 WHERE NOT EXISTS (SELECT 1 FROM sa_audit WHERE ticket_id=?1
+                     AND kind='source_issue_pull_cross_reference' AND detail=?2)",
+                params![ticket_id, detail, storage::now()],
+            ).map_err(|e| e.to_string())?;
+        }
     }
     // Capture the receipt in the mutation transaction, before a peer can
     // unlink or replace it. Failure to read it rolls back the audit too.
@@ -935,11 +966,65 @@ fn authenticated_issue_pull_resources_stable(
     Ok(id)
 }
 
+/// GitHub's issue timeline represents a PR as a source issue with a nested
+/// pull_request object. The exact repository and PR URLs must agree with
+/// the independently verified PR. Never search body text or infer closure.
+fn github_timeline_cross_reference(
+    repository: &str, pull_key: &str, page: &serde_json::Value,
+) -> Option<GitHubCrossReference> {
+    let number: u64 = pull_key.strip_prefix("pull:")
+        .filter(|_| valid_thread_key(pull_key))?.parse().ok()?;
+    let repo_url = format!("https://api.github.com/repos/{repository}");
+    let pull_url = format!("{repo_url}/pulls/{number}");
+    let html_url = format!("https://github.com/{repository}/pull/{number}");
+    page.as_array()?.iter().find_map(|event| {
+        if event.get("event")?.as_str()? != "cross-referenced"
+            || event.pointer("/source/type")?.as_str()? != "issue" {
+            return None;
+        }
+        let source = event.pointer("/source/issue")?;
+        if source.get("number")?.as_u64()? != number
+            || !source.get("repository_url")?.as_str()?.eq_ignore_ascii_case(&repo_url)
+            || !source.get("html_url")?.as_str()?.eq_ignore_ascii_case(&html_url)
+            || !source.pointer("/pull_request/url")?.as_str()?.eq_ignore_ascii_case(&pull_url)
+            || !source.pointer("/pull_request/html_url")?.as_str()?.eq_ignore_ascii_case(&html_url) {
+            return None;
+        }
+        let pull_issue_id = source.get("id")?.as_u64()?;
+        if pull_issue_id == 0 { return None; }
+        let occurred_at = verified_github_event_timestamp(event.get("created_at")?.as_str()?).ok()?;
+        Some(GitHubCrossReference { pull_issue_id, occurred_at })
+    })
+}
+
+/// Optional positive evidence only: missing, inaccessible, oversized, or
+/// truncated history does not prove the absence of a reference.
+fn fetch_github_timeline_cross_reference(
+    root: &std::path::Path, repository: &str, issue_key: &str, pull_key: &str,
+) -> Option<GitHubCrossReference> {
+    const PAGE_SIZE: usize = 30;
+    for page in 1..=3 {
+        let endpoint = format!("repos/{repository}/issues/{}/timeline?per_page={PAGE_SIZE}&page={page}",
+            issue_key.trim_start_matches("issue:"));
+        let capture = crate::github::run_github_com_api_read(
+            root, &endpoint, crate::github::TIMEOUT,
+        ).ok()?;
+        let value = crate::github::json(&capture).ok()?;
+        let length = value.as_array()?.len();
+        if length > PAGE_SIZE { return None; }
+        if let Some(reference) = github_timeline_cross_reference(repository, pull_key, &value) {
+            return Some(reference);
+        }
+        if length < PAGE_SIZE { break; }
+    }
+    None
+}
+
 /// Authenticated read-only gh API calls; recheck the immutable user identity
 /// and repository identity after resource reads, before any local link write.
 fn fetch_authenticated_issue_pull_resources(
     repository: &str, issue_key: &str, pull_key: &str,
-) -> Result<u64> {
+) -> Result<(u64, Option<GitHubCrossReference>)> {
     if !repo_ok(repository) || !valid_thread_key(issue_key)
         || !issue_key.starts_with("issue:")
         || !valid_thread_key(pull_key) || !pull_key.starts_with("pull:")
@@ -963,6 +1048,9 @@ fn fetch_authenticated_issue_pull_resources(
     let pull = crate::github::json(&crate::github::run_github_com_api_read(
         &root, &pull_endpoint, crate::github::TIMEOUT,
     )?)?;
+    // Only inspect the timeline after validating the two requested objects.
+    authenticated_issue_pull_resources(repository, issue_key, pull_key, &repo, &issue, &pull)?;
+    let reference = fetch_github_timeline_cross_reference(&root, repository, issue_key, pull_key);
     let current_repo = crate::github::json(&crate::github::run_github_com_api_read(
         &root, &repo_endpoint, crate::github::TIMEOUT,
     )?)?;
@@ -970,7 +1058,7 @@ fn fetch_authenticated_issue_pull_resources(
         repository, issue_key, pull_key, &repo, &issue, &pull, &current_repo,
     )?;
     recheck_authenticated_operator(&root, &login, operator_id)?;
-    Ok(id)
+    Ok((id, reference))
 }
 
 /// Revocation affects only the operator's exact Team/Ticket/source/thread
@@ -4301,14 +4389,22 @@ pub async fn superagent_source_link_issue_pull(
     link_issue_to_pull(&store,&source_id,&ticket_id,&issue_key,&pull_key)
 }
 
-/// Verify GitHub identities without holding the SQLite mutex during network IO.
-/// This attests object existence, not that the PR resolves the Issue. No
-/// provider admission or external write may originate from this command.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedIssuePullLink {
+    #[serde(flatten)]
+    link: SourceThreadLink,
+    github_cross_reference_observed: bool,
+}
+
+/// Verify GitHub identities and optional positive timeline evidence without
+/// holding the SQLite mutex during network IO. Neither proves resolution.
+/// No provider admission or external write may originate from this command.
 #[tauri::command]
 pub async fn superagent_source_verify_link_issue_pull(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     source_id: String, ticket_id: String, issue_key: String, pull_key: String,
-) -> Result<SourceThreadLink> {
+) -> Result<VerifiedIssuePullLink> {
     require_main_window(&window)?;
     let (repository, expected_revision, expected_context) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -4319,16 +4415,18 @@ pub async fn superagent_source_verify_link_issue_pull(
     let (requested_repo, requested_issue, requested_pull) = (
         repository.clone(), issue_key.clone(), pull_key.clone(),
     );
-    let repository_id = tauri::async_runtime::spawn_blocking(move || {
+    let (repository_id, reference) = tauri::async_runtime::spawn_blocking(move || {
         fetch_authenticated_issue_pull_resources(
             &requested_repo, &requested_issue, &requested_pull,
         )
     }).await.map_err(|e| format!("Authenticated GitHub verification interrupted: {e}"))??;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    link_issue_to_pull_scoped(
+    let link = link_issue_to_pull_with_reference(
         &store, &source_id, &ticket_id, &issue_key, &pull_key,
         Some((&repository, expected_revision, repository_id, expected_context)),
-    )
+        reference,
+    )?;
+    Ok(VerifiedIssuePullLink { link, github_cross_reference_observed: reference.is_some() })
 }
 
 /// Authenticated Observe receipts associated with an explicit, same-Team
@@ -4568,19 +4666,21 @@ pub(crate) fn headless_verify_link_issue_pull(
     };
     // No SQLite writer lock across network IO. The exact revision and numeric
     // repository identity are checked again in the final local transaction.
-    let github_repo_id = fetch_authenticated_issue_pull_resources(
+    let (github_repo_id, reference) = fetch_authenticated_issue_pull_resources(
         &repository, issue_key, pull_key,
     )?;
     let store = super::open_headless_transition_store(path)?;
-    let link = link_issue_to_pull_scoped(
+    let link = link_issue_to_pull_with_reference(
         &store, source_id, ticket_id, issue_key, pull_key,
         Some((&repository, expected_revision, github_repo_id, expected_context)),
+        reference,
     )?;
     serde_json::to_string(&serde_json::json!({
         "sourceId":link.source_id, "ticketId":link.ticket_id,
         "issueKey":issue_key, "pullKey":link.subject_key,
         "linked":true, "operatorAsserted":true,
         "githubObjectsVerified":true, "authenticatedRelationship":false,
+        "githubCrossReferenceObserved":reference.is_some(),
         "repositoryId":github_repo_id, "authorizationIssued":false
     })).map_err(|e| e.to_string())
 }
@@ -11231,6 +11331,85 @@ mod tests {
             "SELECT COUNT(*) FROM sa_audit
              WHERE ticket_id='ticket-one' AND kind='source_issue_pull_associated'",
             [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn github_timeline_reference_requires_exact_pr_identity_and_event() {
+        let event = serde_json::json!({
+            "event":"cross-referenced", "created_at":"2025-01-01T00:00:00Z",
+            "source":{"type":"issue","issue":{"id":1234,"number":99,
+                "repository_url":"https://api.github.com/repos/test/fixture",
+                "html_url":"https://github.com/test/fixture/pull/99",
+                "pull_request":{"url":"https://api.github.com/repos/test/fixture/pulls/99",
+                    "html_url":"https://github.com/test/fixture/pull/99"}}}
+        });
+        let parse = |value: &serde_json::Value| github_timeline_cross_reference(
+            "test/fixture", "pull:99", &serde_json::json!([value]));
+        assert_eq!(parse(&event).unwrap().pull_issue_id, 1234);
+        for (pointer, wrong) in [
+            ("/event", serde_json::json!("commented")),
+            ("/source/type", serde_json::json!("repository")),
+            ("/source/issue/number", serde_json::json!(100)),
+            ("/source/issue/id", serde_json::json!(0)),
+            ("/source/issue/repository_url", serde_json::json!("https://api.github.com/repos/other/fixture")),
+            ("/source/issue/html_url", serde_json::json!("https://github.com/test/fixture/issues/99")),
+            ("/source/issue/pull_request/url", serde_json::json!("https://api.github.com/repos/other/fixture/pulls/99")),
+            ("/source/issue/pull_request/html_url", serde_json::json!("https://github.com/other/fixture/pull/99")),
+            ("/source/issue/pull_request", serde_json::Value::Null),
+            ("/created_at", serde_json::json!("invalid")),
+        ] {
+            let mut invalid = event.clone();
+            *invalid.pointer_mut(pointer).unwrap() = wrong;
+            assert!(parse(&invalid).is_none(), "Accepted mismatched field {pointer}");
+        }
+        assert!(github_timeline_cross_reference("test/fixture", "pull:99",
+            &serde_json::json!({"body":"Fixes #99"})).is_none());
+    }
+
+    #[test]
+    fn github_cross_reference_audit_is_atomic_scoped_idempotent_and_never_grants() {
+        let (store, path) = fixture();
+        insert_manual_ticket(&store, "reference-ticket", "orch");
+        let issue = create_source(&store, "orch", "test/fixture",
+            "trusted-bot", "issues.opened").unwrap();
+        let pull = create_source(&store, "orch", "test/fixture",
+            "trusted-bot", "pull_request.opened").unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        pin_authenticated_repository_identity(&tx, &issue.id, 900).unwrap();
+        tx.commit().unwrap();
+        link_thread(&store, &issue.id, "reference-ticket", "issue:42").unwrap();
+        let reference = Some(GitHubCrossReference { pull_issue_id:1234, occurred_at:1000 });
+        let context = issue_pull_context_fence(&store, "reference-ticket").unwrap();
+        let apply = |store: &Store, fence| link_issue_to_pull_with_reference(
+            store, &pull.id, "reference-ticket", "issue:42", "pull:99",
+            Some((&pull.repository, pull.policy_revision, 900, fence)), reference);
+        let count = |store: &Store| -> i64 {
+            store.db.query_row("SELECT COUNT(*) FROM sa_audit WHERE ticket_id='reference-ticket'
+                AND kind='source_issue_pull_cross_reference'", [], |row| row.get(0)).unwrap()
+        };
+        assert!(link_issue_to_pull_with_reference(&store, &pull.id, "reference-ticket",
+            "issue:42", "pull:99", None, reference).is_err());
+        store.db.execute_batch("CREATE TEMP TRIGGER deny_cross_reference BEFORE INSERT ON sa_audit
+            WHEN NEW.kind='source_issue_pull_cross_reference'
+            BEGIN SELECT RAISE(ABORT,'test cross-reference rollback'); END;").unwrap();
+        assert!(apply(&store, context).is_err());
+        assert_eq!(count(&store),0);
+        assert_eq!(list_thread_links(&store,"reference-ticket").unwrap().len(),1);
+        assert_eq!(inspect_source_integrity(&store,&pull.id).unwrap().repository_id,None);
+        store.db.execute_batch("DROP TRIGGER deny_cross_reference").unwrap();
+        apply(&store, context).unwrap();
+        let current = issue_pull_context_fence(&store, "reference-ticket").unwrap();
+        assert_ne!(current, context);
+        assert!(apply(&store, context).is_err());
+        apply(&store, current).unwrap();
+        assert_eq!(count(&store),1);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(count(&reopened),1);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_mandates", [],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_assignments", [],
+            |row| row.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]

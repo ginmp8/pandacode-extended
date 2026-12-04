@@ -4238,14 +4238,16 @@ let demandArchived = false;
       const sourceId = explicitSource || issueLink.sourceId;
       const verifyGitHub = data.get('verifyGitHub') === 'on';
       void work(async () => {
-        await call(verifyGitHub
+        const association = await call<{githubCrossReferenceObserved?:boolean}>(verifyGitHub
           ? 'superagent_source_verify_link_issue_pull'
           : 'superagent_source_link_issue_pull',{
           sourceId,ticketId,issueKey:issueLink.subjectKey,pullKey,
         });
         await refreshTicketDetails();
         feedback=verifyGitHub
-          ? 'GitHub Issue and PR objects verified; relationship remains operator asserted. No task or grant created.'
+          ? (association?.githubCrossReferenceObserved===true
+            ? 'GitHub timeline cross-reference verified; context only, not proof of resolution. No task or grant created.'
+            : 'GitHub Issue and PR objects verified; relationship remains operator asserted. No task or grant created.')
           : 'PR associated as operator context only; GitHub relationship is not verified.';
       });
       return;

@@ -1495,7 +1495,7 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
           throw Error('Invalid verification scope');
         const link={sourceId:'source-renamed',ticketId:'ticket-one',repository:'renamed/fixture',
           subjectKey:'pull:78',createdAt:Date.now()};
-        links.push(link);return link as never;
+        links.push(link);return {...link,githubCrossReferenceObserved:true} as never;
       }
       if(command==='superagent_source_unlink_thread'){
         if(args?.ticketId!=='ticket-one' ||
@@ -1543,7 +1543,7 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await host.getByRole('button',{name:'Associate PR with linked issue (context only)'}).click();
   await expect(host.locator('.sa-linked-threads')).toContainText('renamed/fixture / pull:78');
   await expect(host.locator('.sa-feedback[role="status"]')).toContainText(
-    'objects verified; relationship remains operator asserted');
+    'GitHub timeline cross-reference verified; context only, not proof of resolution. No task or grant created.');
   await expect(host.getByRole('button',{name:'Unlink test/fixture / issue:42'})).toBeVisible();
   await host.getByRole('button',{name:'Unlink test/fixture / issue:42'}).click();
   await expect(host.getByText('Unlink this exact GitHub source thread?',{exact:false})).toBeVisible();

@@ -1209,6 +1209,126 @@ pub fn git_diff(root: &Path, path: Option<String>, staged: bool) -> Result<Strin
     diff
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+}
+/// What a branch adds to a base: the commits (newest first) and the files they change.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCompare {
+    pub base: String,
+    pub files: Vec<GitFile>,
+    pub commits: Vec<CompareCommit>,
+}
+
+/// Resolve only local branches, then pin the base and HEAD to commits. A selected commit
+/// must belong to the comparison range; raw revision expressions never reach Git.
+fn compare_revisions(root: &Path, base: &str, commit: Option<&str>) -> Result<(String, String, Vec<String>), String> {
+    if base.is_empty() || base.starts_with('-') || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !git_branches(root)?.branches.iter().any(|name| name == base) {
+        return Err("Choose an existing local base branch".into());
+    }
+    let resolve = |rev: &str| -> Result<String, String> {
+        let spec = format!("{rev}^{{commit}}");
+        let output = checked(run_git_inspecting(root, &["rev-parse", "--verify", "--end-of-options", &spec], 8192, false)?)?;
+        let hash = String::from_utf8_lossy(&output.bytes).trim().to_string();
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid Git commit identity".into());
+        }
+        Ok(hash)
+    };
+    let base_id = resolve(&format!("refs/heads/{base}"))?;
+    let head_id = resolve("HEAD")?;
+    let range = if let Some(commit) = commit {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid comparison commit".into());
+        }
+        let id = resolve(commit)?;
+        let ancestor = |left: &str, right: &str| -> Result<bool, String> {
+            let output = run_git_inspecting(root, &["merge-base", "--is-ancestor", left, right], 8192, false)?;
+            match output.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("Could not check comparison ancestry".into()),
+            }
+        };
+        if !ancestor(&id, &head_id)? || ancestor(&id, &base_id)? {
+            return Err("That commit is outside this branch comparison".into());
+        }
+        let parent = resolve(&format!("{id}^1"))?;
+        vec![parent, id]
+    } else {
+        vec![format!("{base_id}...{head_id}")]
+    };
+    Ok((base_id, head_id, range))
+}
+
+/// The commits and changed files of the current branch against `base` (the commits since the
+/// merge base), or of the single `commit` among them.
+pub fn git_compare(root: &Path, base: &str, commit: Option<&str>) -> Result<GitCompare, String> {
+    require_repository(root)?;
+    let (base_id, head_id, range) = compare_revisions(root, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(None, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-status", "--no-renames", "-z"]));
+    args.extend(range.iter().map(String::as_str));
+    args.push("--");
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, false)?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    let mut parts = names.bytes.split(|byte| *byte == 0).filter(|v| !v.is_empty());
+    let mut files = Vec::new();
+    while let (Some(code), Some(path)) = (parts.next(), parts.next()) {
+        files.push(GitFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            index: String::from_utf8_lossy(&code[..1]).into_owned(),
+            working: " ".into(),
+        });
+        if files.len() > FILE_COUNT_LIMIT {
+            return Err(format!("More than {} changed files; use Git in the terminal", FILE_COUNT_LIMIT));
+        }
+    }
+    let log_range = format!("{base_id}..{head_id}");
+    let mut args: Vec<&str> = inspection_args(None, &["log", "--no-color", "--max-count=300", "-z", "--format=%H%x1f%h%x1f%s"]);
+    args.push(&log_range);
+    args.push("--");
+    let log = checked(run_git_inspecting(root, &args, STATUS_LIMIT, false)?)?;
+    if log.truncated {
+        return Err("Git commit history exceeds the 1 MiB inspection limit".into());
+    }
+    let commits = log
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+        .filter_map(|record| {
+            let text = String::from_utf8_lossy(record);
+            let mut fields = text.trim_start_matches('\n').splitn(3, '\u{1f}');
+            Some(CompareCommit { hash: fields.next()?.into(), short: fields.next()?.into(), subject: fields.next()?.into() })
+        })
+        .collect();
+    Ok(GitCompare { base: base.to_string(), files, commits })
+}
+
+/// The diff of one file in a [`git_compare`].
+pub fn git_compare_diff(root: &Path, base: &str, commit: Option<&str>, path: &str) -> Result<String, String> {
+    require_repository(root)?;
+    scoped_path(root, path)?;
+    let (_, _, range) = compare_revisions(root, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.push("--literal-pathspecs");
+    args.extend(inspection_args(None, &[
+        "diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--no-renames", "--unified=3",
+    ]));
+    args.extend(range.iter().map(String::as_str));
+    args.extend(["--", path]);
+    let output = checked(run_git_inspecting(root, &args, DIFF_LIMIT, false)?)?;
+    Ok(diff_text(&output.bytes, output.truncated))
+}
+
 fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<String, String> {
     require_repository(root)?;
     diff_with(root, path, staged, None, false).map(|(diff, _)| diff)
@@ -2480,6 +2600,42 @@ mod tests {
         sleeper.args(["-c", "sleep 30"]);
         let err = run_process_with_input(sleeper, "sh", 1024, Duration::from_millis(200), None).err().unwrap();
         assert!(err.contains("timed out"));
+    }
+
+    #[test]
+    fn compare_lists_commits_and_files_against_a_base() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("a.txt"), "one\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Base"]);
+        let base = current_branch(&f.root).unwrap();
+        f.git(&["checkout", "-q", "-b", "feature"]);
+        fs::write(f.root.join("b.txt"), "b\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Add b"]);
+        fs::write(f.root.join("a.txt"), "two\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Change a"]);
+        let all = git_compare(&f.root, &base, None).unwrap();
+        assert_eq!(all.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Change a", "Add b"]);
+        assert_eq!(all.files.iter().map(|file| (file.path.as_str(), file.index.as_str())).collect::<Vec<_>>(), [("a.txt", "M"), ("b.txt", "A")]);
+        let one = git_compare(&f.root, &base, Some(&all.commits[1].hash)).unwrap();
+        assert_eq!(one.files.len(), 1);
+        assert!(git_compare_diff(&f.root, &base, Some(&all.commits[1].hash), "b.txt").unwrap().contains("+b"));
+        assert!(git_compare_diff(&f.root, &base, None, "a.txt").unwrap().contains("+two"));
+        assert!(git_compare(&f.root, "--output=x", None).is_err());
+        let base_commit = checked(run_git_inspecting(&f.root, &["rev-parse", &base], 8192, false).unwrap()).unwrap();
+        let base_hash = String::from_utf8_lossy(&base_commit.bytes).trim().to_string();
+        assert!(git_compare(&f.root, &base, Some(&base_hash)).is_err());
+        assert!(git_compare_diff(&f.root, &base, Some(&base_hash), "a.txt").is_err());
+        assert!(git_compare(&f.root, &base, Some("--help")).is_err());
+        assert!(git_compare_diff(&f.root, &base, None, "../outside.txt").is_err());
+        fs::write(f.root.join("[x].txt"), "literal\n").unwrap();
+        fs::write(f.root.join("x.txt"), "different\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Literal paths"]);
+        let literal = git_compare_diff(&f.root, &base, None, "[x].txt").unwrap();
+        assert!(literal.contains("+literal") && !literal.contains("+different"));
     }
 
     struct Fixture {

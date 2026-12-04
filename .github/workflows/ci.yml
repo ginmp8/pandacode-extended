@@ -114,7 +114,7 @@ jobs:
       - name: Exercise changes inspector scroll restoration
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/changes-view.spec.ts --grep "collapsing a file scrolled past" --workers=1
+            npx playwright test tests/changes-view.spec.ts --grep "collapsing a file scrolled past|Branch vs base keeps the scope menu open" --workers=1
 
       - name: Exercise agent team model discovery and saved team editing
         run: |

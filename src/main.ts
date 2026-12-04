@@ -58,7 +58,7 @@ import { mountTileWindows } from './transcript-view';
 import { markupCache, turnIds, windowShort } from './transcript-rows';
 import { dispatchHeld, lastHandoff, markupShared, turnMessages, type HeldQueueHost } from './transcript-host';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
+import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, chooseSkillZip, preview, subscribe, webMode } from './bridge';
 import { jjChip, showJjPanel, type JjStatus } from './jj';
@@ -5385,7 +5385,13 @@ function showChangesView(target: HTMLElement, key: string): void {
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify,
-      choose: (anchor, title, items, onSelect) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, onSelect: id => { closeChoiceMenu(); onSelect(id); } }),
+      choose: (anchor, title, items, onSelect, live) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, searchPlaceholder: live ? "Search scopes, branches and commits…" : undefined, keepOpen: live?.keepOpen, onOpen: live?.onOpen, afterClose: live?.onClose, onSelect: id => { if (!live?.keepOpen?.(id)) closeChoiceMenu(); onSelect(id); } }),
+      // Historical Git comparison is desktop/preview only until the web command boundary is reviewed.
+      compare: webMode ? undefined : {
+        branches: () => call<BranchList>('git_branches', context),
+        files: (base, commit) => call<GitCompare>('git_compare', { ...context, base, commit }),
+        diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path }),
+      },
       worktree: () => worktrees.openDialog(newTaskView() ? 'attach' : 'new'),
     });
     changesViewKey = key;

@@ -1969,7 +1969,10 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 36] = [
+    const DESKTOP_ONLY: [&str; 38] = [
+        // Historical Git comparison is currently desktop-only.
+        "git_compare",
+        "git_compare_diff",
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -4269,7 +4272,7 @@ mod tests {
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
         // Spot checks on the review itself.
-        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle"] {
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "git_compare", "git_compare_diff"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(commands.iter().any(|command| command == "export_debug_bundle") && web_allowed_command("export_debug_bundle") && !web_blocked_command("export_debug_bundle"));
@@ -4321,7 +4324,7 @@ mod tests {
         let server = WebServer::new(temp_dir());
         let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
         let (addr, token) = (SocketAddr::new(LOCAL, status.port), token_of(&status));
-        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#] {
+        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#, r#"{"command":"git_compare"}"#, r#"{"command":"git_compare_diff"}"#] {
             assert!(!web_allowed_command(serde_json::from_str::<Value>(body).unwrap()["command"].as_str().unwrap()));
             let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], body).await;
             assert_eq!(reply.status, 403, "{body}");

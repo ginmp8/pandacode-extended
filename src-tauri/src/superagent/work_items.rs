@@ -866,24 +866,36 @@ pub(crate) fn headless_accept_coordinator_plan(
     request_key: &str, assignment_id: &str, proposal_sha256: &str,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
+    let receipt = accept_coordinator_plan(&store, ticket_id, expected_revision,
+        request_key, assignment_id, proposal_sha256, (false, false))?;
+    serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
+}
+
+/// Desktop and detached callers share the same native proposal and revision
+/// checks. Host and continuation authority remain explicit, not inferred.
+pub(super) fn accept_coordinator_plan(
+    store: &Store, ticket_id: &str, expected_revision: i64, request_key: &str,
+    assignment_id: &str, proposal_sha256: &str,
+    (desktop, continue_on_failure): (bool, bool),
+) -> Result<serde_json::Value> {
     let tx = rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e| e.to_string())?;
-    let ticket = super::get_ticket(&store, ticket_id)?;
+    let ticket = super::get_ticket(store, ticket_id)?;
     if ticket.revision != expected_revision {
         return Err("Coordinator proposal revision changed; inspect the current Demand.".into());
     }
-    let grant = super::mandate(&store, ticket_id)?;
-    let proposal = super::coordinator_plan_proposal(&store, &ticket, &grant)?
+    let grant = super::mandate(store, ticket_id)?;
+    let proposal = super::coordinator_plan_proposal(store, &ticket, &grant)?
         .ok_or("No current Coordinator proposal is available for confirmation.")?;
     if proposal.assignment_id != assignment_id
-        || evidence_digest(&proposal.plan_json) != proposal_sha256
+        || proposal.proposal_sha256 != proposal_sha256
     {
         return Err("Coordinator proposal identity changed; inspect and review it again.".into());
     }
     let inputs = decode_plan(&proposal.plan_json)?;
     let (items, request) = plan_and_dispatch_in_transaction(
-        &store, &tx, ticket_id, expected_revision, request_key, &inputs, (false, false),
+        store, &tx, ticket_id, expected_revision, request_key, &inputs, (desktop, continue_on_failure),
     )?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
@@ -891,14 +903,15 @@ pub(crate) fn headless_accept_coordinator_plan(
         params![ticket_id, serde_json::json!({
             "assignmentId": assignment_id, "ticketRevision": expected_revision,
             "proposalSha256": proposal_sha256, "dispatchRequestId": &request.id,
+            "desktop": desktop, "continueOnFailure": continue_on_failure,
         }).to_string(), storage::now()],
     ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    serde_json::to_string_pretty(&serde_json::json!({
-        "items": items, "dispatchRequest": request,
+    Ok(serde_json::json!({
+        "items": items, "dispatchRequest": request, "continueOnFailure": continue_on_failure,
         "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
         "grantIssued": false, "externalEffectReplayed": false,
-    })).map_err(|e| e.to_string())
+    }))
 }
 
 pub(crate) fn headless_plan_batch(

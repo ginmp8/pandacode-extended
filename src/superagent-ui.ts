@@ -184,7 +184,7 @@ interface TicketDetails {
   attemptInsights?: AssignmentInsight[];
   activity: Activity[]; timeline?: TaskTimelineEntry[];
   workItems?: PlannedWorkItem[]; truncatedWorkItems?: boolean;
-  coordinatorPlanProposal?: {assignmentId:string;ticketRevision:number;planJson:string};
+  coordinatorPlanProposal?: {assignmentId:string;ticketRevision:number;planJson:string;proposalSha256:string};
   coordinatorPlanReviewRequired?: boolean | null;
   council?: CouncilObservation | null;
   finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent';
@@ -4267,6 +4267,8 @@ let demandArchived = false;
         pendingCombinedPlan={ticketId,revision:detail.ticket.revision,json:planJson,key:crypto.randomUUID(),continueOnFailure};
       }
       const pending=combined ? pendingCombinedPlan : null;
+      const proposal=detail.coordinatorPlanProposal;
+      const exactProposal=combined && proposal?.ticketRevision===detail.ticket.revision && proposal.planJson===planJson ? proposal : null;
       const action=async () => {
         if (combined && (!pending || pendingCombinedPlan!==pending || ticketDetails!==detail ||
             inspectedTicket!==ticketId || selected!==detail.ticket.orchestrationId))
@@ -4305,11 +4307,15 @@ let demandArchived = false;
               existing.has(item.requestKey)) throw Error('Native WorkItem snapshot is inconsistent; reload before planning.');
           existing.set(item.requestKey,item.id);
         }
+        if (exactProposal && (!exactProposal.assignmentId ||
+            !/^[a-f0-9]{64}$/.test(exactProposal.proposalSha256)))
+          throw Error('Native Coordinator proposal identity is incomplete; refresh before confirming.');
         const result=pending ? await call<{items:PlannedWorkItem[];dispatchRequest:{
           id:string;ticketId:string;expectedRevision:number;requestKey:string;state:string;
-        };continueOnFailure:boolean}>('superagent_plan_and_dispatch',{
-          ticketId,expectedRevision:detail.ticket.revision,planJson,requestKey:pending.key,
+        };continueOnFailure:boolean}>(exactProposal ? 'superagent_accept_coordinator_plan' : 'superagent_plan_and_dispatch',{
+          ticketId,expectedRevision:detail.ticket.revision,requestKey:pending.key,
           continueOnFailure:pending.continueOnFailure,
+          ...(exactProposal ? {assignmentId:exactProposal.assignmentId,proposalSha256:exactProposal.proposalSha256} : {planJson}),
         }) : null;
         if (pending && (!result?.dispatchRequest?.id || result.continueOnFailure!==pending.continueOnFailure ||
             result.dispatchRequest.ticketId!==ticketId ||
@@ -4350,7 +4356,8 @@ let demandArchived = false;
           'Dependency plan saved atomically. No Worker was dispatched or authorized.';
       };
       if (combined) {
-        ask('Save this entire reviewed initial plan and authorize sequential read-only dispatch at revision '+
+        ask((exactProposal ? 'Confirm the exact original Coordinator proposal and authorize sequential read-only dispatch at revision ' :
+          'Save this entire reviewed initial plan and authorize sequential read-only dispatch at revision ')+
           detail.ticket.revision+'? Each result still requires human acceptance. No write grant or Council verdict is issued.'+
           (continueOnFailure ? ' After a recoverable provider failure, only new independent WorkItems may continue; failed items are not retried.' : ' Progression stops on provider failure.'),
           action, () => host.querySelector<HTMLElement>(continueOnFailure ? '[data-sa-combined-plan][data-sa-continue-on-failure]' : '[data-sa-combined-plan]:not([data-sa-continue-on-failure])'));

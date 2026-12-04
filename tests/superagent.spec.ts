@@ -3449,10 +3449,14 @@ test('pending native Coordinator keeps WorkItem planning unavailable', async ({p
     .pendingCoordinatorCalls.filter(command=>command.includes('plan_work_item')))).toEqual([]);
 });
 
-for (const continueOnFailure of [false,true]) test(`initial plan and dispatch require explicit confirmation and one native command (failure continuation: ${continueOnFailure})`, async ({page}) => {
+for (const exactProposal of [false,true]) for (const continueOnFailure of [false,true]) test(`initial plan and dispatch require explicit confirmation and one native command (exact proposal: ${exactProposal}, failure continuation: ${continueOnFailure})`, async ({page}) => {
   test.setTimeout(40_000);
   await page.goto('/?bots=sample');
-  await page.evaluate(async () => {
+  const valid=JSON.stringify([{requestKey:'root',summary:'Inspect checkout',
+    workerBotId:'worker',routingReason:'Backend specialist'},
+    {requestKey:'child',summary:'Verify results',parentRequestKey:'root',
+      workerBotId:'worker',routingReason:'Verify backend evidence'}]);
+  await page.evaluate(async ({exactProposal,valid}) => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');
     host.id='sa-combined-plan-test';document.body.appendChild(host);
@@ -3461,7 +3465,7 @@ for (const continueOnFailure of [false,true]) test(`initial plan and dispatch re
     let dispatch:Record<string,unknown>|null=null;
     const calls:Array<Record<string,unknown>>=[];
     const ticket=()=>({id:'ticket',orchestrationId:'team',objective:'Review dependency plan',
-      state:'blocked',revision,evidence:null});
+      state:'queued',revision,evidence:null});
     (window as unknown as {combinedPlanEvidence:()=>unknown}).combinedPlanEvidence=()=>({calls,revision,items,dispatch});
     mountSuperagent(host,async (command,args) => {
       if(command==='bots_list') return [{id:'lead',name:'Lead',paused:false},
@@ -3474,13 +3478,24 @@ for (const continueOnFailure of [false,true]) test(`initial plan and dispatch re
         mandate:{actor:'local-user',authorizationId:'native-user-issued',policyRevision:1,
           projectId:'project',expiresAt:1900000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
         assignments:[],activity:[],workItems:items,truncatedWorkItems:false,pendingDispatch:dispatch,
-        coordinatorPlanReviewRequired:items.length===0} as never;
-      if(command==='superagent_plan_and_dispatch') {
+        coordinatorPlanReviewRequired:items.length===0,
+        coordinatorPlanProposal:items.length===0 ? {
+          assignmentId:'native-coordinator-attempt',ticketRevision:revision,
+          planJson:exactProposal ? valid : valid.replace('Inspect checkout','Original proposal'),
+          proposalSha256:'a'.repeat(64),
+        } : undefined} as never;
+      if(command==='superagent_plan_and_dispatch' || command==='superagent_accept_coordinator_plan') {
         const request=args as Record<string,unknown>;
         calls.push(request);
         if(request.ticketId!=='ticket' || request.expectedRevision!==revision)
           throw Error('Stale native plan revision');
-        const input=JSON.parse(String(request.planJson)) as Array<{requestKey:string;summary:string;parentRequestKey?:string;workerBotId?:string;routingReason?:string}>;
+        if (exactProposal && (command!=='superagent_accept_coordinator_plan' ||
+            request.assignmentId!=='native-coordinator-attempt' ||
+            request.proposalSha256!=='a'.repeat(64) || 'planJson' in request))
+          throw Error('Expected exact native proposal identity, not client-supplied JSON');
+        if (!exactProposal && command!=='superagent_plan_and_dispatch')
+          throw Error('Edited plan requires the separate reviewed-plan operation');
+        const input=JSON.parse(exactProposal ? valid : String(request.planJson)) as Array<{requestKey:string;summary:string;parentRequestKey?:string;workerBotId?:string;routingReason?:string}>;
         items=input.map(item=>({id:'item-'+item.requestKey,ticketId:'ticket',
           requestKey:item.requestKey,summary:item.summary,parentId:item.parentRequestKey?'item-'+item.parentRequestKey:null,
           dependencyIds:[],workerBotId:item.workerBotId ?? null,routingReason:item.routingReason ?? null,
@@ -3492,15 +3507,11 @@ for (const continueOnFailure of [false,true]) test(`initial plan and dispatch re
       }
       throw Error('Unexpected native command: '+command);
     });
-  });
+  },{exactProposal,valid});
   const host=page.locator('#sa-combined-plan-test');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
   await host.getByRole('button',{name:'View evidence'}).click();
   const plans=host.getByRole('region',{name:'Operator-planned WorkItems'});
-  const valid=JSON.stringify([{requestKey:'root',summary:'Inspect checkout',
-    workerBotId:'worker',routingReason:'Backend specialist'},
-    {requestKey:'child',summary:'Verify results',parentRequestKey:'root',
-      workerBotId:'worker',routingReason:'Verify backend evidence'}]);
   await plans.getByLabel('Reviewed dependency plan (JSON)').fill(valid);
   await plans.getByRole('button',{name:continueOnFailure ? 'Save plan and continue independent work after failure' : 'Save and authorize read-only dispatch',exact:true}).click();
   await expect(host).toContainText('Each result still requires human acceptance');
@@ -3519,7 +3530,11 @@ for (const continueOnFailure of [false,true]) test(`initial plan and dispatch re
   }}).combinedPlanEvidence());
   expect(result.calls).toHaveLength(1);
   expect(result.calls[0].expectedRevision).toBe(3);
-  expect(result.calls[0].planJson).toBe(valid);
+  if(exactProposal) {
+    expect(result.calls[0].assignmentId).toBe('native-coordinator-attempt');
+    expect(result.calls[0].proposalSha256).toBe('a'.repeat(64));
+    expect(result.calls[0]).not.toHaveProperty('planJson');
+  } else expect(result.calls[0].planJson).toBe(valid);
   expect(result.calls[0].continueOnFailure).toBe(continueOnFailure);
   expect(result.revision).toBe(5);
 });

@@ -1125,6 +1125,7 @@ pub struct CoordinatorPlanProposal {
     pub assignment_id: String,
     pub ticket_revision: i64,
     pub plan_json: String,
+    pub proposal_sha256: String,
 }
 
 fn coordinator_plan_proposal(
@@ -1169,7 +1170,8 @@ fn coordinator_plan_proposal(
     let inputs = work_items::decode_plan(&advice)?;
     work_items::validate_coordinator_proposal(store, ticket, &config, &inputs)?;
     Ok(Some(CoordinatorPlanProposal {
-        assignment_id, ticket_revision: ticket.revision, plan_json: advice,
+        assignment_id, ticket_revision: ticket.revision,
+        proposal_sha256: work_items::evidence_digest(&advice), plan_json: advice,
     }))
 }
 
@@ -1402,7 +1404,7 @@ pub(crate) fn inspect_headless_coordinator_plan(
     let store = Store::open_read_only(database_path)?;
     let snapshot = ticket_snapshot(&store, ticket_id, 50)?;
     let proposal = if snapshot.archived { None } else { snapshot.coordinator_plan_proposal };
-    let proposal_sha256 = proposal.as_ref().map(|p| work_items::evidence_digest(&p.plan_json));
+    let proposal_sha256 = proposal.as_ref().map(|p| p.proposal_sha256.as_str());
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId": snapshot.ticket.id,
         "revision": snapshot.ticket.revision,
@@ -6764,6 +6766,20 @@ pub async fn superagent_plan_and_dispatch(
         &store, &ticket_id, expected_revision, &request_key, &inputs, true, failure_policy,
     )?;
     Ok(serde_json::json!({"items": items, "dispatchRequest": request, "continueOnFailure": failure_policy}))
+}
+
+/// Confirm the original, unchanged Coordinator proposal without trusting
+/// a client-supplied plan payload. Edited plans retain the separate API.
+#[tauri::command]
+pub async fn superagent_accept_coordinator_plan(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    ticket_id: String, expected_revision: i64, request_key: String,
+    assignment_id: String, proposal_sha256: String, continue_on_failure: Option<bool>,
+) -> Result<serde_json::Value> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    work_items::accept_coordinator_plan(&store, &ticket_id, expected_revision,
+        &request_key, &assignment_id, &proposal_sha256, (true, continue_on_failure.unwrap_or(false)))
 }
 
 /// Trusted Desktop-only cancellation of an unexecuted operator plan.
@@ -20456,6 +20472,53 @@ mod tests {
         let waiting = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(waiting.state, "waiting_approval");
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn desktop_coordinator_confirmation_binds_native_proposal_and_host_authority() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit_role(
+            &mut store, &cfg.id, "Inspect source", "desktop-exact-proposal", false, true,
+        ).unwrap();
+        assert!(started);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let raw = r#"[{"requestKey":"inspect","summary":"Inspect source","workerBotId":"worker","routingReason":"Admitted Worker"}]"#;
+        assert!(on_run_finished(&store, &session, true, raw).unwrap());
+        let snapshot = ticket_snapshot(&store, &ticket.id, 50).unwrap();
+        let proposal = snapshot.coordinator_plan_proposal.unwrap();
+        let revision = snapshot.ticket.revision;
+        assert_eq!(proposal.proposal_sha256, work_items::evidence_digest(raw));
+        let confirm = |revision, assignment: &str, digest: &str| {
+            work_items::accept_coordinator_plan(&store, &ticket.id, revision,
+                "desktop-confirm", assignment, digest, (true, true))
+        };
+        assert!(confirm(revision - 1, &proposal.assignment_id, &proposal.proposal_sha256).is_err());
+        assert!(confirm(revision, "wrong-assignment", &proposal.proposal_sha256).is_err());
+        assert!(confirm(revision, &proposal.assignment_id, &"0".repeat(64)).is_err());
+        assert!(work_items::list(&store, &ticket.id, 100).unwrap().0.is_empty());
+        assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+        let result = confirm(revision, &proposal.assignment_id, &proposal.proposal_sha256).unwrap();
+        assert_eq!(result["continueOnFailure"], true);
+        assert_eq!(result["humanAcceptanceStillRequired"], true);
+        assert_eq!(result["grantIssued"], false);
+        let request = headless_dispatch::next_pending(&store).unwrap().unwrap();
+        assert_eq!(result["dispatchRequest"]["id"], request.id);
+        let desktop: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch WHERE request_id=?1)",
+            [&request.id], |row| row.get(0),
+        ).unwrap();
+        assert!(desktop);
+        assert!(confirm(revision, &proposal.assignment_id, &proposal.proposal_sha256).is_err());
+        assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+        let audit: String = store.db.query_row(
+            "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='coordinator_proposal_confirmed'",
+            [&ticket.id], |row| row.get(0),
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&audit).unwrap();
+        assert_eq!(receipt["proposalSha256"], proposal.proposal_sha256);
+        assert_eq!(receipt["desktop"], true);
+        assert_eq!(receipt["continueOnFailure"], true);
     }
 
     #[test]

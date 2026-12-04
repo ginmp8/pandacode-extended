@@ -356,3 +356,25 @@ test('Branch vs base keeps the scope menu open and fills in the base and commit 
   await page.locator('.cv-file[data-path="a.ts"] [data-cv-action="file-menu"]').click();
   expect(await page.evaluate(() => (window as any).harness.lastMenu.items.map((item: any) => item.id))).toEqual(['open', 'copy']);
 });
+
+
+test('Branch vs base chooses another local branch when the current branch is the default', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.evaluate(() => { (window as any).harness.branchList = { current: 'main', defaultBranch: 'main', branches: ['main', 'release'] }; });
+  await page.locator('.cv-scope').click();
+  await pick(page, 'branch');
+  await expect(page.locator('.cv-scope-label')).toHaveText('vs release');
+  expect((await calls(page)).filter(c => c[0] === 'compareFiles')).toEqual([['compareFiles', 'release', '']]);
+});
+
+test('Leaving branch comparison ignores an outstanding branch list response', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.evaluate(() => { (window as any).harness.holdBranches = true; });
+  await page.locator('.cv-scope').click();
+  await pick(page, 'branch');
+  await page.waitForFunction(() => typeof (window as any).harness.resolveBranches === 'function');
+  await pick(page, 'all');
+  await page.evaluate(async () => { (window as any).harness.resolveBranches(); await new Promise(resolve => requestAnimationFrame(resolve)); });
+  await expect(page.locator('.cv-scope-label')).toHaveText('All changes');
+  expect((await calls(page)).filter(c => c[0] === 'compareFiles')).toEqual([]);
+});

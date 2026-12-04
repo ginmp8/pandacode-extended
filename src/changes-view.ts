@@ -159,9 +159,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const token = ++cmpToken;
     try {
       if (!base) {
-        const branches = await compare.branches();
+        const loadedBranches = await compare.branches();
         if (disposed || token !== cmpToken || scope !== 'branch') return;
-        branchList = branches;
+        branchList = loadedBranches;
         const { defaultBranch, current, branches } = branchList;
         base = defaultBranch && defaultBranch !== current ? defaultBranch : branches.find(name => name !== current) ?? '';
       }

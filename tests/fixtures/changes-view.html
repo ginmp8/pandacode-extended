@@ -16,6 +16,9 @@
     const harness = {
       calls, diffs, pending,
       hold: false,
+      branchList: { current: 'feat', defaultBranch: 'main', branches: ['feat', 'main', 'release'] },
+      holdBranches: false,
+      resolveBranches: null,
       mount() {
         harness.view = mountChangesView(document.getElementById('host'), {
           loadDiff(path, staged) {
@@ -36,7 +39,12 @@
             live?.onOpen?.({ setItems(next) { harness.lastMenu.items = next; calls.push(['setItems', next]); } });
           },
           compare: {
-            async branches() { return { current: 'feat', defaultBranch: 'main', branches: ['feat', 'main', 'release'] }; },
+            async branches() {
+              calls.push(['compareBranches']);
+              const result = harness.branchList;
+              if (harness.holdBranches) return new Promise(resolve => { harness.resolveBranches = () => resolve(result); });
+              return result;
+            },
             async files(base, commit) {
               calls.push(['compareFiles', base, commit ?? '']);
               return { base, files: [{ path: 'a.ts', index: 'M', working: ' ' }], commits: [{ hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'First' }, { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: 'Second' }] };

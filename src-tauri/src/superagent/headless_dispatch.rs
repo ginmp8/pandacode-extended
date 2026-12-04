@@ -662,6 +662,32 @@ fn binding(db: &rusqlite::Connection, request_id: &str) -> Result<Option<String>
         [request_id],|r|r.get(0)).optional().map_err(|e|e.to_string())
 }
 
+/// A missing reviewed-plan sidecar is not evidence of an ordinary manual
+/// authorization. Native reserved keys and the independent audit receipt
+/// distinguish a damaged reviewed intent from a genuinely unbound request.
+fn checked_plan_binding(
+    db: &rusqlite::Connection, request: &DispatchRequest,
+) -> Result<Option<String>> {
+    let digest = binding(db, &request.id)?;
+    if digest.is_none() {
+        let reserved = ["plan-create.", "plan-next.", "plan-retry."]
+            .iter().any(|prefix| request.request_key.starts_with(*prefix));
+        let reviewed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+               AND kind='headless_plan_dispatch_requested'
+               AND CASE WHEN json_valid(detail) THEN
+                   CASE WHEN json_type(detail,'$.requestId')='text'
+                        THEN json_extract(detail,'$.requestId')=?2 ELSE 1 END
+                   ELSE 1 END)",
+            params![&request.ticket_id, &request.id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if reserved || reviewed {
+            return Err("Reviewed WorkItem dispatch has lost its native plan binding; explicit recovery required.".into());
+        }
+    }
+    Ok(digest)
+}
+
 // Resolve the immutable authorization before choosing a route. A plain digest
 // authorizes new items only; a retry digest pins one exact previous attempt,
 // not whichever attempted item happens to be first in the current frontier.
@@ -677,8 +703,7 @@ pub(super) fn reviewed_dispatch_scope(
 ) -> Result<ReviewedDispatchScope> {
     let Some(request) = request else { return Ok(ReviewedDispatchScope::Unbound); };
     let selected_retry = request.request_key.starts_with("plan-retry.");
-    let Some(digest) = binding(&store.db, &request.id)? else {
-        if selected_retry { return Err("Selected retry has no reviewed plan binding.".into()); }
+    let Some(digest) = checked_plan_binding(&store.db, request)? else {
         return Ok(ReviewedDispatchScope::Unbound);
     };
     let plan = plan_digest(&store.db, &request.ticket_id)?;
@@ -892,7 +917,7 @@ fn enqueue_mode_in_transaction(
     let existed=by_key(store,ticket_id,key)?.is_some();
     let request=enqueue_in_transaction(store,tx,ticket_id,revision,key,now,None)?;
     if existed {
-        if binding(tx,&request.id)?.is_some()!=plan || desktop_authorized(tx,&request.id)?!=desktop
+        if checked_plan_binding(tx,&request)?.is_some()!=plan || desktop_authorized(tx,&request.id)?!=desktop
             || continue_on_failure(tx,&request.id)?!=failure_policy {
             return Err("Dispatch request key is bound to another progression mode, failure policy or operator surface.".into());
         }
@@ -1483,7 +1508,7 @@ pub(super) fn consume(
         return Err("Headless dispatch request is stale, expired or bound to a different Demand.".into());
     }
     require_current_initial_source_dispatch(tx, request, ticket)?;
-    if let Some(digest)=binding(tx,&request.id)? {
+    if let Some(digest)=checked_plan_binding(tx,request)? {
         let previous=previous_item_attempt(tx,&ticket.id,assignment_id)?;
         if (previous.is_some() && expected_kind!="retry")
             || attempt_plan_digest(&plan_digest(tx,&ticket.id)?,previous.as_deref())!=digest
@@ -2273,6 +2298,32 @@ mod stale_capacity_tests {
             [&ticket.id], |r| r.get::<_, i64>(0),
         ).unwrap(), 0);
         cancel(&store, &ticket.id, revision, "legacy-join").unwrap();
+
+        // A lost binding must not turn reviewed execution into an ordinary
+        // manual dispatch or permit replay under a different mode. The audit
+        // receipt survives the missing sidecar; no Assignment may be created.
+        let lost = enqueue_plan(&store, &ticket.id, revision, "lost-binding").unwrap();
+        store.db.execute(
+            "DELETE FROM sa_headless_plan_dispatch WHERE request_id=?1", [&lost.id],
+        ).unwrap();
+        assert!(reviewed_dispatch_scope(&store, Some(&lost)).is_err());
+        assert!(enqueue(&store, &ticket.id, revision, "lost-binding").is_err());
+        assert!(super::super::retry_blocked_with_request(
+            &mut store, &ticket.id, revision, false, Some(&lost),
+        ).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, revision);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+            [&ticket.id], |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
+        cancel(&store, &ticket.id, revision, "lost-binding").unwrap();
+
+        // A separate ordinary operator intent does not inherit the damaged
+        // reviewed receipt, and remains explicitly cancellable.
+        let ordinary = enqueue(&store, &ticket.id, revision, "ordinary").unwrap();
+        assert!(matches!(reviewed_dispatch_scope(&store, Some(&ordinary)).unwrap(),
+            ReviewedDispatchScope::Unbound));
+        cancel(&store, &ticket.id, revision, "ordinary").unwrap();
 
         // Fresh explicit authorization pins the complete graph. Both root
         // attempts must settle and be accepted before the join is reserved.

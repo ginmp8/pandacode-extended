@@ -11,6 +11,11 @@ use super::sql::{
 };
 use super::{Result, Store, SCHEMA_VERSION};
 
+/// Borrow a UTF-8 TEXT field for a display reader. The caller marks any unreadable value.
+pub(super) fn optional_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(row.get_ref(column)?.as_str().ok())
+}
+
 /// The ordinary page cache (8 MiB), restored after migration and repair.
 const STEADY_CACHE: i64 = -8192;
 

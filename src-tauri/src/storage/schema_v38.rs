@@ -7,6 +7,9 @@ use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::time::{Duration, Instant};
 use std::collections::HashMap;
 
+mod recovery_utf8;
+pub(super) use recovery_utf8::register_recovery_utf8;
+
 /// Version 38's indexes (the bot indexes are `bots::INDEXES`, created by `bots::upgrade`). Each
 /// WHERE clause is repeated verbatim by the query it serves, since SQLite uses a partial or
 /// expression index only when the query's terms match it.

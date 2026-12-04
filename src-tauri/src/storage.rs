@@ -257,6 +257,7 @@ impl Store {
     let db = rusqlite::Connection::open_with_flags(
         database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     ).map_err(|e| e.to_string())?;
+    schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
     db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.pragma_update(None, "foreign_keys", "ON").map_err(|e| e.to_string())?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -271,6 +272,7 @@ impl Store {
     pub(crate) fn open_read_only(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
+        schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         db.execute_batch(READ_ONLY_PRAGMAS)
@@ -355,6 +357,7 @@ impl Store {
 
     fn open_with_before_recovery(path: &Path, before_recovery: impl FnOnce()) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         // Room for every `prepare_cached` statement (about 220 call sites). The WAL keeps
         // SQLite's default 1000-page autocheckpoint, so no single commit under the Store lock
         // pays for a larger checkpoint. No `busy_timeout` here: rusqlite opens every connection

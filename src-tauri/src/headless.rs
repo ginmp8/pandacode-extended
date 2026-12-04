@@ -89,6 +89,9 @@ enum Command {
     DispatchPlan { ticket_id: String, expected_revision: i64, request_key: String, continue_on_failure: bool },
     RetryPlannedItem { ticket_id: String, expected_revision: i64, request_key: String, previous_assignment: String },
     CancelDispatchTicket { ticket_id: String, expected_revision: i64, request_key: String },
+    PreflightObservedIssue { orchestration_id: String, worker_bot_id: String,
+        objective_file: PathBuf, coordinated: bool,
+        selection: crate::superagent::events::ObservedIssueSelection },
     QueueObservedIssue { orchestration_id: String, worker_bot_id: String,
         request_key: String, objective_file: PathBuf, coordinated: bool, dispatch: bool,
         selection: crate::superagent::events::ObservedIssueSelection },
@@ -223,6 +226,7 @@ fn detached_superagent_controls_required(command: &Command) -> bool {
     matches!(command,
         Command::InspectOrchestrations | Command::InspectTeamReadiness { .. }
         | Command::PreflightDemand { .. } | Command::PreflightWorkerDemand { .. }
+        | Command::PreflightObservedIssue { .. }
         | Command::QueueDemand { .. } | Command::QueueSelectedWorkerDemand { .. }
         | Command::QueueObservedIssue { .. } | Command::DispatchTicket { .. }
         | Command::DispatchPlan { .. } | Command::RetryPlannedItem { .. } | Command::PlanAndDispatch { .. } | Command::AcceptTicket { .. }
@@ -967,6 +971,25 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                     }
                 }
             }
+            if let Command::PreflightObservedIssue {
+                orchestration_id, worker_bot_id, objective_file, selection, coordinated,
+            } = &command {
+                let result = (|| -> Result<String, String> {
+                    let objective = read_bounded_objective(objective_file)?;
+                    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                    crate::superagent::events::headless_preflight_observed_issue(
+                        &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
+                        &objective, selection, *coordinated,
+                    )
+                })();
+                match result {
+                    Ok(status) => { println!("{status}"); std::process::exit(0) }
+                    Err(error) => {
+                        eprintln!("SuperAgent observed Demand preflight failed: {error}");
+                        std::process::exit(1)
+                    }
+                }
+            }
             if let Command::QueueObservedIssue {
                 orchestration_id, worker_bot_id, request_key, objective_file, selection, coordinated, dispatch,
             } = &command {
@@ -1260,6 +1283,7 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
         | Command::InspectTeamReadiness { .. } | Command::InspectTeamRoster { .. }
         | Command::InspectTeamUsage { .. } | Command::InspectDemandUsage { .. }
         | Command::PreflightDemand { .. } | Command::PreflightWorkerDemand { .. }
+        | Command::PreflightObservedIssue { .. }
         | Command::InspectTicketEffects { .. }
         | Command::InspectTicketSource { .. } | Command::ListTicketSourceLinks { .. }
         | Command::InspectSourceHealth { .. }
@@ -2227,6 +2251,35 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 };
                 ops += 1;
                 index += 3;
+            }
+            "--preflight-observed-issue" | "--preflight-coordinated-observed-issue" => {
+                let coordinated = args[index] == "--preflight-coordinated-observed-issue";
+                let arg = |offset: usize| args.get(index + offset)
+                    .ok_or("Observed Demand preflight needs Team, Worker, source, source revision, delivery, Team revision and objective file.");
+                let orchestration_id = arg(1)?;
+                validate_orchestration_id(orchestration_id)?;
+                let worker_bot_id = arg(2)?;
+                validate_ticket_id(worker_bot_id)?;
+                let source_id = arg(3)?;
+                validate_ticket_id(source_id)?;
+                let source_revision = parse_team_revision(arg(4)?)?;
+                let delivery_id = arg(5)?;
+                validate_ticket_id(delivery_id)?;
+                let team_revision = parse_team_revision(arg(6)?)?;
+                let path = arg(7)?;
+                if path.is_empty() || path.starts_with("--") {
+                    return Err("Provide an objective file path, not another command.".into());
+                }
+                command = Command::PreflightObservedIssue {
+                    orchestration_id: orchestration_id.clone(), worker_bot_id: worker_bot_id.clone(),
+                    objective_file: PathBuf::from(path), coordinated,
+                    selection: crate::superagent::events::ObservedIssueSelection {
+                        source_id: source_id.clone(), delivery_id: delivery_id.clone(),
+                        source_revision, team_revision,
+                    },
+                };
+                ops += 1;
+                index += 7;
             }
             "--queue-observed-issue" | "--queue-coordinated-observed-issue"
             | "--queue-and-dispatch-observed-issue" | "--queue-and-dispatch-coordinated-observed-issue" => {
@@ -3207,6 +3260,8 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Read at most 100 authenticated Checks for the explicitly linked
                          PR head, store deduplicated Observe receipts and skip pending runs.
                          Incomplete/ambiguous windows fail; this never approves work.
+   --preflight-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <objective-file>
+   --preflight-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <objective-file>
   --queue-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
   --queue-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
   --queue-and-dispatch-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
@@ -4147,6 +4202,28 @@ mod tests {
         std::fs::write(&filename, [0xff, 0xfe]).unwrap();
         assert!(read_bounded_objective(&filename).is_err());
         std::fs::remove_file(&filename).unwrap();
+        for (flag,coordinated) in [
+            ("--preflight-observed-issue",false), ("--preflight-coordinated-observed-issue",true),
+        ] {
+            assert_eq!(parsed(&format!("{flag} team worker source 2 12345 3 /tmp/objective.txt")),
+                Ok(Command::PreflightObservedIssue {
+                    orchestration_id:"team".into(), worker_bot_id:"worker".into(),
+                    objective_file:PathBuf::from("/tmp/objective.txt"), coordinated,
+                    selection:crate::superagent::events::ObservedIssueSelection {
+                        source_id:"source".into(), delivery_id:"12345".into(),
+                        source_revision:2, team_revision:3,
+                    },
+                }));
+        }
+        for invalid in [
+            "--preflight-observed-issue team worker source 2 12345 3",
+            "--preflight-observed-issue team worker source 0 12345 3 /tmp/objective.txt",
+            "--preflight-coordinated-observed-issue team worker source 2 12345 0 /tmp/objective.txt",
+            "--preflight-observed-issue team worker source 2 ../other 3 /tmp/objective.txt",
+            "--preflight-observed-issue team worker source 2 12345 3 --stop-ticket",
+        ] {
+            assert!(parsed(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(parsed("--queue-observed-issue team worker source 2 12345 3 key /tmp/objective.txt"),
             Ok(Command::QueueObservedIssue {
                 orchestration_id:"team".into(), worker_bot_id:"worker".into(),

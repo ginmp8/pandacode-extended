@@ -645,7 +645,55 @@ pub(super) fn validate_observed_issue(
     if previously_admitted {
         return Err("This observed thread already has an admitted Demand in this Team.".into());
     }
+    if conflicting_thread_ticket(tx, &team.id, &src.repository, &subject_key, "", &src.id)?.is_some() {
+        return Err("Source repository thread already belongs to another Ticket in this Team.".into());
+    }
     Ok(ObservedIssue { subject_key, identity })
+}
+
+/// Read-only validation of fresh operator-selected intake. This is not a grant
+/// or a reservation; only the live native admission path can start a provider.
+pub(crate) fn headless_preflight_observed_issue(
+    path: &std::path::Path, team_id: &str, worker_id: &str, objective: &str,
+    selection: &ObservedIssueSelection, coordinated: bool,
+) -> Result<String> {
+    let objective = objective.trim();
+    if objective.is_empty() || objective.len() > super::MAX_OBJECTIVE_BYTES || objective.contains('\0') {
+        return Err("A nonempty, bounded objective is required.".into());
+    }
+    let store = Store::open_read_only(path)?;
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let team = super::configuration(&store, team_id)?;
+    if !super::execution_permitted(team.enabled, super::headless_dispatch::globally_paused(&store)?) {
+        return Err("Team is disabled or bots are globally paused.".into());
+    }
+    let issue = validate_observed_issue(&store, &tx, &team, selection)?;
+    let worker = super::direct_team_member(&store, &team, worker_id)?;
+    let coordinator = crate::bots::get(&store, &team.coordinator_bot_id)?;
+    if coordinator.paused {
+        return Err("Selected Coordinator is paused.".into());
+    }
+    for member in [&coordinator, &worker] {
+        if let Some(reason) = super::roster::member_execution_issue(member) {
+            return Err(reason.into());
+        }
+    }
+    let candidate = if coordinated { &coordinator } else { &worker };
+    let occupied = super::manual_candidate_occupied(&store, &candidate.id, &team.project_id, &candidate.project_id)?;
+    let src = source(&store, &selection.source_id)?;
+    let receipt = serde_json::json!({
+        "orchestrationId": team.id, "teamRevision": team.policy_revision,
+        "sourceId": src.id, "sourceRevision": src.policy_revision,
+        "repository": src.repository, "subjectKey": issue.subject_key,
+        "deliveryId": selection.delivery_id, "requestedWorkerBotId": worker.id,
+        "selectedBotId": candidate.id,
+        "initialRole": if coordinated { "coordinator" } else { "worker" },
+        "objectiveBytes": objective.len(), "durableCheckoutOccupied": occupied,
+        "requiresLiveAdmissionRecheck": true, "observationalOnly": true,
+        "mandateIssued": false, "providerDispatched": false, "allowedSideEffects": false,
+    });
+    tx.commit().map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
 }
 
 pub(super) fn bind_observed_issue(
@@ -4636,6 +4684,34 @@ mod tests {
             source_id:on.id.clone(), delivery_id:"5000099202".into(),
             source_revision:on.policy_revision, team_revision:team.policy_revision+1,
         };
+        for coordinated in [false, true] {
+            let preview = headless_preflight_observed_issue(
+                &path, &team.id, "combined-worker", "Inspect checkout", &selected, coordinated,
+            ).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+            assert_eq!(value["subjectKey"], "issue:52");
+            assert_eq!(value["repository"], "owner/repo");
+            assert_eq!(value["deliveryId"], "5000099202");
+            assert_eq!(value["teamRevision"], selected.team_revision);
+            assert_eq!(value["sourceRevision"], selected.source_revision);
+            assert_eq!(value["requestedWorkerBotId"], "combined-worker");
+            assert_eq!(value["selectedBotId"], if coordinated { "combined-router" } else { "combined-worker" });
+            assert_eq!(value["observationalOnly"], true);
+            assert_eq!(value["mandateIssued"], false);
+            assert_eq!(value["providerDispatched"], false);
+            assert!(!preview.contains("Untrusted issue text"));
+        }
+        for (worker, selection) in [
+            ("combined-router", selected.clone()),
+            ("combined-worker", ObservedIssueSelection { team_revision: team.policy_revision, ..selected.clone() }),
+            ("combined-worker", ObservedIssueSelection { source_revision: off.policy_revision, ..selected.clone() }),
+            ("combined-worker", ObservedIssueSelection { delivery_id: "missing".into(), ..selected.clone() }),
+        ] {
+            assert!(headless_preflight_observed_issue(&path, &team.id, worker, "Inspect checkout", &selection, false).is_err());
+        }
+        for table in ["sa_tickets","sa_mandates","sa_source_thread_links","sa_headless_dispatch_requests","sa_assignments","sa_effect_receipts"] {
+            assert_eq!(count(&store,table),0,"preflight mutated {table}");
+        }
         let combined = |key: &str, selection: &ObservedIssueSelection, coordinated: bool| {
             super::super::headless_queue_observed_issue_and_dispatch(
                 &path, &team.id, "combined-worker", "Inspect checkout", key, selection, coordinated,
@@ -4666,6 +4742,8 @@ mod tests {
         assert_eq!(combined("combined",&selected,true).unwrap(),receipt);
         assert!(combined("combined",&selected,false).is_err());
         assert!(combined("duplicate",&selected,true).is_err());
+        assert!(headless_preflight_observed_issue(&path, &team.id, "combined-worker",
+            "Inspect checkout", &selected, true).is_err());
         assert!(super::super::headless_queue_observed_issue(
             &path,&team.id,"combined-worker","Inspect checkout","combined",&selected,true,
         ).is_err());
@@ -4755,6 +4833,8 @@ mod tests {
         assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
         set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
         assert!(combined("revoked",&other,false).is_err());
+        assert!(headless_preflight_observed_issue(&path, &team.id, "combined-worker",
+            "Inspect checkout", &other, false).is_err());
         let replay: serde_json::Value = serde_json::from_str(&combined("combined",&selected,true).unwrap()).unwrap();
         assert_eq!(replay["ticketId"],id);
         assert_eq!(replay["dispatchRequest"]["state"],"admitted");

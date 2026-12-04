@@ -218,3 +218,7 @@ The Sources view offers an unchecked **Authorize initial read-only dispatch** op
 ### Observed pull request review provenance
 
 New authenticated, permitted PR review Events receipts preserve the numeric review ID, reported review state and exact reviewed commit SHA when all three are available. The source and linked Ticket history display this as **observed GitHub review context**, never a native Council verdict, current PR approval or task permission. Missing historical metadata remains unavailable; replay does not backfill it or replace an original observation. Review text is not stored. Schema v67 is additive and preserves existing receipts.
+
+### Read-only observed Demand preflight
+
+Detached operators can use `pandacode serve --preflight-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <objective-file>` (or `--preflight-coordinated-observed-issue` for Coordinator-first planning). The objective is a bounded local UTF-8 file. The command validates the exact authenticated Observe receipt, Team and source revisions, selected Worker and initial role within one read-only SQLite snapshot. It returns a nonzero exit for stale, revoked, already owned or invalid receipts. It never creates a Ticket, Mandate, session or dispatch request. The result is observational, not a guarantee of live provider availability or a permission grant. Actual staging independently rechecks all authority.

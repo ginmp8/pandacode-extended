@@ -1,5 +1,6 @@
 //! Projects, task metadata, worktrees, drafts and sidebar ordering.
 
+use super::helpers::active_team_snapshot;
 use super::sql::{
     DISCARD_EMPTY_DRAFTS_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
 };
@@ -202,6 +203,51 @@ impl Store {
             .map_err(|e| e.to_string());
         rows
     }
+    pub(crate) fn check_project_teams_for_removal(&self, project_id: &str) -> Result<()> {
+        let sql = "SELECT t.content, CASE WHEN json_valid(t.content,2) THEN CASE WHEN json_type(t.content,'$.status')='text' THEN json_extract(t.content,'$.status') END END,
+                          json_valid(t.content,2) AND pandacode_valid_utf8(t.content,1)
+                     FROM architect_teams t JOIN sessions s ON s.id=t.session_id WHERE s.project_id=?1";
+        let mut stmt = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([project_id], |row| Ok((active_team_snapshot(row, 0)?, row.get::<_, bool>(2)?))).map_err(|e| e.to_string())?;
+        for row in rows {
+            match row.map_err(|e| e.to_string())? {
+                (_, false) => return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into()),
+                (Some(false), true) => {}
+                (Some(true), true) => return Err("Stop this project's architect teams first.".into()),
+                (None, true) => return Err("Cannot remove this project: a saved architect team has an unreadable status.".into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide from the saved route before settling a task or its children. A cloud run
+    /// stays active until its machine reports completion, even while the local agent is absent.
+    pub(crate) fn local_recovery_status(&self, sid: &str) -> Result<Option<String>> {
+        let sql = "SELECT s.status,s.remote_device,s.cloud,t.session_id IS NOT NULL,t.content,
+                     CASE WHEN json_valid(t.content,2) THEN CASE WHEN json_type(t.content,'$.status')='text' THEN json_extract(t.content,'$.status') END END
+                    FROM sessions s LEFT JOIN architect_teams t ON t.session_id=s.id WHERE s.id=?1";
+        self.session_columns(sql, sid, |row| {
+            let status: String = row.get(0)?;
+            let remote = row.get::<_, Option<String>>(1)?.is_some();
+            let raw = row.get_ref(2)?;
+            let cloud_active = if raw == rusqlite::types::ValueRef::Null {
+                false
+            } else {
+                let state: crate::cloud_agents::State = serde_json::from_slice(raw.as_bytes()?)
+                    .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, raw.data_type(), Box::new(err)))?;
+                state.active()
+            };
+            // A missing team is safe. A present team with unreadable status fails the read.
+            let team_active = if row.get::<_, bool>(3)? {
+                let kind = row.get_ref(4)?.data_type();
+                active_team_snapshot(row, 4)?.ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(4, kind, "Unreadable saved team status".into()))?
+            } else { false };
+            let external = cloud_active || team_active
+                || (remote && matches!(status.as_str(), "running" | "waiting"));
+            Ok((!external).then_some(status))
+        })
+    }
+
     pub fn remove_project(&self, project_id: &str) -> Result<()> {
         self.db
             .execute("DELETE FROM projects WHERE id=?1", [project_id])

@@ -467,13 +467,23 @@ fn reconcile_inactive_task_with_active(
     }
     // A mirror runs on its host; its events keep the status. A cloud run keeps going on its
     // machine until `cloud_agents::resume` re-attaches and finishes it.
-    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) && task.remote_device.is_none()
-        && !cloud_agents::load(store, &task.id).ok().flatten().is_some_and(|cloud| cloud.active()) {
-        if let Err(error) = store.finish_task_turn(&task.id, false, true) {
-            eprintln!("Could not persist interrupted task state: {error}");
+    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) {
+        let mut confirmed_stale = false;
+        let result = store.in_transaction_immediate(|| {
+            if store.local_recovery_status(&task.id)?.is_some_and(|s| matches!(s.as_str(), "running" | "waiting")) {
+                confirmed_stale = true;
+                store.finish_task_turn(&task.id, false, true)?;
+                store.finish_subagents(&task.id, "stopped")?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("Could not reconcile interrupted task: {error}"));
         }
-        if let Err(error) = store.finish_subagents(&task.id, "stopped") {
-            eprintln!("Could not persist interrupted subagent state: {error}");
+        // Confirmed local work has stopped even if saving its status must wait for the next read.
+        if !confirmed_stale {
+            return task;
         }
         task.status = "interrupted".into();
         task.task_stage = "in_progress".into();
@@ -485,6 +495,38 @@ fn reconcile_inactive_task_with_active(
 #[cfg(test)]
 mod task_agent_tests {
     use super::*;
+
+    #[test]
+    fn stale_listing_never_settles_an_unreadable_or_live_external_route() {
+        for (team, cloud) in [
+            (Some("{}"), None),
+            (Some("not json"), None),
+            (None, Some("not json")),
+            (None, Some(r#"{"runId":"live"}"#)),
+        ] {
+            let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            store.begin_task_turn(&task.id, "Recover safely").unwrap();
+            let listed = store.session(&task.id).unwrap();
+            if let Some(snapshot) = team {
+                store.db.execute(
+                    "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    [task.id.as_str(), snapshot],
+                ).unwrap();
+            }
+            if let Some(snapshot) = cloud {
+                store.db.execute("UPDATE sessions SET cloud=?2 WHERE id=?1",
+                    [task.id.as_str(), snapshot]).unwrap();
+            }
+            let recovered = reconcile_inactive_task(&store, &HashMap::new(), listed);
+            assert_eq!(recovered.status, "running", "{team:?} {cloud:?}");
+            let status: String = store.db.query_row("SELECT status FROM sessions WHERE id=?1",
+                [&task.id], |row| row.get(0)).unwrap();
+            assert_eq!(status, "running");
+        }
+    }
+
 
     #[test]
     fn a_listing_reads_a_teams_status_alone_and_survives_a_corrupt_row() {
@@ -975,36 +1017,162 @@ async fn remove_project(state: State<'_, AppState>, project_id: String) -> Resul
 pub(crate) fn remove_project_with_team_check(store: &Store, project_id: &str) -> Result<()> {
     store.in_transaction_immediate(|| {
         // Check the saved snapshots before cascading deletion, even if tracker rows are missing.
-        let team_checks = "SELECT EXISTS(
-             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
-             WHERE s.project_id=?1
-               AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting')
-         ), EXISTS(
-             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
-             WHERE s.project_id=?1 AND NOT json_valid(t.content, 2)
-         )";
-        let (active_team, malformed_team): (bool, bool) = store.db
-            .prepare_cached(team_checks)
-            .and_then(|mut query| query.query_row([project_id], |row| Ok((row.get(0)?, row.get(1)?))))
-            .map_err(|error| error.to_string())?;
-        if active_team {
-            return Err("Stop this project's architect teams first.".into());
-        }
-        if malformed_team {
-            return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into());
-        }
+        store.check_project_teams_for_removal(project_id)?;
         store.remove_project(project_id)
     })
+}
+
+#[cfg(test)]
+mod project_removal_tests {
+    use super::*;
+
+    fn assert_removal_rejects_untracked_team(snapshot: &str, expected: &str) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(store.team_meta_usable());
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+            [session.id.as_str(), snapshot],
+        ).unwrap();
+        assert_eq!(store.db.execute("DELETE FROM architect_team_meta", []).unwrap(), 1);
+
+        assert_eq!(remove_project_with_team_check(&store, &project.id), Err(expected.into()));
+        assert!(store.project(&project.id).is_ok());
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(content, snapshot);
+    }
+
+    #[test]
+    fn project_removal_rejects_untracked_running_team() {
+        assert_removal_rejects_untracked_team(
+            r#"{"status":"running"}"#,
+            "Stop this project's architect teams first.",
+        );
+    }
+
+    #[test]
+    fn project_removal_rejects_untracked_json5_team() {
+        assert_removal_rejects_untracked_team(
+            "{status:'running',}",
+            "Stop this project's architect teams first.",
+        );
+    }
+
+    #[test]
+    fn project_removal_allows_completed_json5_team_snapshots() {
+        use crate::storage::{id, SCHEMA_VERSION};
+
+        for version in [SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+            let path = std::env::temp_dir().join(format!("pandacode-project-removal-{}.db", id()));
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                [session.id.as_str(), "{status:'completed',}"],
+            ).unwrap();
+            store.db.pragma_update(None, "user_version", version).unwrap();
+            drop(store);
+
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.team_meta_usable(), version == SCHEMA_VERSION);
+            let result = remove_project_with_team_check(&store, &project.id);
+            let project_preserved = store.project(&project.id).is_ok();
+            drop(store);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                result,
+                Ok(()),
+                "schema v{version}",
+            );
+            assert!(!project_preserved, "schema v{version}");
+        }
+    }
+
+    #[test]
+    fn project_removal_guards_active_and_malformed_team_snapshots() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let save_snapshot = |content: &str| {
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                [session.id.as_str(), content],
+            ).unwrap();
+        };
+        for snapshot in [r#"{"status":"running"}"#, "{status:'waiting',}"] {
+            save_snapshot(snapshot);
+            assert_eq!(
+                remove_project_with_team_check(&store, &project.id),
+                Err("Stop this project's architect teams first.".into()),
+            );
+        }
+
+        let malformed = r#"{"status":"completed""#;
+        save_snapshot(malformed);
+        assert!(remove_project_with_team_check(&store, &project.id).unwrap_err().contains("malformed JSON"));
+        assert!(store.project(&project.id).is_ok());
+        assert!(store.session(&session.id).is_ok());
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(content, malformed);
+
+        save_snapshot(r#"{"status":"completed"}"#);
+        remove_project_with_team_check(&store, &project.id).unwrap();
+        assert!(store.project(&project.id).is_err());
+        assert!(store.session(&session.id).is_err());
+        assert!(!store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)",
+            [&session.id],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+
+    #[test]
+    fn project_removal_refuses_unreadable_status_without_touching_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        for snapshot in [r#"{}"#, r#"{"status":7}"#, r#"{"status":null}"#, r#"{"status":"future"}"#] {
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                [session.id.as_str(), snapshot],
+            ).unwrap();
+            assert_eq!(remove_project_with_team_check(&store, &project.id),
+                Err("Cannot remove this project: a saved architect team has an unreadable status.".into()));
+            assert!(store.project(&project.id).is_ok());
+            assert!(store.session(&session.id).is_ok());
+            let saved: String = store.db.query_row(
+                "SELECT content FROM architect_teams WHERE session_id=?1",
+                [&session.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(saved, snapshot);
+        }
+    }
+
 }
 
 #[tauri::command]
 async fn relink_project(state: State<'_, AppState>, project_id: String, path: String) -> Result<Project> {
     let (project, worktrees) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let project = store.relink_project(&project_id, &PathBuf::from(path));
+        let updated = store.in_transaction_immediate(|| {
+            let worktrees = store.project_worktrees(&project_id)?;
+            let project = store.relink_project(&project_id, &PathBuf::from(path))?;
+            Ok((project, worktrees))
+        })?;
         skill_manager::projects_changed();
-        let project = project?;
-        (project, store.project_worktrees(&project_id)?)
+        updated
     };
     // Task worktrees stay where they are, but their `.git` files still name the old folder:
     // `git worktree repair` from the moved checkout points them back. Best effort, since a

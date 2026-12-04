@@ -21,6 +21,19 @@ pub(super) fn json_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqli
     Ok(row.get_ref(column)?.as_bytes().ok().and_then(|bytes| std::str::from_utf8(bytes).ok()))
 }
 
+/// SQL validates JSON5 syntax and returns a text status beside the raw snapshot. Inspect the
+/// original bytes too, since SQLite accepts invalid UTF-8 and stops at a raw NUL. An unknown
+/// status cannot authorize local recovery or cascading project deletion.
+pub(super) fn active_team_snapshot(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<bool>> {
+    let Some(text) = json_text(row, at)? else { return Ok(None) };
+    if text.as_bytes().contains(&0) { return Ok(None); }
+    Ok(match optional_text(row, at + 1)? {
+        Some("running" | "waiting") => Some(true),
+        Some("ready" | "completed" | "paused" | "failed" | "interrupted" | "stopped") => Some(false),
+        _ => None,
+    })
+}
+
 /// The ordinary page cache (8 MiB), restored after migration and repair.
 const STEADY_CACHE: i64 = -8192;
 

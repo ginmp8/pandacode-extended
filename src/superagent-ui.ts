@@ -51,6 +51,13 @@ interface EffectReceipt {
   effectKey: string; payloadSha256: string; state: 'pending' | 'uncertain' | 'applied';
   createdAt: number; updatedAt: number;
 }
+interface EffectReceiptPage {
+  ticketId: string; ticketRevision: number; receipts: EffectReceipt[];
+  nextCursor: {createdAt:number; effectKey:string} | null;
+  filter: 'all' | 'unresolved'; totalUnresolved:number; pendingTotal:number; uncertainTotal:number;
+  requiresLiveHostVerification:boolean; requiresIndependentRemoteReconciliation:boolean;
+  observationalOnly:boolean; replayed:boolean;
+}
 interface UsageCostEstimate {
   estimatedUsd: number | null; pricedRecords: number; unpricedRecords: number;
   source: 'saved' | 'bundled' | 'live'; fetchedAt: number | null;
@@ -317,6 +324,7 @@ let demandArchived = false;
   let demandUsage: DemandUsage | null = null;
   let teamUsage: TeamUsage | null = null;
   let effectReceipts: EffectReceipt[] = [], effectReceiptsLoaded = false;
+  let effectPage: EffectReceiptPage | null = null;
   let runGraph: RunGraph | null = null, runGraphLoaded = false;
   let roleRoster: TeamRoster | null = null;
   // Draft order is committed only by the native revision-guarded roster update.
@@ -1023,8 +1031,13 @@ let demandArchived = false;
         '<h5>External effect receipts</h5><p>Native identity and state. A pending receipt can be quarantined after explicit confirmation. ' +
         'Pending may still be running; uncertain requires independent provider reconciliation. ' +
         'Neither state permits replay, approval or assumed success.</p>' +
-        '<button type="button" data-sa-load-effect-receipts>Inspect receipts</button>' +
-        (effectReceiptsLoaded ? '<ol>' +
+        '<button type="button" data-sa-load-effect-receipts>Inspect receipts</button> ' +
+        '<button type="button" data-sa-load-unresolved-effects>Inspect unresolved receipts</button>' +
+        (effectReceiptsLoaded && effectPage ? '<p aria-live="polite">' +
+          effectPage.totalUnresolved + ' unresolved · ' + effectPage.pendingTotal + ' pending · ' +
+          effectPage.uncertainTotal + ' uncertain across this Ticket. ' +
+          (effectPage.requiresLiveHostVerification ? 'Verify the live host before reconciliation. ' : '') +
+          'Showing ' + (effectPage.filter === 'unresolved' ? 'unresolved' : 'all') + ' receipts.</p><ol>' +
           (effectReceipts.map(item => '<li><code>' + safe(item.effectKey) + '</code> · ' +
             safe(item.state) + ' · SHA-256 <code>' + safe(item.payloadSha256) +
             '</code> · Updated ' + safe(activityTime(item.updatedAt)) +
@@ -1033,7 +1046,8 @@ let demandArchived = false;
               ? ' <button type="button" data-sa-quarantine-effect="' + safe(item.effectKey) +
                 '" aria-label="Quarantine pending effect ' + safe(item.effectKey) +
                 '">Quarantine pending effect</button>' : '') + '</li>').join('') ||
-            '<li>No native external effect receipts for this Ticket.</li>') + '</ol>' :
+            '<li>No native external effect receipts for this filter.</li>') + '</ol>' +
+          (effectPage.nextCursor ? '<button type="button" data-sa-older-effects>Older receipts</button>' : '') :
             '<p>Receipts not loaded.</p>') + '</section>' +
         taskTimelineContent +
         '<h5>Native activity</h5>' +
@@ -1944,6 +1958,39 @@ let demandArchived = false;
     }
     host.setAttribute('aria-busy', String(busy || loading));
   }
+  async function loadEffectReceiptPage(unresolvedOnly: boolean, cursor?: {createdAt:number; effectKey:string}): Promise<void> {
+    const detail = ticketDetails;
+    const ticketId = inspectedTicket;
+    if (!detail || detail.ticket.id !== ticketId || detail.ticket.orchestrationId !== selected) return;
+    effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
+    const page = await call<EffectReceiptPage>('superagent_effect_receipts_page', {
+      ticketId, unresolvedOnly, ...(cursor ? {beforeCreatedAt:cursor.createdAt, beforeKey:cursor.effectKey} : {}),
+    });
+    if (ticketDetails !== detail || inspectedTicket !== ticketId || selected !== detail.ticket.orchestrationId) return;
+    const validCount = (count:number) => Number.isSafeInteger(count) && count >= 0;
+    if (!page || page.ticketId !== ticketId || page.ticketRevision !== detail.ticket.revision ||
+        page.filter !== (unresolvedOnly ? 'unresolved' : 'all') || page.observationalOnly !== true ||
+        page.replayed !== false || !validCount(page.pendingTotal) || !validCount(page.uncertainTotal) ||
+        !validCount(page.totalUnresolved) || page.totalUnresolved !== page.pendingTotal + page.uncertainTotal ||
+        typeof page.requiresLiveHostVerification !== 'boolean' ||
+        page.requiresIndependentRemoteReconciliation !== (page.totalUnresolved > 0) ||
+        !Array.isArray(page.receipts) || page.receipts.length > 100 ||
+        page.receipts.some(item => !['pending','uncertain','applied'].includes(item.state) ||
+          (unresolvedOnly && item.state === 'applied') ||
+          !Number.isSafeInteger(item.createdAt) || item.createdAt <= 0 ||
+          !/^[A-Za-z0-9_.:-]{1,128}$/.test(item.effectKey) ||
+          !/^[a-f0-9]{64}$/.test(item.payloadSha256))) {
+      throw new Error('Native effect receipt page changed or is inconsistent; refresh the Demand and inspect again.');
+    }
+    const last = page.receipts[page.receipts.length - 1];
+    if (page.nextCursor !== null && (!last || page.nextCursor.createdAt !== last.createdAt ||
+        page.nextCursor.effectKey !== last.effectKey ||
+        (cursor && (page.nextCursor.createdAt > cursor.createdAt ||
+          (page.nextCursor.createdAt === cursor.createdAt && page.nextCursor.effectKey >= cursor.effectKey))))) {
+      throw new Error('Native effect receipt cursor is inconsistent; inspect again.');
+    }
+    effectReceipts = page.receipts; effectReceiptsLoaded = true; effectPage = page;
+  }
   async function refreshTicketDetails(preloaded?: {snapshot:TicketDetails; links:ThreadLink[]}): Promise<void> {
     demandUsage = null;
     const id = inspectedTicket;
@@ -1953,7 +2000,7 @@ let demandArchived = false;
     }
     // Use existing native read endpoints, not model-generated summaries. A
     // revision change refreshes the snapshot before a later human decision.
-    effectReceipts = []; effectReceiptsLoaded = false;
+    effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
     runGraph = null; runGraphLoaded = false;
     const [snapshot, links] = preloaded ? [preloaded.snapshot, preloaded.links] as const : await Promise.all([
       call<TicketDetails>('superagent_snapshot', { ticketId:id, limit:50 }),
@@ -2005,7 +2052,7 @@ let demandArchived = false;
     tickets = []; inspectedTicket = ''; ticketDetails = null; threadLinks = [];
     inspectedAssignmentId = ''; rejectingTicket = '';
     olderActivity = []; olderActivityTicketId = ''; olderActivityHasMore = true;
-    effectReceipts = []; effectReceiptsLoaded = false;
+    effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
     runGraph = null; runGraphLoaded = false;
     roleRoster = null; workerOrder = []; reviewerDraft = []; effectiveTeam = null;
     sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
@@ -3612,15 +3659,18 @@ let demandArchived = false;
       return;
     }
     if (target.hasAttribute('data-sa-refresh')) { void work(reload); return; }
-    if (target.hasAttribute('data-sa-load-effect-receipts')) {
-      const ticketId = inspectedTicket;
-      if (!ticketId || !ticketDetails || ticketDetails.ticket.id !== ticketId) return;
-      void work(async () => {
-        const nativeReceipts = await call<EffectReceipt[]>('superagent_effect_receipts',
-          {ticketId, limit:50});
-        if (inspectedTicket !== ticketId) return;
-        effectReceipts = nativeReceipts; effectReceiptsLoaded = true;
-      });
+    if (target.hasAttribute('data-sa-load-effect-receipts') ||
+        target.hasAttribute('data-sa-load-unresolved-effects')) {
+      const unresolvedOnly = target.hasAttribute('data-sa-load-unresolved-effects');
+      void work(() => loadEffectReceiptPage(unresolvedOnly));
+      return;
+    }
+    if (target.hasAttribute('data-sa-older-effects')) {
+      const page = effectPage;
+      if (page?.nextCursor && page.ticketId === inspectedTicket) {
+        const cursor = page.nextCursor;
+        void work(() => loadEffectReceiptPage(page.filter === 'unresolved', cursor));
+      }
       return;
     }
     if (target.dataset.saQuarantineEffect) {
@@ -3641,7 +3691,7 @@ let demandArchived = false;
         // An IPC failure can happen after the native transaction commits.
         // Invalidate the old pending projection before invoking the command.
         // Only a fresh native read may expose a further quarantine action.
-        effectReceipts = []; effectReceiptsLoaded = false;
+        effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
         const result = await call<{
           ticketId:string; ticketRevision:number; effectKey:string; payloadSha256:string;
           state:string; changed:boolean; remoteResultVerified:boolean; providerDispatchedByCommand:boolean;
@@ -3661,15 +3711,12 @@ let demandArchived = false;
             result.providerDispatchedByCommand !== false || result.providerStoppedByCommand !== false ||
             result.externalEffectReplayAllowed !== false ||
             result.requiresIndependentRemoteReconciliation !== true) {
-          effectReceipts = []; effectReceiptsLoaded = false;
+          effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
           throw new Error('Native quarantine acknowledgement is inconsistent; inspect receipts again.');
         }
         await refreshTicketDetails();
         if (inspectedTicket === ticketId && ticketDetails?.ticket.id === ticketId) {
-          const nativeReceipts = await call<EffectReceipt[]>('superagent_effect_receipts', {ticketId, limit:50});
-          if (inspectedTicket === ticketId && ticketDetails?.ticket.id === ticketId) {
-            effectReceipts = nativeReceipts; effectReceiptsLoaded = true;
-          }
+          await loadEffectReceiptPage(false);
         }
         feedback = 'Native receipt quarantined as uncertain. No provider stop or remote outcome was verified; independent reconciliation is required.';
       }, () => Array.from(host.querySelectorAll<HTMLElement>('[data-sa-quarantine-effect]'))

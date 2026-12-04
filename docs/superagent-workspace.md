@@ -467,3 +467,8 @@ scoped-write capability; this guard does not enable writes.
 ### Bounded historical usage aggregation
 
 The Team and Demand usage inspectors scan up to 1,000 historical native Assignment identities, including attempts whose local sessions no longer exist. Missing or ambiguous log attribution remains unknown rather than zero. A provider/UUID index matches only eligible native log identities without summing individual Assignment totals, preserving reply deduplication and price provenance. Histories above the explicit scan bound return an unavailable error rather than silently truncating totals. The native snapshot is rechecked after scanning; ordinary task usage remains unchanged. This is not budget enforcement or billing reconciliation.
+
+
+### Complete native effect receipt inspection
+
+In a Demand's native effect receipts region, **Inspect receipts** and **Inspect unresolved receipts** read the same revision-bound, observational SQLite projection used by headless. Totals cover the whole Ticket, not only the current page. **Older receipts** advances using the native immutable creation-time/effect-key cursor, including when many receipts share a timestamp. An inconsistent response or changed Ticket must be refreshed before another quarantine. This is inspection and local quarantine only: it does not verify a remote result, stop a provider, dispatch or authorize replay.

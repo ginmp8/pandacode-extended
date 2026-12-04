@@ -1090,8 +1090,23 @@ mod tests{
                     format!("{index:064x}"), state, 10_000 + index / 3],
             ).unwrap();
         }
+        let live = superagent::effect_receipts_page(&store, &id, None, None, false).unwrap();
+        assert_eq!(live["receipts"].as_array().unwrap().len(), 100);
+        assert_eq!(live["totalUnresolved"], 8);
+        assert_eq!(live["observationalOnly"], true);
+        let live_unresolved = superagent::effect_receipts_page(&store, &id, None, None, true).unwrap();
+        assert_eq!(live_unresolved["receipts"].as_array().unwrap().len(), 8);
+        assert!(superagent::effect_receipts_page(&store, &id, Some(10000), None, false).is_err());
         let path = store.path.clone();
         drop(store);
+        let headless: serde_json::Value = serde_json::from_str(
+            &superagent::inspect_headless_effect_receipts_page(&path, &id, None, None, false).unwrap(),
+        ).unwrap();
+        assert_eq!(live, headless, "Desktop and headless use the same durable receipt projection");
+        let headless_unresolved: serde_json::Value = serde_json::from_str(
+            &superagent::inspect_headless_effect_receipts_page(&path, &id, None, None, true).unwrap(),
+        ).unwrap();
+        assert_eq!(live_unresolved, headless_unresolved);
         let mut cursor_at = None;
         let mut cursor_key: Option<String> = None;
         let mut observed = Vec::new();

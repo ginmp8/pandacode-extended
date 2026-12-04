@@ -3692,12 +3692,24 @@ test(loseAcknowledgement
           allowedTools:[],allowedSideEffects:false},
         assignments:[],activity:[]
       } as never;
-      if(command==='superagent_effect_receipts') return [
-        {effectKey:'github:issue:42',payloadSha256:'f'.repeat(64),
-          state:'uncertain',createdAt:1794400000000,updatedAt:1794400000100},
-        {effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
-          state:quarantined?'uncertain':'pending',createdAt:1794400000200,updatedAt:1794400000300}
-      ] as never;
+      if(command==='superagent_effect_receipts_page') {
+        const query = args as {ticketId:string; unresolvedOnly:boolean; beforeCreatedAt?:number; beforeKey?:string};
+        if (query.ticketId !== 'ticket') throw Error('Wrong Ticket');
+        const recent = {effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
+          state:quarantined?'uncertain':'pending',createdAt:1794400000200,updatedAt:1794400000300};
+        const older = {effectKey:'github:issue:42',payloadSha256:'f'.repeat(64),
+          state:'uncertain',createdAt:1794400000000,updatedAt:1794400000100};
+        if (query.beforeKey && (query.beforeKey !== recent.effectKey ||
+            query.beforeCreatedAt !== recent.createdAt || !query.unresolvedOnly)) throw Error('Wrong native cursor');
+        return {ticketId:'ticket',ticketRevision:7,
+          receipts:query.unresolvedOnly ? (query.beforeKey ? [older] : [recent]) : [recent,older],
+          nextCursor:query.unresolvedOnly && !query.beforeKey ?
+            {createdAt:recent.createdAt,effectKey:recent.effectKey} : null,
+          filter:query.unresolvedOnly?'unresolved':'all',totalUnresolved:2,
+          pendingTotal:quarantined?0:1,uncertainTotal:quarantined?2:1,
+          potentiallyLiveUnresolvedTickets:1,requiresLiveHostVerification:true,
+          observationalOnly:true,requiresIndependentRemoteReconciliation:true,replayed:false} as never;
+      }
       if(command==='superagent_quarantine_pending_effect') {
         quarantineArgs=args; quarantined=true;
         if (loseAcknowledgement) throw Error('IPC disconnected after commit');
@@ -3724,7 +3736,7 @@ test(loseAcknowledgement
   await expect(host.locator('[data-sa-accept]')).toHaveCount(0);
   const seen=await page.evaluate(() =>
     (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls());
-  expect(seen.filter(value=>value==='superagent_effect_receipts')).toHaveLength(1);
+  expect(seen.filter(value=>value==='superagent_effect_receipts_page')).toHaveLength(1);
   expect(seen.some(value=>/submit|dispatch|accept|reserve|acknowledge|quarantine/.test(value))).toBe(false);
   const quarantine=region.getByRole('button',{name:'Quarantine pending effect github:comment:43'});
   await expect(region.getByRole('button',{name:'Quarantine pending effect github:issue:42'})).toHaveCount(0);
@@ -3753,6 +3765,15 @@ test(loseAcknowledgement
     (window as unknown as {saQuarantineArgs:()=>unknown}).saQuarantineArgs())).toEqual({
       ticketId:'ticket',expectedRevision:7,effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
     });
+  await region.getByRole('button',{name:'Inspect unresolved receipts'}).click();
+  await expect(region).toContainText('2 unresolved');
+  await expect(region).toContainText('github:comment:43');
+  await expect(region).not.toContainText('github:issue:42');
+  await region.getByRole('button',{name:'Older receipts'}).click();
+  await expect(region).toContainText('github:issue:42');
+  await expect(region).not.toContainText('github:comment:43');
+  await expect(region.getByRole('button',{name:'Older receipts'})).toHaveCount(0);
+  await expect(region).toContainText('2 unresolved');
   const finalCalls=await page.evaluate(() =>
     (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls());
   expect(finalCalls.filter(value=>value==='superagent_quarantine_pending_effect')).toHaveLength(1);

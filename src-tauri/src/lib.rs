@@ -4591,6 +4591,7 @@ pub fn run() {
                 superagent::superagent_cancel_work_item,
                 superagent::superagent_graph,
                 superagent::superagent_effect_receipts,
+                superagent::superagent_effect_receipts_page,
                 superagent::superagent_quarantine_pending_effect,
                 superagent::superagent_preflight,
                 superagent::superagent_preflight_worker,

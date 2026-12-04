@@ -1958,10 +1958,20 @@ pub(crate) fn inspect_headless_effect_receipts_page(
     database_path: &std::path::Path, ticket_id: &str,
     before_created_at: Option<i64>, before_key: Option<&str>, unresolved_only: bool,
 ) -> Result<String> {
+    let store = Store::open_read_only(database_path)?;
+    serde_json::to_string_pretty(&effect_receipts_page(
+        &store, ticket_id, before_created_at, before_key, unresolved_only,
+    )?).map_err(|e| e.to_string())
+}
+
+/// Shared Desktop/headless receipt projection. It performs no provider work.
+fn effect_receipts_page(
+    store: &Store, ticket_id: &str,
+    before_created_at: Option<i64>, before_key: Option<&str>, unresolved_only: bool,
+) -> Result<serde_json::Value> {
     if before_created_at.is_some() != before_key.is_some() {
         return Err("Effect receipt cursor requires both timestamp and key.".into());
     }
-    let store = Store::open_read_only(database_path)?;
     // A live serve process may reconcile an effect between the page read and
     // its counter. Keep both observations on one SQLite snapshot rather than
     // claiming that an unresolved receipt has no pending remote work.
@@ -1972,7 +1982,7 @@ pub(crate) fn inspect_headless_effect_receipts_page(
     ).optional().map_err(|e| e.to_string())?
         .ok_or("SuperAgent Ticket not found.")?;
     let (receipts, next_cursor) = effects::receipt_history_page(
-        &store, ticket_id, 100, before_created_at.zip(before_key), unresolved_only,
+        store, ticket_id, 100, before_created_at.zip(before_key), unresolved_only,
     )?;
     let (pending_total, uncertain_total): (i64, i64) = store.db.query_row(
         "SELECT COALESCE(SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END),0),
@@ -1981,11 +1991,11 @@ pub(crate) fn inspect_headless_effect_receipts_page(
         [ticket_id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|e| e.to_string())?;
     let potentially_live_unresolved = potentially_live_unresolved_tickets(
-        &store, Some(ticket_id), None,
+        store, Some(ticket_id), None,
     )?;
     snapshot.commit().map_err(|e| e.to_string())?;
     let total_unresolved = pending_total + uncertain_total;
-    serde_json::to_string_pretty(&serde_json::json!({
+    Ok(serde_json::json!({
         "ticketId": ticket_id,
         "ticketRevision": ticket_revision,
         "receipts": receipts,
@@ -2001,7 +2011,7 @@ pub(crate) fn inspect_headless_effect_receipts_page(
         "observationalOnly": true,
         "requiresIndependentRemoteReconciliation": total_unresolved > 0,
         "replayed": false
-    })).map_err(|e| e.to_string())
+    }))
 }
 
 
@@ -6674,6 +6684,18 @@ pub async fn superagent_effect_receipts(
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     effects::receipt_history(&store, &ticket_id, limit.unwrap_or(50))
+}
+
+/// Main-window-only inspection, using the same read snapshot as headless.
+#[tauri::command]
+pub async fn superagent_effect_receipts_page(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    ticket_id: String, before_created_at: Option<i64>, before_key: Option<String>,
+    unresolved_only: bool,
+) -> Result<serde_json::Value> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    effect_receipts_page(&store, &ticket_id, before_created_at, before_key.as_deref(), unresolved_only)
 }
 
 /// Trusted main-window operator transition using the same receipt CAS as CLI.

@@ -1351,7 +1351,9 @@ pub(super) fn local_log_scopes(
                 "SELECT l.harness_id FROM task_usage_links AS l JOIN sessions AS s ON s.id=l.session_id
                  WHERE l.session_id=?1 AND s.resume_id=l.harness_id AND s.created_at>=?2
                    AND l.created_at>=?3 AND s.provider=?4 AND s.model=?5
-                   AND s.remote_device IS NULL AND s.cloud IS NULL
+                   AND s.remote_device IS NULL AND s.remote_session IS NULL AND s.cloud IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM machine_threads
+                       WHERE session_id=s.id OR parent_session_id=s.id)
                    AND l.created_at<=?6 AND s.status NOT IN ('running','waiting')
                    AND (SELECT COUNT(*) FROM task_usage_links WHERE session_id=?1)=1
                    AND NOT EXISTS (SELECT 1 FROM task_usage_links WHERE harness_id=l.harness_id AND session_id<>?1)

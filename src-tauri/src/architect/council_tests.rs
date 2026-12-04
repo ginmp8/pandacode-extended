@@ -10469,14 +10469,21 @@ fn settled_or_archived_root_revokes_native_child_launch_and_callback_after_admis
     // A native child or leaf cannot become a mirror of another execution
     // environment, or own an independent machine thread, after admission.
     for target in [&launch.admission.parent, &launch.sid] {
-        for sql in [
-            "UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
-            "UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
-            "UPDATE sessions SET cloud='{}' WHERE id=?1",
-            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
-            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+        for (sql, restore) in [
+            ("UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
+             "UPDATE sessions SET remote_device=NULL WHERE id=?1"),
+            ("UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+             "UPDATE sessions SET remote_session=NULL WHERE id=?1"),
+            ("UPDATE sessions SET cloud='{}' WHERE id=?1",
+             "UPDATE sessions SET cloud=NULL WHERE id=?1"),
+            ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
+             "DELETE FROM machine_threads WHERE parent_session_id=?2 AND session_id=?1"),
+            ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+             "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2"),
         ] {
-            store.db.execute_batch("SAVEPOINT foreign_review_context").unwrap();
+            // The native scheduler owns its transaction. A fixture savepoint
+            // would prevent it from reaching the authority check at all.
+            assert!(store.db.is_autocommit());
             let changed = if sql.contains("?2") {
                 store.db.execute(sql, rusqlite::params![target, &sid])
             } else {
@@ -10495,9 +10502,13 @@ fn settled_or_archived_root_revokes_native_child_launch_and_callback_after_admis
             assert_eq!(serde_json::to_value(
                 load(&store, &launch.admission.parent).unwrap().unwrap()
             ).unwrap(), child_before, "foreign context cannot mutate the child team");
-            store.db.execute_batch(
-                "ROLLBACK TO foreign_review_context; RELEASE foreign_review_context"
-            ).unwrap();
+            assert!(store.db.is_autocommit(), "native denial must release its transaction");
+            let restored = if restore.contains("?2") {
+                store.db.execute(restore, rusqlite::params![target, &sid])
+            } else {
+                store.db.execute(restore, [target])
+            }.unwrap();
+            assert_eq!(restored, 1, "{restore}");
             child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
         }
     }
@@ -18423,6 +18434,27 @@ fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
     store.db.execute("UPDATE sessions SET worktree_path=?2 WHERE id=?1",
         rusqlite::params![&session.id, &root.worktree_path]).unwrap();
     assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
+    // A local harness link cannot attribute usage to a foreign execution
+    // context, even if the remote-device marker is absent. Restore each
+    // binding independently and require the original observation to return.
+    store.db.execute("UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+        [&session.id]).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+    store.db.execute("UPDATE sessions SET remote_session=NULL WHERE id=?1",
+        [&session.id]).unwrap();
+    assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
+    for (parent, child) in [(&foreign.id, &session.id), (&session.id, &foreign.id)] {
+        store.db.execute(
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+            rusqlite::params![parent, child],
+        ).unwrap();
+        assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+        assert_eq!(store.db.execute(
+            "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![parent, child],
+        ).unwrap(), 1);
+        assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
+    }
     store.db.execute("UPDATE sessions SET resume_id=?1 WHERE id=?2",
         rusqlite::params![scopes[0].link, foreign.id]).unwrap();
     assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());

@@ -2792,7 +2792,16 @@ pub(super) fn phase_one_challenge_reports(
     }
     let receipt = read_verified_receipt(store, root, &record, &child)?
         .ok_or("S3 child challenge handoff requires a current native child receipt.")?;
-    require_s3_child_phase_one_reports(store, &child)?;
+    receipt_bound_phase_one_reports(store, &child, &receipt, choice.child_reviewers)
+}
+
+/// Both root and child challengers receive the same receipt-bound reports,
+/// including the identity of leaves that reported no structured findings.
+fn receipt_bound_phase_one_reports(
+    store: &Store, child: &TeamSnapshot, receipt: &VerifiedChildReceipt,
+    expected_count: usize,
+) -> Result<Vec<serde_json::Value>> {
+    require_s3_child_phase_one_reports(store, child)?;
     let mut reports = Vec::with_capacity(receipt.report_pins.len());
     for pin in &receipt.report_pins {
         let leaf = child.workers.iter().find(|leaf|
@@ -2816,7 +2825,7 @@ pub(super) fn phase_one_challenge_reports(
             "reportedFindings": super::council::challenge_report_claims(&report),
         }));
     }
-    if reports.len() != choice.child_reviewers {
+    if reports.len() != expected_count {
         return Err("S3 child challenge handoff requires every phase-one leaf report.".into());
     }
     Ok(reports)
@@ -2899,26 +2908,18 @@ fn issue_leaf_wave(
     {
         // Only native, currently authenticated first-wave seats can reach this
         // path. Reported findings are bounded untrusted claims, never new grants.
-        require_s3_child_phase_one_reports(store, child)?;
-        let findings = super::council::reported_findings(store, child)
-            .into_iter().filter(|finding| finding.round == 1)
-            .map(|finding| serde_json::json!({
-                "workerId": finding.worker_id,
-                "reportMessageId": finding.report_message_id,
-                "lens": finding.lens,
-                "severity": finding.severity,
-                "category": finding.category,
-                "title": finding.title,
-                "explanation": finding.explanation,
-                "evidenceVerified": false,
-            })).collect::<Vec<_>>();
+        let receipt = read_verified_receipt(store, root, record, child)?
+            .ok_or("S3 child challenge handoff requires a current native child receipt.")?;
+        let reports = receipt_bound_phase_one_reports(
+            store, child, &receipt, choice.child_reviewers,
+        )?;
         let evidence = serde_json::to_string(&serde_json::json!({
             "schemaVersion": 1,
             "rootCycleId": format!("{}:{}", root.session_id, root.council_since),
             "childSessionId": record.child_session_id,
             "artifactContentHashVerified": false,
             "phase": 1,
-            "reportedFindings": findings,
+            "phaseOneReports": reports,
         })).map_err(|error| error.to_string())?;
         if evidence.len() > 32_768 {
             return Err("S3 child challenge handoff exceeds the bounded evidence budget.".into());

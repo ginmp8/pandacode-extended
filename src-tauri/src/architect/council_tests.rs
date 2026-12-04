@@ -16047,8 +16047,13 @@ fn nested_m4_s3_admits_fresh_child_challengers_without_approving_unverified_phas
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         {
             let store = state.store.lock().unwrap();
-            store.message(&launch.sid, "assistant",
-                "Council findings JSON: [{\"severity\":\"medium\",\"category\":\"coverage\",\"title\":\"Missing edge case\",\"explanation\":\"Challenge the replay boundary\"}]\nCouncil score: 9.6/10").unwrap();
+            let child = load(&store, &launch.admission.parent).unwrap().unwrap();
+            let report = if child.workers[0].session_id == launch.sid {
+                "Council findings JSON: [{\"severity\":\"medium\",\"category\":\"coverage\",\"title\":\"Missing edge case\",\"explanation\":\"Challenge the replay boundary\"}]\nCouncil score: 9.6/10"
+            } else {
+                "Independent review found no additional issues.\nCouncil score: 9.6/10"
+            };
+            store.message(&launch.sid, "assistant", report).unwrap();
         }
         completed_state(&state, &launch.sid, Some(&launch.admission), true, false, &mut |_| {});
     }
@@ -16122,6 +16127,24 @@ fn nested_m4_s3_admits_fresh_child_challengers_without_approving_unverified_phas
                 ).unwrap();
                 assert!(prompt.contains("S3 NATIVE CHILD CHALLENGE HANDOFF"));
                 assert!(prompt.contains("Missing edge case"));
+                let (_, payload) = prompt.split_once("S3 NATIVE CHILD CHALLENGE HANDOFF: ").unwrap();
+                let evidence: serde_json::Value = serde_json::from_str(payload).unwrap();
+                let reports = evidence["phaseOneReports"].as_array().unwrap();
+                let receipt = child.verified_child_receipt.as_ref().unwrap();
+                assert_eq!(reports.len(), receipt.report_pins.len());
+                assert_eq!(reports.iter().filter(|report|
+                    report["reportedFindings"].as_array().is_some_and(|claims| claims.is_empty())
+                ).count(), 1, "clean peer reports must not disappear from the handoff");
+                for pin in &receipt.report_pins {
+                    let report = reports.iter().find(|report|
+                        report["workerId"].as_str() == Some(pin.worker_id.as_str())).unwrap();
+                    assert_eq!(report["reportMessageId"].as_i64(), Some(pin.message_id));
+                    assert_eq!(report["reportSha256"].as_str(), Some(pin.report_sha256.as_str()));
+                    assert!(report["artifactRevisionToken"].is_string());
+                    assert!(report["reportedFindings"].is_array());
+                    assert!(report.get("score").is_none());
+                    assert!(report.get("sessionId").is_none());
+                }
                 assert!(!prompt.contains("Council score: 9.6/10"),
                     "phase-one numeric scores cannot bias independent challengers");
             }

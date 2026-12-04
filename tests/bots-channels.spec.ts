@@ -35,10 +35,10 @@ async function showBots(page: Page): Promise<void> {
 
 // Seed the real preview Channel, not a detached DOM-only assignment: native
 // reads and Channel refresh notifications must use the same delivery identity.
-async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | 'Needs correction', lowest: number | null, acceptanceRevision?: string): Promise<void> {
+async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | 'Needs correction', lowest: number | null, acceptanceRevision?: string, sessionId = 'channel-root'): Promise<void> {
   const delivery = {
     id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: state === 'Needs correction' ? 'In progress' : 'Completed', createdAt: 1,
-    council: { cycleId: 'cycle-one', sessionId: 'channel-root', state,
+    council: { cycleId: 'cycle-one', sessionId, state,
       round: 1, target: 9, lowest, artifactRevision: 'artifact', acceptanceRevision, reviewers: [] },
   };
   await page.route('**/src/preview-bots.ts*', async route => {
@@ -2047,6 +2047,41 @@ test.describe('shared bot channels', () => {
     await expect.poll(() => page.evaluate(() => (window as any).__acceptanceReturned)).toBe(true);
     await expect(settings).toBeVisible();
     await expect(name).toHaveValue('Keep this unsaved draft');
+  });
+
+  test('Channel Council report navigation requires the current native delivery, not a DOM session ID', async ({ page }) => {
+    await seedCouncilDelivery(page, 'Reviewing', null, undefined, 'session-1');
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(/if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        'if (command === "bot_shared_channel_detail" && args.channelId === "sample-launch" && window.__denyReportDetail) throw new Error("Native delivery no longer available"); if (command === "bots_list" || command.startsWith("bot_"))');
+      if (body === source) throw new Error('Channel report authority interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const channel = page.locator('.bc-channel');
+    const report = channel.getByRole('button', { name: 'View Council report' });
+    await expect(report).toHaveAttribute('data-session-id', 'session-1');
+    // Both sessions exist in the preview. A substituted DOM target must never
+    // select the unrelated task, even before the native refresh begins.
+    await report.evaluate(button => {
+      button.setAttribute('data-session-id', 'session-2');
+      (button as HTMLButtonElement).click();
+    });
+    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
+    await report.evaluate(button => button.setAttribute('data-session-id', 'session-1'));
+    // Even an unchanged rendered delivery cannot authorize navigation after a
+    // fresh native read fails. Preserve the Channel and permit an explicit retry.
+    await page.evaluate(() => { (window as any).__denyReportDetail = true; });
+    await report.click();
+    await expect(page.locator('#toast')).toHaveText('This Council delivery report is unavailable.');
+    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
+    await page.evaluate(() => { (window as any).__denyReportDetail = false; });
+    await report.click();
+    await expect(channel).toHaveCount(0);
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   });
 
   test('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page }) => {

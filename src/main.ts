@@ -7383,12 +7383,46 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'channel-council-report': {
+      const channelId = state.sharedChannelId;
+      const row = element.closest<HTMLElement>('.bc-assigned[data-message-id]');
+      const deliveryId = row?.dataset.messageId;
       const taskId = element.dataset.sessionId;
-      if (!taskId) break;
+      const cycleId = row?.dataset.councilCycleId;
+      const revision = row?.dataset.councilArtifactRevision;
+      if (!channelId || !deliveryId || !taskId || !cycleId || !revision) break;
+      const matchesDelivery = (detail: SharedChannelDetail | null): boolean => {
+        if (detail?.id !== channelId || detail.councilEvidenceUnavailable) return false;
+        const matches = detail.messages.filter(message => message.id === deliveryId);
+        if (matches.length !== 1) return false;
+        const message = matches[0];
+        return (message.kind === 'assigned' || message.kind === 'direct_delegation')
+          && message.council?.sessionId === taskId && message.council.cycleId === cycleId
+          && message.council.artifactRevision === revision;
+      };
+      const intent = ++sharedChannelSettingsIntent;
+      const isCurrent = () => intent === sharedChannelSettingsIntent && state.sharedChannelId === channelId
+        && element.isConnected && row?.closest<HTMLElement>('.bc-channel')?.dataset.channelId === channelId
+        && element.dataset.sessionId === taskId && matchesDelivery(state.sharedChannelDetail);
+      if (!isCurrent()) break;
+      // A DOM session ID is not authority to open an ordinary/private task.
+      // Re-read the owning native delivery before navigating, including pending
+      // and interrupted reports that cannot yet produce a verified receipt.
+      try {
+        const latest = await readSharedChannelDetail(call, channelId, state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE);
+        if (!isCurrent()) break;
+        if (!matchesDelivery(latest)) { notify('This Council delivery report is unavailable.'); break; }
+      } catch {
+        if (isCurrent()) notify('This Council delivery report is unavailable.');
+        break;
+      }
       if (!state.sessions.some(task => task.id === taskId)) await reloadSessions();
+      if (!isCurrent()) break;
       if (!state.sessions.some(task => task.id === taskId)) { notify('This Council delivery report is unavailable.'); break; }
       await selectSession(taskId);
-      if (state.sessionId === taskId) (await ensureArchitectView()).open();
+      if (state.sessionId === taskId && !state.sharedChannelId) {
+        const view = await ensureArchitectView();
+        if (state.sessionId === taskId && !state.sharedChannelId) view.open();
+      }
       break;
     }
     case 'bot-settings': if (element.dataset.bot) await showBotSettings(element.dataset.bot, element.dataset.tab as import('./bots').Section | undefined); break;

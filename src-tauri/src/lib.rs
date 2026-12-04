@@ -516,8 +516,20 @@ mod task_agent_tests {
                 ).unwrap();
             }
             if let Some(snapshot) = cloud {
-                store.db.execute("UPDATE sessions SET cloud=?2 WHERE id=?1",
-                    [task.id.as_str(), snapshot]).unwrap();
+                let write = || store.db.execute("UPDATE sessions SET cloud=?2 WHERE id=?1",
+                    [task.id.as_str(), snapshot]);
+                if snapshot == "not json" {
+                    // Fresh databases reject malformed JSON. Simulate a damaged legacy row
+                    // only in this isolated test, then restore normal constraint enforcement.
+                    assert!(write().is_err(), "the production JSON constraint rejects malformed cloud data");
+                    store.db.execute_batch("PRAGMA ignore_check_constraints=ON;").unwrap();
+                    let injected = write();
+                    store.db.execute_batch("PRAGMA ignore_check_constraints=OFF;").unwrap();
+                    injected.unwrap();
+                    assert!(write().is_err(), "the JSON constraint is active again");
+                } else {
+                    write().unwrap();
+                }
             }
             let recovered = reconcile_inactive_task(&store, &HashMap::new(), listed);
             assert_eq!(recovered.status, "running", "{team:?} {cloud:?}");

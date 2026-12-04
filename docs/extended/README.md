@@ -1,5 +1,9 @@
 # PandaCode Extended documentation
 
+## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
+
+App 0.3.172 source baseline now pins `91b14f789d0ee92ea0bc5fa168e58a323f2091e2`. All 469 changed source paths are structurally reconciled, with 216 original release notes and six identity fields aligned. [Candidate details](0.12.0/README.md) · [parity contract](upstream/parity-contract.md). Planned Extended 0.12.0 remains DRAFT; native and CI acceptance pending.
+
 ## 2026-12-03 — DOMPurify 3.5.0 security follow-up
 
 The current Extended cycle includes the desktop DOMPurify 3.5.0 dependency remediation; see [dependency tracking](0.12.0/dependency-security.md). The planned cycle marker and inherited application version remain unchanged.

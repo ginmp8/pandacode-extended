@@ -1,5 +1,11 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
+
+Inherited changes: preserve unreadable saved rows for display, reject unreadable fields for operational actions, keep Stop/Delete functional with damaged rows, rebuild released tracker definitions and active-goal index, protect restart recovery and immediate transactions, retain bot/remote/architect behavior and test browser unreadable-field paths. Keep Extended schema 38 and schedule provenance, model-audit rollback guard, bot profile and cloud management controls. The released tracker test fixture creates the current schema through Store::open, so assertions use SCHEMA_VERSION rather than upstream's literal 37; recovery and rollback assertions remain. Add rusqlite functions as a test-only feature at Extended's existing 0.41.1, not upstream 0.38. Preserve desktop DOMPurify 3.5.0 and other hardened manifest/lock entries. CI keeps all Extended checks and includes the new unreadable-fields spec on both browser jobs.
+
+No new Settings or changes to On/Off defaults. Live native controls and harness acceptance remain pending. See [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-02 — Exact-SHA CI evidence for the 0.3.171 queue fix
 
 The existing headless lead-admission lock and upstream team-aware busy check are retained on `2b66940bbda6c51a094a8868d6d9dd969854ab1b`. Linux Rust CI reports zero failures after the queue correction; no new control, provider restriction or change to On/Off defaults was introduced. Passing automated suites do not establish live native Settings or external-harness acceptance. See [parity evidence](../upstream/parity-contract.md).

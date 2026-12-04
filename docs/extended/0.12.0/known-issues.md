@@ -1,5 +1,11 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
+
+Validation: full source/candidate tree inventory and manifest/lock version comparisons, source-exact blob IDs and modes, original release-note and release-date pin validation; three isolated Node renderer smoke tests passed. GitHub DNS unavailable for native clone; Cargo and GH CLI absent. Full npm release suite, benchmark replay, native migration/rollback, Rust and Playwright not executed locally. Initial parent `ced1ec5445a0a9df8ad147c2b2eec309b44f933a` passed npm audit, RustSec, Linux Rust, Node and mobile/Expo; push/PR browser jobs failed and macOS jobs were pending ([push](https://github.com/ginmp8/pandacode-extended/actions/runs/47256235393), [PR](https://github.com/ginmp8/pandacode-extended/actions/runs/47256243769)). Native checkpoint CI [47264177080](https://github.com/ginmp8/pandacode-extended/actions/runs/47264177080) was pending. Exact final-candidate CI and live native acceptance remain pending. Last observed installers 0.3.165 ([run 46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311), `a2d1b0a08c56565aad3643457b12708d8ea92fee`); no 0.3.172 installer proof or release approval. No new source gap remains in the frozen delta; recheck fork HEAD and candidate CI next. No publication or schedule change.
+
+The benchmark data describes original upstream measurements, not the Extended native build. The external PandaOS checksum discrepancy and Chromium/BTW failures remain open.
+
 ## 2026-12-03 — DOMPurify 3.5.0 security follow-up
 
 Exact-parent [PR WebKit](https://github.com/ginmp8/pandacode-extended/actions/runs/47248411739/job/144757506010) passed all 250 Playwright tests, but the separate PandaOS drift gate still fails. [Push Chromium](https://github.com/ginmp8/pandacode-extended/actions/runs/47248402655/job/144757474056) reports 237 passing, 15 failing and four flaky tests. DOMPurify 3.5.0 is now selected to remediate GHSA-hrxw-jjj6-2g2j; fresh install, audit and sanitizer compatibility remain pending. Native acceptance and current 0.3.171 installer verification remain open.

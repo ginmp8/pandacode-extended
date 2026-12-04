@@ -1,5 +1,12 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
+
+- [x] Reconcile the complete frozen 469-path source delta and verify all 2,784 source paths/modes, archived benchmark subtree and 216 original note hashes.
+- [x] Align all six version fields and baseline with the frozen source in the closure commit; preserve existing controls and hardened resolutions.
+- [ ] Run full release and benchmark replay suites, native migration/rollback regressions, browser and exact-SHA CI; verify Settings On/Off and external integrations.
+- [ ] Resolve PandaOS integrity and browser failures and verify 0.3.172 installers. No release approval or publication.
+
 ## 2026-12-03 — DOMPurify 3.5.0 security follow-up
 
 - [x] Confirm the new parent advisory; update the manifest and lock with registry metadata and preserve both advisory regressions.

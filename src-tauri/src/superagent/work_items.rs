@@ -1858,6 +1858,7 @@ mod headless_tests {
             &mut store, &config.id, "Inspect checkout", "staged-coordinator-plan", false,
             superagent::ManualAdmissionOptions {
                 coordinate: true, headless_staging: true, selected_worker_id: Some("worker"),
+                expected_team_revision: None,
             },
         ).unwrap();
         assert!(!launched);

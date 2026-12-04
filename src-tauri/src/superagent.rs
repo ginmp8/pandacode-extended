@@ -4263,12 +4263,21 @@ fn admit_role_with_observed_issue(
             // A bot paused, removed or excluded from the current Team roster
             // must not erase the original operator's durable Demand receipt.
             // Fresh admissions still validate the current member below.
-        } else if headless_staging {
-            // Never replay a selected secondary-Worker key through the
-            // legacy primary-Worker CLI and misrepresent its original scope.
-            let config=configuration(store,config_id)?;
-            if ticket_worker(store,&ticket.id)?!=config.worker_bot_id {
-                return Err("Manual request key already belongs to a selected Worker.".into());
+        } else {
+            // An omitted Worker is a legacy single-member request. Never
+            // reinterpret an explicitly selected multi-member admission as
+            // that request, even when it selected the first roster member.
+            // Use the immutable admission snapshot, not today's roster.
+            if roster::ticket_profile(store, &ticket.id)?.is_some_and(|profile|
+                profile.members.iter().filter(|member| member.role == "worker").count() > 1)
+            {
+                return Err("Manual request key requires its original explicit Worker selection.".into());
+            }
+            if headless_staging {
+                let config=configuration(store,config_id)?;
+                if ticket_worker(store,&ticket.id)?!=config.worker_bot_id {
+                    return Err("Manual request key already belongs to a selected Worker.".into());
+                }
             }
         }
         // A staged Coordinator has its own durable intent. Replaying it
@@ -4300,15 +4309,6 @@ fn admit_role_with_observed_issue(
         }
         if originally_coordinated != coordinate {
             return Err("Manual request key cannot change between direct and coordinated dispatch.".into());
-        }
-        // A legacy Coordinator request has no explicit Worker identity. It
-        // must not replay a multi-member admission while implying the primary
-        // Worker was selected. Use the original snapshot, not the live roster.
-        if coordinate && selected_worker_id.is_none()
-            && roster::ticket_profile(store, &ticket.id)?.is_some_and(|profile|
-                profile.members.iter().filter(|member| member.role == "worker").count() > 1)
-        {
-            return Err("Manual request key requires its original explicit Worker selection.".into());
         }
         // Release the reservation without changing the original receipt.
         tx.commit().map_err(|e| e.to_string())?;
@@ -9135,6 +9135,45 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn legacy_headless_replay_cannot_erase_explicit_multi_worker_selection() {
+        let store = fixture();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('second','Second','project','codex','default','plan',?1,?1)",
+            [storage::now()],
+        ).unwrap();
+        let team = create_configuration(&store, NewOrchestration {
+            name: "Explicit staging".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        let roles = roster::set(&store, &team.id, team.policy_revision, &roster::RosterInput {
+            worker_bot_ids: vec!["worker".into(), "second".into()],
+            reviewer_bot_ids: vec![],
+        }).unwrap();
+        let team = change_enabled(&store, &team.id, roles.policy_revision, true).unwrap();
+        for (worker, key) in [("worker", "first-staged"), ("second", "second-staged")] {
+            let initial = headless_queue_selected_worker_demand(
+                &store.path, &team.id, worker, "Inspect source", key,
+            ).unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&initial).unwrap();
+            let ticket_id = receipt["ticketId"].as_str().unwrap();
+            assert!(headless_queue_demand(&store.path, &team.id, "Inspect source", key)
+                .unwrap_err().contains("original explicit Worker selection"));
+            assert_eq!(headless_queue_selected_worker_demand(
+                &store.path, &team.id, worker, "Inspect source", key,
+            ).unwrap(), initial);
+            assert_eq!(ticket_worker(&store, ticket_id).unwrap(), worker);
+            assert!(assignments(&store, ticket_id, 10).unwrap().is_empty());
+            assert!(!mandate(&store, ticket_id).unwrap().allowed_side_effects);
+        }
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets WHERE orchestration_id=?1",
+            [&team.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 2);
+    }
 
     #[test]
     fn combined_manual_intake_binds_team_revision_role_and_original_dispatch() {
@@ -17912,6 +17951,11 @@ mod tests {
         ).unwrap();
         assert_eq!(repeated.id,ticket.id);
         assert!(!launched);
+        // A legacy request that omits the Worker cannot claim the receipt of
+        // an explicitly selected member of a multi-Worker Team.
+        assert!(admit(&mut store,&team.id,"Read safely","worker-selection",false)
+            .unwrap_err().contains("original explicit Worker selection"));
+        assert_eq!(assignments(&store,&ticket.id,10).unwrap().len(),1);
         assert!(admit_role_with_staging_member(
             &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("worker") },
         ).unwrap_err().contains("another selected Worker"));

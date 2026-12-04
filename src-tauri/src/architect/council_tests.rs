@@ -851,7 +851,7 @@ fn user_and_hybrid_criteria_are_versioned_and_reject_invalid_anchors() {
     let mut config: CouncilConfig = serde_json::from_value(json!({
         "target": 9.0, "criteriaSource": "hybrid",
         "criteria": [
-            {"id":"security","lens":"Security","target":9.8},
+            {"id":"security","lens":"Security","description":"Check denied access paths.","target":9.8},
             {"id":"quality","lens":"Quality","target":9.5}
         ]
     })).unwrap();
@@ -862,6 +862,15 @@ fn user_and_hybrid_criteria_are_versioned_and_reject_invalid_anchors() {
     let encoded = serde_json::to_value(&config).unwrap();
     assert_eq!(encoded["criteriaSource"], "hybrid");
     assert_eq!(encoded["criteria"][0]["id"], "security");
+    assert_eq!(encoded["criteria"][0]["description"], "Check denied access paths.");
+    assert!(encoded["criteria"][1].get("description").is_none());
+    for invalid in [" leading".to_owned(), "line\nfeed".to_owned(), "é".repeat(513)] {
+        config.criteria[1].description = invalid;
+        assert!(config.validate().unwrap_err().contains("criterion descriptions"));
+    }
+    config.criteria[1].description = "é".repeat(512);
+    config.validate().unwrap();
+    config.criteria[1].description.clear();
     config.criteria[1].lens = " security ".into();
     assert!(config.validate().unwrap_err().contains("distinct"));
     config.criteria[1].lens = "Quality".into();
@@ -886,6 +895,7 @@ fn required_native_criterion_lens_and_target_are_not_averaged_away() {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "security".into(), lens: "Security".into(),
         required: true, target: 9.8, evidence_required: false, native_evidence: None,
     }];
@@ -922,6 +932,7 @@ fn native_criterion_inspector_never_converts_scored_reports_to_required_evidence
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "security".into(), lens: "Security".into(),
         required: true, target: 9.8, evidence_required: true, native_evidence: None,
     }];
@@ -964,6 +975,7 @@ fn native_round_and_criterion_observations_reject_invalid_persisted_scores() {
         config.criteria_source = criteria_source;
         if criteria_source != council::CouncilCriteriaSource::Architect {
             config.criteria = vec![council::CouncilCriterion {
+                description: String::new(),
                 id: "security".into(), lens: "Security".into(), required: true,
                 target: 9.8, evidence_required: false, native_evidence: None,
             }];
@@ -1004,6 +1016,7 @@ fn criterion_failures_cannot_complete_by_exhausting_round_limit() {
     let mut config = on(9.0, 1, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "security".into(), lens: "Security".into(),
         required: true, target: 9.8, evidence_required: false, native_evidence: None,
     }];
@@ -1024,6 +1037,7 @@ fn user_defined_criteria_reject_unreviewable_rosters() {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = (0..3).map(|i| council::CouncilCriterion {
+        description: String::new(),
         id: format!("criterion-{i}"), lens: format!("Criterion {i}"),
         required: true, target: 9.0, evidence_required: false, native_evidence: None,
     }).collect();
@@ -1039,6 +1053,7 @@ fn automatic_council_reserves_real_native_seats_for_every_required_criterion() {
     let mut config = on(9.0, 3, 0);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = (0..3).map(|i| council::CouncilCriterion {
+        description: String::new(),
         id: format!("required-{i}"), lens: format!("Requirement {i}"),
         required: true, target: 9.4, evidence_required: false, native_evidence: None,
     }).collect();
@@ -1072,6 +1087,7 @@ fn native_hybrid_dispatch_reserves_required_criteria_before_optional_or_duplicat
     config.strategy = council::CouncilExecutionStrategy::Escalated;
     config.criteria_source = council::CouncilCriteriaSource::Hybrid;
     config.criteria = ["Security", "Quality"].into_iter().map(|lens| council::CouncilCriterion {
+        description: format!("Inspect the frozen {lens} scope."),
         id: lens.to_lowercase(), lens: lens.into(),
         required: true, target: 9.0, evidence_required: false, native_evidence: None,
     }).collect();
@@ -1098,7 +1114,20 @@ fn native_hybrid_dispatch_reserves_required_criteria_before_optional_or_duplicat
             reviewer_assignment("other", "Quality")
         ]
     })).unwrap();
-    assert_ne!(council::status(&saved(&state, &sid)).unwrap().state, "passed");
+    let admitted = saved(&state, &sid);
+    assert_ne!(council::status(&admitted).unwrap().state, "passed");
+    for worker in &admitted.workers {
+        let seat = worker.council.as_ref().unwrap();
+        let description = format!("Inspect the frozen {} scope.", seat.lens);
+        let binding = worker.reviewer_binding.as_ref().unwrap();
+        assert!(worker.assignment.contains(description.as_str()));
+        assert_eq!(binding.snapshot.criterion_description, description);
+        let mut drifted = admitted.clone();
+        let criterion = drifted.config.council.as_mut().unwrap().criteria.iter_mut()
+            .find(|criterion| criterion.lens == seat.lens).unwrap();
+        criterion.description = "Changed after admission".into();
+        assert!(binding.validate(&drifted, worker).is_err());
+    }
     for _ in 0..2 {
         let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         let (run, _) = claim(&state, action);
@@ -1120,6 +1149,7 @@ fn flat_council_reserves_required_lenses_across_modes_and_strategies() {
             config.strategy = strategy;
             config.criteria_source = council::CouncilCriteriaSource::Hybrid;
             config.criteria = ["Security", "Quality"].into_iter().map(|lens| council::CouncilCriterion {
+                description: String::new(),
                 id: lens.to_lowercase(), lens: lens.into(),
                 required: true, target: 9.0, evidence_required: false, native_evidence: None,
             }).collect();
@@ -1578,6 +1608,7 @@ fn criterion_pinned_input_integrity_requires_native_receipts_and_denies_replay()
     config.required_check_skill_ids = vec!["pinned-check".into()];
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "pinned-check".into(), lens: "Pinned input integrity: pinned-check".into(),
         required: true, target: 9.5, evidence_required: true,
         native_evidence: Some(council::CouncilCriterionNativeEvidence {
@@ -1750,6 +1781,7 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "file-proof".into(), lens: "File SHA-256: expected.txt".into(),
         required: true, target: 9.0, evidence_required: true,
         native_evidence: Some(council::CouncilCriterionNativeEvidence {
@@ -1986,6 +2018,7 @@ fn required_project_json_syntax_uses_host_bytes_not_reviewer_claims() {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "json-proof".into(), lens: "File valid JSON: package.json".into(),
         required: true, target: 9.0, evidence_required: true,
         native_evidence: Some(council::CouncilCriterionNativeEvidence {
@@ -2096,6 +2129,7 @@ fn required_project_toml_syntax_uses_host_bytes_not_reviewer_claims() {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "toml-proof".into(), lens: "File valid TOML: Cargo.toml".into(),
         required: true, target: 9.0, evidence_required: true,
         native_evidence: Some(council::CouncilCriterionNativeEvidence {
@@ -2218,6 +2252,7 @@ fn assert_required_text_fragment_receipts(divergent_bytes: bool) {
     let mut config = on(9.0, 3, 2);
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria = vec![council::CouncilCriterion {
+        description: String::new(),
         id: "text-proof".into(), lens: "File contains: policy.txt".into(),
         required: true, target: 9.0, evidence_required: true,
         native_evidence: Some(council::CouncilCriterionNativeEvidence {
@@ -13301,6 +13336,7 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
         let config = missing_criterion.config.council.as_mut().unwrap();
         config.criteria_source = council::CouncilCriteriaSource::User;
         config.criteria.push(council::CouncilCriterion {
+            description: String::new(),
             id: "security-review".into(),
             lens: "Security requirements".into(),
             required: true,
@@ -13531,6 +13567,7 @@ fn nested_child_required_file_evidence_case(divergent_bytes: bool) {
         let mut config = on(9.0, 3, 0);
         config.criteria_source = council::CouncilCriteriaSource::User;
         config.criteria = vec![council::CouncilCriterion {
+            description: String::new(),
             id: "child-file-proof".into(),
             lens: lens.into(),
             required: true, target: 9.5, evidence_required: true,
@@ -13542,6 +13579,7 @@ fn nested_child_required_file_evidence_case(divergent_bytes: bool) {
             }),
         }];
         config.criteria.push(council::CouncilCriterion {
+            description: String::new(),
             id: "child-other-review".into(),
             lens: "Review artifact usability".into(),
             required: false, target: 9.0, evidence_required: false, native_evidence: None,
@@ -13785,6 +13823,7 @@ fn nested_child_required_criteria_are_proved_by_native_scored_leaf_lenses() {
         let mut config = on(9.0, 3, 0);
         config.criteria_source = council::CouncilCriteriaSource::User;
         config.criteria.push(council::CouncilCriterion {
+            description: "Check the artifact authorization boundary.".into(),
             id: "security-review".into(),
             lens: "Security requirements".into(),
             required: true, target: 9.5, evidence_required: false, native_evidence: None,
@@ -13828,6 +13867,12 @@ fn nested_child_required_criteria_are_proved_by_native_scored_leaf_lenses() {
     let children = child_council::verified_parent_seats(&store, &root).unwrap().unwrap();
     assert_eq!(children.len(), 2);
     for child in &children {
+        let child_team = load(&store, &child.child_session_id).unwrap().unwrap();
+        for leaf in &child_team.workers {
+            assert!(leaf.assignment.contains("Check the artifact authorization boundary."));
+            assert_eq!(leaf.reviewer_binding.as_ref().unwrap().snapshot.criterion_description,
+                "Check the artifact authorization boundary.");
+        }
         assert_eq!(child.criterion_evidence.len(), 1);
         let proof = &child.criterion_evidence[0];
         assert!(!proof.native_evidence_verified, "score-only criteria have no host verification");
@@ -13912,14 +13957,17 @@ fn nested_child_required_criteria_take_priority_over_optional_suggestions() {
         config.criteria_source = council::CouncilCriteriaSource::Hybrid;
         config.criteria = vec![
             council::CouncilCriterion {
+                description: String::new(),
                 id: "optional".into(), lens: "Optional architecture detail".into(),
                 required: false, target: 9.0, evidence_required: false, native_evidence: None,
             },
             council::CouncilCriterion {
+                description: String::new(),
                 id: "security".into(), lens: "Security requirements".into(),
                 required: true, target: 9.5, evidence_required: false, native_evidence: None,
             },
             council::CouncilCriterion {
+                description: String::new(),
                 id: "reliability".into(), lens: "Reliability requirements".into(),
                 required: true, target: 9.5, evidence_required: false, native_evidence: None,
             },
@@ -15342,6 +15390,7 @@ fn run_nested_forced_s2_root_callbacks(mode: &str, criterion_deficit: bool) {
         if criterion_deficit {
             config.criteria_source = council::CouncilCriteriaSource::User;
             config.criteria.push(council::CouncilCriterion {
+                description: String::new(),
                 id: "correctness".into(), lens: "correctness".into(),
                 required: true, target: 9.6,
                 evidence_required: false, native_evidence: None,
@@ -17828,6 +17877,7 @@ fn nested_m5_unforced_s2_respects_stricter_required_criterion_with_native_termin
         config.automatic_reviewers = 1;
         config.criteria_source = council::CouncilCriteriaSource::User;
         config.criteria.push(council::CouncilCriterion {
+            description: String::new(),
             id: "correctness".into(), lens: "Child review 2".into(),
             required: true, target: 9.7,
             evidence_required: false, native_evidence: None,
@@ -18464,6 +18514,7 @@ fn child_s2_criterion_trigger_uses_the_native_normalized_lens_and_target() {
     config.strategy = council::CouncilExecutionStrategy::Escalated;
     config.criteria_source = council::CouncilCriteriaSource::User;
     config.criteria.push(council::CouncilCriterion {
+        description: String::new(),
         id: "correctness".into(), lens: "  correctness  ".into(),
         required: true, target: 9.7, evidence_required: false,
         native_evidence: None,

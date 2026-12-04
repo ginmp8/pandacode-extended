@@ -457,6 +457,8 @@ pub(crate) struct ReviewerSnapshot {
     pub provider: String,
     pub model: String,
     pub lens: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub criterion_description: String,
     pub tool_policy: ReviewerToolPolicy,
     /// Frozen user-configured persona for S2; never a live bot profile or a permission grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +588,8 @@ impl ReviewerBinding {
                 provider: provider.to_owned(),
                 model: model.to_owned(),
                 lens: seat.lens.clone(),
+                criterion_description: team.config.council.as_ref()
+                    .map_or("", |config| config.criterion_description(&seat.lens)).to_owned(),
                 tool_policy: ReviewerToolPolicy::NativeReadOnly,
                 bot_context: None,
                 skills: None,
@@ -606,6 +610,8 @@ impl ReviewerBinding {
             || self.seat_id != worker.id
             || self.round != seat.round
             || self.snapshot.lens != seat.lens
+            || self.snapshot.criterion_description.as_str() != team.config.council.as_ref()
+                .map_or("", |config| config.criterion_description(&seat.lens))
             || self.snapshot.provider != worker.provider
             || self.snapshot.model != worker.model
             || !frozen_revision_matches

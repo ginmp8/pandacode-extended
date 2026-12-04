@@ -323,7 +323,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
         (Number.isFinite(c.target) ? escape(c.target.toFixed(1)) + '/10' : 'unknown') +
         ' · Evidence ' + (c.evidenceRequired ? 'required' : 'not explicitly required') +
         ' · ' + (inspection.criteriaSource === 'user' || inspection.criteriaSource === 'hybrid'
-          ? 'User-defined criterion' : 'Configured criterion') + '</li>').join('') +
+          ? 'User-defined criterion' : 'Configured criterion') +
+        (typeof c.description === 'string' && c.description ? '<p>' + escape(c.description) + '</p>' : '') + '</li>').join('') +
       '</ul><p>Targets and evidence obligations do not establish reviewer coverage or approval.</p></section>'
     : '<p>Criteria: Architect-defined</p>';
   const criterionObservationLabels: Record<NonNullable<CouncilInspection['criterionObservations']>[number]['state'], string> = {

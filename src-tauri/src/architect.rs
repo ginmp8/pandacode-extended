@@ -3081,6 +3081,9 @@ fn dispatch_as(
                 // its authenticated challenge evidence. A selected bot must
                 // never receive its own scored phase-one findings.
                 if let Some(seat) = &seat {
+                    if let Some(config) = team.config.council.as_ref() {
+                        assignment.prompt.push_str(&config.reviewer_criterion_context(&seat.lens));
+                    }
                     if let Some(handoff) = council::phase_one_challenge_handoff(
                         &store, &team, seat.round, selected_bot.as_ref().map(|bot| bot.id.as_str()),
                     )? {

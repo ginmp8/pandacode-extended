@@ -83,6 +83,15 @@ export function readFileCheck(row: HTMLElement): CouncilCriterionNativeEvidence 
   throw new Error('Choose a supported native file check and matching file type.');
 }
 
+/** Same bounded plain-text criterion contract as the native Council. */
+export function readCriterionDescription(value: string): string {
+  const description = value.trim();
+  if (new TextEncoder().encode(description).length > 1024 || /\p{Cc}/u.test(description)) {
+    throw new Error('Criterion descriptions must be plain text of at most 1024 UTF-8 bytes.');
+  }
+  return description;
+}
+
 /** Opt-in, task-scoped criteria within the existing Council modal; only native can accept a save. */
 export function createCouncilCriteriaEditor(
   initial: CouncilConfig,
@@ -112,6 +121,7 @@ export function createCouncilCriteriaEditor(
     row.innerHTML = '<legend>Criterion</legend>' +
       '<label>Criterion ID<input data-criterion-id type="text" maxlength="64" autocomplete="off" value="' + escape(item.id) + '"></label>' +
       '<label>Review lens<input data-criterion-lens type="text" maxlength="80" autocomplete="off" value="' + escape(item.lens) + '"></label>' +
+      '<label>Criterion description (optional)<input data-criterion-description type="text" maxlength="1024" autocomplete="off" value="' + escape(item.description ?? '') + '"></label>' +
       '<label>Minimum score<input data-criterion-target type="number" min="1" max="10" step="0.1" value="' + escape(String(item.target)) + '"></label>' +
       '<label><input data-criterion-required type="checkbox"' + (item.required ? ' checked' : '') + '> Required criterion</label>' +
       '<label><input data-criterion-evidence type="checkbox"' + (item.evidenceRequired ? ' checked' : '') + '> Require native evidence (blocks until verified)</label>' +
@@ -166,6 +176,7 @@ export function createCouncilCriteriaEditor(
       criteria = [...rows.querySelectorAll<HTMLElement>('[data-criterion-row]')].map(row => {
         const nativeEvidence = readFileCheck(row);
         const lens = row.querySelector<HTMLInputElement>('[data-criterion-lens]')!.value.trim();
+        const description = readCriterionDescription(row.querySelector<HTMLInputElement>('[data-criterion-description]')!.value);
         const required = row.querySelector<HTMLInputElement>('[data-criterion-required]')!.checked;
         const evidenceRequired = row.querySelector<HTMLInputElement>('[data-criterion-evidence]')!.checked;
         if (nativeEvidence && (!('path' in nativeEvidence) || lens !== fileCheckLens(nativeEvidence.kind, nativeEvidence.path)
@@ -173,7 +184,7 @@ export function createCouncilCriteriaEditor(
         return {
           id: row.querySelector<HTMLInputElement>('[data-criterion-id]')!.value.trim(),
           lens, target: Number(row.querySelector<HTMLInputElement>('[data-criterion-target]')!.value),
-          required, evidenceRequired, ...(nativeEvidence ? { nativeEvidence } : {}),
+          required, evidenceRequired, ...(description ? { description } : {}), ...(nativeEvidence ? { nativeEvidence } : {}),
         };
       });
     } catch (cause) { error(cause instanceof Error ? cause.message : String(cause)); return; }

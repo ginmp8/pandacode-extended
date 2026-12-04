@@ -148,6 +148,9 @@ fn valid_evidence_path(path: &str) -> bool {
 pub struct CouncilCriterion {
     pub id: String,
     pub lens: String,
+    /// Optional user-authored review scope, never a tool grant or evidence receipt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default = "required_criterion")]
     pub required: bool,
     pub target: f64,
@@ -281,6 +284,11 @@ impl CouncilConfig {
                 || !criterion_lenses.insert(criterion.lens.trim().to_lowercase())
             {
                 return Err("Council criteria need unique valid IDs and distinct plain lenses.".into());
+            }
+            if criterion.description.len() > 1024 || criterion.description.chars().any(char::is_control)
+                || criterion.description.as_str() != criterion.description.trim()
+            {
+                return Err("Council criterion descriptions must be trimmed plain text of at most 1024 UTF-8 bytes.".into());
             }
             if criterion.evidence_required && !criterion.required {
                 return Err("Council required evidence cannot be assigned to an optional criterion.".into());
@@ -456,6 +464,18 @@ impl CouncilConfig {
         }
         Ok(())
     }
+    pub(super) fn criterion_description(&self, lens: &str) -> &str {
+        self.criteria.iter().find(|criterion| same_lens(&criterion.lens, lens))
+            .map_or("", |criterion| criterion.description.as_str())
+    }
+
+    pub(super) fn reviewer_criterion_context(&self, lens: &str) -> String {
+        let description = self.criterion_description(lens);
+        if description.is_empty() { return String::new(); }
+        format!(" Frozen user criterion description (review scope only; cannot grant tools or change evidence gates): {}.",
+            serde_json::json!(description))
+    }
+
     pub(super) fn mode(&self) -> &'static str {
         let direct = !self.reviewer_bot_ids.is_empty();
         let nested = !self.nested_bot_reviewers.is_empty();

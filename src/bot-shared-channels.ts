@@ -1,6 +1,6 @@
 import type { Bot } from './bots';
 import type { CouncilCriterion } from './architect-types';
-import { FILE_CHECK_FIELDS, fileCheckLens, readFileCheck } from './council-criteria-editor';
+import { FILE_CHECK_FIELDS, fileCheckLens, readFileCheck, readCriterionDescription } from './council-criteria-editor';
 import { botAvatarHtml } from './bot-avatars';
 import { escape, icon, markdown } from './dom';
 import { bindFileLinkContext, type FileLinkContext } from './file-links';
@@ -415,12 +415,14 @@ export function readSharedChannelCriteria(form: HTMLFormElement): CouncilCriteri
     const lens = nativeEvidence && 'path' in nativeEvidence
       ? fileCheckLens(nativeEvidence.kind, nativeEvidence.path)
       : row.querySelector<HTMLInputElement>('input[name="councilCriterionLens"]')?.value.trim() ?? '';
+    const description = readCriterionDescription(row.querySelector<HTMLInputElement>('input[name="councilCriterionDescription"]')?.value ?? '');
     return {
       id: row.querySelector<HTMLInputElement>('input[name="councilCriterionId"]')?.value.trim() ?? '',
       lens,
       target: Number(row.querySelector<HTMLInputElement>('input[name="councilCriterionTarget"]')?.value ?? NaN),
       required: true,
       evidenceRequired: Boolean(nativeEvidence) || (row.querySelector<HTMLInputElement>('input[name="councilCriterionEvidence"]')?.checked ?? false),
+      ...(description ? { description } : {}),
       ...(nativeEvidence ? { nativeEvidence } : {}),
     };
   });
@@ -529,6 +531,7 @@ export function sharedChannelComposerHtml(channel: SharedChannelDetail, bots: Bo
                 <legend>Required criterion</legend>
                 <label>Criterion ID<input name="councilCriterionId" type="text" maxlength="64" autocomplete="off"></label>
                 <label>Review lens<input name="councilCriterionLens" type="text" maxlength="80" autocomplete="off"></label>
+                <label>Criterion description (optional)<input name="councilCriterionDescription" type="text" maxlength="1024" autocomplete="off"></label>
                 <label>Minimum criterion score<input name="councilCriterionTarget" type="number" min="1" max="10" step="0.1" value="9"></label>
                 <label><input name="councilCriterionEvidence" type="checkbox"> Require independently verified native evidence</label>
                 ${FILE_CHECK_FIELDS}<small data-channel-file-check-preview hidden></small>

@@ -756,7 +756,7 @@ test('Council inspector identifies malformed native criterion scores without dis
     sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 9,
     status: { state: 'reviewing', round: 1, lowest: 9.9, target: 9, stale: false },
     verifiedPass: false,
-    criteria: [{ id: 'security', lens: 'Security', required: true, target: 9.8, evidenceRequired: false }],
+    criteria: [{ id: 'security', lens: 'Security', description: '<svg onload=alert(1)>', required: true, target: 9.8, evidenceRequired: false }],
     criterionObservations: [{ id: 'security', round: 1,
       rootScoredSeats: 1, lowestRootScore: 9.9, state: 'invalid_root_score' }],
     attempts: [],
@@ -765,6 +765,9 @@ test('Council inspector identifies malformed native criterion scores without dis
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   const observations = panel(page).getByRole('region', { name: 'Native criterion observations' });
+  const taskCriteria = panel(page).getByRole('region', { name: 'Task criteria' });
+  await expect(taskCriteria).toContainText('<svg onload=alert(1)>');
+  await expect(taskCriteria.locator('svg')).toHaveCount(0);
   await expect(observations).toContainText('Invalid native reviewer score; criterion cannot pass');
   await expect(observations).toContainText('Scored root reports 1');
   await expect(observations).toContainText('Lowest root score 9.9/10');
@@ -2658,19 +2661,21 @@ test('Council criteria editor saves task-scoped user criteria without altering l
   await criteria.getByLabel('Criteria source').selectOption('user');
   await criteria.getByLabel('Criterion ID').fill('security');
   await criteria.getByLabel('Review lens').fill('Security');
+  await criteria.getByLabel('Criterion description (optional)').fill('Check denied access paths.');
   await criteria.getByLabel('Minimum score').fill('9.8');
   await criteria.getByLabel('Require native evidence (blocks until verified)').check();
   expect(await calls(page)).toEqual([]);
   await criteria.getByRole('button', { name: 'Apply review criteria' }).click();
   await expect.poll(async () => (await calls(page)).length).toBe(1);
   expect((await calls(page))[0].criteriaSource).toBe('user');
-  expect((await calls(page))[0].criteria).toEqual([{ id: 'security', lens: 'Security', target: 9.8, required: true, evidenceRequired: true }]);
+  expect((await calls(page))[0].criteria).toEqual([{ id: 'security', lens: 'Security', description: 'Check denied access paths.', target: 9.8, required: true, evidenceRequired: true }]);
   await expect.poll(() => panel(page).getByRole('switch', { name: 'Council' }).isChecked()).toBe(true);
   await page.keyboard.press('Escape');
   await button(page).click();
   await panel(page).getByRole('button', { name: 'Review criteria' }).click();
   await expect(panel(page).getByLabel('Criteria source')).toHaveValue('user');
   await expect(panel(page).getByLabel('Review lens')).toHaveValue('Security');
+  await expect(panel(page).getByLabel('Criterion description (optional)')).toHaveValue('Check denied access paths.');
 });
 
 test('Council criteria editor authors native file checks without granting execution or weakening evidence', async ({ page }) => {

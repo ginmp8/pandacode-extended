@@ -1292,6 +1292,7 @@ test.describe('shared bot channels', () => {
     await panel.getByRole('combobox', { name: 'Criteria source' }).selectOption('user');
     await panel.getByRole('textbox', { name: 'Criterion ID' }).fill('security');
     await panel.getByRole('textbox', { name: 'Review lens' }).fill('Permission boundary');
+    await panel.getByRole('textbox', { name: 'Criterion description (optional)' }).fill('Check unauthorized channel access.');
     await panel.getByRole('checkbox', { name: 'Require independently verified native evidence' }).check();
     await page.keyboard.press('Escape');
     const prompt = composer.getByRole('textbox', { name: 'Message channel' });
@@ -1308,12 +1309,14 @@ test.describe('shared bot channels', () => {
     await expect(panel.getByRole('checkbox', { name: 'Writer', exact: true })).toBeChecked();
     await expect(panel.getByRole('checkbox', { name: 'Require immediate S2 escalation' })).not.toBeChecked();
     await expect(panel.getByRole('textbox', { name: 'Criterion ID' })).toHaveValue('security');
+    await expect(panel.getByRole('textbox', { name: 'Criterion description (optional)' })).toHaveValue('Check unauthorized channel access.');
     await expect(panel.getByRole('checkbox', { name: 'Require independently verified native evidence' })).toBeChecked();
     await page.keyboard.press('Escape');
     await composer.locator('button[type=submit]').click();
     await expect.poll(() => page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(2);
     const posts = await page.evaluate(() => (window as any).__channelCouncilPosts);
     expect(posts[0].council).toMatchObject({ strategy: 'escalated', forceEscalation: false, criteriaSource: 'user' });
+    expect(posts[0].council.criteria[0].description).toBe('Check unauthorized channel access.');
     expect(posts[1]).toEqual(posts[0]);
     await expect(composer.getByRole('button', { name: 'Council: off' })).toBeVisible();
     await expect(prompt).toHaveValue('');

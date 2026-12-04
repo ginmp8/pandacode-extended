@@ -24,7 +24,7 @@ export type CouncilCriterionNativeEvidence =
   | { kind: 'reviewed_file_text_contains'; path: string; expectedText: string; skillId?: '' }
   | { kind: 'reviewed_file_json_valid'; path: string; skillId?: '' }
   | { kind: 'reviewed_file_toml_valid'; path: string; skillId?: '' };
-export interface CouncilCriterion { id: string; lens: string; required: boolean; target: number; evidenceRequired?: boolean; nativeEvidence?: CouncilCriterionNativeEvidence }
+export interface CouncilCriterion { id: string; lens: string; description?: string; required: boolean; target: number; evidenceRequired?: boolean; nativeEvidence?: CouncilCriterionNativeEvidence }
 export interface CouncilConfig {
   target: number;
   maxRounds: number;

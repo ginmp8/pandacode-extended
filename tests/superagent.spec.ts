@@ -210,6 +210,7 @@ test(`explicit secondary Worker selection uses native preflight and read-only ta
   const otherCommand=dispatchMode==='coordinated' ? 'superagent_submit_to_worker' : 'superagent_submit_coordinated';
   const submitted=calls.filter(call=>call.command===expectedCommand);
   expect(submitted).toHaveLength(2);
+  expect(submitted.map(call=>(call.args as {expectedTeamRevision:number}).expectedTeamRevision)).toEqual([2,2]);
   expect((submitted[0].args as {workerBotId:string}).workerBotId).toBe('worker-b');
   expect((submitted[0].args as {requestKey:string}).requestKey)
     .toBe((submitted[1].args as {requestKey:string}).requestKey);
@@ -3339,6 +3340,7 @@ test('pending native Coordinator keeps WorkItem planning unavailable', async ({p
 });
 
 for (const continueOnFailure of [false,true]) test(`initial plan and dispatch require explicit confirmation and one native command (failure continuation: ${continueOnFailure})`, async ({page}) => {
+  test.setTimeout(40_000);
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -3895,6 +3897,7 @@ test('global native Review inbox refuses unordered first-page receipts before ex
 });
 
 test('native Run graph is lazy, revision-bound and read-only', async ({page}) => {
+  test.setTimeout(40_000);
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');

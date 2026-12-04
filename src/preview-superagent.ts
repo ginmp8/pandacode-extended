@@ -191,6 +191,7 @@ export async function invokeSuperagent<T>(
     case 'superagent_submit':
     case 'superagent_submit_coordinated':{
       const c=get(args.orchestrationId);if(!c.enabled)throw Error('Orchestration disabled.');
+      if(args.expectedTeamRevision!==c.policyRevision)throw Error('Team revision changed; review the current policy.');
       const t:Ticket={id:crypto.randomUUID(),orchestrationId:c.id,objective:args.objective,
         state:'running',revision:0,evidence:null};
       tickets.set(c.id,[...(tickets.get(c.id)||[]),t]);

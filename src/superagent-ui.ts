@@ -4522,6 +4522,7 @@ let demandArchived = false;
         }
         const admitted = await call<Ticket>(command,{
           orchestrationId:selectedConfig.id, objective, requestKey:key,
+          expectedTeamRevision:reviewed.policyRevision,
           ...(isMulti ? {workerBotId:workerId} : {}),
         });
         // A successful provider dispatch is not a verified Ticket identity.

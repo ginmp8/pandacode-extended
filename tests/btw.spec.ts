@@ -15,7 +15,7 @@ test.beforeEach(async ({ page }) => {
     const marker = /switch\s*\(command\)\s*\{/;
     expect(source).toMatch(marker);
     // The main thread's run is held open; side threads answer like any preview task.
-    const body = source.replace(marker, `(window.__btwCalls ??= []).push({ command, args: structuredClone(args) });
+    const body = source.replace(marker, `(window.__btwCalls ??= []).push({ command, args: structuredClone(args), at: Math.round(performance.now()) });
       if (command === 'send_message' && args.sessionId !== window.__mainId && window.__failSide) throw new Error('Side run failed.');
       if (command === 'send_message' && (args.sessionId === window.__mainId || window.__holdSide)) { session(args.sessionId).status = 'running'; (messages[args.sessionId] ??= []).push({ id: ++id, sessionId: args.sessionId, role: 'user', content: args.text, createdAt: Date.now() }); return; }
       if (command === 'configure_session' && window.__failConfigure) throw new Error('Model unavailable.');
@@ -30,6 +30,22 @@ window.__btwBindMainAccount = sessionId => { previewConnections.tasks[sessionId]
 window.__btwAccountSnapshot = () => structuredClone(previewConnections);
 window.__btwFinish = (sessionId, text) => { const task = session(sessionId); task.status = 'idle'; messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'done', text: '' }); };
 window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id === id), 1); emit('sessions-changed', null); };
+window.__btwSnapshot = () => {
+  const main = window.__mainId;
+  const recent = (window.__btwCalls ?? []).filter(c => ['create_session', 'send_message', 'get_messages', 'architect_start'].includes(c.command)).slice(-24);
+  const involved = new Set(recent.map(c => c.args.sessionId));
+  const tasks = sessions.filter(s => s.id === main || involved.has(s.id) || s.title.startsWith('BTW:')).slice(0, 8);
+  const label = id => id == null ? null : id === main ? 'main' : 'task-' + tasks.findIndex(s => s.id === id);
+  const panel = document.querySelector('.btw-panel');
+  return { at: Math.round(performance.now()), visibility: document.visibilityState,
+    calls: recent.map(c => ({ command: c.command, task: label(c.args.sessionId), at: c.at })),
+    tasks: tasks.map(s => { const rows = messages[s.id] ?? []; return { task: label(s.id), status: s.status, provider: s.provider,
+      userRows: rows.filter(m => m.role === 'user').length, assistantRows: rows.filter(m => m.role === 'assistant').length,
+      timer: timers.has(s.id), activeTool: activeTools.has(s.id) }; }),
+    panel: panel ? { hidden: panel.querySelector('.btw-transcript')?.hidden,
+      savedAnswers: panel.querySelectorAll('.message.agent-message[data-message-id]').length,
+      liveChildren: panel.querySelector('.btw-stream-region')?.childElementCount ?? 0 } : null };
+};
 ` });
   });
   await withPreviewBootDiagnostics(page, async () => {
@@ -40,6 +56,23 @@ window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id 
   await prompt(page).fill('Build the feature');
   await prompt(page).press('Enter');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+});
+
+// Failure-only evidence: keep the assertion, browser timeout, and retry policy intact.
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) return;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const snapshot = await Promise.race([
+      page.evaluate(() => (window as any).__btwSnapshot?.() ?? null),
+      new Promise<null>(resolve => { deadline = setTimeout(() => resolve(null), 1000); }),
+    ]);
+    console.log('[BTW diagnostic]', JSON.stringify(snapshot));
+  } catch {
+    console.log('[BTW diagnostic] snapshot unavailable');
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+  }
 });
 
 test('/btw while the main thread runs opens a side thread without queueing or steering', async ({ page }) => {

@@ -282,6 +282,19 @@ let demandArchived = false;
   let demandPreflight: ManualPreflight | null = null;
   let preflightObjective = '', preflightMode: 'coordinated' | 'direct' = 'coordinated';
   let preflightWorkerId = '';
+  // An unsent Demand and its idempotency/preflight state belong to one Team.
+  // Every navigation path must honor the same boundary, including native
+  // refresh fallback and read-only review/attention/history shortcuts.
+  const resetDemandDraft = () => {
+    demandObjective = ''; demandMode = 'coordinated';
+    taskKey = crypto.randomUUID();
+    selectedDemandWorkerId = ''; demandPreflight = null;
+    preflightObjective = ''; preflightMode = 'coordinated'; preflightWorkerId = '';
+  };
+  const selectDemandTeam = (next: string) => {
+    if (selected !== next) resetDemandDraft();
+    selected = next;
+  };
   // Persist the user's editable preset draft across asynchronous list refreshes.
   let draftPresetName = '', draftPresetTemplate = '', draftWorkerAttemptLimit = 2;
   let draftPresetPurpose = '', draftPresetStrategy = 'balanced';
@@ -1982,9 +1995,7 @@ let demandArchived = false;
     // Never carry its objective, idempotency key, inspector or source state into
     // the new Team, even when a delayed directory refresh changes selection.
     selected = created.id;
-    demandObjective = ''; demandMode = 'coordinated';
-    taskKey = crypto.randomUUID();
-    selectedDemandWorkerId = ''; demandPreflight = null;
+    resetDemandDraft();
     tickets = []; inspectedTicket = ''; ticketDetails = null; threadLinks = [];
     inspectedAssignmentId = ''; rejectingTicket = '';
     olderActivity = []; olderActivityTicketId = ''; olderActivityHasMore = true;
@@ -2067,7 +2078,7 @@ let demandArchived = false;
         reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
       }
       if (!presets.some(config => config.id === selected)) {
-        selected = presets[0]?.id ?? '';
+        selectDemandTeam(presets[0]?.id ?? '');
         selectedDemandWorkerId = ''; demandPreflight = null;
         inspectedTicket = ''; threadLinks = [];
         linkedDecisions = []; linkedDecisionsLoaded = false; linkedDecisionsHasMore = false; roleRoster = null; workerOrder = []; reviewerDraft = []; effectiveTeam = null;
@@ -3043,7 +3054,7 @@ let demandArchived = false;
       const demand = allDemands.find(item => item.id === target.dataset.saOpenDemand) ??
         reviewQueue.find(item => item.id === target.dataset.saOpenDemand);
       if (!demand || !presets.some(item => item.id === demand.orchestrationId)) return;
-      selected = demand.orchestrationId;
+      selectDemandTeam(demand.orchestrationId);
       selectedDemandWorkerId = ''; demandPreflight = null;
       workspaceView = 'runs';
       tickets = []; inspectedTicket = ''; ticketDetails = null; threadLinks = [];
@@ -3307,7 +3318,7 @@ let demandArchived = false;
       if (!presets.some(team => team.id === teamId)) return;
       // A Team shortcut is a read-only navigation request, not an approval.
       // Drop prior Team and decision state before exposing any native controls.
-      selected = teamId;
+      selectDemandTeam(teamId);
       workspaceView = 'review';
       reviewTeamFilter = teamId;
       globalRejection = null; globalAcceptance = null;
@@ -3402,14 +3413,9 @@ let demandArchived = false;
         else render();
         return;
       }
-      selected = next;
+      selectDemandTeam(next);
       clearMemberActivity();
       selectedDemandWorkerId = ''; demandPreflight = null;
-      if (assigning) {
-        // No cross-Team reuse of another user's unsent objective or task key.
-        demandObjective = ''; demandMode = 'coordinated';
-        taskKey = crypto.randomUUID();
-      }
       tickets = [];
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       inspectedAssignmentId = ''; roleRoster = null; workerOrder = []; reviewerDraft = []; effectiveTeam = null;
@@ -3459,7 +3465,8 @@ let demandArchived = false;
       const c = presets.find(item => item.id === target.dataset.saDelete);
       if (c) ask('Delete unused preset ' + c.name + '? Ticket history cannot be deleted.', async () => {
         await call('superagent_delete',{ orchestrationId:c.id, expectedRevision:c.policyRevision });
-        selected = ''; selectedDemandWorkerId = ''; demandPreflight = null;
+        selectDemandTeam('');
+        selectedDemandWorkerId = ''; demandPreflight = null;
         await reload();
       });
       return;

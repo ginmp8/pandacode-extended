@@ -418,6 +418,67 @@ test('Team directory Assign demand opens native scoped Runs without inherited dr
 });
 
 
+for (const route of ['details', 'attention', 'review', 'refresh'] as const) {
+  test(`cross-Team ${route} navigation cannot carry an unsent Demand to another Team`, async ({page}) => {
+    test.setTimeout(60_000);
+    await page.goto('/?bots=sample');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');host.id='sa-team-draft-boundary';document.body.appendChild(host);
+      const first={id:'team-a',name:'Design Team',coordinatorBotId:'router',
+        workerBotId:'worker',enabled:false,policyRevision:1,needsAttentionCount:1};
+      const second={...first,id:'team-b',name:'Build Team'};
+      let teams=[first,second];
+      const calls:string[]=[];
+      const mounted=mountSuperagent(host,async command=>{
+        calls.push(command);
+        if(command==='bots_list')return [
+          {id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false},
+        ] as never;
+        if(command==='superagent_list')return teams as never;
+        if(['superagent_tickets','superagent_all_demands','superagent_team_review_inbox'].includes(command))
+          return [] as never;
+        throw Error('Unexpected native command: '+command);
+      });
+      (window as unknown as {saDraftBoundary:{calls:string[];removeFirst:()=>Promise<void>}})
+        .saDraftBoundary={calls,removeFirst:async()=>{teams=[second];await mounted.refresh();}};
+    });
+    const host=page.locator('#sa-team-draft-boundary');
+    const runs=host.getByRole('button',{name:'Demands / Runs'});
+    const teams=host.getByRole('button',{name:'Teams',exact:true});
+    const objective=host.getByRole('textbox',{name:'Task objective'});
+    const mode=host.getByRole('combobox',{name:'Dispatch'});
+    await runs.click();
+    await expect(host.getByRole('region',{name:'Selected orchestration'})).toContainText('Design Team');
+    await objective.fill('Private draft for Design Team only');
+    await mode.selectOption('direct');
+    await teams.click();
+    // Navigating within the same Team must preserve the local unsent draft.
+    await runs.click();
+    await expect(objective).toHaveValue('Private draft for Design Team only');
+    await expect(mode).toHaveValue('direct');
+    if(route==='refresh'){
+      await page.evaluate(()=>(window as unknown as {saDraftBoundary:{removeFirst:()=>Promise<void>}})
+        .saDraftBoundary.removeFirst());
+    }else{
+      await teams.click();
+      if(route==='details') await host.locator('[data-sa-select="team-b"]').click();
+      if(route==='attention') await host.getByRole('button',{name:'Show Demands needing attention for Build Team'}).click();
+      if(route==='review') await host.getByRole('button',{name:'Review pending decisions for Build Team'}).click();
+      await expect(host).toHaveAttribute('aria-busy','false');
+      await runs.click();
+    }
+    await expect(host.getByRole('region',{name:'Selected orchestration'})).toContainText('Build Team');
+    await expect(objective).toHaveValue('');
+    await expect(mode).toHaveValue('coordinated');
+    await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
+    const calls=await page.evaluate(()=>(window as unknown as {saDraftBoundary:{calls:string[]}})
+      .saDraftBoundary.calls);
+    expect(calls.some(command=>/superagent_(submit|preflight|set_enabled|dispatch|accept)/.test(command))).toBe(false);
+  });
+}
+
 test('Team detail opens scoped native Demand history without dispatch or inherited filters', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
@@ -2019,9 +2080,13 @@ test('cross-Team Demands index is native-backed and opens only the original Team
   await expect(global.locator('.sa-global-demand-list')).toContainText('GitHub intake (historical): owner/repo issue:42');
   await global.getByRole('button',{name:'Board',exact:true}).click();
   await expect(board).toBeVisible();
+  await host.getByRole('textbox',{name:'Task objective'}).fill('Unsent Economy-only objective');
+  await host.getByRole('combobox',{name:'Dispatch'}).selectOption('direct');
   await global.getByRole('button',{name:'Open demand'}).click();
   await expect(host.getByRole('region',{name:'Selected orchestration'}))
     .toContainText('Performance');
+  await expect(host.getByRole('textbox',{name:'Task objective'})).toHaveValue('');
+  await expect(host.getByRole('combobox',{name:'Dispatch'})).toHaveValue('coordinated');
   await expect(host.getByRole('region',{name:'Ticket evidence'}))
     .toContainText('Ticket ID');
   const calls=await page.evaluate(()=>(window as unknown as {saCrossCalls:string[]}).saCrossCalls);

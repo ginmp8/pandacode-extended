@@ -1779,8 +1779,11 @@ pub async fn architect_set_council(
 }
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
-pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<TeamSnapshot> {
-    let team = council::accept(&state, &session_id)?;
+pub async fn architect_council_accept(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
+    expected_revision: Option<u64>,
+) -> Result<TeamSnapshot> {
+    let team = council::accept(&state, &session_id, expected_revision)?;
     emit(&app, &team);
     wake(app);
     Ok(team)

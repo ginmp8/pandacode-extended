@@ -5,7 +5,7 @@ import { teamActive, type CouncilConfig, type CouncilNestedReviewer, type TeamSn
 import type { ProviderId } from './types';
 import { createCouncilCriteriaEditor } from './council-criteria-editor';
 import { createCouncilInspector } from './council-inspector';
-import { COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
+import { COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilAcceptanceArgs, councilAcceptanceNeedsRevision, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
 
 /* Council in the composer: the tray's settings button and panel, and one compact strip inside the prompt box (its state,
  * the reviewers on demand, and what to do next). The Agents flyout shows the same state line and rows. */
@@ -860,11 +860,13 @@ export function createCouncil(host: CouncilHost) {
    *  pressed; done, focus goes to the strip's disclosure (or the prompt once the strip is gone). */
   async function act(sessionId: string, action: 'keep' | 'accept', pressed: HTMLElement): Promise<void> {
     if (actions.get(sessionId)?.busy) return;
+    // Capture before refresh can morph the pressed button to a newer snapshot.
+    const displayedRevision = pressed.dataset.councilRevision;
     actions.set(sessionId, { busy: true, error: '' }); refresh(sessionId);
     let error = '';
     try {
       if (action === 'keep') await host.keepFixing(sessionId);
-      else { const team = await host.call<TeamSnapshot | null>('architect_council_accept', { sessionId }); if (team) host.updated(team); }
+      else { const team = await host.call<TeamSnapshot | null>('architect_council_accept', councilAcceptanceArgs(sessionId, displayedRevision)); if (team) host.updated(team); }
     } catch (cause) {
       error = `${action === 'keep' ? 'Keep fixing' : 'Accept and finish'} did not go through: ${cause instanceof Error ? cause.message : String(cause)}`;
     }
@@ -1010,7 +1012,7 @@ function stripHtml(native: TeamSnapshot): string {
   const canLower = COUNCIL_TARGETS.some(target => target < progress.council.target);
   const used = Math.max(progress.status.round, progress.latest?.number ?? 0);
   const canRaise = COUNCIL_ROUNDS.some(rounds => rounds > used);
-  const next = asks ? `<span class="council-strip-actions" role="group" aria-label="Council needs you"><button type="button" class="ds-btn-primary" data-action="council-keep-fixing"${off}>Keep fixing</button>${canLower ? panelButton('target', 'Lower target') : ''}<button type="button" class="ds-btn" data-action="council-accept"${off}>Accept and finish</button></span>`
+  const next = asks ? `<span class="council-strip-actions" role="group" aria-label="Council needs you"><button type="button" class="ds-btn-primary" data-action="council-keep-fixing"${off}>Keep fixing</button>${canLower ? panelButton('target', 'Lower target') : ''}<button type="button" class="ds-btn" data-action="council-accept"${councilAcceptanceNeedsRevision(progress.council) ? ` data-council-revision="${escape(String(native.revision))}"` : ''}${off}>Accept and finish</button></span>`
     : progress.state === 'limit' && canRaise ? `<span class="council-strip-actions">${panelButton('maxRounds', 'Raise max rounds')}</span>`
     : finished ? '<span class="council-strip-hint">Send a message to continue, or lower the target.</span>'
     : halted ? '<span class="council-strip-hint">Send a message to continue.</span>' : '';

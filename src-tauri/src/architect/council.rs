@@ -1460,14 +1460,22 @@ fn accepted(team: &TeamSnapshot) -> bool {
 }
 /// The user accepts this cycle's scores: the gate lets the lead finish, Council stays on, and the next
 /// cycle reviews as usual. An idle team's lead is woken once to finish.
-pub(super) fn accept(state: &AppState, session_id: &str) -> Result<TeamSnapshot> {
-    accept_at_revision(state, session_id, None)
+pub(super) fn accept(
+    state: &AppState, session_id: &str, expected_revision: Option<u64>,
+) -> Result<TeamSnapshot> {
+    accept_review(state, session_id, expected_revision, false)
 }
 
 /// Channel acceptance must match the snapshot shown to the user, including
 /// the locked native state immediately before any reviewer is stopped.
 pub(super) fn accept_at_revision(
     state: &AppState, session_id: &str, expected_revision: Option<u64>,
+) -> Result<TeamSnapshot> {
+    accept_review(state, session_id, expected_revision, true)
+}
+
+fn accept_review(
+    state: &AppState, session_id: &str, expected_revision: Option<u64>, channel: bool,
 ) -> Result<TeamSnapshot> {
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1476,11 +1484,16 @@ pub(super) fn accept_at_revision(
         return Err("child_council_denied: task-owned reviewer sessions cannot change Council authority or acceptance.".into());
     }
     let mut team = super::load(&store, session_id)?.ok_or("This task has no team.")?;
-    if team.config.council.is_none() {
-        return Err("Council is off for this team.".into());
+    let config = team.config.council.as_ref().ok_or("Council is off for this team.")?;
+    let revision_required = config.requires_bounded_report()
+        || config.criteria_source != CouncilCriteriaSource::Architect;
+    if expected_revision.is_none() && (channel || revision_required) {
+        return Err("A current Council review revision is required before accepting.".into());
     }
     if let Some(expected_revision) = expected_revision {
-        if !super::root_session_allows_council_proof(&store, &team) {
+        // Direct acceptance of a paused task is an explicit user exception,
+        // not native proof. The Channel callback has its stricter live gate.
+        if channel && !super::root_session_allows_council_proof(&store, &team) {
             return Err("Native root Council session is unavailable or revoked.".into());
         }
         if team.revision != expected_revision {

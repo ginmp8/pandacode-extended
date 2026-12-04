@@ -11,6 +11,22 @@ export const COUNCIL_ROUNDS = [3, 5, 10, 25] as const;
 export const COUNCIL_REVIEWERS = [0, 2, 3, 4, 5] as const;
 const DEFAULTS: CouncilConfig = { target: 9, maxRounds: 10, reviewers: 0 };
 
+/** Original automatic/selected-bot parallel Council keeps its legacy acceptance path. */
+export function councilAcceptanceNeedsRevision(council: CouncilConfig): boolean {
+  return (council.strategy ?? 'parallel') !== 'parallel'
+    || (council.criteriaSource ?? 'architect') !== 'architect'
+    || Boolean(council.nestedBotReviewers?.length)
+    || (council.automaticReviewers ?? 0) > 0;
+}
+/** Bind acceptance to the rendered review, never to a freshly fetched replacement. */
+export function councilAcceptanceArgs(sessionId: string, rawRevision: string | undefined): { sessionId: string; expectedRevision?: number } {
+  const expectedRevision = rawRevision === undefined ? undefined : Number(rawRevision);
+  if (rawRevision !== undefined && (!/^\d+$/.test(rawRevision) || !Number.isSafeInteger(expectedRevision))) {
+    throw new Error('Invalid Council review revision. Inspect the current review before accepting.');
+  }
+  return { sessionId, ...(expectedRevision === undefined ? {} : { expectedRevision }) };
+}
+
 export type CouncilSeatWorker = TeamWorker & { council: NonNullable<TeamWorker['council']> };
 /** A round as shown: its seats and their lowest score. Whether it is done is native's to say (`councilStatus`). */
 export interface CouncilRound { number: number; seats: CouncilSeatWorker[]; lowest: number | null }

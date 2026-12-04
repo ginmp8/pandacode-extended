@@ -20,7 +20,10 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
     const body = source.replace(/switch\s*\(command\)\s*\{/, `
       if (command === 'architect_set_council') (window.__councilCalls ??= []).push(structuredClone(args.council));
       if (command === 'architect_start') (window.__councilStarts ??= []).push(args.text);
-      if (command === 'architect_council_accept') (window.__councilAccepts ??= []).push(args.sessionId);
+      if (command === 'architect_council_accept') {
+        (window.__councilAccepts ??= []).push(args.sessionId);
+        (window.__councilAcceptRequests ??= []).push(structuredClone(args));
+      }
       if (command === 'architect_set_council' && ${delay} && (!${JSON.stringify(delaySession)} || args.sessionId === ${JSON.stringify(delaySession)})) await new Promise(done => setTimeout(done, ${delay}));
       if (${JSON.stringify(slow)}[command]) await new Promise(done => setTimeout(done, ${JSON.stringify(slow)}[command]));
       if (window.__hold?.[command]) await window.__hold[command];
@@ -3908,6 +3911,24 @@ test('asking: Accept and finish, then the settled strip can be dismissed until t
   await page.locator('.sidebar').getByText('Make search feel instant').click();
   await expect(button(page)).toBeVisible();
   await expect(strip(page)).toHaveCount(0);
+});
+
+test('strategic direct acceptance submits the displayed review revision and rejects stale intent', async ({ page }) => {
+  await open(page, '/?council=asking', {}, 0, '', {}, undefined, undefined, undefined, { strategy: 'two_phase' });
+  const accept = strip(page).getByRole('button', { name: 'Accept and finish' });
+  await expect(accept).toHaveAttribute('data-council-revision', /^\d+$/);
+  const displayed = Number(await accept.getAttribute('data-council-revision'));
+  await accept.evaluate((element, revision) => {
+    (element as HTMLElement).dataset.councilRevision = String(revision - 1);
+  }, displayed);
+  await accept.click();
+  await expect(strip(page).getByRole('alert')).toContainText('review changed');
+  await expect(strip(page)).toHaveAttribute('data-state', 'asking');
+  await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.[0]?.expectedRevision)).toBe(displayed - 1);
+  await expect(accept).toHaveAttribute('data-council-revision', String(displayed));
+  await accept.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.[1]?.expectedRevision)).toBe(displayed);
+  await expect(strip(page).locator('.council-strip-state')).toContainText('Accepted');
 });
 
 test('an action that fails: all three busy while it runs, then its failure in the strip and focus back on it', async ({ page }) => {

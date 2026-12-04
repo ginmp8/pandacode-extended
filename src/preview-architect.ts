@@ -1,7 +1,7 @@
 import type { CouncilConfig, ModelSelection, TeamConfig, TeamLibrary, TeamMessage, TeamMessagePage, TeamSetup, TeamSnapshot, TeamWorker, WorkerProfile } from './architect-types';
 import type { AgentEvent, Message, MessagePage, ProviderId, ProviderModel, Session } from './types';
 import { workerQueueReason } from './worker-scheduling.ts';
-import { formatScore } from './council.ts';
+import { councilAcceptanceNeedsRevision, formatScore } from './council.ts';
 import type { CouncilStatus } from './architect-types';
 
 interface PreviewHost {
@@ -529,9 +529,15 @@ export function createPreviewArchitect(host: PreviewHost) {
     return publish(team);
   }
   /** `architect_council_accept`: the user accepts this cycle's result; Council stays on. */
-  function councilAccept(sessionId: unknown): TeamSnapshot {
+  function councilAccept(sessionId: unknown, expectedRevision?: unknown): TeamSnapshot {
     const parent = host.parent(sessionId), team = teams.get(parent.id), now = team?.snapshot.councilStatus;
     if (!team || !now || !team.snapshot.config.council) throw new Error('This task has no Council to accept.');
+    if (expectedRevision === undefined && councilAcceptanceNeedsRevision(team.snapshot.config.council)) {
+      throw new Error('A current Council review revision is required before accepting.');
+    }
+    if (expectedRevision !== undefined && expectedRevision !== team.snapshot.revision) {
+      throw new Error('Council review changed; inspect the current result before accepting.');
+    }
     team.snapshot.councilStatus = { ...now, state: 'accepted', notice: null }; team.snapshot.error = null;
     return publish(team);
   }

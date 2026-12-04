@@ -708,8 +708,8 @@ fn lifting_the_ask_with_a_refusal_still_standing_says_it() {
 #[test]
 fn accepting_finishes_this_cycle_and_keeps_council_on() {
     let (state, sid) = resting_asking();
-    assert!(council::accept(&state, "no-such-task").is_err());
-    let team = council::accept(&state, &sid).unwrap();
+    assert!(council::accept(&state, "no-such-task", None).is_err());
+    let team = council::accept(&state, &sid, None).unwrap();
     assert!(team.config.council.is_some());
     assert_eq!(finish_refusal(&team), None);
     let status = team.council_status.clone().unwrap();
@@ -727,7 +727,7 @@ fn accepting_finishes_this_cycle_and_keeps_council_on() {
     assert_ne!(saved(&state, &sid).council_status.unwrap().state, "accepted");
     // With Council off there is nothing to accept.
     council::set(&state, &sid, None).unwrap();
-    assert!(council::accept(&state, &sid).unwrap_err().contains("off"));
+    assert!(council::accept(&state, &sid, None).unwrap_err().contains("off"));
 }
 
 #[test]
@@ -781,7 +781,7 @@ fn accepting_stops_live_reviewers_and_wakes_only_when_it_lifts_a_refusal() {
     let (state, sid) = council_state(on(9.0, 0, 0));
     call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[reviewer_assignment("r1", "ux")]})).unwrap();
     let (_run, mut rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
-    let team = council::accept(&state, &sid).unwrap();
+    let team = council::accept(&state, &sid, None).unwrap();
     assert_eq!((team.workers[0].status.as_str(), team.workers[0].abandoned), ("stopped", true));
     assert!(matches!(rx.try_recv(), Ok(RunInput::Stop)));
     // A cycle that already passes has nothing to wake the lead for.
@@ -790,7 +790,7 @@ fn accepting_stops_live_reviewers_and_wakes_only_when_it_lifts_a_refusal() {
     team.status = "ready".into();
     store_team(&state, &mut team);
     assert_eq!(finish_refusal(&saved(&state, &sid)), None);
-    assert!(council::accept(&state, &sid).unwrap().pending_turn.is_none());
+    assert!(council::accept(&state, &sid, None).unwrap().pending_turn.is_none());
 }
 
 #[test]
@@ -818,7 +818,7 @@ fn accepting_a_paused_team_lifts_the_refusal_and_leaves_resume_to_the_user() {
     let mut team = saved(&state, &sid);
     team.error = Some(format!("The architect ended without dispatching work or finishing. {} Resume to continue.", finish_refusal(&team).unwrap()));
     store_team(&state, &mut team);
-    let team = council::accept(&state, &sid).unwrap();
+    let team = council::accept(&state, &sid, None).unwrap();
     assert_eq!(team.status, "paused");
     assert!(team.pending_turn.is_none(), "Resume continues it, not a wake");
     assert_eq!(team.error.as_deref(), Some("The architect ended without dispatching work or finishing. Resume to continue."));

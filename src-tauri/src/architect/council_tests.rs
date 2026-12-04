@@ -7049,7 +7049,7 @@ fn native_child_reservations_are_isolated_idempotent_and_not_root_approval() {
         assert!(control_state(&state, &child_id, "pause").unwrap_err().contains("child_council_denied"));
         assert!(control_state(&state, &child_id, "resume").unwrap_err().contains("child_council_denied"));
         assert!(council::set(&state, &child_id, None).unwrap_err().contains("child_council_denied"));
-        assert!(council::accept(&state, &child_id).unwrap_err().contains("child_council_denied"));
+        assert!(council::accept(&state, &child_id, None).unwrap_err().contains("child_council_denied"));
         // A forged active status must not open the ordinary native root
         // dispatcher to this task-owned child, even with a matching generation.
         let original = saved(&state, &child_id);
@@ -7731,8 +7731,37 @@ fn channel_acceptance_rejects_superseded_native_snapshot_before_mutation() {
     assert!(denied.contains("review changed"), "{denied}");
     assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
     // Existing direct-task user acceptance remains a separate native path.
-    let accepted = council::accept(&state, &sid).unwrap();
+    let accepted = council::accept(&state, &sid, None).unwrap();
     assert_eq!(accepted.council_accepted, Some(accepted.council_since));
+}
+
+#[test]
+fn strategic_direct_acceptance_requires_current_displayed_revision() {
+    let (state, sid) = state_fixture();
+    let mut team = saved(&state, &sid);
+    let mut policy = on(9.0, 3, 2);
+    policy.strategy = council::CouncilExecutionStrategy::TwoPhase;
+    team.config.council = Some(policy);
+    team.council_since = storage::now();
+    store_team(&state, &mut team);
+    let displayed = saved(&state, &sid).revision;
+    store_team(&state, &mut saved(&state, &sid));
+    let before = serde_json::to_value(saved(&state, &sid)).unwrap();
+    for revision in [None, Some(displayed)] {
+        let denied = council::accept(&state, &sid, revision).unwrap_err();
+        assert!(denied.contains("review revision") || denied.contains("review changed"), "{denied}");
+        assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+    }
+    let current = saved(&state, &sid);
+    turn_change(&state, &sid, "late-direct-accept-write",
+        current.changed_at.max(current.council_since) + 1, &["src/late.rs"], &[]);
+    let denied = council::accept(&state, &sid, Some(current.revision)).unwrap_err();
+    assert!(denied.contains("evidence changed"), "{denied}");
+    assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+    store_team(&state, &mut saved(&state, &sid));
+    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    assert_eq!(accepted.council_accepted, Some(accepted.council_since));
+    assert_eq!(council::status(&accepted).unwrap().state, "accepted");
 }
 
 #[test]
@@ -7773,7 +7802,7 @@ fn user_accepted_root_council_cannot_recover_interrupted_child_reservations() {
     }
     // User acceptance closes this Council cycle's reviewer admission even
     // if the interrupted child has not yet produced a native result.
-    let accepted = council::accept(&state, &sid).unwrap();
+    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
     assert_eq!(accepted.council_accepted, Some(started.council_since));
     let root_before = serde_json::to_value(saved(&state, &sid)).unwrap();
     let reservations_before: Vec<String> = {
@@ -12756,7 +12785,7 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
     // The only way to bypass the missing composite receipt is an explicitly
     // attributed user acceptance; it does not synthesize a passed Council.
     control_state(&state, &sid, "resume").unwrap();
-    council::accept(&state, &sid).unwrap();
+    council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
     let resumed = {
         let store = state.store.lock().unwrap();
         load(&store, &sid).unwrap().unwrap()

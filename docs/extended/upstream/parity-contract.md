@@ -1,5 +1,29 @@
 # Upstream functional parity contract — PandaCode Extended
 
+### 2026-12-04 — Connect state race and storage adaptation review
+
+Frozen source: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); source tree `a07be662133fae8358f52e1e8edbffdef0118f68`. Parent destination: `898b5bd0b77074a4db90bb9485573ebf7e26ece3`. No new upstream delta; the registered structural baseline and all six app identity fields remain unchanged.
+
+### Connect state consistency (0.3.172)
+
+The PandaOS UI now rejects stale device-list results, stale initial status replies and presence events that arrive after Connect is disabled or signed out. Newer presence and status revisions supersede older async results, and a superseded sign-in cannot announce success or focus its stale flow. The existing enabled path remains available; native authorization, defaults and dependency pins are unchanged. Nine focused regression cases are added in `tests/pandaos-connect-state.test.mjs`. An isolated projection of the exact affected action bodies with mocked UI/native boundaries reproduced eight failures before the change and passed all nine after it. Full-module Node, browser and native validation on the published SHA remains pending.
+
+Current source/destination blob pairs reviewed:
+
+| Path | Source blob | Extended blob | Classification / evidence |
+|---|---|---|---|
+| src/pandaos-actions.ts | 9fc496c2c6b67f745a49071eb2fd41d88514d50c | d225bca8529297c84b3d384116adad011d5bb3ff | EXTENDED_CONTROL: revision guards preserve Connect Off and On behavior across pending status, device and presence operations; supersedes prior reviewed pair. |
+| src-tauri/src/schedules/tests.rs | 2f0a5f645883e513d4f31c6185e7679de733cefa | 9ca16a2d24a47ba6a551429fb85cacd4a3cbd71c | EXTENDED_CONTROL: schema 38 compatibility, both v37 variants, creator index repair, retention and rollback regressions; upstream weekly and long-message cases retained. |
+| src-tauri/src/storage.rs | c2289fb0f8e242ab113255df2e8c5b5c6784083f | f934e616bf141f0ae39ca5deb3f9000845900ac2 | EXTENDED_CONTROL: transactional schema 38, cloud/mirror and bot repairs for both v37 layouts; conditional provenance backfill preserves existing local provenance and migrates legacy remoteSaved data. |
+| src-tauri/src/storage/helpers.rs | 7617d37ca7bb9e452183491adbdf18133621ce7b | 441f8ec9c8d2fd69ec15ee95ba65ebdc2248e563 | EXTENDED_DEPENDENCY/CONTROL: rusqlite mutable busy-handler helper and model-audit transaction rollback guard. |
+| src-tauri/src/storage/sessions.rs | ac804818300b3c6c71271a3171b7f0206768efa9 | 9be04723f488b4c47183b93953cc061a4cf5e816 | EXTENDED_ONLY: crate-visible helpers and independent ranking-column check; ordering and immediate transaction retained. |
+| src-tauri/src/storage/tests_migrations.rs | 4d41c21224e8f3ffebbcec8f79bced0c1c46e5b5 | 4ad1df4e05c29289a063b90745820c77970900c9 | EXTENDED_CONTROL: adds v32 migration case preserving task/data/bot MCP, cloud/mirror fields, skills and shared channels. |
+| src-tauri/src/storage/tests_upgrade_safety.rs | 35535c86c96a8bfd9194e1b901bd7771db530369 | 8952e76caaf44c72a062f17b10931816489fc526 | EXTENDED_CONTROL: seeds bot context/history and adjusts v38 projection; known v37 provenance is not backfilled as unknown. |
+
+Current-pair static review coverage: 69/118 divergent source paths. Remaining 49 evidence reviews: Connect/remote/relay (8; next group), bots/agents/MCP/cloud/VM (12), build/dependencies (8), frontend/tests/docs (21). These are review gaps, not a count of missing features or confirmed defects.
+
+Parent push CI [47340871530](https://github.com/ginmp8/pandacode-extended/actions/runs/47340871530) and PR CI [47340882850](https://github.com/ginmp8/pandacode-extended/actions/runs/47340882850): each 10 passed, two browser jobs failed, two macOS jobs pending at inspection. Chromium push reported 244 passed, 16 failed, one flaky; diagnostics show a pending preview stream and absent initial answer in failing BTW scenarios. The timing root cause remains unproven. WebKit PR browser tests passed 255/255, but external PandaOS integrity remains failing. No timeout, assertion or integrity gate was relaxed. Local GitHub DNS prevents checkout; Cargo and gh are unavailable. The last observed six installer artifacts and SBOM are 0.3.165, run [46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311). Functional parity and 0.3.172 installers remain unverified.
+
 ## 2026-12-04 — Current-blob review refresh and remaining acceptance gates
 
 Source HEAD, frozen target and registered structural baseline: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (tree `a07be662133fae8358f52e1e8edbffdef0118f68`, app 0.3.172). Reviewed destination parent: `41d501012b36ca7b82e052e8330406c62958ae63` (tree `d6a30db3d208fe2bf3133b9c6acbd0fce14dae76`). Both recursive inventories are complete. All 2,784 upstream paths are present: 2,666 exact blobs/types/modes, 118 differing blobs, no type/mode differences, 64 Extended-only paths, all six application identity fields aligned. No new source delta or app-version change. Planned Extended 0.12.0 remains DRAFT.

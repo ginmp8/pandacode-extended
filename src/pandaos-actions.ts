@@ -206,6 +206,9 @@ export function createPandaOsActions({ host, state: s, ui }: PandaOsActionsConte
   }
   /** Connect or Disconnect bumps this, so a `refreshBoat` reply that started before them never lands. */
   let boatSeq = 0;
+  // Status events and presence updates win over older in-flight snapshots.
+  let remoteRevision = 0, deviceRevision = 0;
+  const devicesAvailable = () => !s.disposed && s.remote?.signedIn === true && s.remote.connectionEnabled === true;
   function clearSshProbe(): void {
     s.sshProbeSeq++;
     s.sshProbe = { running: false };
@@ -701,8 +704,11 @@ export function createPandaOsActions({ host, state: s, ui }: PandaOsActionsConte
       void openDeviceUrl(mine);
       const status = await host.call<RemoteStatus>('remote_sign_in_finish');
       if (mine !== s.attempt || s.disposed) return;
+      remoteRevision++;
       s.remote = status; s.signIn = undefined; s.signingIn = false;
-      await loadDevices(); announce('Signed in to PandaCode Connect'); syncLive(); focusAfterSignIn(true);
+      await loadDevices();
+      if (mine !== s.attempt || !devicesAvailable()) return;
+      announce('Signed in to PandaCode Connect'); syncLive(); focusAfterSignIn(true);
       return;
     } catch (error) {
       if (mine !== s.attempt || s.disposed) return;
@@ -727,15 +733,22 @@ export function createPandaOsActions({ host, state: s, ui }: PandaOsActionsConte
     void host.call('remote_sign_in_cancel').catch(error => { s.signInError = errorText(error); render(); });
   }
   function onRemoteStatus(status: RemoteStatus): void {
-    if (status.connectionEnabled === false) { s.attempt++; s.signIn = undefined; s.signingIn = false; s.devices = []; s.remote = status; syncLive(); render(); return; }
+    if (s.disposed) return;
+    if (status.connectionEnabled === false) {
+      remoteRevision++; deviceRevision++;
+      s.attempt++; s.signIn = undefined; s.signingIn = false; s.devices = []; s.remote = status; syncLive(); render(); return;
+    }
     if (s.signingIn && !status.signedIn) return;
+    const revision = ++remoteRevision;
     const fromFlow = s.signingIn || Boolean(s.signIn);
     s.remote = status;
     if (status.signedIn) { s.signIn = undefined; s.signingIn = false; }
-    void loadDevices().then(() => { syncLive(); focusAfterSignIn(fromFlow); });
+    void loadDevices().then(() => { if (!s.disposed && revision === remoteRevision) { syncLive(); focusAfterSignIn(fromFlow); } });
   }
   const onPresence = (next: unknown) => {
-    if (Array.isArray(next)) { s.devices = next as RemoteDevice[]; syncLive(); render(); }
+    if (!devicesAvailable() || !Array.isArray(next)) return;
+    deviceRevision++;
+    s.devices = next as RemoteDevice[]; syncLive(); render();
   };
   /* ---------- Clipboard ---------- */
   /** A code block's Copy (`__prompt` is the setup agent prompt). */
@@ -750,7 +763,12 @@ export function createPandaOsActions({ host, state: s, ui }: PandaOsActionsConte
   };
   /* ---------- Loading ---------- */
   async function loadDevices(): Promise<void> {
-    try { s.devices = s.remote?.signedIn && s.remote.connectionEnabled ? await host.call<RemoteDevice[]>('remote_devices') : []; } catch { s.devices = []; }
+    const revision = ++deviceRevision;
+    if (s.disposed) return;
+    if (!devicesAvailable()) { s.devices = []; return; }
+    let devices: RemoteDevice[];
+    try { devices = await host.call<RemoteDevice[]>('remote_devices'); } catch { devices = []; }
+    if (revision === deviceRevision && devicesAvailable()) s.devices = devices;
   }
   /** Retry hands off focus only if the user is still on Retry or the focused element is gone. */
   async function load(user = false): Promise<void> {
@@ -759,13 +777,17 @@ export function createPandaOsActions({ host, state: s, ui }: PandaOsActionsConte
     const startingBoatSeq = boatSeq;
     if (checklistWrites.size) await Promise.all([...checklistWrites.values()].map(write => write.done));
     if (s.disposed) return;
+    const startingRemoteRevision = remoteRevision;
     const [targets, status, connections] = await Promise.allSettled([
       host.call<PandaOsWireSnapshot>('pandaos_load'), host.call<RemoteStatus>('remote_status'),
       host.call<BoatConnection[]>('cloud_connections')]);
     if (s.disposed) return;
     if (targets.status === 'fulfilled') { s.snapshot = fromWireSnapshot(targets.value); s.loadError = ''; }
     else s.loadError = errorText(targets.reason);
-    if (status.status === 'fulfilled') { s.remote = status.value; await loadDevices(); }
+    if (status.status === 'fulfilled' && startingRemoteRevision === remoteRevision) {
+      remoteRevision++;
+      s.remote = status.value; await loadDevices();
+    }
     if (connections.status === 'fulfilled' && startingBoatSeq === boatSeq && !s.boatBusy) {
       s.boat = connections.value.find(item => item.provider === 'boat');
     }

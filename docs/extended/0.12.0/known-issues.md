@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+### Connect stale-state regression
+
+The stale Connect UI state race is addressed by revision guards; complete module and exact-SHA CI verification are outstanding. This is not evidence of unauthorized native remote operations. The BTW Chromium timing issue and external PandaOS bundle integrity failure remain unresolved. See the upstream parity contract for current evidence.
+
 ## 2026-12-04 — Updated acceptance evidence
 
 Source and application identity remain 0.3.172; no upstream delta. See the [current-blob review and remaining gates](../upstream/parity-contract.md#2026-12-04--current-blob-review-refresh-and-remaining-acceptance-gates) for 20 newly pinned hunk comparisons and the remaining evidence-refresh queue. Exact-parent [CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47303386127) passed 12/14, including 4,846 Linux Rust tests and 126 release tests. Chromium BTW timed out at navigation with three saved/rendered replies; the PandaOS external bundle equality check remains failing despite passing eight CLI parser regression tests. These are unresolved acceptance failures, not a reason to remove upstream features, revert the parser fix or weaken tests. Full live Settings/agent acceptance and 0.3.172 installer validation remain open. Extended 0.12.0 remains DRAFT.

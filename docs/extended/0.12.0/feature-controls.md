@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+### Connect state consistency (0.3.172)
+
+The PandaOS UI now rejects stale device-list results, stale initial status replies and presence events that arrive after Connect is disabled or signed out. Newer presence and status revisions supersede older async results, and a superseded sign-in cannot announce success or focus its stale flow. The existing enabled path remains available; native authorization, defaults and dependency pins are unchanged. Nine focused regression cases are added in `tests/pandaos-connect-state.test.mjs`. An isolated projection of the exact affected action bodies with mocked UI/native boundaries reproduced eight failures before the change and passed all nine after it. Full-module Node, browser and native validation on the published SHA remains pending.
+
 ## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
 
 Inherited changes: preserve unreadable saved rows for display, reject unreadable fields for operational actions, keep Stop/Delete functional with damaged rows, rebuild released tracker definitions and active-goal index, protect restart recovery and immediate transactions, retain bot/remote/architect behavior and test browser unreadable-field paths. Keep Extended schema 38 and schedule provenance, model-audit rollback guard, bot profile and cloud management controls. The released tracker test fixture creates the current schema through Store::open, so assertions use SCHEMA_VERSION rather than upstream's literal 37; recovery and rollback assertions remain. Add rusqlite functions as a test-only feature at Extended's existing 0.41.1, not upstream 0.38. Preserve desktop DOMPurify 3.5.0 and other hardened manifest/lock entries. CI keeps all Extended checks and includes the new unreadable-fields spec on both browser jobs.

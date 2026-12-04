@@ -3074,6 +3074,16 @@ pub(super) fn admit_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool> {
         // Only a completely unstarted reservation roster may establish the
         // first pin. Reentrant finish cannot rebind already admitted leaves.
         require_unstarted_child_review(store, root)?;
+        // The finish dispatcher also reaches this path when every currently
+        // issued worker is settled (including an empty or partial root roster).
+        // Parallel child admission still requires every enabled root source
+        // to have an independently authorized first-wave seat.
+        if config.strategy == super::council::CouncilExecutionStrategy::Parallel
+            && config.reviewer_bot_ids.len() + config.automatic_reviewers > 0
+            && !parallel_root_roster_ready(store, &HashMap::new(), root, false)?
+        {
+            return Err("child_council_denied: parallel child admission requires the complete native root reviewer roster.".into());
+        }
         root_artifact_revision(store, root, true)?;
     }
     let mut created = false;
@@ -3510,6 +3520,15 @@ fn occupied_worker_sessions(
 pub(super) fn parallel_root_review_ready(
     store: &Store, agents: &HashMap<String, crate::RunningAgent>, root: &TeamSnapshot,
 ) -> Result<bool> {
+    parallel_root_roster_ready(store, agents, root, true)
+}
+
+// Initial child admission accepts a complete settled roster too, but never
+// treats "no unfinished worker" as proof that all configured seats exist.
+fn parallel_root_roster_ready(
+    store: &Store, agents: &HashMap<String, crate::RunningAgent>, root: &TeamSnapshot,
+    require_pending: bool,
+) -> Result<bool> {
     let Some(config) = root.config.council.as_ref() else { return Ok(false) };
     if config.strategy != super::council::CouncilExecutionStrategy::Parallel
         || config.nested_bot_reviewers.is_empty() || root.council_since <= 0
@@ -3560,7 +3579,7 @@ pub(super) fn parallel_root_review_ready(
         }
         pending |= worker.status != "completed";
     }
-    Ok(pending && direct.len() == config.reviewer_bot_ids.len()
+    Ok((!require_pending || pending) && direct.len() == config.reviewer_bot_ids.len()
         && automatic == config.automatic_reviewers)
 }
 

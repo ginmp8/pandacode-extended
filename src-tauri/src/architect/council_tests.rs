@@ -13901,6 +13901,90 @@ fn child_only_parallel_root_finishes_from_real_revalidated_composite_seats() {
 
 
 #[test]
+fn parallel_child_admission_denies_empty_or_settled_partial_root_roster() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('parallel-required-child','parallel-required-child',?1,'codex','default','plan',?2,?2)",
+            rusqlite::params![project, storage::now()],
+        ).unwrap();
+        let mut root = load(&store, &sid).unwrap().unwrap();
+        let mut config = on(9.0, 3, 0);
+        config.automatic_reviewers = 2;
+        config.nested_bot_reviewers.push(council::CouncilNestedReviewer {
+            escalation_policy: Default::default(),
+            bot_id: "parallel-required-child".into(), child_reviewers: 2,
+            child_target: 9.0, child_max_rounds: 2,
+        });
+        root.config.council = Some(config);
+        root.status = "ready".into();
+        root.round = 0;
+        save(&store, &mut root).unwrap();
+    }
+    let (started, _) = start_state(&state, &sid, "Review all configured parallel sources", None, None).unwrap();
+    let counts = || {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        let requests: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM architect_requests", [], |row| row.get(0),
+        ).unwrap();
+        let sessions: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sessions", [], |row| row.get(0),
+        ).unwrap();
+        let pinned: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_requests WHERE parent_session_id=?1 AND key=?2)",
+            rusqlite::params![&sid, child_council::root_artifact_revision_key(&root)], |row| row.get(0),
+        ).unwrap();
+        (requests, sessions, pinned)
+    };
+    let attempt_finish = || dispatch_state(
+        &state, &sid, started.generation, "pandacode_finish_team",
+        json!({"summary":"Admit the configured parallel sources"}),
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    for completed in 0..=2 {
+        if completed < 2 {
+            let before = counts();
+            assert!(!before.2);
+            let error = attempt_finish().unwrap_err();
+            assert!(error.contains("complete native root reviewer roster"), "{error}");
+            assert_eq!(counts(), before, "partial roster must not pin evidence or allocate child authority");
+        } else {
+            let (pending, _) = attempt_finish().unwrap();
+            assert_eq!(pending["completed"], false);
+            assert!(counts().2, "a complete settled roster may admit its child wave");
+            break;
+        }
+        let (key, lens) = if completed == 0 { ("required-root-a", "correctness") }
+            else { ("required-root-b", "security") };
+        call(&state, &sid, "pandacode_dispatch_workers",
+            json!({"assignments":[reviewer_assignment(key, lens)]})).unwrap();
+        let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(launch.admission.parent, sid);
+        let (run, _) = claim(&state, launch);
+        assert!(run.config.reviewer_boundary);
+        finish(&state, &run, "Independent root review.\nCouncil score: 9.5/10", true);
+    }
+    for _ in 0..2 {
+        let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+        assert_ne!(launch.admission.parent, sid);
+        {
+            let store = state.store.lock().unwrap();
+            store.message(&launch.sid, "assistant",
+                "Independent child review.\nCouncil score: 9.5/10").unwrap();
+        }
+        completed_state(&state, &launch.sid, Some(&launch.admission), true, false, &mut |_| {});
+    }
+    assert_eq!(attempt_finish().unwrap().0["completed"], true);
+    let store = state.store.lock().unwrap();
+    let root = load(&store, &sid).unwrap().unwrap();
+    assert!(verified_council_pass(&store, &root));
+}
+
+#[test]
 fn nested_parallel_admits_complete_root_roster_and_runs_root_while_children_pending() {
     let (state, sid) = state_fixture();
     {

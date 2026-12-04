@@ -331,8 +331,29 @@ test('side /recap stays on its originating task when navigation overtakes slash 
   expect(await calls(page, 'create_session')).toHaveLength(1);
 });
 
+test('a classic side-thread team must be configured in its full thread, never in the main task', async ({ page }) => {
+  const sideId = await openSide(page), main = await mainId(page);
+  await page.evaluate(async id => {
+    const w = window as any, task = w.__btwSession(id);
+    await w.__btwInvoke('architect_configure', {
+      sessionId: id,
+      config: { auto: false,
+        workers: [{ id: 'side-worker', name: 'Side worker', provider: task.provider, model: task.model }],
+        maxParallel: 1, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072 },
+      architect: { provider: task.provider, model: task.model },
+    });
+  }, sideId);
+  await expect.poll(async () => Boolean(await page.evaluate(id =>
+    (window as any).__btwInvoke('architect_get', { sessionId: id }), sideId))).toBe(true);
+  await sideModel(page).click();
+  await expect(page.getByText('Open the side thread as a full thread to configure its team.')).toBeVisible();
+  await expect(picker(page)).toHaveCount(0);
+  expect((await calls(page, 'architect_configure')).some(call => call.args.sessionId === main)).toBe(false);
+});
+
 test('model picker on a side thread with a named team does not configure the main task', async ({ page }) => {
   const sideId = await openSide(page), main = await mainId(page);
+  const mainLabel = await mainTrigger(page).textContent();
   await page.evaluate(async id => {
     const w = window as any, task = w.__btwSession(id);
     await w.__btwInvoke('architect_configure', {
@@ -346,8 +367,14 @@ test('model picker on a side thread with a named team does not configure the mai
   await expect.poll(async () => Boolean(await page.evaluate(id =>
     (window as any).__btwInvoke('architect_get', { sessionId: id }), sideId))).toBe(true);
   await sideModel(page).click();
-  await expect(page.getByText('Open the side thread as a full thread to configure its team.')).toBeVisible();
+  await picker(page).getByRole('option', { name: 'Claude Code · Claude Opus 5', exact: true }).click();
+  await expect(sideModel(page)).toContainText('Claude Opus 5');
+  await expect.poll(async () => await page.evaluate(id =>
+    (window as any).__btwInvoke('architect_get', { sessionId: id }), sideId)).toBeNull();
+  expect((await calls(page, 'architect_configure')).filter(call => call.args.config === null).map(call => call.args.sessionId)).toEqual([sideId]);
   expect((await calls(page, 'architect_configure')).some(call => call.args.sessionId === main)).toBe(false);
+  expect((await calls(page, 'configure_session')).map(call => call.args.sessionId)).toEqual([sideId]);
+  expect(await mainTrigger(page).textContent()).toBe(mainLabel);
 });
 
 /** Each top-level transcript row, minus the panel's own Insert button and live/team hosts. */

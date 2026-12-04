@@ -841,3 +841,26 @@ fn due_resumes_leave_out_only_an_unaddressable_task() {
         VALUES(X'FE',?1,'Bad id','claude','model','ask','idle',1,1,1,1)", [&task.project_id]).unwrap();
     assert_eq!(store.due_limit_resumes(2).unwrap(), [task.id.as_str()]);
 }
+
+#[test]
+fn empty_draft_cleanup_keeps_unknown_routes_and_mistyped_history_keys() {
+    let (store, task) = empty_session();
+    store.mark_draft(&task.id).unwrap();
+    store.db.execute("UPDATE sessions SET remote_device=X'FF' WHERE id=?1", [&task.id]).unwrap();
+    assert!(!store.is_empty_draft(&task.id).unwrap());
+    assert_eq!(store.discard_empty_drafts().unwrap(), 0);
+    store.db.execute("UPDATE sessions SET remote_device=NULL WHERE id=?1", [&task.id]).unwrap();
+    store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(CAST(?1 AS BLOB),'assistant','saved',1)", [&task.id]).unwrap();
+    assert!(!store.is_empty_draft(&task.id).unwrap());
+    assert_eq!(store.discard_empty_drafts().unwrap(), 0);
+}
+
+#[test]
+fn missing_session_lookup_refuses_a_mistyped_identity() {
+    let (store, task) = empty_session();
+    store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    store.db.execute("UPDATE sessions SET id=CAST(id AS BLOB) WHERE id=?1", [&task.id]).unwrap();
+    assert!(store.missing_sessions(&[task.id.clone(), "missing".into()]).is_err());
+    assert_eq!(store.missing_sessions(&["missing".into()]).unwrap(), ["missing"]);
+}

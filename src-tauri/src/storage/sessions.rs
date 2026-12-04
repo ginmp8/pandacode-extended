@@ -2,7 +2,7 @@
 
 use super::helpers::active_team_snapshot;
 use super::sql::{
-    DISCARD_EMPTY_DRAFTS_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
+    DISCARD_EMPTY_DRAFTS_SQL, IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
 };
 use super::{
     id, now, resolve_workspace_root, valid_permission_mode, ContextUsage, Project, RemoteDevice,
@@ -404,7 +404,7 @@ impl Store {
 
     /// Whether a task is still an unsent draft with no saved history.
     pub fn is_empty_draft(&self, sid: &str) -> Result<bool> {
-        self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1))").and_then(|mut statement| statement.query_row([sid], |r| r.get(0))).map_err(|e| e.to_string())
+        self.db.prepare_cached(IS_EMPTY_DRAFT_SQL).and_then(|mut statement| statement.query_row([sid], |r| r.get(0))).map_err(|e| e.to_string())
     }
 
     /// The ids among `ids` with no session row at all (drafts, archived tasks and architect
@@ -420,7 +420,9 @@ impl Store {
         let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
         let mut stmt = self
             .db
-            .prepare_cached("SELECT value FROM json_each(?1) WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=json_each.value) ORDER BY key")
+            // An ID with matching bytes but the wrong storage class fails the strict read below.
+            .prepare_cached("SELECT COALESCE(s.id,j.value) FROM json_each(?1) j LEFT JOIN sessions s ON s.id IN (j.value,CAST(j.value AS BLOB))
+                             WHERE s.rowid IS NULL OR typeof(s.id)<>'text' ORDER BY j.key")
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([json], |r| r.get(0)).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())

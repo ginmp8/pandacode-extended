@@ -1177,11 +1177,12 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         .find(|attempt| attempt.state == "finished"
             && attempt.result == ticket.evidence)
         .map(|attempt| attempt.session_id.as_str()).unwrap_or_default();
-    let finalization_gate = if ticket.state != "waiting_approval" {
+    let finalization_gate = if !matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review") {
         "not_pending"
     } else if has_unsettled_assignment(store, &ticket)? {
         "assignment_inconsistent"
-    } else if council_adapter::requires_task_review(store, ticket_id, candidate_session)? {
+    } else if ticket.state == "waiting_review"
+        || council_adapter::requires_task_review(store, ticket_id, candidate_session)? {
         "council_required"
     } else if unresolved_external_effects > 0 {
         "effects_unresolved"
@@ -5311,7 +5312,7 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
 }
 
 /// A provider turn is evidence for a task, not its approval. The only successful
-/// transition here is running -> waiting_approval; native human acceptance is separate.
+/// Worker evidence moves to waiting_approval or waiting_review; acceptance is separate.
 pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool, text: &str) -> Result<bool> {
     // A callback may arrive twice, after Stop, or after process restart.
     // Result, Ticket revision and audit must settle in one transaction; an
@@ -5460,7 +5461,9 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         else if !successful { "failed" }
         else if trimmed.is_empty() { "inconclusive" }
         else if coordinator { "queued" }
-        else { "waiting_approval" };
+        else if council_adapter::requires_task_review(store, &task_id, session_id)? {
+            "waiting_review"
+        } else { "waiting_approval" };
     // A stale, revoked or remapped task may transition to blocked, but its
     // provider output must not survive as trusted worker evidence or an
     // assignment result consumed by later review/recovery paths.
@@ -5484,7 +5487,7 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // Atomically pin the native Council cycle and exact finished artifact,
     // when this worker session already has a Council team. This is advisory:
     // an unrelated or previously completed Council round never approves it.
-    if next == "waiting_approval" {
+    if next == "waiting_review" {
         council_adapter::bind_finished(store, &task_id, &assignment_id, session_id)?;
     }
     tx.execute(

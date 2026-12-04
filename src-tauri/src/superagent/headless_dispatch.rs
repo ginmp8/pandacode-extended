@@ -936,7 +936,7 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
             AND b.confirmed_revision=r.expected_revision AND a.bot_id<>o.coordinator_bot_id
             AND ((t.state='running' AND t.active_assignment_id=a.id AND a.state='running'
                   AND t.revision=r.expected_revision+1)
-              OR (t.state='waiting_approval' AND t.active_assignment_id IS NULL AND a.state='finished'
+              OR (t.state IN ('waiting_approval','waiting_review') AND t.active_assignment_id IS NULL AND a.state='finished'
                   AND t.revision=r.expected_revision+2 AND a.result=t.evidence
                   AND length(trim(a.result))>0))
             AND budget.policy_revision=t.policy_revision AND typeof(budget.max_worker_attempts)='integer'

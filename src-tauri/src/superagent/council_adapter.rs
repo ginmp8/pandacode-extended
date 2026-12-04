@@ -78,7 +78,7 @@ pub(super) fn bind_finished(
         return Ok(());
     }
     let ticket = super::get_ticket(store, ticket_id)?;
-    if ticket.state != "waiting_approval" || ticket.evidence.as_deref().is_none_or(str::is_empty) {
+    if ticket.state != "waiting_review" || ticket.evidence.as_deref().is_none_or(str::is_empty) {
         return Ok(());
     }
     // A caller cannot bind a coordinator plan, another ticket's assignment,
@@ -325,7 +325,16 @@ mod tests {
         assert!(observed.frozen_assignment_id.is_some());
         assert!(!observed.native_pass_verified);
         assert!(!observed.review_started_after_binding);
-        assert_eq!(saved.state,"waiting_approval");
+        assert_eq!(saved.state,"waiting_review");
+        let snapshot = superagent::ticket_snapshot(&store, &saved.id, 10).unwrap();
+        assert_eq!(snapshot.finalization_gate, "council_required");
+        assert!(superagent::accept(&store, &saved.id, saved.revision).is_err());
+        assert!(!superagent::on_run_finished(&store, &session, true, "Replay").unwrap());
+        assert_eq!(superagent::get_ticket(&store, &saved.id).unwrap().revision, saved.revision);
+        let inbox = superagent::list_review_inbox(&store, 200).unwrap();
+        assert!(inbox.iter().any(|row| row.id == saved.id && row.state == "waiting_review"));
+        let read_only = superagent::list_headless_review_inbox(&store.path).unwrap();
+        assert!(read_only.contains("await_fresh_task_bound_native_council"));
 
         // Even if a stale Council team reports a passing label, it cannot
         // complete a Ticket or bypass its native evidence/authority checks.
@@ -335,7 +344,7 @@ mod tests {
              WHERE session_id=?1", [&session],
         ).unwrap();
         assert!(!inspect(&store,&saved).unwrap().unwrap().native_pass_verified);
-        assert_eq!(superagent::get_ticket(&store,&saved.id).unwrap().state,"waiting_approval");
+        assert_eq!(superagent::get_ticket(&store,&saved.id).unwrap().state,"waiting_review");
 
         // Changing the native Council cycle, frozen policy or ticket revision
         // invalidates the bind without recycling the old passing observation.
@@ -430,7 +439,12 @@ mod tests {
         assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
         assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
         assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().state,
-            "waiting_approval");
+            "waiting_review");
+        assert_eq!(superagent::ticket_snapshot(&store, &ticket.id, 10).unwrap().finalization_gate,
+            "council_required");
+        let (stopped, _) = superagent::stop(&store, &ticket.id).unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert!(!superagent::on_run_finished(&store, &session, true, "Late result").unwrap());
     }
 
     #[test]

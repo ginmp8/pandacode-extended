@@ -291,8 +291,13 @@ let demandArchived = false;
     selectedDemandWorkerId = ''; demandPreflight = null;
     preflightObjective = ''; preflightMode = 'coordinated'; preflightWorkerId = '';
   };
+  // Preserve only a failed roster refresh's read intent, never its data.
+  let retryRosterFor = '';
   const selectDemandTeam = (next: string) => {
-    if (selected !== next) resetDemandDraft();
+    if (selected !== next) {
+      resetDemandDraft();
+      retryRosterFor = '';
+    }
     selected = next;
   };
   // Persist the user's editable preset draft across asynchronous list refreshes.
@@ -1996,6 +2001,7 @@ let demandArchived = false;
     // the new Team, even when a delayed directory refresh changes selection.
     selected = created.id;
     resetDemandDraft();
+    retryRosterFor = '';
     tickets = []; inspectedTicket = ''; ticketDetails = null; threadLinks = [];
     inspectedAssignmentId = ''; rejectingTicket = '';
     olderActivity = []; olderActivityTicketId = ''; olderActivityHasMore = true;
@@ -2079,7 +2085,8 @@ let demandArchived = false;
 
   async function loadNativeSnapshot(): Promise<void> {
     nativeSnapshotGeneration++;
-    const reloadRosterFor = roleRoster?.orchestrationId;
+    const reloadRosterFor = roleRoster?.orchestrationId ?? retryRosterFor;
+    retryRosterFor = '';
     // Retire the old roster even if a directory or Ticket read fails before
     // reaching the membership read. A failed refresh cannot preserve authority.
     roleRoster = null; workerOrder = []; reviewerDraft = [];
@@ -2156,6 +2163,10 @@ let demandArchived = false;
       }
       error = '';
     } catch (cause) {
+      // A failed reload must not retain any roster read during the attempt.
+      // Retry only the same Team's read on the next successful directory load.
+      if (reloadRosterFor && reloadRosterFor === selected) retryRosterFor = selected;
+      roleRoster = null; workerOrder = []; reviewerDraft = [];
       effectiveTeam = null; clearMemberActivity();
       error = cause instanceof Error ? cause.message : String(cause);
     }

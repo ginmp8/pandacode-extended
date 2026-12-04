@@ -4340,9 +4340,23 @@ test('failed native directory refresh removes obsolete Team member activity unti
   await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toHaveCount(0);
   await expect(roles.getByRole('region',{name:'Team member activity'})).toHaveCount(0);
   await expect(roles.getByRole('button',{name:'Open demand for assignment a-new'})).toHaveCount(0);
+  await expect(roles.getByRole('button',{name:'Load native members'})).toBeVisible();
+  // A second failed refresh must not consume the user's read-only reload intent.
+  await page.evaluate(()=>
+    (window as unknown as {saMemberRefreshControl:{fail:()=>Promise<void>}})
+      .saMemberRefreshControl.fail());
+  await expect(host.getByRole('alert')).toContainText('Native Team directory unavailable');
+  await expect(roles.getByRole('region',{name:'Team member activity'})).toHaveCount(0);
   await page.evaluate(()=>
     (window as unknown as {saMemberRefreshControl:{refresh:()=>Promise<void>}})
       .saMemberRefreshControl.refresh());
+  await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toHaveCount(0);
+  await expect(roles.getByRole('region',{name:'Team member activity'})).toHaveCount(0);
+  const refreshed=await page.evaluate(()=>
+    (window as unknown as {saMemberActivityEvidence:()=>{seen:{command:string;args?:Record<string,unknown>}[]}})
+      .saMemberActivityEvidence().seen);
+  expect(refreshed.filter(item=>item.command==='superagent_roster').map(item=>item.args?.orchestrationId))
+    .toEqual(['team','team']);
   await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
   await roles.getByRole('button',{name:'View activity for Worker'}).click();
   await expect(roles.getByRole('region',{name:'Team member activity'})).toContainText('ticket-new');

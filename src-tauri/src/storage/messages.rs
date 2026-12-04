@@ -52,6 +52,7 @@ pub(super) fn strict_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>, wh
     rows.map(|row| {
         row.map_err(|error| match error {
             rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::Utf8Error(..)
             | rusqlite::Error::InvalidColumnType(..)
             | rusqlite::Error::IntegralValueOutOfRange(..) => format!("{what} is unreadable."),
             error => error.to_string(),

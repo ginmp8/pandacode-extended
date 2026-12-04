@@ -7413,11 +7413,15 @@ async function action(name: string, element: HTMLElement): Promise<void> {
           && message.council?.sessionId === taskId && message.council.cycleId === cycleId
           && message.council.artifactRevision === revision;
       };
+      // Validate the live DOM only when capturing the click. A native refresh
+      // may replace the row while the report's authority check is in flight.
+      // After that point the frozen intent and current native delivery, not
+      // the lifetime of a DOM node, authorize navigation.
       const intent = ++sharedChannelSettingsIntent;
       const isCurrent = () => intent === sharedChannelSettingsIntent && state.sharedChannelId === channelId
-        && element.isConnected && row?.closest<HTMLElement>('.bc-channel')?.dataset.channelId === channelId
-        && element.dataset.sessionId === taskId && matchesDelivery(state.sharedChannelDetail);
-      if (!isCurrent()) break;
+        && matchesDelivery(state.sharedChannelDetail);
+      if (!element.isConnected || row?.closest<HTMLElement>('.bc-channel')?.dataset.channelId !== channelId
+        || element.dataset.sessionId !== taskId || !isCurrent()) break;
       // A DOM session ID is not authority to open an ordinary/private task.
       // Re-read the owning native delivery before navigating, including pending
       // and interrupted reports that cannot yet produce a verified receipt.

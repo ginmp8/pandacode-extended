@@ -2083,7 +2083,14 @@ test.describe('shared bot channels', () => {
     await expect(page.locator('#toast')).toHaveText('This Council delivery report is unavailable.');
     await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
     await page.evaluate(() => { (window as any).__denyReportDetail = false; });
-    await report.click();
+    // A valid click owns a frozen delivery intent. Replace the rendered row
+    // synchronously while its asynchronous native authority read is pending,
+    // as an ordinary Channel refresh can do.
+    await report.evaluate(button => {
+      const row = button.closest('.bc-assigned')!;
+      (button as HTMLButtonElement).click();
+      row.replaceWith(row.cloneNode(true));
+    });
     await expect(channel).toHaveCount(0);
     await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   });

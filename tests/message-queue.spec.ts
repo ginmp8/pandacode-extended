@@ -42,6 +42,10 @@ test.beforeEach(async ({ page }) => {
   // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
   await withPreviewBootDiagnostics(page, async () => {
     await page.goto('/');
+    // Queue scenarios drive the known local preview task, not the default-selection policy.
+    // Select it through the same UI as a user and wait for its own composer to be mounted.
+    await page.locator('.task-item[data-id="session-1"]').click();
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
     await expect(prompt(page)).toBeEnabled();
   });
   await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);

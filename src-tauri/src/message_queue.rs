@@ -111,21 +111,21 @@ pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
 
 /// Reorders a task's queue to `ids`, which must name exactly its current entries.
 pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result<Vec<QueuedMessage>> {
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
-    let mut requested = ids.to_vec();
-    current.sort();
-    requested.sort();
-    if current != requested {
-        return Err("The queue changed. Try reordering again.".into());
-    }
-    {
+    // The membership check reads before the updates write, so take the write lock up front.
+    store.in_transaction_immediate(|| {
+        let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
+        let mut requested = ids.to_vec();
+        current.sort();
+        requested.sort();
+        if current != requested {
+            return Err("The queue changed. Try reordering again.".into());
+        }
         let mut update = store.db.prepare_cached("UPDATE queued_messages SET position=?2 WHERE id=?1").map_err(|e| e.to_string())?;
         for (position, id) in ids.iter().enumerate() {
             update.execute(params![id, position as i64]).map_err(|e| e.to_string())?;
         }
-    }
-    transaction.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
     list(store, Some(session_id))
 }
 
@@ -594,5 +594,100 @@ mod tests {
         assert!(add(&store, &task, "one too many", &json!([])).is_err());
         store.db.execute("DELETE FROM sessions WHERE id=?1", [&task]).unwrap();
         assert!(list(&store, None).unwrap().is_empty(), "deleting a task removes its queue");
+    }
+
+    fn texts(store: &Store, task: &str) -> Vec<String> {
+        list(store, Some(task)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    /// Three queued entries, `first`, `second` and `third`, by id.
+    fn three_queued(store: &Store, task: &str) -> [String; 3] {
+        ["first", "second", "third"].map(|text| add(store, task, text, &json!([])).unwrap().id)
+    }
+
+    #[test]
+    fn reorder_nests_as_a_savepoint_in_an_open_transaction() {
+        let (store, task) = store();
+        let [first, second, third] = three_queued(&store, &task);
+        store.db.execute_batch("BEGIN").unwrap();
+        store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&task]).unwrap();
+        // The second position update fails after the first already ran.
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_reorder BEFORE UPDATE OF position ON main.queued_messages WHEN NEW.position=1
+             BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+        ).unwrap();
+        let order = [third.clone(), first.clone(), second.clone()];
+        let error = reorder(&store, &task, &order).unwrap_err();
+        assert!(error.contains("injected failure"), "{error}");
+        assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
+        assert_eq!(texts(&store, &task), ["first", "second", "third"], "the first update was rolled back with its savepoint");
+
+        store.db.execute_batch("DROP TRIGGER temp.fail_reorder").unwrap();
+        reorder(&store, &task, &order).unwrap();
+        assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
+        store.db.execute_batch("COMMIT").unwrap();
+        assert_eq!(texts(&store, &task), ["third", "first", "second"]);
+        let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&task], |row| row.get(0)).unwrap();
+        assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
+    }
+
+    /// A file store with one task, in a directory removed when dropped.
+    struct FileStore {
+        store: Store,
+        task: String,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for FileStore {
+        fn drop(&mut self) {
+            if let Some(directory) = self.path.parent() {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
+    }
+
+    fn file_store(tag: &str) -> FileStore {
+        let directory = std::env::temp_dir().join(format!("pandacode-{tag}-{}", crate::storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+        FileStore { store, task, path }
+    }
+
+    #[test]
+    fn reorder_under_another_writer_fails_busy_without_writing() {
+        let fixture = file_store("reorder-busy");
+        let (store, task) = (&fixture.store, fixture.task.as_str());
+        let [first, second, third] = three_queued(store, task);
+        store.db.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let started = std::time::Instant::now();
+        let error = reorder(store, task, &[third, first, second]).unwrap_err();
+        assert!(error.contains("locked") || error.contains("busy"), "{error}");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40), "it waited for the busy timeout");
+        assert!(store.db.is_autocommit(), "the failed BEGIN IMMEDIATE left no transaction open");
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(texts(store, task), ["first", "second", "third"], "nothing was written");
+    }
+
+    #[test]
+    fn reorder_waits_for_another_writer_then_reads_its_commit() {
+        let mut fixture = file_store("reorder-wait");
+        let (store, task) = (&mut fixture.store, fixture.task.as_str());
+        let [first, second, third] = three_queued(store, task);
+        // The competing transaction commits only when this connection requests its write lock.
+        let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.execute("UPDATE sessions SET title='Writer' WHERE id=?1", [task]).unwrap();
+        store.commit_writer_on_busy(writer);
+
+        let order = reorder(store, task, &[third, first, second]).expect("it waits for the lock instead of failing");
+        assert_eq!(order.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
+        let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [task], |row| row.get(0)).unwrap();
+        assert_eq!(title, "Writer");
     }
 }

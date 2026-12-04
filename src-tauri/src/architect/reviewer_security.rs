@@ -236,6 +236,9 @@ struct ReviewerAuthority {
     /// automatic/selected parallel Councils may consume that legacy format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seat_context: Option<ReviewerSeatContext>,
+    /// Native session pinned at issuance; legacy grants are not retroactively upgraded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_session_id: Option<String>,
     /// Native child leaves bind their exact issued review prompt without
     /// duplicating its contents. Older unbound child grants require a fresh task;
     /// root reviewer grants do not use this field.
@@ -269,6 +272,13 @@ fn assignment_digest(assignment: &str) -> String {
     format!("{:x}", Sha256::digest(assignment.as_bytes()))
 }
 
+fn native_owner_session(store: &Store, parent: &str, seat: &str) -> Result<Option<String>> {
+    store.db.query_row(
+        "SELECT session_id FROM architect_workers WHERE parent_session_id=?1 AND worker_id=?2",
+        params![parent, seat], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())
+}
+
 fn record_authority(
     store: &Store, parent: &str, binding: &ReviewerBinding, child_assignment: Option<&str>,
 ) -> Result<()> {
@@ -276,6 +286,7 @@ fn record_authority(
         council_cycle_id: binding.council_cycle_id.clone(),
         seat_id: binding.seat_id.clone(),
         seat_context: Some(ReviewerSeatContext::from_binding(binding)),
+        native_session_id: native_owner_session(store, parent, &binding.seat_id)?,
         child_assignment_sha256: child_assignment.map(assignment_digest),
         artifact_revision: binding.artifact_revision.clone(),
         tool_policy: binding.snapshot.tool_policy.clone(),
@@ -319,6 +330,12 @@ fn validate_issued_authority_with_assignment(
                 || original.required_reviewers != binding.required_reviewers
             {
                 return Err("reviewer_session_mismatch: saved review revision or grant differs from native authorization.".into());
+            }
+            if original.native_session_id.is_some()
+                && native_owner_session(store, parent, &binding.seat_id)?.as_deref()
+                    != original.native_session_id.as_deref()
+            {
+                return Err("reviewer_session_mismatch: native reviewer authority belongs to a different session.".into());
             }
             if let Some(assignment) = child_assignment {
                 if original.child_assignment_sha256.as_deref()
@@ -404,6 +421,7 @@ pub(crate) fn authorize_user_grants(
         council_cycle_id: binding.council_cycle_id.clone(),
         seat_id: binding.seat_id.clone(),
         seat_context: Some(ReviewerSeatContext::from_binding(binding)),
+        native_session_id: native_owner_session(store, parent, &binding.seat_id)?,
         child_assignment_sha256: None,
         artifact_revision: binding.artifact_revision.clone(),
         tool_policy: binding.snapshot.tool_policy.clone(),

@@ -17327,6 +17327,31 @@ fn opt_in_root_review_requires_exclusive_native_authority_before_launch_and_call
             *historical.workers.last_mut().unwrap() = previous;
             assert!(require_composed_root_reviewer_authority(&store, &historical, worker).is_err());
             assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
+            // Even rewriting the durable owner link and the worker snapshot
+            // cannot transfer an issued grant to a fresh matching session.
+            let substitute = store.create_session(
+                &original.project_id, &original.provider, &original.model, &original.mode,
+            ).unwrap();
+            store.db.execute(
+                "UPDATE sessions SET worktree_path=?2,worktree_branch=?3 WHERE id=?1",
+                rusqlite::params![&substitute.id, &original.worktree_path, &original.worktree_branch],
+            ).unwrap();
+            store.db.execute(
+                "UPDATE architect_workers SET session_id=?3 WHERE parent_session_id=?1 AND worker_id=?2",
+                rusqlite::params![&sid, &worker.id, &substitute.id],
+            ).unwrap();
+            let mut rebound = scheduled.clone();
+            let rebound_worker = rebound.workers.iter_mut().find(|w| w.id == worker.id).unwrap();
+            rebound_worker.session_id = substitute.id.clone();
+            assert!(reviewer_security::validate_recorded_authority(&store, &sid, binding).is_err());
+            assert!(require_composed_root_reviewer_authority(
+                &store, &rebound, rebound.workers.iter().find(|w| w.id == worker.id).unwrap(),
+            ).is_err(), "changing both mutable ownership records cannot transfer authority");
+            store.db.execute(
+                "UPDATE architect_workers SET session_id=?3 WHERE parent_session_id=?1 AND worker_id=?2",
+                rusqlite::params![&sid, &worker.id, &action.sid],
+            ).unwrap();
+            assert!(reviewer_security::validate_recorded_authority(&store, &sid, binding).is_ok());
             let assert_denied = || {
                 assert!(validate_admission(&store, &action.sid, Some(&action.admission)).is_err());
                 assert!(reviewer_policy(&store, &action.sid, Some(&action.admission)).is_err());

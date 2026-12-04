@@ -19,12 +19,12 @@ export function councilAcceptanceNeedsRevision(council: CouncilConfig): boolean 
     || (council.automaticReviewers ?? 0) > 0;
 }
 /** Bind acceptance to the rendered review, never to a freshly fetched replacement. */
-export function councilAcceptanceArgs(sessionId: string, rawRevision: string | undefined): { sessionId: string; expectedRevision?: number } {
+export function councilAcceptanceArgs(sessionId: string, rawRevision: string | undefined, reason?: string): { sessionId: string; expectedRevision?: number; reason?: string } {
   const expectedRevision = rawRevision === undefined ? undefined : Number(rawRevision);
   if (rawRevision !== undefined && (!/^\d+$/.test(rawRevision) || !Number.isSafeInteger(expectedRevision))) {
     throw new Error('Invalid Council review revision. Inspect the current review before accepting.');
   }
-  return { sessionId, ...(expectedRevision === undefined ? {} : { expectedRevision }) };
+  return { sessionId, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(reason === undefined ? {} : { reason }) };
 }
 
 export type CouncilSeatWorker = TeamWorker & { council: NonNullable<TeamWorker['council']> };

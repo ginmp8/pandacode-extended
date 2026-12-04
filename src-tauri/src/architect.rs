@@ -1790,9 +1790,12 @@ pub async fn architect_set_council(
 #[tauri::command]
 pub async fn architect_council_accept(
     app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
-    expected_revision: Option<u64>,
+    expected_revision: Option<u64>, reason: Option<String>,
 ) -> Result<TeamSnapshot> {
-    let team = council::accept(&state, &session_id, expected_revision)?;
+    let team = match reason.as_deref() {
+        Some(reason) => council::accept_with_reason(&state, &session_id, expected_revision, reason)?,
+        None => council::accept(&state, &session_id, expected_revision)?,
+    };
     emit(&app, &team);
     wake(app);
     Ok(team)

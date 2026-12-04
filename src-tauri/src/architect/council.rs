@@ -1474,6 +1474,12 @@ struct DirectAcceptancePin {
     displayed_revision: u64,
     artifact: String,
     actor: String,
+    reason: String,
+}
+
+fn valid_acceptance_reason(reason: &str) -> bool {
+    reason == reason.trim() && (8..=1024).contains(&reason.chars().count())
+        && !reason.chars().any(char::is_control)
 }
 
 fn direct_acceptance_prefix(team: &TeamSnapshot) -> String {
@@ -1512,6 +1518,7 @@ pub(super) fn direct_acceptance_refusal(store: &storage::Store, team: &TeamSnaps
             let pin: DirectAcceptancePin = serde_json::from_str(&content).map_err(|error| error.to_string())?;
             return Ok(kind == "direct_council_acceptance" && owner == team.session_id
                 && pin.actor == "local_user"
+                && valid_acceptance_reason(&pin.reason)
                 && key == format!("{}{:020}", direct_acceptance_prefix(team), pin.displayed_revision)
                 && pin.displayed_revision < team.revision
                 && pin.artifact == direct_acceptance_artifact(store, team)?);
@@ -1533,7 +1540,13 @@ pub(super) fn direct_acceptance_refusal(store: &storage::Store, team: &TeamSnaps
 pub(super) fn accept(
     state: &AppState, session_id: &str, expected_revision: Option<u64>,
 ) -> Result<TeamSnapshot> {
-    accept_review(state, session_id, expected_revision, false)
+    accept_review(state, session_id, expected_revision, false, None)
+}
+
+pub(super) fn accept_with_reason(
+    state: &AppState, session_id: &str, expected_revision: Option<u64>, reason: &str,
+) -> Result<TeamSnapshot> {
+    accept_review(state, session_id, expected_revision, false, Some(reason))
 }
 
 /// Channel acceptance must match the snapshot shown to the user, including
@@ -1541,17 +1554,31 @@ pub(super) fn accept(
 pub(super) fn accept_at_revision(
     state: &AppState, session_id: &str, expected_revision: Option<u64>,
 ) -> Result<TeamSnapshot> {
-    accept_review(state, session_id, expected_revision, true)
+    accept_review(state, session_id, expected_revision, true, None)
 }
 
 fn accept_review(
     state: &AppState, session_id: &str, expected_revision: Option<u64>, channel: bool,
+    reason: Option<&str>,
 ) -> Result<TeamSnapshot> {
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     super::refuse_mirror(&store, session_id)?;
     if super::parent_of(&store, session_id)?.is_some() {
         return Err("child_council_denied: task-owned reviewer sessions cannot change Council authority or acceptance.".into());
+    }
+    if !channel {
+        // A Channel delivery (including an orphaned review thread) must use its
+        // own reasoned, delivery-bound acceptance command. The direct path
+        // must not stop reviewers or unlock the root without that authority.
+        let channel_bound: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1)
+             OR EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%')",
+            [session_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if channel_bound {
+            return Err("Channel acceptance requires the delivery-scoped user action.".into());
+        }
     }
     let mut team = super::load(&store, session_id)?.ok_or("This task has no team.")?;
     let config = team.config.council.as_ref().ok_or("Council is off for this team.")?;
@@ -1576,11 +1603,14 @@ fn accept_review(
     }
     let transaction = if pin_required {
         let revision = expected_revision.ok_or("A current Council review revision is required before accepting.")?;
+        let reason = reason.map(str::trim).filter(|reason| valid_acceptance_reason(reason))
+            .ok_or("Enter an acceptance reason between 8 and 1024 printable characters.")?;
         let transaction = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
         let pin = DirectAcceptancePin {
             displayed_revision: revision,
             artifact: direct_acceptance_artifact(&store, &team)?,
             actor: "local_user".into(),
+            reason: reason.to_owned(),
         };
         super::record_request(
             &store, &team.session_id, &format!("{}{:020}", direct_acceptance_prefix(&team), revision),

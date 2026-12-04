@@ -24,6 +24,7 @@ export type CouncilHost = {
   updated(team: TeamSnapshot): void;
   /** Keep fixing: a follow-up to the lead. Throws with the reason when it cannot go. */
   keepFixing(sessionId: string): Promise<void>;
+  requestAcceptanceReason(sessionId: string): Promise<string | undefined>;
   /** Settings → Classic team setup: a thread with no team opens that setup rather than starting an automatic team. */
   classicSetup(): boolean;
   openClassicSetup(anchor: HTMLElement): void;
@@ -866,7 +867,15 @@ export function createCouncil(host: CouncilHost) {
     let error = '';
     try {
       if (action === 'keep') await host.keepFixing(sessionId);
-      else { const team = await host.call<TeamSnapshot | null>('architect_council_accept', councilAcceptanceArgs(sessionId, displayedRevision)); if (team) host.updated(team); }
+      else {
+        // Capture the displayed revision before the confirmation. A newer
+        // snapshot must never silently replace the review the user accepted.
+        const reason = displayedRevision === undefined ? undefined : await host.requestAcceptanceReason(sessionId);
+        if (displayedRevision === undefined || reason !== undefined) {
+          const team = await host.call<TeamSnapshot | null>('architect_council_accept', councilAcceptanceArgs(sessionId, displayedRevision, reason));
+          if (team) host.updated(team);
+        }
+      }
     } catch (cause) {
       error = `${action === 'keep' ? 'Keep fixing' : 'Accept and finish'} did not go through: ${cause instanceof Error ? cause.message : String(cause)}`;
     }

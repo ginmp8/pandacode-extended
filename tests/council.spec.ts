@@ -3918,16 +3918,27 @@ test('strategic direct acceptance submits the displayed review revision and reje
   const accept = strip(page).getByRole('button', { name: 'Accept and finish' });
   await expect(accept).toHaveAttribute('data-council-revision', /^\d+$/);
   const displayed = Number(await accept.getAttribute('data-council-revision'));
+  await accept.click();
+  const reasonDialog = page.getByRole('dialog', { name: 'Accept Council exception' });
+  await expect(reasonDialog).toBeVisible();
+  await reasonDialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.length ?? 0)).toBe(0);
+  await expect(accept).not.toHaveAttribute('aria-disabled', 'true');
   await accept.evaluate((element, revision) => {
     (element as HTMLElement).dataset.councilRevision = String(revision - 1);
   }, displayed);
   await accept.click();
+  await reasonDialog.getByRole('textbox', { name: 'Acceptance reason' }).fill('The user accepts the remaining risk.');
+  await reasonDialog.getByRole('button', { name: 'Accept exception' }).click();
   await expect(strip(page).getByRole('alert')).toContainText('review changed');
   await expect(strip(page)).toHaveAttribute('data-state', 'asking');
   await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.[0]?.expectedRevision)).toBe(displayed - 1);
   await expect(accept).toHaveAttribute('data-council-revision', String(displayed));
   await accept.click();
+  await reasonDialog.getByRole('textbox', { name: 'Acceptance reason' }).fill('The user inspected the current review.');
+  await reasonDialog.getByRole('button', { name: 'Accept exception' }).click();
   await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.[1]?.expectedRevision)).toBe(displayed);
+  await expect.poll(() => page.evaluate(() => (window as any).__councilAcceptRequests?.[1]?.reason)).toBe('The user inspected the current review.');
   await expect(strip(page).locator('.council-strip-state')).toContainText('Accepted');
 });
 

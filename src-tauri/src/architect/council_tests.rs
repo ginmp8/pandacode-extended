@@ -7736,6 +7736,61 @@ fn channel_acceptance_rejects_superseded_native_snapshot_before_mutation() {
 }
 
 #[test]
+fn channel_owned_review_cannot_be_accepted_by_the_direct_command() {
+    let (state, sid) = state_fixture();
+    let mut team = saved(&state, &sid);
+    team.config.council = Some(on(9.0, 3, 2));
+    team.council_since = storage::now();
+    store_team(&state, &mut team);
+    let before = serde_json::to_value(saved(&state, &sid)).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let now = storage::now();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('accept-owner','Accept owner',?1,'codex','default','plan',?2,?2)",
+            rusqlite::params![project, now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+             VALUES('accept-channel','Acceptance channel',?1,?1)", [now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES('accept-message','accept-channel','user','Review','in_progress',?1)", [now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_deliveries
+             (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+             VALUES('accept-delivery','accept-channel','accept-message','accept-owner',?1,'in_progress',0,?2,?2)",
+            rusqlite::params![sid, now],
+        ).unwrap();
+    }
+    assert!(council::accept(&state, &sid, None).unwrap_err().contains("Channel acceptance"));
+    assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE session_id=?1", [&sid]).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+             VALUES('accept-owner','direct','channel-council:accept-delivery',?1,?2)",
+            rusqlite::params![sid, storage::now()],
+        ).unwrap();
+    }
+    assert!(council::accept_with_reason(&state, &sid, Some(saved(&state, &sid).revision),
+        "Direct approval cannot replace Channel authority.").unwrap_err().contains("Channel acceptance"));
+    assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1", [&sid]).unwrap();
+    }
+    let accepted = council::accept(&state, &sid, None).unwrap();
+    assert_eq!(accepted.council_accepted, Some(accepted.council_since),
+        "ordinary legacy direct tasks retain their acceptance contract");
+}
+
+#[test]
 fn strategic_direct_acceptance_requires_current_displayed_revision() {
     let (state, sid) = state_fixture();
     let mut team = saved(&state, &sid);
@@ -7759,9 +7814,36 @@ fn strategic_direct_acceptance_requires_current_displayed_revision() {
     assert!(denied.contains("evidence changed"), "{denied}");
     assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
     store_team(&state, &mut saved(&state, &sid));
-    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    let current = saved(&state, &sid);
+    let before_reason = serde_json::to_value(&current).unwrap();
+    assert!(council::accept(&state, &sid, Some(current.revision)).unwrap_err().contains("acceptance reason"));
+    for invalid in ["", "short", "Invalid\nreason", &"x".repeat(1025)] {
+        assert!(council::accept_with_reason(&state, &sid, Some(current.revision), invalid)
+            .unwrap_err().contains("acceptance reason"));
+        assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before_reason);
+    }
+    let accepted = council::accept_with_reason(&state, &sid, Some(current.revision), "  User accepts the documented residual risk.  ").unwrap();
     assert_eq!(accepted.council_accepted, Some(accepted.council_since));
     assert_eq!(council::status(&accepted).unwrap().state, "accepted");
+    let store = state.store.lock().unwrap();
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND kind='direct_council_acceptance'",
+        [&sid], |row| row.get(0),
+    ).unwrap();
+    let pin: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(pin["reason"], "User accepts the documented residual risk.");
+    assert_eq!(pin["actor"], "local_user");
+    assert_eq!(pin["displayed_revision"], current.revision);
+    for invalid in ["", "        ", "Invalid\nreason"] {
+        let mut invalid_pin = pin.clone();
+        invalid_pin["reason"] = json!(invalid);
+        store.db.execute("UPDATE architect_requests SET content=?2 WHERE parent_session_id=?1 AND kind='direct_council_acceptance'",
+            rusqlite::params![sid, invalid_pin.to_string()]).unwrap();
+        assert!(council::direct_acceptance_refusal(&store, &accepted).is_some());
+        let inspected = council_inspection_state(&store, &sid).unwrap().unwrap();
+        assert_eq!(inspected.status.state, "blocked");
+        assert!(!inspected.verified_pass);
+    }
 }
 
 #[test]
@@ -7773,7 +7855,7 @@ fn strategic_direct_acceptance_is_revoked_by_later_artifact_writes() {
     team.config.council = Some(policy);
     team.council_since = storage::now();
     store_team(&state, &mut team);
-    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    let accepted = council::accept_with_reason(&state, &sid, Some(saved(&state, &sid).revision), "User accepts the documented residual risk.").unwrap();
     {
         let store = state.store.lock().unwrap();
         assert!(council::direct_acceptance_refusal(&store, &accepted).is_none());
@@ -7800,7 +7882,7 @@ fn strategic_direct_acceptance_is_revoked_by_later_artifact_writes() {
     store_team(&state, &mut saved(&state, &sid));
     let stale = saved(&state, &sid);
     assert_eq!(stale.council_status.as_ref().unwrap().state, "blocked");
-    let fresh = council::accept(&state, &sid, Some(stale.revision)).unwrap();
+    let fresh = council::accept_with_reason(&state, &sid, Some(stale.revision), "User reviewed the changed artifact.").unwrap();
     let store = state.store.lock().unwrap();
     assert!(council::direct_acceptance_refusal(&store, &fresh).is_none());
     let report = council_inspection_state(&store, &sid).unwrap().unwrap();
@@ -7851,7 +7933,7 @@ fn user_accepted_root_council_cannot_recover_interrupted_child_reservations() {
     }
     // User acceptance closes this Council cycle's reviewer admission even
     // if the interrupted child has not yet produced a native result.
-    let accepted = council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    let accepted = council::accept_with_reason(&state, &sid, Some(saved(&state, &sid).revision), "User accepts the documented residual risk.").unwrap();
     assert_eq!(accepted.council_accepted, Some(started.council_since));
     let root_before = serde_json::to_value(saved(&state, &sid)).unwrap();
     let reservations_before: Vec<String> = {
@@ -12834,7 +12916,7 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
     // The only way to bypass the missing composite receipt is an explicitly
     // attributed user acceptance; it does not synthesize a passed Council.
     control_state(&state, &sid, "resume").unwrap();
-    council::accept(&state, &sid, Some(saved(&state, &sid).revision)).unwrap();
+    council::accept_with_reason(&state, &sid, Some(saved(&state, &sid).revision), "User accepts the documented residual risk.").unwrap();
     let resumed = {
         let store = state.store.lock().unwrap();
         load(&store, &sid).unwrap().unwrap()

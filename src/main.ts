@@ -643,6 +643,7 @@ const council = createCouncil({
   updated: onArchitect,
   announce: text => announce(text),
   keepFixing: sessionId => councilKeepFixing(sessionId),
+  requestAcceptanceReason: sessionId => requestCouncilAcceptanceReason(sessionId),
   classicSetup: () => classicTeamSetup(),
   openClassicSetup: anchor => run(showArchitectSetup(anchor)),
 });
@@ -5338,8 +5339,10 @@ let agentUsageCleanup: (() => void) | undefined;
 let conversationImportCleanup: (() => void) | undefined;
 let openCodeModelsCleanup: (() => void) | undefined;
 let moodboardsCleanup: (() => void) | undefined;
+let councilAcceptanceReasonCleanup: (() => void) | undefined;
 let botsView: import('./bots').BotsView | undefined;
 function disposeSettingsViews(): void {
+  councilAcceptanceReasonCleanup?.(); councilAcceptanceReasonCleanup = undefined;
   botsView?.dispose(); botsView = undefined;
   boardMentionPicker?.dispose(); boardMentionPicker = undefined;
   agentUsageCleanup?.(); agentUsageCleanup = undefined;
@@ -7130,6 +7133,34 @@ async function deleteBot(bot: import('./bots').Bot): Promise<void> {
   if (!session()) state.sessionId = '';
   render();
 }
+function requestCouncilAcceptanceReason(sessionId: string): Promise<string | undefined> {
+  const dialog = modal('Accept Council exception', '<form id="council-accept-reason-form"><p class="dialog-description">This accepts the displayed review as a user exception, not a verified Council pass.</p><label for="council-accept-reason" class="field-label">Acceptance reason</label><input id="council-accept-reason" name="reason" minlength="8" maxlength="1024" required><p class="field-help">Enter 8–1024 printable characters describing the remaining risk you accept.</p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button type="submit" class="primary-button">Accept exception</button></div></form>');
+  const form = dialog.querySelector<HTMLFormElement>('#council-accept-reason-form')!;
+  const input = form.querySelector<HTMLInputElement>('input[name="reason"]')!;
+  return new Promise(resolve => {
+    const cancel = () => finish(undefined);
+    const finish = (reason: string | undefined) => {
+      dialog.removeEventListener('close', cancel);
+      if (councilAcceptanceReasonCleanup === cancel) councilAcceptanceReasonCleanup = undefined;
+      resolve(reason);
+    };
+    councilAcceptanceReasonCleanup = cancel;
+    dialog.addEventListener('close', cancel, { once: true });
+    input.addEventListener('input', () => input.setCustomValidity(''));
+    form.addEventListener('submit', event => {
+      event.preventDefault(); event.stopPropagation();
+      const reason = input.value.trim();
+      if ([...reason].length < 8 || [...reason].length > 1024 || /[\x00-\x1f\x7f-\x9f]/.test(reason)) {
+        input.setCustomValidity('Enter an acceptance reason between 8 and 1024 printable characters.');
+        input.reportValidity();
+        return;
+      }
+      finish(state.sessionId === sessionId ? reason : undefined);
+      closeModal();
+    });
+  });
+}
+
 function confirmBotFullAccess(name: string): Promise<boolean> {
   const dialog = modal(`Allow full access for ${name}?`, `<form id="bot-full-access-form"><p class="delete-task-description">This changes ${escape(name)}'s permission for all of its conversations, including connected channels and scheduled work. It can run commands and change files without asking you.</p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button type="submit" class="primary-button">Allow full access</button></div></form>`);
   const form = dialog.querySelector<HTMLFormElement>('#bot-full-access-form')!;

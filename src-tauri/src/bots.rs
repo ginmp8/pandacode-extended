@@ -1037,7 +1037,8 @@ pub(crate) fn thread_session(store: &Store, bot: &Bot, channel_id: &str, externa
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(session) = existing {
-        if store.session(&session).is_ok() {
+        // Only a missing row makes the thread stale: a task with an unreadable field still exists.
+        if store.require_session(&session).is_ok() {
             // A manual model pick in the bot's desktop conversation belongs to that
             // conversation. Channel and scheduled threads still follow the bot profile.
             sync_thread_profile(store, bot, &session, channel_id != DESKTOP)?;

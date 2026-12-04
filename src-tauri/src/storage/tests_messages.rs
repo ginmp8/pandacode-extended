@@ -3,6 +3,10 @@
 use super::tests_sessions::empty_session;
 use super::*;
 
+// The immediate-transaction tests live beside this file (it is near the 800-line limit).
+#[path = "tests_messages_tx.rs"]
+mod tx;
+
 #[test]
 fn tool_records_containing_reads_only_this_sessions_tool_records() {
     let (store, session) = empty_session();
@@ -137,7 +141,11 @@ fn context_usage_accepts_only_bounded_current_usage_metadata() {
                 params![session.id, used, window],
             )
             .unwrap();
-        assert!(store.session(&session.id).unwrap().context_usage.is_none());
+        // Decoded for display, where the damaged field is named; operational reads refuse it.
+        let shown = store.display_session(&session.id).unwrap();
+        assert!(shown.context_usage.is_none(), "({used}, {window})");
+        assert!(!shown.unreadable_fields.is_empty(), "({used}, {window})");
+        assert!(store.session(&session.id).is_err(), "({used}, {window})");
     }
 }
 

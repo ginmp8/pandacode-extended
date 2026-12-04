@@ -3,13 +3,36 @@
 use rusqlite::Connection;
 use std::{io::Write, path::PathBuf};
 
-use super::schema_v38::{settle_unfinished_subagents, settle_unfinished_tools};
+use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_unfinished_subagents, settle_unfinished_tools};
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
 use super::sql::{
-    COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
+    COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_SESSIONS_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
     RESET_REMOTE_STARTS_SQL,
 };
 use super::{Result, Store, SCHEMA_VERSION};
+
+/// Borrow a UTF-8 TEXT field for a display reader. The caller marks any unreadable value.
+pub(super) fn optional_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(row.get_ref(column)?.as_str().ok())
+}
+
+/// Saved JSON can be UTF-8 in either TEXT or BLOB storage.
+pub(super) fn json_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(row.get_ref(column)?.as_bytes().ok().and_then(|bytes| std::str::from_utf8(bytes).ok()))
+}
+
+/// SQL validates JSON5 syntax and returns a text status beside the raw snapshot. Inspect the
+/// original bytes too, since SQLite accepts invalid UTF-8 and stops at a raw NUL. An unknown
+/// status cannot authorize local recovery or cascading project deletion.
+pub(super) fn active_team_snapshot(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<bool>> {
+    let Some(text) = json_text(row, at)? else { return Ok(None) };
+    if text.as_bytes().contains(&0) { return Ok(None); }
+    Ok(match optional_text(row, at + 1)? {
+        Some("running" | "waiting") => Some(true),
+        Some("ready" | "completed" | "paused" | "failed" | "interrupted" | "stopped") => Some(false),
+        _ => None,
+    })
+}
 
 /// The ordinary page cache (8 MiB), restored after migration and repair.
 const STEADY_CACHE: i64 = -8192;
@@ -112,19 +135,20 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
         return Err("Model audit initialization rolled back database recovery.".into());
     }
     let tracked = |step: &str, run: &dyn Fn(&Connection) -> Result<()>| tracked_recovery(&recovery, version, step, run);
+    const TOOL_NOTICE: &str = "\n\n[PandaCode was interrupted before this tool reported a result.]";
+    if trackers_usable {
+        // Every later team step (legacy cutoff, interruption) reads the tracker.
+        reconcile_team_meta(&recovery)?;
+        settle_restarting_sessions(&recovery, TOOL_NOTICE).map_err(|e| e.to_string())?;
+    }
     tracked("legacy prompt cutoff", &|db| Store::record_legacy_prompt_cutoff(db, trackers_usable))?;
     tracked("unfinished tools", &|db| {
-        settle_unfinished_tools(db, None, "\n\n[PandaCode was interrupted before this tool reported a result.]", trackers_usable)
+        settle_unfinished_tools(db, None, TOOL_NOTICE, trackers_usable)
     })?;
     tracked("unfinished subagents", &|db| settle_unfinished_subagents(db, None, "stopped", trackers_usable))?;
     let restart_interrupted = tracked_recovery(&recovery, version, "interrupted tasks", |db| {
         let count: i64 = db.query_row(COUNT_RESTART_INTERRUPTED_SQL, [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        // The restart interrupted these tasks unless the user had requested Stop.
-        // A machine thread keeps its host's status so its parent still waits for it.
-        db.execute(
-            "UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
-            [],
-        ).map_err(|e| e.to_string())?;
+        db.execute(INTERRUPT_SESSIONS_SQL, []).map_err(|e| e.to_string())?;
         Ok(usize::try_from(count).unwrap_or(0))
     })?.unwrap_or(0);
     // An unresolved remote start becomes a draft again. Machine threads retain their
@@ -273,5 +297,19 @@ impl Store {
             return Ok(value);
         }
         run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// Release a competing connection's write lock on SQLite's first busy callback.
+    pub(crate) fn commit_writer_on_busy(&self, writer: Connection) {
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+        }
+        WRITER.with(|slot| assert!(slot.replace(Some(writer)).is_none()));
+        self.db.busy_handler(Some(|_| {
+            WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
+        })).unwrap();
     }
 }

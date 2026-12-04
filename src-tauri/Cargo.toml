@@ -110,6 +110,8 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 arboard = { version = "3", features = ["wayland-data-control"] }
 
 [dev-dependencies]
+# Application-defined SQL functions for the JSON parse probe in architect tests (test builds only).
+rusqlite = { version = "0.41.1", features = ["functions"] }
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }
 

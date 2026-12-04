@@ -23,7 +23,6 @@ pub fn valid_permission_mode(mode: &str) -> bool {
 // selected mode, including restrictive modes chosen before this default changed.
 pub const DEFAULT_PERMISSION_MODE: &str = "full";
 
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -65,6 +64,8 @@ impl ContextUsage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_fields: Vec<&'static str>,
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -114,11 +115,6 @@ pub struct Session {
     /// `{provider, label, machine, stage, detail}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<serde_json::Value>,
-}
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct RemoteDevice {
-    pub id: String,
-    pub name: String,
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -217,16 +213,22 @@ macro_rules! journal_size_limit_pragma {
 const STMT_CACHE_CAPACITY: usize = 256;
 /// `Store::open_read_only`'s page cache (4 MiB) and in-memory temp storage.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;";
+mod display;
+pub(crate) use display::{ListedProject, ProjectList};
+pub use display::RemoteDevice;
 mod helpers;
 mod messages;
+pub(crate) use messages::ListedMessagePage;
 pub(crate) mod model_audit;
 mod pandaos_lock;
 mod schema_v38;
 mod sessions;
 mod sql;
 mod subagents;
+pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
+pub(crate) use sql::active_goal_pred;
 pub(crate) use helpers::{
     resolve_workspace_root, run_savepoint, serialize_subagent, ImmediateTxError, RollbackGuard,
 };
@@ -296,8 +298,8 @@ impl Store {
             .map_err(|e| e.to_string())?;
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
-        db.execute_batch(READ_ONLY_PRAGMAS)
-            .map_err(|e| e.to_string())?;
+        db.execute_batch(READ_ONLY_PRAGMAS).map_err(|e| e.to_string())?;
+        schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -378,22 +380,16 @@ impl Store {
 
     fn open_with_before_recovery(path: &Path, before_recovery: impl FnOnce()) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
-        // Room for every `prepare_cached` statement (about 220 call sites). The WAL keeps
-        // SQLite's default 1000-page autocheckpoint, so no single commit under the Store lock
-        // pays for a larger checkpoint. No `busy_timeout` here: rusqlite opens every connection
-        // with a 5 s one already.
+        schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         db.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         db.execute_batch(concat!("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; ", journal_size_limit_pragma!())).map_err(|e| e.to_string())?;
         set_steady_storage_pragmas(&db)?;
-        let version: i64 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let opened_version = if version < SCHEMA_VERSION {
-            Self::migrate(&db)?
-        } else {
-            version
-        };
-        repair_v38_objects(&mut db, opened_version)?;
+        let mut version = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|e| e.to_string())?;
+        if version < SCHEMA_VERSION {
+            version = Self::migrate(&db)?;
+        }
+        // A core repair error must stop this open before recovery can use stale trackers.
+        repair_v38_objects(&mut db, version)?;
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
@@ -836,10 +832,14 @@ pub const MAX_MISSING_ID_CHARS: usize = 128;
 mod sidebar_tests;
 
 #[cfg(test)]
+mod tests_damaged_reads;
+#[cfg(test)]
 mod tests_messages;
 #[cfg(test)]
 mod tests_migrations;
 #[cfg(test)]
 mod tests_sessions;
+#[cfg(test)]
+mod tests_subagents;
 #[cfg(test)]
 mod tests_upgrade_safety;

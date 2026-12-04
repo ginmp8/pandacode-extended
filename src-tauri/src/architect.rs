@@ -551,14 +551,55 @@ fn validate_profiles(profiles: &[WorkerProfile]) -> Result<()> {
     }
     Ok(())
 }
+/// The start of `load`'s error for a saved snapshot that does not decode as a team.
+pub(crate) const UNREADABLE_TEAM: &str = "Invalid saved team";
+/// Whether an `architect` error says the saved snapshot itself does not decode, which Stop
+/// answers by stopping the run alone; every other error is reported as it is.
+pub(crate) fn snapshot_unreadable(error: &str) -> bool {
+    error.starts_with(UNREADABLE_TEAM)
+}
+/// Stop's fallback for a saved team that no longer decodes: it cannot be stopped as one, so
+/// its status alone is settled to `stopped` by SQL, in a short immediate transaction, and the
+/// task can then be deleted (`check_manual` reads that status). Only valid JSON whose status
+/// reads as working is rewritten, and only that key: the tracker follows through its trigger.
+/// Anything else stays as saved and keeps refusing. Returns whether a status was settled.
+pub(crate) fn settle_unreadable_team(store: &Store, sid: &str) -> Result<bool> {
+    store.in_transaction_immediate(|| {
+        // The whole saved value must be UTF-8 without a raw NUL before `json_set` rewrites it.
+        store
+            .db
+            .execute(
+                "UPDATE architect_teams SET content=json_set(content,'$.status','stopped')
+                 WHERE session_id=?1 AND pandacode_valid_utf8(content,1) AND json_valid(content,2)
+                   AND json_extract(content,'$.status') IN ('running','waiting')",
+                [sid],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|e| e.to_string())
+    })
+}
+/// The whole snapshot is decoded. A value that is not UTF-8 TEXT JSON, a JSONB blob included,
+/// is one `UNREADABLE_TEAM` error, whatever Rusqlite or serde found wrong with it.
 pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {
-    store
+    let saved: Option<Option<Vec<u8>>> = store
         .db
         .prepare_cached("SELECT content FROM architect_teams WHERE session_id=?1")
-        .and_then(|mut query| query.query_row([sid], |r| r.get::<_, String>(0)).optional())
-        .map_err(|e| e.to_string())?
-        .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid saved team: {e}")))
-        .transpose()
+        .and_then(|mut query| {
+            query.query_row([sid], |r| {
+                r.get_ref(0).map(|value| match value {
+                    rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                    _ => None,
+                })
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    saved.map(|bytes| decode_snapshot(bytes.as_deref())).transpose()
+}
+fn decode_snapshot(bytes: Option<&[u8]>) -> Result<TeamSnapshot> {
+    let text = std::str::from_utf8(bytes.ok_or_else(|| format!("{UNREADABLE_TEAM}: not saved as text"))?)
+        .map_err(|e| format!("{UNREADABLE_TEAM}: {e}"))?;
+    serde_json::from_str(text).map_err(|e| format!("{UNREADABLE_TEAM}: {e}"))
 }
 /// Whether a task leads a team: has one saved, configured, active or not. Every gate that keeps
 /// remote devices, bots and schedules from driving full-access workers asks this.
@@ -612,8 +653,9 @@ pub(crate) fn tracker_or_snapshot<T>(store: &Store, tracker: &str, snapshot: &st
 /// Every working team, found through the `architect_team_meta_status` index on the tracker
 /// instead of parsing every snapshot. Its query plan is checked in `architect::watchdog::query_tests`.
 pub(super) const ACTIVE_TEAMS: &str = "SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')";
-/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker.
-const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content, 2) AND json_extract(content,'$.status') IN ('running','waiting')";
+/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker. A damaged
+/// snapshot is skipped; the `CASE` keeps `json_extract` from ever seeing it.
+const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END IN ('running','waiting')";
 /// The leads of every working team, read once per task listing (`crate::reconcile_listed`) so it
 /// never asks `is_active` for each task.
 pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections::HashSet<String>> {
@@ -819,11 +861,13 @@ pub(crate) fn refuse_worker(store: &Store, sid: &str) -> Result<()> {
     }
     Ok(())
 }
-/// The whole snapshot is parsed on purpose: a saved team that no longer reads refuses manual
-/// changes with its parse error, which a status-only read would let through.
+/// A manual change needs the team's status alone, read like every listing reads it (`is_active`):
+/// through the trigger-kept tracker, else from the snapshot without decoding it. A saved team
+/// that still reads as working refuses the change, and a snapshot that no longer decodes does
+/// not block deleting its task, which deletes the row too. Nothing else may skip `load`'s error.
 pub(crate) fn check_manual(store: &Store, sid: &str) -> Result<()> {
     refuse_worker(store, sid)?;
-    if load(store, sid)?.is_some_and(|t| active(&t.status)) {
+    if is_active(store, sid) {
         return Err("Pause the architect team before changing this task.".into());
     }
     Ok(())
@@ -845,7 +889,7 @@ pub(crate) fn validate_admission(
     let Some(admission) = admission else {
         check_manual(store, sid)?;
         // The one exception is a maintenance command on the lead (`prepare_task_run_in_project`).
-        // `check_manual` just parsed any saved team, so whether one exists is all that is left.
+        // `check_manual` only read the team's status, so whether one exists is all that is left.
         if leads_team(store, sid)? {
             return Err("Start this task using its architect team controls.".into());
         }
@@ -3972,6 +4016,8 @@ mod pandaos_install_tests {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod json_probe;
+#[cfg(test)]
 mod is_active_tests {
     use super::*;
     /// `is_active` as it read before the status table: parse the snapshot row itself.
@@ -4035,46 +4081,40 @@ mod is_active_tests {
         assert!(is_active(&store, "running") && parsed(&store, "running"));
     }
 
-    /// Median of `runs` timings of `step`, in microseconds.
-    fn median_micros(runs: usize, mut step: impl FnMut()) -> u128 {
-        let mut times: Vec<u128> = (0..runs).map(|_| { let at = std::time::Instant::now(); step(); at.elapsed().as_micros() }).collect();
-        times.sort_unstable();
-        times[runs / 2]
-    }
-
+    /// Tracked saves and activity checks avoid passing large arguments to the scalar JSON
+    /// functions registered by `json_probe`. The insert trigger, untracked upsert and old
+    /// status index exercise those same scalar functions as positive controls.
     #[test]
-    fn a_team_save_never_parses_the_snapshot_in_sqlite() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-save-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let store = Store::open(&directory.join("store.sqlite")).unwrap();
+    fn tracked_team_saves_avoid_large_arguments_to_probed_json_scalars() {
+        const SNAPSHOT_BYTES: usize = 256 << 10;
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let probe = json_probe::JsonParseProbe::install(&store.db, SNAPSHOT_BYTES / 2);
         let config: TeamConfig = serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap();
         conversation(&store, "big");
         let mut team = new_team("big".into(), config);
         team.status = "running".into();
-        team.objective = "x".repeat(2 << 20);
+        team.objective = "x".repeat(SNAPSHOT_BYTES);
         save(&store, &mut team).unwrap();
+        assert!(probe.take() > 0, "control: the new team's insert trigger reads its snapshot once");
+        assert!(store.team_meta_usable(), "the tracker is in use");
         let content = serde_json::to_string(&team).unwrap();
-        let measure = |store: &Store, team: &mut TeamSnapshot| {
-            let write = median_micros(21, || write_snapshot(store, team, &content).unwrap());
-            let saved = median_micros(21, || save(store, team).unwrap());
-            let read = median_micros(201, || assert!(is_active(store, "big")));
-            (write, saved, read)
-        };
-        let (write, saved, read) = measure(&store, &mut team);
-        eprintln!("2 MiB team, metadata tracker: snapshot write {write} us, full save {saved} us, is_active {read} us (medians)");
-        // The status index this replaced, as SQLite maintained it on every save.
+        for status in ["running", "waiting", "completed", "running"] {
+            team.status = status.into();
+            write_snapshot(&store, &team, &serde_json::to_string(&team).unwrap()).unwrap();
+            assert_eq!(probe.take(), 0, "{status}: large scalar arguments during a tracked write");
+            save(&store, &mut team).unwrap();
+            assert_eq!(probe.take(), 0, "{status}: large scalar arguments during a full save");
+            assert_eq!(is_active(&store, "big"), matches!(status, "running" | "waiting"), "{status}: tracked");
+            assert_eq!(probe.take(), 0, "{status}: large scalar arguments during is_active");
+        }
+        // Controls: both ways a save used to parse the snapshot are seen by the probe.
+        upsert_snapshot(&store.db, &team, &content).unwrap();
+        assert!(probe.take() > 0, "control: an untracked upsert makes the sync trigger parse it");
         store.db.execute_batch("CREATE INDEX architect_teams_status ON architect_teams(session_id,(CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END))").unwrap();
-        let (old_write, old_saved, _) = measure(&store, &mut team);
-        let old_read = median_micros(201, || {
-            let status: Option<String> = store.db.query_row("SELECT CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END FROM architect_teams INDEXED BY architect_teams_status WHERE session_id=?1", ["big"], |row| row.get(0)).unwrap();
-            assert_eq!(status.as_deref(), Some("running"));
-        });
-        eprintln!("2 MiB team, old status index: snapshot write {old_write} us, full save {old_saved} us, indexed read {old_read} us (medians)");
-        // Generous for loaded machines and debug SQLite; the index alone parses 4 MiB per save.
-        assert!(write < old_write, "a save no longer parses the snapshot: {write} us vs {old_write} us with the index");
-        drop(store);
-        let _ = std::fs::remove_dir_all(directory);
+        probe.take();
+        write_snapshot(&store, &team, &content).unwrap();
+        assert!(probe.take() > 0, "control: the old status index parses the snapshot on every save");
     }
 }
 #[cfg(test)]
@@ -4333,6 +4373,8 @@ mod team_meta_heal_tests {
         assert!(active_team_session_ids(&store).unwrap().contains(&sid));
         assert_eq!(runnable_team_rows_in(&store).unwrap().len(), 1);
     }
+
+    mod damaged_snapshots;
 
     /// Only the tracker-loss error heals: a failure that is not about `architect_team_meta`
     /// must surface as an error rather than be answered with a snapshot read.

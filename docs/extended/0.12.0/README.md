@@ -2,7 +2,7 @@
 
 ## 2026-12-04 — Upstream 0.3.172 reconciliation opened
 
-Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` declares app 0.3.172. The current app remains 0.3.171; only the original upstream release history and the independent website table renderer/regression are imported in this checkpoint. The [parity ledger](../upstream/parity-contract.md) records remaining native, frontend, build and benchmark evidence work. Three isolated renderer smoke tests passed; full application validation is pending. Extended 0.12.0 is still DRAFT; no installer or release publication.
+Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` declares app 0.3.172. The current app remains 0.3.171; the original upstream release history, website table renderer and native damaged-row/storage, recovery, transaction, frontend and browser regression groups have been imported or adapted. Extended schema 38 and the existing controls remain intact. The [parity ledger](../upstream/parity-contract.md) records 384 remaining source paths (benchmark evidence/tooling, documentation, CI and build identity). Three isolated renderer smoke tests passed; full application validation is pending. Extended 0.12.0 is still DRAFT; no installer or release publication.
 
 ## 2026-12-03 — DOMPurify 3.5.0 security follow-up
 

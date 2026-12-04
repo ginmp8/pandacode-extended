@@ -42,6 +42,11 @@ const MAX_OBJECTIVE_BYTES: usize = 16 * 1024;
 /// ticket mandate lifetime. A late provider result must never become newly
 /// approvable after its execution budget has elapsed.
 const MAX_ASSIGNMENT_RUN_MS: i64 = 30 * 60 * 1000;
+/// An admitted assignment must claim its own native turn within this bounded
+/// start window. This is not an output-idle timeout: a claimed provider turn
+/// may be silent until the existing overall run deadline.
+const MAX_ASSIGNMENT_START_MS: i64 = 5 * 60 * 1000;
+const MISSED_START_REASON: &str = "Assignment did not claim its native turn within the start budget; no replay";
 // These exact native admission outcomes occur before an Assignment is reserved.
 // Headless polling may defer only these outcomes, never provider failures.
 const RETRY_WORKER_OCCUPIED: &str =
@@ -51,6 +56,28 @@ const COORDINATED_WORKER_OCCUPIED: &str = "Worker is occupied; coordinated ticke
 fn assignment_within_budget(started_at: i64, now: i64) -> bool {
     started_at > 0 && now >= started_at
         && now.saturating_sub(started_at) < MAX_ASSIGNMENT_RUN_MS
+}
+
+/// The durable native turn claim, not provider output, distinguishes an
+/// undispatched reservation from a long-running or silent provider. A turn
+/// inserted after the deadline cannot revive the reservation. The message
+/// must belong to this exact admitted session and attempt time window.
+fn assignment_start_deadline_missed(
+    store: &Store, session_id: &str, started_at: i64, now: i64,
+) -> Result<bool> {
+    if started_at <= 0 || now < started_at
+        || now.saturating_sub(started_at) < MAX_ASSIGNMENT_START_MS
+    {
+        return Ok(false);
+    }
+    let timely_claim: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1
+           AND role IN ('user','coordination') AND length(trim(content))>0
+           AND created_at>=?2 AND created_at<?3)",
+        params![session_id, started_at, started_at.saturating_add(MAX_ASSIGNMENT_START_MS)],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(!timely_claim)
 }
 
 /// A redacted headless lease diagnostic uses exactly the same native expiry
@@ -1590,6 +1617,16 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         params![&ticket.id, now, now.saturating_sub(MAX_ASSIGNMENT_RUN_MS)],
         |row| row.get(0),
     ).map_err(|e| e.to_string())?;
+    let missed_turn_starts: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM sa_assignments a
+         WHERE a.ticket_id=?1 AND a.state='running' AND a.created_at>0
+           AND a.created_at<=?2 AND NOT EXISTS(
+             SELECT 1 FROM messages msg WHERE msg.session_id=a.session_id
+               AND msg.role IN ('user','coordination') AND length(trim(msg.content))>0
+               AND msg.created_at>=a.created_at AND msg.created_at<a.created_at+?3)",
+        params![&ticket.id, now.saturating_sub(MAX_ASSIGNMENT_START_MS), MAX_ASSIGNMENT_START_MS],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
     // A damaged or partially migrated Ticket can lose its Mandate. Recovery
     // inspection must still expose the Ticket instead of hiding the entire
     // inbox; absence never counts as an active authorization.
@@ -1653,7 +1690,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         "quarantine_missing_native_mandate"
     } else if ticket.state == "running" && !consistent {
         "investigate_native_assignment_state"
-    } else if ticket.state == "running" && expired_running > 0 {
+    } else if ticket.state == "running" && (expired_running > 0 || missed_turn_starts > 0) {
         "investigate_expired_native_assignment_before_retry"
     } else if ticket.state == "running" && mandate_corrupt {
         // Invalid persisted grant JSON cannot be interpreted as a valid
@@ -1704,6 +1741,7 @@ fn headless_recovery_summary(store: &Store, ticket: &Ticket, now: i64) -> Result
         "activeNativeAssignments": running,
         "missingNativeSessions": missing_sessions,
         "expiredNativeAssignments": expired_running,
+        "missedNativeTurnStarts": missed_turn_starts,
         "activeAssignmentLinked": active_linked == 1,
         "assignmentStateConsistent": consistent,
         "activeNativeReadOnlyAdmissionValid": active_read_only_authorized,
@@ -3231,15 +3269,17 @@ pub(crate) fn headless_quarantine_expired_ticket(
     if running != 1 {
         return Err("Expiry quarantine requires exactly one running native Assignment.".into());
     }
-    let started_at: i64 = tx.query_row(
-        "SELECT created_at FROM sa_assignments
+    let (started_at, session_id): (i64, String) = tx.query_row(
+        "SELECT created_at,session_id FROM sa_assignments
          WHERE id=?1 AND ticket_id=?2 AND state='running'",
-        params![&active,ticket_id], |r| r.get(0),
+        params![&active,ticket_id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional().map_err(|e| e.to_string())?
         .ok_or("Active native Assignment does not match the running Ticket.")?;
     let now = storage::now();
-    if assignment_within_budget(started_at, now) {
-        return Err("Assignment is within its native run budget; expiry quarantine denied.".into());
+    if assignment_within_budget(started_at, now)
+        && !assignment_start_deadline_missed(&store, &session_id, started_at, now)?
+    {
+        return Err("Assignment is within its native run and start budgets; expiry quarantine denied.".into());
     }
     if tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",
         [ticket_id]).map_err(|e| e.to_string())? != 1 {
@@ -3268,7 +3308,7 @@ pub(crate) fn headless_quarantine_expired_ticket(
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'headless_expired_quarantined',
-           'Expired or invalid-clock native assignment revoked; verify live provider and external effects before retry',?2)",
+           'Expired, invalid-clock or unclaimed native assignment revoked; verify live provider and external effects before retry',?2)",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
     headless_dispatch::reject_stale_pending(&tx, ticket_id, now)?;
@@ -3529,6 +3569,11 @@ fn collect_watchdog_settlements(
                         THEN 'Invalid assignment clock; no replay'
                       WHEN (?1-a.created_at)>=?2
                         THEN 'Assignment exceeded its bounded run time; no replay'
+                      WHEN (?1-a.created_at)>=?4 AND NOT EXISTS(
+                           SELECT 1 FROM messages msg WHERE msg.session_id=a.session_id
+                             AND msg.role IN ('user','coordination') AND length(trim(msg.content))>0
+                             AND msg.created_at>=a.created_at AND msg.created_at<a.created_at+?4)
+                        THEN ?5
                       WHEN ?3=1
                         THEN 'Bots paused; native execution authority revoked'
                       WHEN o.enabled=0
@@ -3563,7 +3608,7 @@ fn collect_watchdog_settlements(
                            OR active_session.project_id!=worker.project_id
                         THEN 'Assignment session missing or out of scope; no replay'
                       ELSE NULL
-                    END
+                    END,a.created_at
              FROM sa_assignments a
              JOIN sa_tickets t ON t.id=a.ticket_id
              JOIN sa_orchestrations o ON o.id=t.orchestration_id
@@ -3576,16 +3621,16 @@ fn collect_watchdog_settlements(
              ORDER BY a.created_at,a.id",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(
-            params![now,MAX_ASSIGNMENT_RUN_MS,i64::from(headless_dispatch::globally_paused(store)?)],
+            params![now,MAX_ASSIGNMENT_RUN_MS,i64::from(headless_dispatch::globally_paused(store)?), MAX_ASSIGNMENT_START_MS, MISSED_START_REASON],
             |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?, r.get::<_, i64>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?,
             )),
         ).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
-    for (assignment_id,ticket_id,session_id,revision,reason) in stopped {
+    for (assignment_id,ticket_id,session_id,revision,reason,started_at) in stopped {
         // The SQL fast path does not capture task thread, frozen bot prompt,
         // provider profile or resolved checkout identity. The owner watchdog
         // must settle these failures, not merely request provider cancellation.
@@ -3597,6 +3642,14 @@ fn collect_watchdog_settlements(
         };
         let outcome = (|| -> Result<()> {
             let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+            // A detached writer may have committed a timely turn claim
+            // after the initial scan. Recheck before revoking this exact
+            // assignment; a late claim still cannot extend its deadline.
+            if reason == MISSED_START_REASON
+                && !assignment_start_deadline_missed(store, &session_id, started_at, now)?
+            {
+                return Ok(());
+            }
             let changed = tx.execute(
                 "UPDATE sa_tickets SET state='interrupted',active_assignment_id=NULL,
                  revision=revision+1,updated_at=?3
@@ -4824,6 +4877,9 @@ pub(crate) fn read_only_policy(
         {
             return Err("policy_unsupported: SuperAgent mandate is inactive or stale.".into());
         }
+        if assignment_start_deadline_missed(store, session_id, scope.started_at, storage::now())? {
+            return Err(format!("policy_unsupported: {MISSED_START_REASON}."));
+        }
         // A native assignment never inherits ambient bot permissions if its
         // internal thread has been unlinked or remapped after admission.
         // This guards direct session launch as well as the inbound gateway.
@@ -5378,7 +5434,9 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     };
     // A stop-all transition may happen after admission but before the provider
     // callback. A stale success must not become approvable after global pause.
-    let within_budget = assignment_within_budget(started_at, storage::now());
+    let settled_at = storage::now();
+    let within_budget = assignment_within_budget(started_at, settled_at)
+        && !assignment_start_deadline_missed(store, session_id, started_at, settled_at)?;
     let thread_current = assignment_thread_current(store, session_id, &task_id)?;
     // A provider callback cannot authorize a changed runtime profile, even
     // when the original bot and native Ticket still exist.
@@ -14665,6 +14723,95 @@ mod tests {
         assert_eq!(assignments(&store, &ticket.id, 10).unwrap()[0].state, "interrupted");
         assert_eq!(history(&store, &ticket.id, 10).unwrap()
             .iter().filter(|entry| entry.kind == "watchdog_interrupted").count(), 1);
+    }
+
+    #[test]
+    fn native_turn_start_deadline_fences_late_claims_and_preserves_timely_silent_work() {
+        for claim in ["absent", "timely", "late"] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, launched) = admit(
+                &mut store, &cfg.id, "Inspect native start", "watchdog-turn-start", false,
+            ).unwrap();
+            assert!(launched);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let now = storage::now();
+            let started = now - MAX_ASSIGNMENT_START_MS - 1000;
+            store.db.execute(
+                "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+                params![&ticket.id, started],
+            ).unwrap();
+            assert!(!assignment_start_deadline_missed(
+                &store, &session, started, started + MAX_ASSIGNMENT_START_MS - 1,
+            ).unwrap());
+            if claim != "absent" {
+                // Use the actual native turn claim transaction. Adjust only
+                // its timestamp to exercise both sides of the deadline.
+                let message = store.begin_task_turn(&session, "Native scoped turn").unwrap();
+                let claimed_at = if claim == "timely" {
+                    started + MAX_ASSIGNMENT_START_MS - 1
+                } else {
+                    started + MAX_ASSIGNMENT_START_MS
+                };
+                store.db.execute("UPDATE messages SET created_at=?2 WHERE id=?1",
+                    params![message, claimed_at]).unwrap();
+            }
+            let recovery = headless_recovery_summary(&store, &ticket, now).unwrap();
+            assert_eq!(recovery["expiredNativeAssignments"], 0);
+            if claim == "timely" {
+                assert_eq!(recovery["missedNativeTurnStarts"], 0);
+                assert!(read_only_policy(&store, &session).unwrap().is_some());
+                assert!(watchdog_expired_assignments(&store, now).unwrap().is_empty());
+                assert!(on_run_finished(&store, &session, true, "Scoped evidence").unwrap());
+                assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+            } else {
+                assert_eq!(recovery["missedNativeTurnStarts"], 1);
+                assert!(read_only_policy(&store, &session).unwrap_err().contains(MISSED_START_REASON));
+                assert_eq!(headless_cancelled_assignments_with_pause(
+                    &store, std::slice::from_ref(&session), false,
+                ).unwrap(), vec![session.clone()]);
+                store.db.execute(
+                    "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                     VALUES(?1,'pending-start-effect',?2,'pending',?3,?3)",
+                    params![&ticket.id, "a".repeat(64), now],
+                ).unwrap();
+                assert_eq!(watchdog_expired_assignments(&store, now).unwrap(), vec![session.clone()]);
+                assert!(watchdog_expired_assignments(&store, now+1).unwrap().is_empty());
+                let current = get_ticket(&store, &ticket.id).unwrap();
+                assert_eq!(current.state, "interrupted");
+                assert!(current.evidence.is_none());
+                assert!(mandate(&store, &ticket.id).unwrap().revoked);
+                assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "uncertain");
+                let audit = history(&store, &ticket.id, 20).unwrap();
+                assert_eq!(audit.iter().filter(|entry| entry.kind == "watchdog_interrupted"
+                    && entry.detail == MISSED_START_REASON).count(), 1);
+                assert!(!on_run_finished(&store, &session, true, "Late evidence").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn missed_native_turn_start_can_be_quarantined_by_detached_operator() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &cfg.id, "Inspect startup recovery", "headless-start-deadline", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let now = storage::now();
+        store.db.execute("UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+            params![&ticket.id, now - MAX_ASSIGNMENT_START_MS - 1000]).unwrap();
+        assert!(headless_quarantine_expired_ticket(&store.path, &ticket.id, ticket.revision+1).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+        let result: serde_json::Value = serde_json::from_str(
+            &headless_quarantine_expired_ticket(&store.path, &ticket.id, ticket.revision).unwrap()
+        ).unwrap();
+        assert_eq!(result["state"], "interrupted");
+        assert_eq!(result["providerStoppedByCommand"], false);
+        assert_eq!(result["externalEffectReplayAllowed"], false);
+        assert!(read_only_policy(&store, &session).is_err());
+        assert!(!on_run_finished(&store, &session, true, "Late evidence").unwrap());
     }
 
     #[test]

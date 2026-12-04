@@ -1,5 +1,24 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-04 — Update-control request intent and current blob review
+
+Frozen source: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172; tree `a07be662133fae8358f52e1e8edbffdef0118f68`). Destination parent: `816350efc4edfdd5c742dfc1e02c2db0eead74a9`. No upstream delta or version change. All 2,784 upstream non-tree paths are present; 2,666 are exact and 118 differ in content, with no mode/type gaps. The following current pairs were reviewed at the hunk level, not certified as full functional parity.
+
+| Path | Source blob | Extended blob | Adaptation |
+| --- | --- | --- | --- |
+| src/app-updates.ts | f42935d6b98a7f2a5e849d139c010a973e54ab9b | 90e7547e796200abd43afe75fd2f483d31f7f5ae | Distinguish explicit and background requests; recheck the mode before initiating a release request after asynchronous native readiness; preserve explicit checks in Off. |
+| src/app-updates-policy.ts | 8f563b34d9692db9d77f09338e1945b236c913bd | db854772dba3883a67d30b20d0dcd471b4ab0636 | Extended Off default and legacy enabled preference mapping. |
+| src/about-settings.ts | 2f3e4da380277f3a9b2fdefa5fe6e24f762aef23 | 53561d2e58738bfd6700568229a2985e749d9453 | Extended mode copy/default; equivalent notice binding relocated. |
+| src/agent-updates.ts | b4419976c5b804e24eb407f84a2c31fd61eb1392 | bce08bdea2203a36d72c34efa83f554057388557 | Background update controls, event/snapshot revision and disposal; manual check retained. |
+| src-tauri/src/crash_guard/link.rs | 38243a6dc474310697580feb77797b47d7f36b8a | 0f10fd4132ea6a414a7353eb492d52b1114a748e | Additive orphaned-pipe dead-child exit guard and regression. |
+| src-tauri/src/remote/catalog.rs | 7d5a14162dd2814a61a40c9fb88318fcf6b99df0 | 7b7218e73aab9b7dc8db1bf555cab4472aff39df | Fixture explicitly enables Connect. |
+| src-tauri/src/remote/crypto.rs | b55f6f3e2be887e8e0d72938317b7285c0360e12 | 498d9a881a91dc70a5a358cc5e3917dc8f6214ed | Randomness API adaptation and RFC 7748/v1 wire-compatibility test. |
+| src-tauri/src/remote/routes.rs | fb8c8e46db8fe128e9865d31871768a4a5db3b3f | b6accb0c919f7904183f8420f306c8e9751b4dc4 | Direct-route setting persistence, startup guards and tests. |
+
+Regression: an automatic or notify check waiting for native readiness could initiate a release request after switching Off. The actual updater module is exercised by `tests/app-update-check-intent.test.mjs` with mocked browser/native boundaries: three of six cases failed before, six passed after (Node 22.16, experimental type stripping). Explicit Off-mode checks, coalescing and re-enabling are retained. This does not claim cancellation of a request already initiated.
+
+Remaining acceptance groups: current-blob review of other Extended adaptations; native Connect asynchronous authentication/device state and live integration; Chromium initialization and streaming; external PandaOS relay bundle digest; complete local suites and 0.3.172 installers. Next concrete group: native Connect operation ordering and focused regressions, with independent review of remaining current blob pairs. The exact parent Push CI 47395340280 passed 12/14 jobs; PR CI 47395352770 passed 11/14 (two failures, one cancellation). Local Git/npm DNS and unavailable Rust toolchain prevented complete builds. No gate relaxation or external repository mutation. The planned distribution remains 0.12.0 draft.
+
 ### 2026-12-04 — Retired pairing-code UI responses
 
 Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172), parent destination `7a4aaa7979ac855ae1dc782d9b9f4d4ba6c917ab`. No new upstream delta. A pending pairing-code response or error could restore obsolete UI state after Connect was switched off/on, after sign-out/sign-in, or after hosting was switched off/on. The local revision guard discards obsolete replies and preserves the enabled request path. No native pairing authorization, native code lifecycle, defaults, or dependency changes; concurrent native mutation ordering and pair-code-used event ordering are not proven.

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## Update checks: asynchronous mode changes (2026-12-04)
+
+A scheduled application-update check waiting on native readiness now revalidates the current mode before initiating the release request. Switching Off prevents an unstarted background request; explicit checks remain available, including joining an already scheduled check. Automatic/Notify behavior remains available when enabled. Six focused actual-module tests passed with mocked browser/native boundaries; full CI and live network behavior remain unverified for this change.
+
 ### Pairing-code UI response ordering (0.3.172)
 
 Ignore late pairing-code replies from a retired Connect or hosting context, and superseded requests. Preserve native authorization and enabled behavior. Six isolated projection checks passed; browser and native acceptance remain pending.

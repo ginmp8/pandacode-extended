@@ -18,7 +18,7 @@ pub(super) const MAX_CHILD_LEAF_ATTEMPTS: usize = 256;
 const MAX_COMPOSED_REVIEW_ATTEMPTS: usize = 1024;
 const LENS_CHARS: usize = 80;
 /// Characters read from a report's end for the score line; `summary` is only the report's head.
-const SCORE_TAIL_CHARS: i64 = 8192;
+pub(super) const SCORE_TAIL_CHARS: i64 = 8192;
 /// The whole report again, so read_worker and the summary carry it with its score.
 pub(super) const SCORE_PROMPT: &str = "Your final report did not end with a score. Repeat your final report in full, ending with the exact line `Council score: N/10`, where N is your score for the work you just reviewed.";
 pub(super) const SCORE_ERROR: &str = "The reviewer ended two runs without a `Council score: N/10` line. Cancel it and dispatch a fresh reviewer with councilLens.";

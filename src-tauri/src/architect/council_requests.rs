@@ -1070,7 +1070,10 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 /// root tasks must not invalidate the check. Older v4 observations made with
 /// a narrower child projection remain readable but cannot match the expanded
 /// projection for nested reviews. Pin only the presence of an unexpected
-/// coordinator resume context, never its opaque provider token. Ordinary bot
+/// coordinator resume context, never its opaque provider token. Pin the bounded
+/// latest reviewer report and turn boundaries as well: changing report text
+/// without changing its score or team revision must invalidate a host check.
+/// Ordinary bot
 /// ownership and forbidden leaf coordinator state are authority boundaries.
 fn native_host_review_dependencies_snapshot(
     store: &Store, session_id: &str, cycle_id: &str,
@@ -1098,6 +1101,11 @@ fn native_host_review_dependencies_snapshot(
                                    l.task_stage,l.status,l.restart_interrupted,l.stop_requested,l.task_description,
                                    l.resume_id IS NOT NULL,
                                    EXISTS(SELECT 1 FROM messages WHERE session_id=w.session_id),
+                                   (SELECT json_array(m.id,length(CAST(m.content AS BLOB)),substr(m.content,?4))
+                                    FROM messages AS m WHERE m.session_id=w.session_id AND m.role='assistant'
+                                    ORDER BY m.id DESC LIMIT 1),
+                                   (SELECT MAX(id) FROM messages WHERE session_id=w.session_id AND role IN ('user','coordination')),
+                                   (SELECT MAX(id) FROM messages WHERE session_id=w.session_id AND role='tool'),
                                    EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
                                    EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
@@ -1120,7 +1128,7 @@ fn native_host_review_dependencies_snapshot(
          LEFT JOIN architect_workers AS owner ON owner.session_id=r.worker_id
          WHERE r.parent_session_id=?1 AND (r.key GLOB ?2 OR r.key GLOB ?3) ORDER BY r.key",
     ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![session_id, pattern, parent_pattern], |row| row.get::<_, String>(0))
+    let rows = stmt.query_map(params![session_id, pattern, parent_pattern, -super::council::SCORE_TAIL_CHARS], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     let mut dependencies = rows.collect::<rusqlite::Result<Vec<String>>>()
         .map_err(|e| e.to_string())?;
@@ -1149,6 +1157,11 @@ fn native_host_review_dependencies_snapshot(
                            s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,
                            s.mode,s.remote_device,s.archived,s.task_stage,s.status,
                            s.restart_interrupted,s.stop_requested,s.task_description,s.resume_id IS NOT NULL,
+                           (SELECT json_array(m.id,length(CAST(m.content AS BLOB)),substr(m.content,?3))
+                            FROM messages AS m WHERE m.session_id=w.session_id AND m.role='assistant'
+                            ORDER BY m.id DESC LIMIT 1),
+                           (SELECT MAX(id) FROM messages WHERE session_id=w.session_id AND role IN ('user','coordination')),
+                           (SELECT MAX(id) FROM messages WHERE session_id=w.session_id AND role='tool'),
                            EXISTS(SELECT 1 FROM bot_threads WHERE session_id=w.session_id),
                            EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=w.session_id),
                            EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id),
@@ -1161,7 +1174,7 @@ fn native_host_review_dependencies_snapshot(
          FROM architect_workers AS w LEFT JOIN sessions AS s ON s.id=w.session_id
          WHERE w.parent_session_id=?1 ORDER BY entry",
     ).map_err(|e| e.to_string())?;
-    let root_rows = root_stmt.query_map(params![session_id, cycle_id], |row| row.get::<_, String>(0))
+    let root_rows = root_stmt.query_map(params![session_id, cycle_id, -super::council::SCORE_TAIL_CHARS], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     dependencies.extend(root_rows.collect::<rusqlite::Result<Vec<String>>>()
         .map_err(|e| e.to_string())?);
@@ -1531,6 +1544,33 @@ fn read_native_terminal_in_snapshot(
 mod native_snapshot_tests {
     use super::*;
 
+    fn assert_report_drift_is_pinned(store: &Store, reviewer: &str, snapshot: &impl Fn() -> Vec<String>) {
+        let empty = snapshot();
+        store.db.execute_batch("SAVEPOINT report_fixture").unwrap();
+        store.db.execute(
+            "INSERT INTO messages(session_id,role,content,created_at)
+             VALUES(?1,'assistant','Finding: A. Council score: 9/10',1)", [reviewer],
+        ).unwrap();
+        let reported = snapshot();
+        assert_ne!(empty, reported, "a fresh report must invalidate the earlier observation");
+        for sql in [
+            "UPDATE messages SET content='Finding: B. Council score: 9/10' WHERE session_id=?1 AND role='assistant'",
+            "DELETE FROM messages WHERE session_id=?1 AND role='assistant'",
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant','Finding: A. Council score: 9/10',2)",
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Fresh task',2)",
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'coordination','Fresh assignment',2)",
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'tool','New tool observation',2)",
+        ] {
+            store.db.execute_batch("SAVEPOINT report_drift").unwrap();
+            assert_eq!(store.db.execute(sql, [reviewer]).unwrap(), 1);
+            assert_ne!(reported, snapshot(), "{sql}");
+            store.db.execute_batch("ROLLBACK TO report_drift; RELEASE report_drift").unwrap();
+            assert_eq!(reported, snapshot());
+        }
+        store.db.execute_batch("ROLLBACK TO report_fixture; RELEASE report_fixture").unwrap();
+        assert_eq!(empty, snapshot());
+    }
+
     #[test]
     fn native_host_review_snapshot_tracks_root_reviewer_authority_and_ownership() {
         let directory = std::env::temp_dir().join(format!("council-host-root-snapshot-{}", storage::id()));
@@ -1565,6 +1605,7 @@ mod native_snapshot_tests {
             let admitted = snapshot();
             assert_eq!(admitted.len(), 2);
             assert_ne!(issued, admitted);
+            assert_report_drift_is_pinned(&store, &direct.id, &snapshot);
             let original_digest = native_host_review_digest("unchanged root team", &admitted).unwrap();
             for (sql, argument) in [
                 ("UPDATE sessions SET archived=1 WHERE id=?1", direct.id.as_str()),
@@ -1651,6 +1692,7 @@ mod native_snapshot_tests {
                 "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
                  VALUES('snapshot-message','snapshot-channel','user','Review','in_progress',1)", [],
             ).unwrap();
+            assert_report_drift_is_pinned(&store, &leaf.id, &snapshot);
             let current = snapshot();
             let current_digest = native_host_review_digest("root unchanged", &current).unwrap();
             let mut observation = NativeTaskHostCheckReceipt {

@@ -593,6 +593,15 @@ fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Rec
     let mut records = Vec::new();
     let mut codex = CodexState::default();
     let mut codex_identity = false;
+    let mut previous_codex_usage: Option<serde_json::Value> = None;
+    let in_window = |entry: &serde_json::Value| {
+        entry["timestamp"].as_str()
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_some_and(|timestamp| {
+                let ms = timestamp.timestamp_millis();
+                ms >= scope.started_at && ms <= scope.ended_at
+            })
+    };
     for line in content.lines().filter(|line| !line.trim().is_empty()) {
         let entry: serde_json::Value = serde_json::from_str(line).ok()?;
         if scope.agent == Agent::Codex {
@@ -604,6 +613,42 @@ fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Rec
                 continue;
             }
             if !codex_identity { return None; }
+            let payload = &entry["payload"];
+            if payload["type"] == "token_count" && !payload["info"].is_null() {
+                // Validate before the shared parser can discard repeated totals.
+                // A gap, reset or conflicting replay cannot establish a complete
+                // isolated attempt observation. The general ledger is unchanged.
+                if entry["type"] != "event_msg" || !in_window(&entry) { return None; }
+                let info = &payload["info"];
+                let total = info["total_token_usage"]["total_tokens"].as_u64()?;
+                let last = &info["last_token_usage"];
+                let input = last["input_tokens"].as_u64()?;
+                let output = last["output_tokens"].as_u64()?;
+                let count = input.checked_add(output)?;
+                if last["total_tokens"].as_u64() != Some(count) { return None; }
+                let previous = codex.total.unwrap_or(0);
+                if codex.total == Some(total) {
+                    if previous_codex_usage.as_ref() != Some(last) { return None; }
+                    continue;
+                }
+                if total.checked_sub(previous) != Some(count) || count == 0 {
+                    return None;
+                }
+                previous_codex_usage = Some(last.clone());
+                let record = parse::codex_line(line, &mut codex)?;
+                if codex.total != Some(total) || record.checked_tokens() != Some(count) {
+                    return None;
+                }
+                records.push(record);
+                if records.len() > 16_384 { return None; }
+                continue;
+            }
+        } else if entry["type"] == "assistant" && !entry["message"]["usage"].is_null() {
+            // Even a zero-token or otherwise discarded assistant record must
+            // not allow foreign or out-of-window usage into this observation.
+            if entry["sessionId"].as_str() != Some(scope.link.as_str()) || !in_window(&entry) {
+                return None;
+            }
         }
         let record = match scope.agent {
             Agent::Claude => parse::claude_line(line),

@@ -383,6 +383,13 @@ fn council_log_records_require_embedded_identity_and_exact_attempt_window() {
     // Filename correlation alone must not attribute a copied foreign reply.
     let foreign = reply("foreign", "1970-01-01T01:00:15.000Z");
     assert!(council_log_records(&scope, &format!("{valid}\n{foreign}")).is_none());
+    let mut zero: serde_json::Value = serde_json::from_str(&foreign).unwrap();
+    zero["message"]["usage"] = json!({"input_tokens": 0, "output_tokens": 0});
+    assert!(council_log_records(&scope, &format!("{valid}\n{zero}")).is_none());
+    zero["sessionId"] = json!(&scope.link);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{zero}")).unwrap().len(), 1);
+    zero["timestamp"] = json!("1970-01-01T01:00:20.001Z");
+    assert!(council_log_records(&scope, &format!("{valid}\n{zero}")).is_none());
     for timestamp in ["1970-01-01T01:00:09.999Z", "1970-01-01T01:00:20.001Z"] {
         assert!(council_log_records(&scope, &reply(&scope.link, timestamp)).is_none());
     }
@@ -402,4 +409,19 @@ fn council_log_records_require_embedded_identity_and_exact_attempt_window() {
     assert!(council_log_records(&scope, &format!("{valid}\n{own}")).is_none());
     let outside = codex_tokens("1970-01-01T01:00:20.001Z", 30, 10, 0, 5);
     assert!(council_log_records(&scope, &format!("{valid}\n{outside}")).is_none());
+
+    let duplicate = codex_tokens("1970-01-01T01:00:16Z", 15, 10, 0, 5);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{duplicate}")).unwrap().len(), 1);
+    let outside_duplicate = codex_tokens("1970-01-01T01:00:20.001Z", 15, 10, 0, 5);
+    assert!(council_log_records(&scope, &format!("{valid}\n{outside_duplicate}")).is_none());
+    let conflicting = codex_tokens("1970-01-01T01:00:16Z", 15, 9, 0, 6);
+    assert!(council_log_records(&scope, &format!("{valid}\n{conflicting}")).is_none());
+    let next = codex_tokens("1970-01-01T01:00:17Z", 30, 10, 0, 5);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{duplicate}\n{next}")).unwrap().len(), 2);
+    let gap = codex_tokens("1970-01-01T01:00:17Z", 45, 10, 0, 5);
+    let reset = codex_tokens("1970-01-01T01:00:17Z", 10, 8, 0, 2);
+    for invalid in [gap, reset] {
+        assert!(council_log_records(&scope, &format!("{valid}\n{invalid}")).is_none());
+    }
+    assert!(council_log_records(&scope, &format!("{own}\n{context}\n{next}")).is_none());
 }

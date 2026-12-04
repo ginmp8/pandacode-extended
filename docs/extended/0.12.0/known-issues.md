@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+### Remote access device/grant snapshot acceptance
+
+Pending reads and late events while Connect is off are now guarded; eight isolated projection checks passed after seven reproduced failures. Five new actual browser regressions are pending execution. Concurrent mutation ordering and cross-enrollment event provenance remain unverified. See the [parity contract](../upstream/parity-contract.md). No change to the 0.3.172 app identity or the planned Extended version.
+
 ### Remote access status-read acceptance
 
 The stale initial/retry status read is guarded; browser execution of the two new regressions and exact-SHA CI are pending. The separate device/grant snapshots and concurrent mutations still require review. The prior PandaOS nine-case module suite passed on ab45d5938f943e02982a4953a9d478eef6e1afc6. The external bundle checksum and Chromium instability remain open.

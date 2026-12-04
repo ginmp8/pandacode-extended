@@ -33,6 +33,7 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
   let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', errorTarget = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
   // A status event or a newer load supersedes an outstanding status read.
   let statusRevision = 0;
+  let devicesRevision = 0, grantsRevision = 0;
   let pairCode: PairCode | undefined, codeScope: GrantScope = 'control', pairTarget = '', pairInput = '', pairing = false, expiry: number | undefined;
   /** Switch back to PandaCode Connect: the inline question is open / the reset is running. */
   let confirmReset = false, resetting = false;
@@ -128,19 +129,22 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (status?.signedIn && status.connectionEnabled && !unmountOrchestration) unmountOrchestration = mountOrchestrationSettings(orchestration, host);
     else if ((!status?.signedIn || !status.connectionEnabled) && unmountOrchestration) { unmountOrchestration(); unmountOrchestration = undefined; orchestration.innerHTML = ''; }
   }
-  const apply = (next: RemoteStatus) => { statusRevision++; status = next; if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; pairCode = undefined; window.clearTimeout(expiry); grants = []; devices = []; devicesLoaded = true; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
+  const canReadDevices = () => !disposed && !!status?.signedIn && status.connectionEnabled;
+  const apply = (next: RemoteStatus) => { statusRevision++; status = next; if (!canReadDevices()) { devicesRevision++; grantsRevision++; devices = []; grants = []; devicesLoaded = true; devicesError = ''; grantsError = ''; } if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; pairCode = undefined; window.clearTimeout(expiry); grants = []; devices = []; devicesLoaded = true; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
   async function loadGrants(): Promise<void> {
+    const mine = ++grantsRevision;
     grantsError = '';
-    if (!status?.signedIn || !status.connectionEnabled) { grants = []; return; }
-    try { grants = await host.call<DeviceGrant[]>('remote_device_grants'); }
-    catch (e) { grants = []; grantsError = message(e); }
+    if (!canReadDevices()) { grants = []; return; }
+    try { const next = await host.call<DeviceGrant[]>('remote_device_grants'); if (mine === grantsRevision && canReadDevices()) grants = next; }
+    catch (e) { if (mine === grantsRevision && canReadDevices()) { grants = []; grantsError = message(e); } }
   }
   async function loadDevices(): Promise<void> {
+    const mine = ++devicesRevision;
     devicesLoaded = false; devicesError = '';
-    if (!status?.signedIn || !status.connectionEnabled) { devices = []; devicesLoaded = true; return; }
-    try { devices = await host.call<RemoteDevice[]>('remote_devices'); devicesLoaded = true; }
-    catch (e) { devicesError = message(e); }
-    await loadGrants();
+    if (!canReadDevices()) { devices = []; devicesLoaded = true; return; }
+    try { const next = await host.call<RemoteDevice[]>('remote_devices'); if (mine === devicesRevision && canReadDevices()) { devices = next; devicesLoaded = true; } }
+    catch (e) { if (mine === devicesRevision && canReadDevices()) devicesError = message(e); }
+    if (mine === devicesRevision && canReadDevices()) await loadGrants();
   }
   async function load(): Promise<void> {
     loading = true; statusError = ''; devicesError = ''; error = ''; render();
@@ -247,8 +251,8 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
   });
   const unlisten: Promise<() => void>[] = [
     host.listen('remote://status', next => { if (!next.connectionEnabled || !signingIn || next.signedIn) { apply(next); render(); } }),
-    host.listen('remote://presence', next => { if (Array.isArray(next)) { devices = next; devicesLoaded = true; devicesError = ''; void loadGrants().then(render); } }),
-    host.listen('remote://device-grants', next => { if (Array.isArray(next)) { grants = next; grantsError = ''; render(); } }),
+    host.listen('remote://presence', next => { if (canReadDevices() && Array.isArray(next)) { devicesRevision++; devices = next; devicesLoaded = true; devicesError = ''; void loadGrants().then(render); } }),
+    host.listen('remote://device-grants', next => { if (canReadDevices() && Array.isArray(next)) { grantsRevision++; grants = next; grantsError = ''; render(); } }),
     host.listen('remote://pair-code-used', () => { if (pairCode) { host.notify('Pairing code used'); showCode(undefined); } }),
   ];
   // The orchestration section keeps its own state, so it lives beside the redrawn body.

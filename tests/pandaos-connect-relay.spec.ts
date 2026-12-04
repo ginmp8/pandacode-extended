@@ -801,3 +801,63 @@ for (const reject of [false, true]) {
     expect(observed).toEqual({ checked: false, paused: true, staleError: false });
   });
 }
+
+for (const scenario of ['devices-reply', 'devices-error', 'grants-reply', 'grants-error', 'off-on'] as const) {
+  test('Remote access discards superseded device/grant snapshots: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const enabled = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'fixture' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' } };
+      const device = { id: 'peer', name: 'Current peer', platform: 'Linux', fingerprint: enabled.device.fingerprint, host: false, online: true, lastSeen: null, current: false };
+      const oldDevice = { ...device, id: 'old', name: 'Obsolete peer' };
+      const grant = { deviceId: device.id, name: device.name, platform: device.platform, fingerprint: device.fingerprint, online: true, requested: false, scope: 'blocked' };
+      const target = scenario.startsWith('grants') ? 'remote_device_grants' : 'remote_devices';
+      let begin!: () => void, resolveRead!: (value: unknown) => void, rejectRead!: (reason: Error) => void;
+      const started = new Promise<void>(resolve => { begin = resolve; });
+      const pending = new Promise<unknown>((resolve, reject) => { resolveRead = resolve; rejectRead = reject; });
+      let held = false;
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === target && !held) { held = true; begin(); return pending; }
+          if (command === 'remote_status') return Promise.resolve(enabled);
+          if (command === 'remote_devices') return Promise.resolve([device]);
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      try {
+        await started;
+        if (scenario === 'off-on') {
+          emit('remote://status', { ...enabled, connectionEnabled: false });
+          emit('remote://presence', [oldDevice]);
+          emit('remote://device-grants', [{ ...grant, scope: 'control' }]);
+          emit('remote://status', enabled);
+        } else if (target === 'remote_devices') emit('remote://presence', [device]);
+        else emit('remote://device-grants', [grant]);
+        if (scenario.endsWith('error')) rejectRead(new Error('obsolete snapshot error'));
+        else resolveRead(target === 'remote_devices' ? [oldDevice] : [{ ...grant, scope: 'control' }]);
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        return {
+          obsolete: !!root.querySelector('[data-device="old"]'),
+          current: !!root.querySelector('[data-device="peer"]'),
+          access: root.querySelector<HTMLSelectElement>('[data-grant="peer"]')?.value ?? null,
+          staleError: root.textContent?.includes('obsolete snapshot error'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({ obsolete: false, current: scenario !== 'off-on', access: scenario.startsWith('grants') ? 'blocked' : null, staleError: false });
+  });
+}

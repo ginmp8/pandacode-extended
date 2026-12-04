@@ -12533,6 +12533,29 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
             rusqlite::params![child_id, grant_key, original_grant],
         ).unwrap();
         assert!(child_council::inspect(&store, &root).is_ok());
+
+        // A restored child grant with no original session pin must not gain
+        // authority from mutable scheduler ownership, even with its prompt intact.
+        let mut unpinned: serde_json::Value = serde_json::from_str(&original_grant).unwrap();
+        assert!(unpinned.as_object_mut().unwrap().remove("nativeSessionId").is_some());
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![child_id, grant_key, unpinned.to_string()],
+        ).unwrap();
+        assert!(reviewer_security::validate_recorded_child_authority(
+            &store, child_id, binding, &original_assignment,
+        ).unwrap_err().contains("native child session was not pinned"));
+        assert!(child_council::inspect(&store, &root).is_err(),
+            "an unpinned child session cannot authenticate root evidence");
+        assert!(child_council::next_leaf_launch(&store, &Default::default(), &root).is_err(),
+            "an unpinned child session must not issue a provider launch");
+        assert_eq!(load(&store, child_id).unwrap().unwrap().workers[0].status, "queued");
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![child_id, grant_key, original_grant],
+        ).unwrap();
+        assert!(child_council::inspect(&store, &root).is_ok(),
+            "restoring the exact issued child session preserves legitimate review");
         store.db.execute(
             "UPDATE sessions SET task_description='Review an unrelated task' WHERE id=?1",
             [&leaf_id],

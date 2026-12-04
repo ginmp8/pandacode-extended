@@ -338,6 +338,12 @@ fn validate_issued_authority_with_assignment(
                 return Err("reviewer_session_mismatch: native reviewer authority belongs to a different session.".into());
             }
             if let Some(assignment) = child_assignment {
+                // Child Councils are not a legacy M1/M2 review path. An
+                // unpinned grant cannot distinguish its original leaf session
+                // from a replacement with the same mutable ownership fields.
+                if original.native_session_id.as_deref().is_none_or(str::is_empty) {
+                    return Err("reviewer_session_mismatch: native child session was not pinned at issuance; start a fresh Council task.".into());
+                }
                 if original.child_assignment_sha256.as_deref()
                     != Some(assignment_digest(assignment).as_str())
                 {

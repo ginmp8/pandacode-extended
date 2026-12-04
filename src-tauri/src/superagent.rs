@@ -18876,12 +18876,12 @@ mod tests {
         assert_eq!(status["recovery"]["requiresLiveHostVerification"], true);
         assert_eq!(status["recovery"]["nextOperatorAction"],
             "verify_live_serve_provider_before_intervention");
-        let history: serde_json::Value = serde_json::from_str(
+        let receipt_view: serde_json::Value = serde_json::from_str(
             &inspect_headless_effect_receipts(&store.path, &ticket.id).unwrap(),
         ).unwrap();
-        assert_eq!(history["receipts"][0]["payloadSha256"], digest);
-        assert_eq!(history["receipts"][0]["state"], "uncertain");
-        assert_eq!(history["requiresLiveHostVerification"], true);
+        assert_eq!(receipt_view["receipts"][0]["payloadSha256"], digest);
+        assert_eq!(receipt_view["receipts"][0]["state"], "uncertain");
+        assert_eq!(receipt_view["requiresLiveHostVerification"], true);
         let queue: serde_json::Value = serde_json::from_str(
             &list_headless_team_unresolved_effects(&store.path, &cfg.id, None, None, None).unwrap(),
         ).unwrap();

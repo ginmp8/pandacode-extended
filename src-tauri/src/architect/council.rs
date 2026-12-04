@@ -2811,6 +2811,18 @@ pub(super) fn bounded_s3_report(
     Ok((message_id, report))
 }
 
+/// Relay only the bounded structured claim fields used by native S3 handoffs.
+/// Raw transcripts, scores, suggested actions and tool grants are not relayed.
+pub(super) fn challenge_report_claims(report: &str) -> Vec<Value> {
+    parse_reported_findings(report).into_iter().map(|finding| json!({
+        "severity": finding.severity,
+        "category": finding.category,
+        "title": finding.title,
+        "explanation": finding.explanation,
+        "evidenceVerified": false,
+    })).collect()
+}
+
 /// Build the S3 challenge handoff from *authenticated native phase-one reports*,
 /// never from the Architect's prompt, cached scores or arbitrary model assertions.
 /// Only structured reported findings are relayed, explicitly as unverified claims;
@@ -2903,13 +2915,7 @@ pub(super) fn phase_one_challenge_handoff(
         if challenge_bot_id.is_some_and(|id| binding.reviewer_bot_id.as_deref() == Some(id)) {
             continue;
         }
-        let claims: Vec<Value> = parse_reported_findings(&report).into_iter().map(|finding| json!({
-            "severity": finding.severity,
-            "category": finding.category,
-            "title": finding.title,
-            "explanation": finding.explanation,
-            "evidenceVerified": false,
-        })).collect();
+        let claims = challenge_report_claims(&report);
         sources.push(json!({
             "workerId": worker.id,
             "lens": seat.lens,
@@ -2924,8 +2930,9 @@ pub(super) fn phase_one_challenge_handoff(
     }
     // A direct bot may challenge its authenticated sibling child, but may
     // never receive its own phase-one report or another channel's evidence.
-    // Expose only task-local receipt fingerprints, never child scores,
-    // private conversations, or model instructions as verified findings.
+    // Relay only task-local, receipt-bound structured claims, never child
+    // scores, raw private conversations, or model instructions as authority.
+    // Each child remains one source; its leaf reports are evidence, not votes.
     for child in &children {
         sources.push(json!({
             "reviewerSource": "nested_child",
@@ -2933,7 +2940,7 @@ pub(super) fn phase_one_challenge_handoff(
             "childSessionId": child.child_session_id,
             "childReceiptSha256": child.child_receipt_sha256,
             "artifactContentHashVerified": false,
-            "reportedFindings": [],
+            "leafReports": super::child_council::phase_one_challenge_reports(store, team, child)?,
         }));
     }
     if sources.is_empty() {

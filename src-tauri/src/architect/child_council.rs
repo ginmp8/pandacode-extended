@@ -2768,6 +2768,60 @@ fn require_attempt_capacity(
 
 /// The inspector intentionally projects best-effort tail findings. S3
 /// admission and receipt verification instead require every complete report.
+/// Project the exact phase-one reports behind one authenticated composite
+/// seat into a root S3 challenge. The caller has already verified the entire
+/// root roster; recheck this seat and its current receipt before reading
+/// claims. No leaf transcript, previous score, or reviewer grant is exported.
+pub(super) fn phase_one_challenge_reports(
+    store: &Store, root: &TeamSnapshot, expected: &AuthenticatedParentSeat,
+) -> Result<Vec<serde_json::Value>> {
+    let config = root.config.council.as_ref()
+        .ok_or("S3 child challenge handoff requires a root Council.")?;
+    if config.strategy != super::council::CouncilExecutionStrategy::TwoPhase {
+        return Err("S3 child challenge handoff requires the native two-phase policy.".into());
+    }
+    let choice = config.nested_bot_reviewers.iter()
+        .find(|choice| choice.bot_id == expected.bot_id)
+        .ok_or("S3 child challenge handoff requires a selected nested bot.")?;
+    let record = read(store, root, choice)?
+        .ok_or("S3 child challenge handoff requires the frozen child reservation.")?;
+    let child = super::load(store, &record.child_session_id)?
+        .ok_or("S3 child challenge handoff requires the isolated child Council.")?;
+    if parent_seat(store, root, &record, &child, false)?.as_ref() != Some(expected) {
+        return Err("S3 child challenge handoff rejected a changed composite seat.".into());
+    }
+    let receipt = read_verified_receipt(store, root, &record, &child)?
+        .ok_or("S3 child challenge handoff requires a current native child receipt.")?;
+    require_s3_child_phase_one_reports(store, &child)?;
+    let mut reports = Vec::with_capacity(receipt.report_pins.len());
+    for pin in &receipt.report_pins {
+        let leaf = child.workers.iter().find(|leaf|
+            leaf.id == pin.worker_id && leaf.session_id == pin.session_id)
+            .ok_or("S3 child challenge handoff rejected a foreign leaf report.")?;
+        let seat = leaf.council.as_ref().filter(|seat| seat.round == 1)
+            .ok_or("S3 child challenge handoff requires a phase-one leaf.")?;
+        let binding = leaf.reviewer_binding.as_ref()
+            .ok_or("S3 child challenge handoff requires frozen leaf authority.")?;
+        let (message_id, report) =
+            super::council::bounded_s3_report(store, &leaf.session_id, seat)?;
+        if message_id != pin.message_id || digest(report.as_bytes()) != pin.report_sha256 {
+            return Err("S3 child challenge handoff rejected changed leaf report evidence.".into());
+        }
+        reports.push(serde_json::json!({
+            "workerId": leaf.id,
+            "lens": seat.lens,
+            "reportMessageId": message_id,
+            "reportSha256": pin.report_sha256,
+            "artifactRevisionToken": binding.artifact_revision,
+            "reportedFindings": super::council::challenge_report_claims(&report),
+        }));
+    }
+    if reports.len() != choice.child_reviewers {
+        return Err("S3 child challenge handoff requires every phase-one leaf report.".into());
+    }
+    Ok(reports)
+}
+
 fn require_s3_child_phase_one_reports(store: &Store, child: &TeamSnapshot) -> Result<()> {
     for leaf in &child.workers {
         let Some(seat) = leaf.council.as_ref().filter(|seat| seat.round == 1) else {

@@ -6768,18 +6768,26 @@ pub async fn superagent_plan_and_dispatch(
     Ok(serde_json::json!({"items": items, "dispatchRequest": request, "continueOnFailure": failure_policy}))
 }
 
+/// The original proposal identity is one indivisible IPC argument.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CoordinatorProposalIdentity {
+    assignment_id: String,
+    proposal_sha256: String,
+}
+
 /// Confirm the original, unchanged Coordinator proposal without trusting
 /// a client-supplied plan payload. Edited plans retain the separate API.
 #[tauri::command]
 pub async fn superagent_accept_coordinator_plan(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     ticket_id: String, expected_revision: i64, request_key: String,
-    assignment_id: String, proposal_sha256: String, continue_on_failure: Option<bool>,
+    proposal: CoordinatorProposalIdentity, continue_on_failure: Option<bool>,
 ) -> Result<serde_json::Value> {
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     work_items::accept_coordinator_plan(&store, &ticket_id, expected_revision,
-        &request_key, &assignment_id, &proposal_sha256, (true, continue_on_failure.unwrap_or(false)))
+        &request_key, &proposal.assignment_id, &proposal.proposal_sha256, (true, continue_on_failure.unwrap_or(false)))
 }
 
 /// Trusted Desktop-only cancellation of an unexecuted operator plan.
@@ -20472,6 +20480,24 @@ mod tests {
         let waiting = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(waiting.state, "waiting_approval");
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn desktop_coordinator_confirmation_requires_complete_proposal_identity() {
+        let digest = "a".repeat(64);
+        let identity: CoordinatorProposalIdentity = serde_json::from_value(serde_json::json!({
+            "assignmentId": "attempt", "proposalSha256": digest
+        })).unwrap();
+        assert_eq!(identity.assignment_id, "attempt");
+        assert_eq!(identity.proposal_sha256, digest);
+        for invalid in [
+            serde_json::json!({"assignmentId": "attempt"}),
+            serde_json::json!({"proposalSha256": digest}),
+            serde_json::json!({"assignmentId": "attempt", "proposalSha256": digest, "planJson": "[]"}),
+            serde_json::json!({"assignmentId": "attempt", "proposalSha256": null}),
+        ] {
+            assert!(serde_json::from_value::<CoordinatorProposalIdentity>(invalid).is_err());
+        }
     }
 
     #[test]

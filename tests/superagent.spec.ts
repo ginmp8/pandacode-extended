@@ -3489,9 +3489,12 @@ for (const exactProposal of [false,true]) for (const continueOnFailure of [false
         calls.push(request);
         if(request.ticketId!=='ticket' || request.expectedRevision!==revision)
           throw Error('Stale native plan revision');
+        const proposal=request.proposal as Record<string,unknown> | undefined;
         if (exactProposal && (command!=='superagent_accept_coordinator_plan' ||
-            request.assignmentId!=='native-coordinator-attempt' ||
-            request.proposalSha256!=='a'.repeat(64) || 'planJson' in request))
+            proposal?.assignmentId!=='native-coordinator-attempt' ||
+            proposal?.proposalSha256!=='a'.repeat(64) ||
+            Object.keys(proposal ?? {}).length!==2 || 'planJson' in request ||
+            'assignmentId' in request || 'proposalSha256' in request))
           throw Error('Expected exact native proposal identity, not client-supplied JSON');
         if (!exactProposal && command!=='superagent_plan_and_dispatch')
           throw Error('Edited plan requires the separate reviewed-plan operation');
@@ -3531,8 +3534,11 @@ for (const exactProposal of [false,true]) for (const continueOnFailure of [false
   expect(result.calls).toHaveLength(1);
   expect(result.calls[0].expectedRevision).toBe(3);
   if(exactProposal) {
-    expect(result.calls[0].assignmentId).toBe('native-coordinator-attempt');
-    expect(result.calls[0].proposalSha256).toBe('a'.repeat(64));
+    expect(result.calls[0].proposal).toEqual({
+      assignmentId:'native-coordinator-attempt',proposalSha256:'a'.repeat(64),
+    });
+    expect(result.calls[0]).not.toHaveProperty('assignmentId');
+    expect(result.calls[0]).not.toHaveProperty('proposalSha256');
     expect(result.calls[0]).not.toHaveProperty('planJson');
   } else expect(result.calls[0].planJson).toBe(valid);
   expect(result.calls[0].continueOnFailure).toBe(continueOnFailure);

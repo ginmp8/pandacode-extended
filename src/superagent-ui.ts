@@ -4315,7 +4315,7 @@ let demandArchived = false;
         };continueOnFailure:boolean}>(exactProposal ? 'superagent_accept_coordinator_plan' : 'superagent_plan_and_dispatch',{
           ticketId,expectedRevision:detail.ticket.revision,requestKey:pending.key,
           continueOnFailure:pending.continueOnFailure,
-          ...(exactProposal ? {assignmentId:exactProposal.assignmentId,proposalSha256:exactProposal.proposalSha256} : {planJson}),
+          ...(exactProposal ? {proposal:{assignmentId:exactProposal.assignmentId,proposalSha256:exactProposal.proposalSha256}} : {planJson}),
         }) : null;
         if (pending && (!result?.dispatchRequest?.id || result.continueOnFailure!==pending.continueOnFailure ||
             result.dispatchRequest.ticketId!==ticketId ||

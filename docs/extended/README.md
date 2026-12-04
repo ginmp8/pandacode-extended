@@ -1,5 +1,9 @@
 # PandaCode Extended documentation
 
+## 2026-12-03 — DOMPurify 3.5.0 security follow-up
+
+The current Extended cycle includes the desktop DOMPurify 3.5.0 dependency remediation; see [dependency tracking](0.12.0/dependency-security.md). The planned cycle marker and inherited application version remain unchanged.
+
 ## 2026-12-02 — Upstream 0.3.171 reconciliation closure
 
 The candidate now inherits app 0.3.171 from fork `20a00a40a1ccb9a9de9806e709911d04f92cdddf`. All 183 changed source paths are structurally reconciled; original note history and six version fields advance together. [Candidate details](0.12.0/README.md) and [parity contract](upstream/parity-contract.md). Planned distribution remains 0.12.0 (DRAFT).

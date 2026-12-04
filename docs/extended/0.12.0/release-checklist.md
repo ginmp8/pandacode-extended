@@ -1,5 +1,12 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-03 — DOMPurify 3.5.0 security follow-up
+
+- [x] Confirm the new parent advisory; update the manifest and lock with registry metadata and preserve both advisory regressions.
+- [ ] Verify fresh audit, runtime sanitizer compatibility and full tests on the exact new candidate SHA.
+- [x] Observe all 250 PR WebKit Playwright tests pass on `9a29817c395179a81433b5c9c67ef5d0f92f177b`; the separate PandaOS integrity step still fails.
+- [ ] Resolve Chromium failures, PandaOS drift and current installer/native Settings acceptance. No release approval.
+
 ## 2026-12-03 — Desktop DOMPurify dependency remediation
 
 - [x] Confirm parent npm advisory and update desktop manifest/lock with registry metadata; retain all existing audit gates.

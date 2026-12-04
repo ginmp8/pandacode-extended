@@ -605,6 +605,109 @@ fn missing_native_cycle_cannot_downgrade_opted_in_council_to_ordinary_delivery()
 }
 
 #[test]
+fn council_channel_retry_and_callback_reject_lost_opt_in_records() {
+    let f = fixture();
+    upgrade(&f.store.db).unwrap();
+    let executor = bot(&f);
+    let channel = shared_channels::create(
+        &f.store, "council-recovery", std::slice::from_ref(&executor.id),
+    ).unwrap();
+    let other = shared_channels::create(
+        &f.store, "other-channel", std::slice::from_ref(&executor.id),
+    ).unwrap();
+    let message_id = crate::storage::id();
+    let delivery_id = crate::storage::id();
+    let admission = || shared_channels::ChannelDeliveryAdmission {
+        created_at: crate::storage::now(), depth: 0,
+    };
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Review requested','in_progress',?3)",
+        params![message_id,channel.id,crate::storage::now()],
+    ).unwrap();
+    let council = crate::architect::CouncilConfig::default();
+    f.store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![message_id,serde_json::to_string(&council).unwrap(),
+            serde_json::to_string(&vec![executor.id.clone()]).unwrap(),crate::storage::now()],
+    ).unwrap();
+    assert!(shared_channels::provision_channel_delivery(
+        &f.store,&other.id,&message_id,&executor.id,"Review requested",admission(),
+        &crate::storage::id(),
+    ).is_err(), "foreign Channel must not acquire the Council request");
+    let (_,_,_,thread) = shared_channels::provision_channel_delivery(
+        &f.store,&channel.id,&message_id,&executor.id,"Review requested",admission(),&delivery_id,
+    ).unwrap();
+    assert_eq!(thread, format!("channel-council:{delivery_id}"));
+    let session_id: String = f.store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+        [&delivery_id],
+    ).unwrap();
+    let thread_count = || f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_threads", [], |row| row.get::<_,i64>(0),
+    ).unwrap();
+    let before = thread_count();
+
+    f.store.db.execute("DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [&message_id]).unwrap();
+    for remove_cycle in [false, true] {
+        if remove_cycle {
+            f.store.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+                [&delivery_id]).unwrap();
+        }
+        let retry = shared_channels::provision_channel_delivery(
+            &f.store,&channel.id,&message_id,&executor.id,"Review requested",admission(),
+            &crate::storage::id(),
+        );
+        assert!(retry.is_err(), "lost opt-in cannot authorize an ordinary retry");
+        assert_eq!(thread_count(), before, "a denied retry must not create a bot thread");
+        assert!(matches!(channel_council_outcome(&f.store,&session_id).unwrap(),
+            ChannelCouncilOutcome::Denied(_)));
+        assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    }
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &f.store,&session_id,(&delivery_id,&channel.id,&message_id,&executor.id),
+        true,"This unreviewed result must not be published.",
+    ).unwrap(),Some(false));
+    let replies: i64 = f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id=?1 AND kind='reply'",
+        [&channel.id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(replies, 0);
+    let deliveries: i64 = f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id=?1",
+        [&message_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(deliveries, 1);
+    assert!(!shared_channels::council_callback_allowed(&f.store,&crate::storage::id()).unwrap());
+
+    // The same bot can still receive an ordinary message in the same Channel.
+    let ordinary = crate::storage::id();
+    let ordinary_delivery = crate::storage::id();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Ordinary request','in_progress',?3)",
+        params![ordinary,channel.id,crate::storage::now()],
+    ).unwrap();
+    let (_,_,_,thread) = shared_channels::provision_channel_delivery(
+        &f.store,&channel.id,&ordinary,&executor.id,"Ordinary request",admission(),&ordinary_delivery,
+    ).unwrap();
+    assert_eq!(thread, DESKTOP);
+    assert!(shared_channels::council_callback_allowed(&f.store,&ordinary_delivery).unwrap());
+    let ordinary_session: String = f.store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [&ordinary_delivery], |row| row.get(0),
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store,&ordinary_session).unwrap(),
+        ChannelCouncilOutcome::Ordinary));
+}
+
+#[test]
 fn council_channel_callback_waits_for_approval_and_terminal_claim_is_idempotent() {
     let f = fixture();
     upgrade(&f.store.db).unwrap();

@@ -260,6 +260,25 @@ pub(super) fn council_request(store: &Store, message_id: &str) -> Result<Option<
     }).transpose()
 }
 
+/// A surviving delivery or isolated thread is evidence of a Council opt-in,
+/// even when recovery has lost the original request or native cycle sidecar.
+/// Absence of one record must not silently authorize an ordinary retry.
+pub(super) fn channel_message_requires_council(store: &Store, message_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM extended_channel_council_requests WHERE message_id=?1)
+             OR EXISTS(SELECT 1 FROM extended_channel_council_deliveries WHERE source_message_id=?1)
+             OR EXISTS(
+                 SELECT 1 FROM bot_shared_channel_deliveries d
+                 WHERE d.message_id=?1 AND (
+                     EXISTS(SELECT 1 FROM extended_channel_council_deliveries c WHERE c.delivery_id=d.id)
+                     OR EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=d.session_id
+                                AND t.external_id LIKE 'channel-council:%')
+                 )
+             )",
+        [message_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
 /// Bind the native Council's first cycle to the isolated channel delivery.
 /// A later cycle in that session may never authorize the original assignment.
 pub(crate) fn bind_delivery_cycle(store: &Store, session_id: &str, since: i64) -> Result<()> {
@@ -884,6 +903,13 @@ pub(super) fn provision_channel_delivery(
         let channel = shared_channel(store, channel_id)?;
         if channel.archived { return Err("This channel is deleted.".into()); }
         if !channel.member_ids.iter().any(|id| id == bot_id) { return Err("Choose a bot that belongs to this channel.".into()); }
+        let owns_message: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_messages WHERE id=?1 AND channel_id=?2)",
+            params![message_id,channel_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if !owns_message {
+            return Err("This channel message no longer exists in this channel.".into());
+        }
         let origin: Option<String> = store.db.query_row(
             "SELECT origin_bot_id FROM extended_bot_channel_actions WHERE message_id=?1",
             [message_id], |r| r.get(0),
@@ -894,6 +920,9 @@ pub(super) fn provision_channel_delivery(
         let bot = super::get(store, bot_id)?;
         if bot.paused { return Err(format!("{} is paused.", bot.name)); }
         let requested = council_request(store, message_id)?;
+        if requested.is_none() && channel_message_requires_council(store, message_id)? {
+            return Err("channel_council_invalid: original Council request is missing.".into());
+        }
         if let Some(request) = &requested {
             let mut executors = request.executors.clone();
             if !executors.iter().any(|id| id == bot_id) { executors.push(bot_id.to_owned()); }
@@ -1042,13 +1071,12 @@ pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Resu
     let Some((session_id,status,frozen_cycle,message_id)) = linked else {
         // Missing Council metadata is not proof that this was an ordinary
         // assignment. Recovery callbacks must fail closed for Council opt-ins.
-        let requested: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_requests r ON r.message_id=d.message_id
-             WHERE d.id=?1",
+        let message: Option<String> = store.db.query_row(
+            "SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1",
             [delivery_id], |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        return Ok(requested == 0);
+        ).optional().map_err(|error| error.to_string())?;
+        let Some(message_id) = message else { return Ok(false) };
+        return Ok(!channel_message_requires_council(store, &message_id)?);
     };
     if status != "completed" || !council_scope_active(store, delivery_id)? {
         return Ok(false);

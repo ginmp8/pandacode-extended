@@ -1351,14 +1351,19 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
     if active == 0 {
         // A Council-enabled assignment with a lost cycle link must never
         // silently fall back to ordinary completion or callback behavior.
-        let requested: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_requests r ON r.message_id=d.message_id
-             WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-            [session_id], |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        if requested != 0 {
-            return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its native cycle."));
+        let messages: Vec<String> = {
+            let mut stmt = store.db.prepare(
+                "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries
+                 WHERE session_id=?1 AND status IN ('queued','in_progress')",
+            ).map_err(|error| error.to_string())?;
+            let rows = stmt.query_map([session_id], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|error| error.to_string())?
+        };
+        for message_id in messages {
+            if shared_channels::channel_message_requires_council(store, &message_id)? {
+                return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its native cycle."));
+            }
         }
         return Ok(ChannelCouncilOutcome::Ordinary);
     }

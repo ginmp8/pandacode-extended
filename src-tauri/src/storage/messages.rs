@@ -1,21 +1,51 @@
 //! Conversation rows, tool snapshots, search and usage.
 
+use super::helpers::{json_text, optional_text};
 use super::schema_v38::settle_unfinished_tools;
 use super::sql::{IMPORTED_TASK_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL, SEARCH_TASKS_SQL, USER_TURNS_SQL};
 use super::{now, ContextUsage, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
 use rusqlite::{params, OptionalExtension};
 
+/// Collects a strict read: a record that fails to decode fails the whole read with `what` named,
+/// instead of being left out. Errors from SQLite pass through unchanged.
+pub(super) fn strict_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>, what: &str) -> Result<Vec<T>> {
+    rows.map(|row| {
+        row.map_err(|error| match error {
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::Utf8Error(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..) => format!("{what} is unreadable."),
+            error => error.to_string(),
+        })
+    })
+    .collect()
+}
+
 impl Store {
     /// Prompts sent from PandaCode per hour and agent since `since_ms`, for the usage calendar.
+    /// A task whose provider is unreadable counts under `unavailable`; no prompt is left out.
     pub fn prompt_activity(&self, since_ms: i64) -> Result<Vec<(i64, String, u64)>> {
         let mut statement = self
             .db
             .prepare_cached(PROMPT_ACTIVITY_SQL)
             .map_err(|e| e.to_string())?;
         let rows = statement
-            .query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)))
+            .query_map([since_ms], |row| {
+                // A REAL creation time divides to a REAL hour; it still names that hour.
+                let hour = row.get::<_, f64>(0)?.floor() as i64;
+                let provider = optional_text(row, 1)?.unwrap_or("unavailable").to_owned();
+                Ok((hour, provider, row.get::<_, i64>(2)?.max(0) as u64))
+            })
             .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+        let mut activity: Vec<(i64, String, u64)> = Vec::new();
+        for row in strict_rows(rows, "A saved prompt time")? {
+            // Rows arrive by hour; distinct unreadable providers share one `unavailable` entry.
+            match activity.iter_mut().rev().take_while(|entry| entry.0 == row.0).find(|entry| entry.1 == row.1) {
+                Some(entry) => entry.2 += row.2,
+                None => activity.push(row),
+            }
+        }
+        Ok(activity)
     }
     /// Tasks in a project whose title or conversation mentions `query`, newest first,
     /// each with a short excerpt around the first match in its messages.
@@ -238,16 +268,15 @@ impl Store {
         Ok(())
     }
     /// Every harness session id the task has run under, including the current resume id.
+    /// Usage totals are summed over these ids, so an unreadable one fails the read rather than
+    /// undercounting the task.
     pub fn usage_links(&self, sid: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .db
             .prepare("SELECT harness_id FROM task_usage_links WHERE session_id=?1 UNION SELECT resume_id FROM sessions WHERE id=?1 AND resume_id IS NOT NULL")
             .map_err(|e| e.to_string())?;
-        let mut ids: Vec<String> = stmt
-            .query_map([sid], |row| row.get(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([sid], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let mut ids = strict_rows(rows, "A saved agent session ID for this task's usage")?;
         ids.sort();
         ids.dedup();
         Ok(ids)
@@ -277,18 +306,17 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut deleted = 0;
-        {
-            let mut stmt = tx
+        self.in_transaction_immediate(|| {
+            let mut stmt = self
+                .db
                 .prepare("DELETE FROM messages WHERE session_id=?1 AND role='error' AND id=?2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NOT NULL)")
                 .map_err(|e| e.to_string())?;
+            let mut deleted = 0;
             for id in ids {
                 deleted += stmt.execute(params![sid, id]).map_err(|e| e.to_string())?;
             }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
+            Ok(deleted)
+        })
     }
     /// The newest `limit` tool records of the session whose saved JSON contains
     /// `fragment` (see `tool_images::search_fragment`). Only a cheap prefilter: the
@@ -301,8 +329,9 @@ impl Store {
         ).map_err(|e| e.to_string())?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let before = before.unwrap_or(i64::MAX);
+        // Keep an unreadable candidate's ID so an image search can page past a full batch.
         let rows = stmt
-            .query_map(params![sid, fragment, before, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .query_map(params![sid, fragment, before, limit], |row| Ok((row.get(0)?, json_text(row, 1)?.unwrap_or_default().to_owned())))
             .map_err(|e| e.to_string())?;
         rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
     }
@@ -362,22 +391,28 @@ impl Store {
 
     /// Fetch one complete saved conversation message on demand. App-origin
     /// coordination prompts stay private even if older versions stored them as user text.
+    /// UTF-8 in TEXT or BLOB storage is readable; other saved bytes are an error, never a
+    /// partial or replaced copy.
     pub fn message_content(&self, sid: &str, message_id: i64) -> Result<String> {
-        let selected: Option<(String, String)> = self
+        let selected: Option<(Option<String>, Option<String>)> = self
             .db
             .query_row(
                 "SELECT role,content FROM messages WHERE session_id=?1 AND id=?2",
                 params![sid, message_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((optional_text(row, 0)?.map(str::to_owned), json_text(row, 1)?.map(str::to_owned))),
             )
             .optional()
             .map_err(|e| e.to_string())?;
         let (role, content) =
             selected.ok_or("This saved message does not belong to the selected task.")?;
-        if !matches!(role.as_str(), "user" | "assistant")
-            || (role == "user"
-                && crate::architect::internal_turns::legacy_kind(self, sid, message_id, &content)?
-                    .is_some())
+        // An unreadable role could hide an app-origin prompt, so its content stays private.
+        let role = role.ok_or("This saved message is unreadable.")?;
+        if !matches!(role.as_str(), "user" | "assistant") {
+            return Err("Choose a saved user message or assistant response.".into());
+        }
+        let content = content.ok_or("This saved message is unreadable.")?;
+        if role == "user"
+            && crate::architect::internal_turns::legacy_kind(self, sid, message_id, &content)?.is_some()
         {
             return Err("Choose a saved user message or assistant response.".into());
         }

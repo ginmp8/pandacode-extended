@@ -3,6 +3,9 @@
 use super::tests_sessions::empty_session;
 use super::*;
 
+#[path = "tests_messages_tx.rs"]
+mod tx;
+
 #[test]
 fn tool_records_containing_reads_only_this_sessions_tool_records() {
     let (store, session) = empty_session();

@@ -16,6 +16,11 @@ pub(super) fn optional_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> ru
     Ok(row.get_ref(column)?.as_str().ok())
 }
 
+/// Saved JSON can be UTF-8 in either TEXT or BLOB storage.
+pub(super) fn json_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<&'a str>> {
+    Ok(row.get_ref(column)?.as_bytes().ok().and_then(|bytes| std::str::from_utf8(bytes).ok()))
+}
+
 /// The ordinary page cache (8 MiB), restored after migration and repair.
 const STEADY_CACHE: i64 = -8192;
 
@@ -286,5 +291,19 @@ impl Store {
             return Ok(value);
         }
         run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// Release a competing connection's write lock on SQLite's first busy callback.
+    pub(crate) fn commit_writer_on_busy(&mut self, writer: Connection) {
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+        }
+        WRITER.with(|slot| assert!(slot.replace(Some(writer)).is_none()));
+        self.db.busy_handler(Some(|_| {
+            WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
+        })).unwrap();
     }
 }

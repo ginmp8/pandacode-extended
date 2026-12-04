@@ -153,7 +153,7 @@ fn persisting_a_capture_waits_for_a_wal_writer_before_reading() {
     }
     let f = Fixture::new(false);
     let path = f.base.join("state.sqlite");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let project = store.add_project(&f.root).unwrap();
     let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
     let change = capture(&f, || f.write("added.txt", "saved\n"));

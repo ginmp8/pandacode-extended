@@ -298,7 +298,7 @@ fn begin_task_turn_reporting_waits_for_another_writer_then_reads_its_commit() {
     let directory = TempDir(std::env::temp_dir().join(format!("pandacode-turn-wait-{}", id())));
     std::fs::create_dir_all(&directory.0).unwrap();
     let path = directory.0.join("store.db");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let project = store.add_project(&std::env::temp_dir()).unwrap();
     let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
     // The competing transaction commits only when this connection requests its write lock.

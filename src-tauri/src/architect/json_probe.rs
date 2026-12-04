@@ -32,7 +32,9 @@ impl JsonParseProbe {
         for &name in COUNTED_SCALARS {
             let (calls, builtins) = (large_calls.clone(), builtins.clone());
             db.create_scalar_function(name, -1, flags, move |ctx| {
-                let args: Vec<Value> = (0..ctx.len()).map(|i| Value::from(ctx.get_raw(i))).collect();
+                let args: Vec<Value> = (0..ctx.len())
+                    .map(|i| ctx.get::<Value>(i))
+                    .collect::<rusqlite::Result<_>>()?;
                 if (0..ctx.len()).any(|i| is_large(ctx.get_raw(i), min_len)) {
                     calls.fetch_add(1, Ordering::SeqCst);
                 }

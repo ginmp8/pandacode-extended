@@ -303,7 +303,7 @@ impl Store {
 #[cfg(test)]
 impl Store {
     /// Release a competing connection's write lock on SQLite's first busy callback.
-    pub(crate) fn commit_writer_on_busy(&self, writer: Connection) {
+    pub(crate) fn commit_writer_on_busy(&mut self, writer: Connection) {
         thread_local! {
             static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
         }

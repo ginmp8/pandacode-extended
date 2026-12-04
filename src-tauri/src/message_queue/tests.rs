@@ -438,8 +438,8 @@ fn reorder_under_another_writer_fails_busy_without_writing() {
 
 #[test]
 fn reorder_waits_for_another_writer_then_reads_its_commit() {
-    let fixture = file_store("reorder-wait");
-    let (store, task) = (&fixture.store, fixture.task.as_str());
+    let mut fixture = file_store("reorder-wait");
+    let (store, task) = (&mut fixture.store, fixture.task.as_str());
     let [first, second, third] = three_queued(store, task);
     // The competing transaction commits only when this connection requests its write lock.
     let writer = rusqlite::Connection::open(&fixture.path).unwrap();

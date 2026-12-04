@@ -4260,7 +4260,7 @@ test('late effective Team policy response cannot restore history across native r
   await expect(roles.getByRole('region',{name:'Native effective Team policy'})).toBeVisible();
 });
 
-test('Team member Activity pages are native-backed, Team-scoped and open the original bot chat only after recheck', async ({page}) => {
+test('Team member Activity pages are native-backed, Team-scoped and reject unverified Demand navigation', async ({page}) => {
   await mountMemberActivityFixture(page);
   const host=page.locator('#sa-member-activity-test');
   const roles=host.getByRole('region',{name:'Configured Team roles'});
@@ -4284,6 +4284,28 @@ test('Team member Activity pages are native-backed, Team-scoped and open the ori
   await expect(activity).not.toContainText('ticket-new');
   await expect(activity.locator('.sa-member-summary')).toContainText(
     '1 assignments · 1 demands · 0 needs attention');
+  const evidence=await page.evaluate(() =>
+    (window as unknown as {saMemberActivityEvidence:()=>{
+      seen:Array<{command:string;args?:Record<string,unknown>}>;routes:unknown[]
+    }}).saMemberActivityEvidence());
+  expect(evidence.routes).toHaveLength(0);
+  expect(evidence.seen.filter(call=>call.command==='superagent_member_activity_page')).toHaveLength(3);
+  expect(evidence.seen.some(call=>call.command==='superagent_member_activity_page' &&
+    call.args?.demandId==='ticket-old')).toBe(true);
+  expect(evidence.seen.some(call=>/submit|dispatch|accept|grant|enable|reserve/.test(call.command))).toBe(false);
+});
+
+test('Team member Activity opens original bot chat only after native identity recheck', async ({page}) => {
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await roles.getByRole('button',{name:'View activity for Worker'}).click();
+  const activity=roles.getByRole('region',{name:'Team member activity'});
+  await activity.getByRole('button',{name:'Older activity'}).click();
+  await activity.getByRole('button',{name:'Filter activity to Demand ticket-old'}).click();
+  await expect(activity).toContainText('Showing Demand ticket-old (native filtered history).');
   await activity.getByRole('button',{name:'Open chat for assignment a-old'}).click();
   await expect.poll(async () => page.evaluate(() => {
     const evidence=(window as unknown as {saMemberActivityEvidence:()=>{

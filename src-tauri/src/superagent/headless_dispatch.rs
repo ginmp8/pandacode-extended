@@ -154,10 +154,10 @@ pub(crate) fn resume_global_pause<T>(store: &Store, resume: impl FnOnce() -> Res
 pub(super) struct DispatchRequest {
     pub(super) id: String,
     pub(super) ticket_id: String,
-    request_key: String,
+    pub(super) request_key: String,
     pub(super) expected_revision: i64,
     pub(super) kind: String,
-    state: String,
+    pub(super) state: String,
     assignment_id: Option<String>,
     rejection: Option<String>,
     created_at: i64,

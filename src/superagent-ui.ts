@@ -905,7 +905,7 @@ let demandArchived = false;
           (item.workerBotId ? ' · Reviewed route ' + safe(item.workerBotId) + ': ' + safe(item.routingReason ?? '') : '') +
           (item.assignmentId ? ' · Native attempt ' + safe(item.assignmentId) +
             ' · Attempt state: ' + safe(item.assignmentState ?? 'unavailable') : '') +
-          (validWorkItems && plannedWorkItemIds.size===plannedWorkItems.length &&
+          (ticketDetails !== null && validWorkItems && plannedWorkItemIds.size===plannedWorkItems.length &&
             !ticketDetails.truncatedWorkItems && !ticketDetails.pendingDispatch &&
             ticketDetails.initialCoordinatorPending !== true && ticketDetails.ticket.state==='blocked' &&
             item.state==='planned' && item.assignmentId &&

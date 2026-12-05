@@ -507,8 +507,9 @@ fn two_channel_council_messages_to_one_bot_use_separate_native_tasks() {
     let unbound_view = unbound.messages.iter().find(|m| m.id == contexts[0].0)
         .unwrap().council.as_ref().unwrap();
     assert_eq!(unbound_view.state, "Inconclusive");
-    assert!(unbound_view.reviewers.is_empty() && unbound_view.lowest.is_none(),
-        "unbound native reviewer data must stay private");
+    assert!(unbound_view.reviewers.is_empty() && unbound_view.lowest.is_none()
+        && unbound_view.session_id.is_empty(),
+        "unbound native reviewer data and report routes must stay private");
     shared_channels::bind_delivery_cycle(&f.store, &contexts[0].1, team.council_since).unwrap();
     let details = shared_channels::detail(&f.store,&channel.id,100).unwrap();
     let first_skills = &details.messages.iter().find(|m| m.id==contexts[0].0)
@@ -1102,8 +1103,9 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
         let detail = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
         let view = detail.messages.iter().find(|message| message.id == delivery_id)
             .unwrap().council.as_ref();
-        assert!(view.is_none_or(|view| view.lowest.is_none() && view.reviewers.is_empty()),
-            "a foreign owner cannot expose Council scores or reviewer identities");
+        assert!(view.is_none_or(|view| view.lowest.is_none() && view.reviewers.is_empty()
+            && view.session_id.is_empty()),
+            "a foreign owner cannot expose scores, reviewer identities or a navigable task ID");
     };
     let assert_owner_restored = || {
         assert!(crate::architect::council_requests::channel_request_is_current(
@@ -1112,6 +1114,11 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
         assert_eq!(crate::architect::council_requests::read_terminal_channel(
             &f.store, &request_id, &delivery_id, &session_id,
         ).unwrap(), terminal);
+        let detail = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+        let view = detail.messages.iter().find(|message| message.id == delivery_id)
+            .unwrap().council.as_ref().unwrap();
+        assert_eq!(view.session_id, session_id,
+            "restoring exact ownership restores the original native report route");
     };
     let thread_id = format!("channel-council:{delivery_id}");
     for (column, foreign, original) in [
@@ -1154,6 +1161,7 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
          SET objective='Unapproved replacement objective' WHERE delivery_id=?1",
         [&delivery_id],
     ).unwrap();
+    assert_owner_denied();
     assert!(!shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap(),
         "a changed frozen objective revokes callback authority even after delivery settled");
     assert!(crate::architect::council_requests::read_terminal_channel(

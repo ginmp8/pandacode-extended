@@ -427,6 +427,16 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
     let request_current = crate::architect::council_requests::channel_request_is_current(
         store, delivery_id, session_id,
     );
+    // The compact row also authorizes report navigation in the webview.
+    // A stale request may retain its visible delivery status, but must never
+    // advertise a task ID (including a foreign bot/remote conversation).
+    let report_session_id = if request_current && team.as_ref().is_some_and(|team|
+        original.as_ref() == team.config.council.as_ref())
+    {
+        session_id.to_owned()
+    } else {
+        String::new()
+    };
     let proof: Option<(i64, i64, i64, String)> = store.db.query_row(
         "SELECT council_since,dispatch_revision,changed_at,reason
          FROM extended_channel_council_acceptances
@@ -585,7 +595,7 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
         Some("Council delivery ended without approval. Review the report before retrying.".into())
     } else { notice };
     let accepted_by = acceptance_reason.as_ref().map(|_| "local_user".to_string());
-    Ok(Some(ChannelCouncilView { cycle_id, session_id: session_id.to_owned(), state, round, target, lowest, artifact_revision: revision, acceptance_revision, notice, reviewers, followup_status, followup_url, followup_error, acceptance_reason, accepted_by }))
+    Ok(Some(ChannelCouncilView { cycle_id, session_id: report_session_id, state, round, target, lowest, artifact_revision: revision, acceptance_revision, notice, reviewers, followup_status, followup_url, followup_error, acceptance_reason, accepted_by }))
 }
 
 /// Read one channel-owned Council projection through its durable delivery identity.

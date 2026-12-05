@@ -201,6 +201,24 @@ fn transport_detail(err: &reqwest::Error, eof: &'static str) -> Option<&'static 
     None
 }
 
+/// Whether `text` holds `secret`, or eight consecutive characters of one of its token fragments
+/// (even inside a larger word), ignoring case.
+pub(super) fn echoes_secret(text: &str, secret: &str) -> bool {
+    let secret = secret.trim().to_lowercase();
+    if secret.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    if text.contains(&secret) {
+        return true;
+    }
+    let fragments: std::collections::HashSet<_> = secret
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .flat_map(|token| token.as_bytes().windows(8))
+        .collect();
+    !fragments.is_empty() && text.as_bytes().windows(8).any(|window| fragments.contains(window))
+}
+
 pub async fn send(service: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
     let mut response = request.send().await.map_err(|e| transport_error(service, &e))?;
     let status = response.status().as_u16();
@@ -646,5 +664,15 @@ mod tests {
         // Only a structured message counts: a raw body could hold anything.
         assert_eq!(error_message("Blaxel", 401, "denied for this key"), generic);
         assert_eq!(error_message("Blaxel", 401, r#"{"message":"  "}"#), generic);
+    }
+
+    #[test]
+    fn secret_echoes_are_found_whole_or_as_eight_character_fragments() {
+        let key = "bk_live_0123456789abcdef";
+        assert!(echoes_secret(&format!("Bearer {key} failed"), key));
+        assert!(echoes_secret("token BK_LIVE_0123 refused", key), "case-insensitive fragment");
+        assert!(echoes_secret("prefix56789abcdsuffix", key), "fragment inside a larger word");
+        assert!(!echoes_secret("Free-trial auto-stop is 2 hours maximum.", key));
+        assert!(!echoes_secret("bk_live is short", key), "seven characters are not a fragment");
     }
 }

@@ -64,12 +64,22 @@ impl Boat {
     }
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
         let request = http::client(timeout)?.request(method, format!("{}{path}", self.api)).bearer_auth(&self.key);
-        http::send(SERVICE, match body { Some(body) => request.json(&body), None => request }).await
+        self.send(match body { Some(body) => request.json(&body), None => request }).await
+    }
+    /// All authenticated requests screen the provider's error for echoed key fragments.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value> {
+        http::send(SERVICE, request).await.map_err(|message| redact_boat_error(message, &self.key))
     }
     /// The signed-in account's login, which also proves the key works.
     pub async fn login(&self) -> Result<String> {
         let me = self.call(reqwest::Method::GET, "/me", None, Duration::from_secs(30)).await?;
-        Ok(me["user"]["login"].as_str().unwrap_or("boat account").to_string())
+        let login = me["user"]["login"].as_str().filter(|login| !login.trim().is_empty())
+            .ok_or("That address did not answer like a boat API (no signed-in account in /me).")?;
+        if login.chars().any(char::is_control) || http::echoes_secret(login, &self.key)
+            || me["user"]["id"].as_str().is_some_and(|id| http::echoes_secret(id, &self.key)) {
+            return Err("That address did not answer like a boat API (no signed-in account in /me).".into());
+        }
+        Ok(if login.trim().chars().count() > 128 { "boat account".into() } else { login.trim().to_owned() })
     }
     async fn list(&self) -> Result<Vec<Machine>> {
         let reply = self.call(reqwest::Method::GET, "/sandboxes?limit=200", None, Duration::from_secs(30)).await?;
@@ -89,7 +99,7 @@ impl Boat {
             "stop" => self.call(reqwest::Method::POST, &format!("/sandboxes/{id}/stop"), None, timeout).await.map(|_| ()),
             "delete" => {
                 let request = http::client(timeout)?.delete(format!("{}/sandboxes/{id}", self.api)).bearer_auth(&self.key).header("X-Ascii-Confirm-Delete", id);
-                http::send(SERVICE, request).await.map(|_| ())
+                self.send(request).await.map(|_| ())
             }
             _ => Err(format!("boat sandboxes can start, stop or be deleted, not {action}.")),
         }
@@ -114,31 +124,49 @@ impl Boat {
             if result["timedOut"].as_bool() == Some(true) {
                 return Ok((None, format!("Timed out after {} s.", timeout.as_secs())));
             }
-            return Ok((result["exitCode"].as_i64().map(|c| c as i32), combined(&result)));
+            let (stdout, stderr) = command_streams(&result);
+            return Ok((result["exitCode"].as_i64().map(|c| c as i32), self.screen_output(format!("{stdout}{stderr}"))));
         }
         let started = self.call(reqwest::Method::POST, &path, Some(json!({"command": command, "detached": true})), Duration::from_secs(90)).await?;
         let process = started["processId"].as_u64().ok_or("boat did not start the command.")?;
-        let (deadline, mut offsets, mut output) = (Instant::now() + timeout, (0, 0), String::new());
+        let (deadline, mut offsets) = (Instant::now() + timeout, (0, 0));
+        let (mut stdout, mut stderr) = (String::new(), String::new());
         loop {
             let url = format!("{path}/{process}?stdoutOffset={}&stderrOffset={}", offsets.0, offsets.1);
             let status = self.call(reqwest::Method::GET, &url, None, Duration::from_secs(60)).await?;
-            output.push_str(&combined(&status));
+            // Reassemble each stream before screening a key split across poll responses.
+            let (out, err) = command_streams(&status);
+            stdout.push_str(out);
+            stderr.push_str(err);
             offsets = (status["stdoutNextOffset"].as_u64().unwrap_or(offsets.0), status["stderrNextOffset"].as_u64().unwrap_or(offsets.1));
             if status["running"].as_bool() == Some(false) && status["more"].as_bool() != Some(true) {
-                return Ok((status["exitCode"].as_i64().map(|c| c as i32), output));
+                return Ok((status["exitCode"].as_i64().map(|c| c as i32), self.screen_output(stdout + &stderr)));
             }
             if Instant::now() >= deadline {
                 let _ = self.call(reqwest::Method::DELETE, &format!("{path}/{process}"), None, Duration::from_secs(30)).await;
+                let output = self.screen_output(stdout + &stderr);
                 return Ok((None, format!("{output}\nTimed out after {} s.", timeout.as_secs())));
             }
             tokio::time::sleep(Duration::from_secs(if status["more"].as_bool() == Some(true) { 0 } else { 2 })).await;
         }
     }
+    fn screen_output(&self, output: String) -> String {
+        if http::echoes_secret(&output, &self.key) { "[redacted]".into() } else { output }
+    }
 }
 
 /// stdout then stderr, the order Sandbox::exec documents as "combined".
-fn combined(result: &Value) -> String {
-    format!("{}{}", result["stdout"].as_str().unwrap_or_default(), result["stderr"].as_str().unwrap_or_default())
+fn command_streams(result: &Value) -> (&str, &str) {
+    (result["stdout"].as_str().unwrap_or_default(), result["stderr"].as_str().unwrap_or_default())
+}
+
+/// Suppress full and partial key echoes while keeping errors such as the trial TTL refusal.
+fn redact_boat_error(message: String, key: &str) -> String {
+    if http::echoes_secret(&message, key) {
+        "boat returned an error that repeated part of the API key, so it is not shown.".into()
+    } else {
+        message
+    }
 }
 
 impl Sandbox for Boat {
@@ -197,6 +225,7 @@ pub fn sandbox() -> Result<Box<dyn Sandbox>> {
 mod tests {
     use super::*;
     use crate::cloud::http::mock;
+    const TEST_KEY: &str = "bk_test_0123456789abcdef";
 
     fn boat() -> (Boat, mock::Seen) {
         let (base, seen) = mock::serve(|request, _| -> (u16, String) { match (request.method.as_str(), request.path.as_str()) {
@@ -215,7 +244,7 @@ mod tests {
             ("GET", "/v1/sandboxes/bx_1/commands/77?stdoutOffset=0&stderrOffset=0") => (200, r#"{"running":false,"exitCode":0,"stdout":"long","stderr":"","stdoutNextOffset":4,"stderrNextOffset":0,"more":false}"#.into()),
             _ => (404, r#"{"ok":false,"message":"not found"}"#.into()),
         } });
-        (Boat::new(Some(format!("{base}/v1/")), "k".into()), seen)
+        (Boat::new(Some(format!("{base}/v1/")), TEST_KEY.into()), seen)
     }
 
     #[tokio::test]
@@ -232,7 +261,7 @@ mod tests {
         assert!(boat.power("bx_2", "pause").await.is_err());
         boat.keep_alive("bx_1", 90).await.unwrap();
         let log = seen.lock().unwrap();
-        assert!(log.iter().all(|r| r.authorization.as_deref() == Some("Bearer k")));
+        assert!(log.iter().all(|r| r.authorization.as_deref() == Some(concat!("Bearer ", "bk_test_0123456789abcdef"))));
         assert!(log.iter().find(|r| r.method == "DELETE").unwrap().headers.iter().any(|(n, v)| n == "x-ascii-confirm-delete" && v == "bx_2"));
         let ttl: Value = serde_json::from_str(&log.iter().find(|r| r.path == "/v1/sandboxes/bx_1").unwrap().body).unwrap();
         assert_eq!(ttl, json!({"ttlSeconds": 5400}));
@@ -269,6 +298,64 @@ mod tests {
         let log = seen.lock().unwrap();
         let sync: Value = serde_json::from_str(&log.iter().find(|r| r.body.contains("\"ls\"")).unwrap().body).unwrap();
         assert_eq!(sync, json!({"command": "ls", "timeoutSeconds": 30}));
+    }
+
+    #[tokio::test]
+    async fn list_and_delete_errors_never_echo_keys_or_fragments() {
+        let (base, seen) = mock::serve(|request, _| {
+            let echo = if request.path.starts_with("/fragment/") { "56789ABC" } else { TEST_KEY };
+            (500, json!({"message": format!("Bearer {echo} failed")}).to_string())
+        });
+        for api in [base.clone(), format!("{base}/fragment")] {
+            let boat = Boat::new(Some(api), TEST_KEY.into());
+            for error in [boat.list().await.unwrap_err(), boat.power("id", "delete").await.unwrap_err()] {
+                assert_eq!(error, "boat returned an error that repeated part of the API key, so it is not shown.");
+                assert!(!http::echoes_secret(&error, TEST_KEY));
+            }
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|request| request.method.as_str()).collect::<Vec<_>>(), ["GET", "DELETE", "GET", "DELETE"]);
+        assert!(seen.iter().all(|request| request.authorization.as_deref() == Some(concat!("Bearer ", "bk_test_0123456789abcdef"))));
+    }
+
+    #[tokio::test]
+    async fn successful_exec_screens_reflected_keys_in_inline_and_detached_output() {
+        let split = TEST_KEY.len() / 2;
+        let (base, _) = mock::serve(move |request, _| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/sandboxes/reflected/commands") if request.body.contains("detached") =>
+                    json!({"processId": 77}),
+                ("POST", "/sandboxes/reflected/commands") =>
+                    json!({"exitCode": 0, "stdout": "hello", "stderr": format!("Bearer {TEST_KEY}")}),
+                ("GET", "/sandboxes/reflected/commands/77?stdoutOffset=0&stderrOffset=0") =>
+                    json!({"running": true, "more": true, "stdout": &TEST_KEY[..split], "stderr": "diagnostic", "stdoutNextOffset": split, "stderrNextOffset": 10}),
+                _ => json!({"running": false, "exitCode": 0, "stdout": &TEST_KEY[split..]}),
+            };
+            (200, response.to_string())
+        });
+        let boat = Boat::new(Some(base), TEST_KEY.into());
+        for seconds in [30, 1800] {
+            assert_eq!(boat.exec("reflected", "echo", Duration::from_secs(seconds)).await.unwrap(),
+                (Some(0), "[redacted]".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_rejects_reflected_keys_and_missing_identity() {
+        let (base, _) = mock::serve(|request, _| {
+            let reply = match request.path.as_str() {
+                "/exact/me" => json!({"user": {"login": TEST_KEY}}),
+                "/fragment/me" => json!({"user": {"login": "hi 56789ABC"}}),
+                "/id/me" => json!({"user": {"login": "octocat", "id": TEST_KEY}}),
+                _ => json!({}),
+            };
+            (200, reply.to_string())
+        });
+        for path in ["exact", "fragment", "id", "missing"] {
+            let boat = Boat::new(Some(format!("{base}/{path}")), TEST_KEY.into());
+            let error = boat.login().await.unwrap_err();
+            assert!(error.contains("no signed-in account") && !http::echoes_secret(&error, TEST_KEY));
+        }
     }
 
     #[test]

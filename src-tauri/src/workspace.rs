@@ -1824,6 +1824,16 @@ pub struct WorktreeStatus {
     pub merged: bool,
 }
 
+/// A truncated status is incomplete, even when no full changed entry was retained.
+fn worktree_change_summary(status: &Capture) -> (u32, bool) {
+    let changes = status
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .count() as u32;
+    (changes, changes == 0 && !status.truncated)
+}
+
 /// Everything the cleanup offer needs in one round trip.
 pub fn worktree_status(
     main: &Path,
@@ -1856,11 +1866,7 @@ pub fn worktree_status(
         STATUS_LIMIT,
         false,
     )?)?;
-    let changes = status
-        .bytes
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .count() as u32;
+    let (changes, clean) = worktree_change_summary(&status);
     let has_upstream = run_git(
         path,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
@@ -1876,10 +1882,13 @@ pub fn worktree_status(
             8192,
             false,
         )?)?;
+        if output.truncated {
+            return Err("Could not read worktree publication status.".into());
+        }
         String::from_utf8_lossy(&output.bytes)
             .trim()
             .parse()
-            .unwrap_or(0)
+            .map_err(|_| "Could not read worktree publication status.".to_string())?
     } else {
         0
     };
@@ -1896,7 +1905,7 @@ pub fn worktree_status(
         exists: true,
         branch,
         changes,
-        clean: changes == 0 || status.truncated,
+        clean,
         has_upstream,
         ahead,
         merged,
@@ -3145,6 +3154,24 @@ mod tests {
         assert!(git_switch(&f.root, "main").is_err());
         assert_eq!(git_branches(&f.root).unwrap().current, "feature");
         assert_eq!(fs::read_to_string(f.root.join("note.txt")).unwrap(), "draft");
+    }
+
+    #[test]
+    fn worktree_status_rejects_truncated_git_output_as_clean() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("dirty.txt"), "unsaved").unwrap();
+        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        let full = checked(run_git(&f.root, &args, STATUS_LIMIT, false).unwrap()).unwrap();
+        assert_eq!(worktree_change_summary(&full), (1, false));
+        let truncated = checked(run_git(&f.root, &args, 1, false).unwrap()).unwrap();
+        assert!(truncated.truncated);
+        assert!(!worktree_change_summary(&truncated).1);
+        let empty = checked(run_git(&f.root, &args, 0, false).unwrap()).unwrap();
+        assert!(empty.truncated);
+        assert_eq!(worktree_change_summary(&empty), (0, false));
+        fs::remove_file(f.root.join("dirty.txt")).unwrap();
+        let clean = checked(run_git(&f.root, &args, STATUS_LIMIT, false).unwrap()).unwrap();
+        assert_eq!(worktree_change_summary(&clean), (0, true));
     }
 
     #[test]

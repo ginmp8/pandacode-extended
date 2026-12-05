@@ -459,6 +459,33 @@ async fn discover(path: &Path) -> Result<Vec<ModelInfo>, String> {
     unreachable!()
 }
 
+/// A concurrently updated executable (or an inherited writable descriptor during a
+/// concurrent fork) can briefly make exec fail with ETXTBSY. No child started in
+/// that case. Retry only this OS error, within the existing discovery deadline.
+#[cfg(unix)]
+async fn spawn_discovery<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<T> {
+    let delay = Duration::from_millis(50);
+    for _ in 0..2 {
+        match spawn() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                let next = tokio::time::Instant::now() + delay;
+                if next >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep_until(next).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+    spawn()
+}
+
 async fn discover_attempt(
     path: &Path,
     deadline: tokio::time::Instant,
@@ -478,7 +505,11 @@ async fn discover_attempt(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().map_err(|e| DiscoveryReport {
+    #[cfg(unix)]
+    let spawned = spawn_discovery(|| command.spawn(), deadline).await;
+    #[cfg(not(unix))]
+    let spawned = command.spawn();
+    let mut child = spawned.map_err(|e| DiscoveryReport {
         failure: DiscoveryFailure::Spawn(format!("Could not start ZCode: {e}")),
         exit_status: None,
         stderr: String::new(),
@@ -2262,6 +2293,48 @@ mod tests {
             &DiscoveryFailure::EarlyExit { received_json: false },
             "ENOENT: /tmp/zcode-builtin.json",
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn discovery_spawn_retries_only_busy_executables_within_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut attempts = 0;
+        let result = spawn_discovery(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(42)
+            }
+        }, deadline).await;
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 2);
+
+        attempts = 0;
+        let missing = spawn_discovery(|| {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ENOENT))
+        }, deadline).await.unwrap_err();
+        assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(attempts, 1);
+
+        attempts = 0;
+        let busy = spawn_discovery(|| {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        }, deadline).await.unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(libc::ETXTBSY));
+        assert_eq!(attempts, 3);
+
+        attempts = 0;
+        let short_deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        let busy = spawn_discovery(|| {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        }, short_deadline).await.unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(libc::ETXTBSY));
+        assert_eq!(attempts, 1);
     }
 
     #[test]

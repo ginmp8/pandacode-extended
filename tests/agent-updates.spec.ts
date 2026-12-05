@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { PREVIEW_BOOT_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const popup = (page: Page) => page.getByRole('region', { name: 'Agent updates', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent updates', exact: true });
@@ -47,8 +48,10 @@ async function open(page: Page, autoCheck = true, holdFlags = false): Promise<vo
       }
       switch (command) {`) });
   });
-  await page.goto('/');
-  await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled();
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/');
+    await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled({ timeout: PREVIEW_BOOT_TIMEOUT_MS });
+  });
 }
 async function automatic(page: Page): Promise<void> {
   await page.clock.fastForward(9000);

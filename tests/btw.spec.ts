@@ -1,6 +1,6 @@
 import { expect, test as base, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
-import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+import { PREVIEW_BOOT_TIMEOUT_MS, PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const side = (page: Page) => page.getByRole('textbox', { name: 'Message the side thread', exact: true });
@@ -50,7 +50,7 @@ window.__btwSnapshot = () => {
   });
   await withPreviewBootDiagnostics(page, async () => {
     await page.goto('/');
-    await expect(prompt(page)).toBeEnabled();
+    await expect(prompt(page)).toBeEnabled({ timeout: PREVIEW_BOOT_TIMEOUT_MS });
   });
   await page.evaluate(() => { (window as any).__mainId = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId; });
   await prompt(page).fill('Build the feature');
@@ -64,7 +64,7 @@ const test = base.extend<{ btwReady: void }>({
   btwReady: [async ({ page }, use) => {
     await prepareBtwPage(page);
     await use();
-  }, { auto: true, timeout: 15_000 }],
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
 });
 
 // Failure-only evidence: keep the assertion, browser timeout, and retry policy intact.

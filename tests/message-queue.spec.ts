@@ -1,5 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
-import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+import { expect, test as base, type Page } from '@playwright/test';
+import { PREVIEW_BOOT_TIMEOUT_MS, PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -11,7 +11,7 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
   (window as any).__queueEmit('agent-event', event);
 }, event);
 
-test.beforeEach(async ({ page }) => {
+async function prepareQueuePage(page: Page): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /switch\s*\(command\)\s*\{/;
@@ -31,8 +31,15 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
   await withPreviewBootDiagnostics(page, async () => {
     await page.goto('/');
-    await expect(prompt(page)).toBeEnabled();
+    await expect(prompt(page)).toBeEnabled({ timeout: PREVIEW_BOOT_TIMEOUT_MS });
   });
+}
+
+const test = base.extend<{ queueReady: void }>({
+  queueReady: [async ({ page }, use) => {
+    await prepareQueuePage(page);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
 });
 
 async function startRun(page: Page): Promise<void> {

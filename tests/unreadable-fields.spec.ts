@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
+import { PREVIEW_BOOT_TIMEOUT_MS, PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 // ?unreadable (src/preview.ts) adds a task whose saved title and worktree path could not be read, in a project
 // whose path could not be read, with one saved subagent row whose name and status could not be read. As in
@@ -22,13 +23,21 @@ async function open(page: Page): Promise<void> {
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, '(window.__unreadableCalls ??= []).push({ command, args: structuredClone(args) });\n      switch (command) {') });
   });
-  await page.goto('/?unreadable');
-  await expect(page.locator('.task-item.selected')).toHaveCount(1);
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/?unreadable');
+    await expect(page.locator('.task-item.selected')).toHaveCount(1, { timeout: PREVIEW_BOOT_TIMEOUT_MS });
+  });
 }
+
+const test = base.extend<{ unreadableReady: void }>({
+  unreadableReady: [async ({ page }, use) => {
+    await open(page);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
+});
 const calls = (page: Page, command: string): Promise<Record<string, unknown>[]> =>
   page.evaluate(command => ((window as any).__unreadableCalls ?? []).filter((call: any) => call.command === command).map((call: any) => call.args), command);
 async function openDamaged(page: Page): Promise<void> {
-  await open(page);
   await row(page).click();
   await expect(prompt(page)).toHaveAttribute('data-session-id', 'unreadable-task');
   await expect(prompt(page)).toBeEnabled();
@@ -58,7 +67,6 @@ async function projectMenuLabels(page: Page, projectId: string): Promise<string[
 
 test.describe('unreadable saved fields', () => {
   test('a task whose saved title and worktree path are unreadable stays listed and names the fields', async ({ page }) => {
-    await open(page);
     await expect(row(page)).toHaveCount(1);
     await expect(row(page)).toBeVisible();
     // The placeholder title is what native's display decoder sends for an unreadable column.

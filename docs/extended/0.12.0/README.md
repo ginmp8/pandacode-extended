@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-04 — Mobile dependency follow-up
+
+The current cycle retains cross-spawn 7.1.2 and advances minimatch to 11.0.10 to address the new mobile audit finding. The cross-spawn regression now asserts the documented 7.x null success-error contract without removing its behavior checks. Candidate mobile CI remains pending; see [dependency tracking](dependency-security.md). App identity and planned distribution version are unchanged.
+
 ## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
 
 Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (tree `a07be662133fae8358f52e1e8edbffdef0118f68`, app 0.3.172), 22 commits since `20a00a40a1ccb9a9de9806e709911d04f92cdddf` (0.3.171). All 469 changed source paths are incorporated: 448 byte/type/mode-exact and 21 reviewed adaptations. No source deletions. Complete inventory: 2,784 source paths, 2,672 exact, 112 differing content paths, 64 Extended-only paths, zero missing or type/mode mismatches. The remaining historical Extended divergences and native functional acceptance are not asserted to be fully behavior-verified. The two intermediate checkpoints `4fad0d4c286ca4f562290510cd26a62009370215` and `63aad75e91ab678ae55e0fe29fd3ca7c46e17ff0` imported 71 exact and 16 adapted (including two partial) paths before closure. The final checkpoint imports all remaining benchmark data, scripts, tests, docs and measured-pin CI step, advances all six app identity fields and complete source baseline atomically, retaining all 216 original release-note hashes and source release dates. Extended 0.12.0 is DRAFT.

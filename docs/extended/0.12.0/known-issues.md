@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-04 — Mobile dependency acceptance
+
+The parent mobile audit reports a new minimatch finding, and the previous cross-spawn test fails on null versus undefined. The candidate updates minimatch and corrects the 7.x regression contract. Fresh mobile install, audit, Expo and runtime acceptance remain open. Chromium and external PandaOS bundle integrity remain unresolved; no security threshold or feature controls are relaxed.
+
 ### Remote access device/grant snapshot acceptance
 
 Pending reads and late events while Connect is off are now guarded; eight isolated projection checks passed after seven reproduced failures. Five new actual browser regressions are pending execution. Concurrent mutation ordering and cross-enrollment event provenance remain unverified. See the [parity contract](../upstream/parity-contract.md). No change to the 0.3.172 app identity or the planned Extended version.

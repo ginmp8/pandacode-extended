@@ -1,5 +1,16 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-04 — Mobile minimatch remediation and cross-spawn regression contract
+
+Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); destination parent `783f0f0386346fc091eeeccbf93c3f35ecc8440d`. No upstream delta. Complete parent inventory: 2,784 source paths, 2,666 exact, 118 content divergences, 66 Extended-only, zero missing or type/mode differences. All six application identity fields remain 0.3.172. Two current dependency adaptation pairs:
+
+| Path | Source blob | Extended candidate blob | Adaptation |
+| --- | --- | --- | --- |
+| mobile/package.json | 165690d9cfd3e534dfcdf0c28b379c0c2139ed83 | 1bda2bef36fa4e73b96db5399dbfbe79e6100bfd | Retain existing overrides; update minimatch to 11.0.10. |
+| mobile/package-lock.json | 3d820d3ca1d98a7e87fad1955ff49fe94a33933f | 77d80a1cda95e123f7ec73c7cc9a258d552ef1ba | Exactly six existing minimatch records advance; all unrelated parent lock entries remain unchanged. |
+
+Parent [mobile audit](https://github.com/ginmp8/pandacode-extended/actions/runs/47443599365/job/145441809055) reports GHSA-3924-r96c-gp9w, fixed in 11.0.10. Both parent mobile runs reach the new cross-spawn 7.1.2 regression and fail only its incorrect success-error expectation (null versus undefined); correct the assertion to the documented 7.x contract, retaining version, exit status and exact stdout assertions. Candidate install/runtime/CI remain unverified locally. See [dependency evidence](../0.12.0/dependency-security.md). Native Connect ordering, Chromium and PandaOS bundle integrity remain open; next group: verify mobile candidate audit and regressions, then continue native Connect and remaining historical blob review. No feature control or audit threshold changes.
+
 ## 2026-12-04 — Mobile dependency security checkpoint
 
 Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); destination parent `8e128d0f99f3d221bbe64264362690ab3e731fa4`. No upstream delta or application version change. Both exact-parent trees were complete: 2,784 source paths, 2,666 identical, 118 divergent, zero missing/type/mode gaps and 66 Extended-only paths. The mobile cross-spawn override and lock are deliberate EXTENDED_DEPENDENCY adaptations: 7.1.0 is vulnerable to GHSA-w3gc-668g-rf8f, and 7.1.2 preserves its dependency ranges while addressing the advisory and batch path compatibility. See [dependency evidence](../0.12.0/dependency-security.md). Existing mobile regression pins are updated and basic installed-package spawn behavior is covered by a new test. Candidate installation, audit and runtime checks remain pending (local npm/Git DNS unavailable). No reduction of audit thresholds or controls. Native Connect ordering, Chromium and PandaOS external bundle integrity remain open; application installer parity remains unverified. Next group: candidate mobile audit/Expo validation and native Connect ordering. No functional parity or distribution approval claim.

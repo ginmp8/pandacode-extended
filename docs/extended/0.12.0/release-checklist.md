@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-04 — Mobile dependency follow-up
+
+- [x] Identify the exact parent audit advisory and documented cross-spawn 7.x success result; statically verify the targeted manifest and six lock records without unrelated dependency changes.
+- [ ] Verify fresh candidate npm install, mobile audit, full mobile tests and Expo compatibility; retain cross-spawn 7.1.2 and all runtime assertions.
+- [ ] Verify exact-SHA CI and native acceptance. No release approval or publication.
+
 ## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
 
 - [x] Reconcile the complete frozen 469-path source delta and verify all 2,784 source paths/modes, archived benchmark subtree and 216 original note hashes.

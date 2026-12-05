@@ -51,7 +51,7 @@ test('minimatch override resolves the existing patched brace-expansion lock entr
   const manifest = require('../package.json') as { overrides: { minimatch: { '.': string; 'brace-expansion': string } } };
   const lock = require('../package-lock.json') as { packages: Record<string, { version?: string; dependencies?: Record<string, string> }> };
   const rule = manifest.overrides.minimatch;
-  assert.equal(rule['.'], '11.0.8');
+  assert.equal(rule['.'], '11.0.10');
   assert.equal(rule['brace-expansion'], '5.0.12');
   assert.equal(lock.packages['node_modules/brace-expansion']?.version, rule['brace-expansion']);
   for (const [path, record] of Object.entries(lock.packages)) {
@@ -68,7 +68,7 @@ test('mobile lockfile retains the patched spawn and glob dependency chain', () =
   const fixed = {
     "cross-spawn": "7.1.2",
     "glob": "14.0.6",
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.10",
     "@isaacs/nonrecursive-glob-match": "1.1.0"
   };
   assert.equal(manifest.overrides['cross-spawn'], fixed['cross-spawn']);
@@ -115,7 +115,8 @@ test('cross-spawn security update preserves single-program invocation', () => {
   const spawn = require('cross-spawn');
   assert.equal(require('cross-spawn/package.json').version, '7.1.2');
   const result = spawn.sync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', 'PandaCode Extended'], { encoding: 'utf8' });
-  assert.equal(result.error, undefined);
+  // cross-spawn 7.x explicitly returns null on successful synchronous execution.
+  assert.equal(result.error, null);
   assert.equal(result.status, 0);
   assert.equal(result.stdout, 'PandaCode Extended');
 });

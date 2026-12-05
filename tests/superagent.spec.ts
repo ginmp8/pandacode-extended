@@ -3248,7 +3248,12 @@ test('native-backed attempt inspector shows recorded sessions and run budgets wi
 
 
 test('native Task timeline orders durable audit and assignment records and opens the exact chat', async ({page}) => {
-  await page.goto('/?bots=sample');
+  // This test mounts its own native IPC fixture; avoid booting an unrelated
+  // preview application and competing with its background work.
+  await page.route('**/__superagent_timeline_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_timeline_fixture__');
   await page.evaluate(async () => {
     const {mountSuperagent} = await import('/src/superagent-ui.ts');
     const host = document.createElement('div');

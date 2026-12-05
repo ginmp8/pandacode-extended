@@ -1612,8 +1612,36 @@ pub(super) fn settle_poll_failure(
         || reason == super::INITIAL_COORDINATOR_OCCUPIED;
     let rejection = if busy {
         "Explicit headless dispatch request expired; inspect the Demand and confirm a new request."
-    } else {
+    } else if matches!(reason,
+        "Demand changed before native retry admission; refresh and confirm again."
+        | "Only a blocked SuperAgent ticket can be retried manually."
+        | "SuperAgent has unresolved external effects; reconcile before retry."
+        | "SuperAgent has unresolved external effects; reconcile before coordinated dispatch."
+        | "SuperAgent remains disabled or globally paused."
+        | "Orchestration or bots are paused; coordinated dispatch denied."
+        | "Configured Council reviewers require a native task-bound review."
+        | "Configured Council reviewers require native task-bound review."
+        | "Original worker or coordinator is unavailable or out of scope."
+        | "Original mandate expired, was revoked or differs from current policy."
+        | "Coordinator evidence is stale; a worker retry cannot bypass coordination."
+        | "Manual worker retry limit reached; create a new authorized ticket."
+        | "Manual worker attempt limit reached; no further WorkItem may be dispatched."
+        | "Coordinator has not produced a current, dispatchable plan."
+        | "A selected bot is unavailable or outside the immutable project scope."
+        | "Coordinator plan or original workspace is no longer current."
+        | "Coordinator plan cannot extend an expired or revised mandate."
+        | "Coordinator dispatch intent is stale or no longer pending."
+        | "Initial Coordinator mandate or Demand scope is stale, revoked or unavailable."
+        | "Admitted Coordinator is paused."
+        | "Multi-member Ticket has no admitted Team profile."
+        | "Multi-member Team roster changed since Demand admission; retry denied."
+        | "Multi-member Team roster changed since Demand admission; coordinated dispatch denied."
+    ) {
+        // Exact native literals only. Never retain interpolated errors, raw
+        // filesystem paths, provider output, database text or credentials.
         reason
+    } else {
+        "Native dispatch failed before admission; inspect the Demand and confirm new work."
     };
     poll_after_settlement(store, request, settle_pending(store, request, rejection, busy))
 }
@@ -1712,6 +1740,65 @@ fn settle_pending(
 #[cfg(test)]
 mod stale_capacity_tests {
     use super::*;
+
+    #[test]
+    fn poll_failure_persists_only_safe_native_reasons_and_preserves_other_intents() {
+        let path = std::env::temp_dir().join(format!("sa-poll-private-error-{}.sqlite3", storage::id()));
+        let store = Store::open(&path).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/sa-poll-private-error')",
+            [],
+        ).unwrap();
+        for id in ["router", "worker"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Dispatch privacy".into(), coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let stage = |key: &str| {
+            let raw = super::super::headless_queue_demand(&path, &cfg.id, "Inspect source", key).unwrap();
+            let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            enqueue(&store, view["ticketId"].as_str().unwrap(), view["revision"].as_i64().unwrap(), key).unwrap()
+        };
+        let unknown = stage("unknown-error");
+        let known = stage("known-denial");
+        let independent = stage("independent");
+        let private_error = "Provider failure: synthetic-private-token and /private/foreign-checkout";
+        assert!(settle_poll_failure(&store, &unknown, private_error).unwrap());
+        assert!(settle_poll_failure(&store, &unknown, private_error).unwrap());
+        assert!(settle_poll_failure(&store, &known,
+            "SuperAgent has unresolved external effects; reconcile before retry.").unwrap());
+        let receipt = by_key(&store, &unknown.ticket_id, &unknown.request_key).unwrap().unwrap();
+        assert_eq!(receipt.state, "rejected");
+        assert_eq!(receipt.rejection.as_deref(), Some("Native dispatch failed before admission; inspect the Demand and confirm new work."));
+        assert_eq!(by_key(&store, &known.ticket_id, &known.request_key).unwrap().unwrap().rejection.as_deref(),
+            Some("SuperAgent has unresolved external effects; reconcile before retry."));
+        let pending = pending_batch(&store).unwrap();
+        assert_eq!(pending.len(),1);
+        assert_eq!(pending[0].id,independent.id);
+        drop(store);
+        let reopened = open_headless_transition_store(&path).unwrap();
+        let audit: (i64, i64) = reopened.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN instr(detail,?2)>0 OR instr(detail,?3)>0 THEN 1 ELSE 0 END),0)
+             FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            params![&unknown.ticket_id,"synthetic-private-token","/private/foreign-checkout"],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert_eq!(audit,(1,0));
+        assert_eq!(by_key(&reopened, &unknown.ticket_id, &unknown.request_key).unwrap().unwrap().rejection,
+            receipt.rejection);
+        assert!(super::super::assignment_session(&reopened,&unknown.ticket_id).unwrap().is_none());
+        assert_eq!(get_ticket(&reopened,&unknown.ticket_id).unwrap().revision,unknown.expected_revision);
+    }
 
     #[test]
     fn durable_global_pause_fences_peer_dispatch_and_revokes_live_authority_before_resume() {

@@ -40,3 +40,20 @@ test('WebKit selects the full BTW suite requested by the browser matrix', () => 
   assert.ok(!new RegExp(grep).test('webkit unrelated.spec.ts __selection_probe__'),
     'unrelated titles must remain filtered');
 });
+
+test('both browsers discover all PandaOS and Connect suites requested by CI', () => {
+  const paths = ['playwright.config.ts', 'playwright.webkit.config.ts'];
+  const specs = ['pandaos-settings', 'pandaos-wizard', 'pandaos-a11y', 'pandaos-connect-relay',
+    'pandaos-host-key', 'pandaos-relay-approval', 'pandaos-server-setup', 'unreadable-fields', 'remote'];
+  for (const path of paths) {
+    const config = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+    const files = config.match(/^  testMatch: \[(.*)\],$/m)?.[1];
+    assert.ok(files, `${path} discovers tests`);
+    const grep = config.match(/^  grep: \/(.*)\/,$/m)?.[1];
+    for (const spec of specs) {
+      assert.ok(files.includes(`'**/${spec}.spec.ts'`), `${path} discovers ${spec}`);
+      if (grep) assert.ok(new RegExp(grep).test(`webkit ${spec}.spec.ts __selection_probe__`),
+        `${path} does not silently exclude ${spec}`);
+    }
+  }
+});

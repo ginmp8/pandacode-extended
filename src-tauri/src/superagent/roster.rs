@@ -317,6 +317,7 @@ fn worker_skill_suffix_with(
 /// Mandate, audit and first Assignment. Capturing must fail atomically.
 pub(super) fn capture_ticket_profile(
     store:&Store,ticket_id:&str,configuration:&super::Orchestration,at:i64,
+    requested_limit:Option<i64>,
 )->Result<()> {
     let roster=read(store,&configuration.id)?;
     if roster.policy_revision!=configuration.policy_revision {
@@ -348,7 +349,11 @@ pub(super) fn capture_ticket_profile(
     }
     // Freeze the actual retry ceiling before the first Assignment can launch.
     // Editing this reusable Team must never retroactively widen a live Ticket.
-    let max_attempts=team_worker_attempt_limit(store,&configuration.id)?;
+    let team_limit=team_worker_attempt_limit(store,&configuration.id)?;
+    let max_attempts=requested_limit.unwrap_or(team_limit);
+    if !(1..=team_limit).contains(&max_attempts) {
+        return Err("Demand worker-attempt limit must be positive and no greater than the reviewed Team limit.".into());
+    }
     let pinned=store.db.execute(
         "INSERT INTO sa_ticket_attempt_limits(ticket_id,policy_revision,max_worker_attempts)
          SELECT ?1,?2,?3 FROM sa_tickets

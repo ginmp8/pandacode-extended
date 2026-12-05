@@ -2628,19 +2628,32 @@ pub(crate) fn headless_queue_manual_and_dispatch(
     database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
     objective: &str, request_key: &str, coordinated: bool, team_revision: i64,
 ) -> Result<String> {
+    headless_queue_manual_and_dispatch_with_budget(
+        database_path, orchestration_id, worker_bot_id, objective, request_key,
+        coordinated, (team_revision, None),
+    )
+}
+
+/// An explicit per-Demand ceiling may only narrow the reviewed Team policy.
+/// It is pinned in the original admission transaction, before dispatch.
+pub(crate) fn headless_queue_manual_and_dispatch_with_budget(
+    database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, coordinated: bool, policy: (i64, Option<i64>),
+) -> Result<String> {
     let mut store = open_headless_transition_store(database_path)?;
     let (ticket, launched) = admit_role_with_observed_issue(
         &mut store, orchestration_id, objective, request_key, true,
         ManualAdmissionOptions { expected_team_revision: None,
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
-        (None, ObservedDispatch::ManualServe(team_revision)),
+        (None, ObservedDispatch::ManualServe(policy.0, policy.1)),
     )?;
     debug_assert!(!launched);
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let ticket = get_ticket(&store, &ticket.id)?;
     let request = headless_dispatch::initial_manual_request(&store, &ticket.id)?
         .ok_or("Manual Demand initial dispatch receipt missing.")?;
+    let max_attempts = roster::ticket_worker_attempt_limit(&store, &ticket.id)?;
     tx.commit().map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&serde_json::json!({
         "ticketId": ticket.id,
@@ -2649,6 +2662,7 @@ pub(crate) fn headless_queue_manual_and_dispatch(
         "initialRole": if coordinated { "coordinator" } else { "worker" },
         "providerDispatchedByCommand": false,
         "dispatchRequest": request,
+        "maxWorkerAttempts": max_attempts,
         "allowedTools": [],
         "allowedSideEffects": false,
     })).map_err(|e| e.to_string())
@@ -2665,7 +2679,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64) }
+enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -4278,7 +4292,7 @@ fn admit_role_with_observed_issue(
 ) -> Result<(Ticket, bool)> {
     let (selection, dispatch_observed) = intake;
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision } = options;
-    if matches!(dispatch_observed, ObservedDispatch::ManualServe(_))
+    if matches!(dispatch_observed, ObservedDispatch::ManualServe(..))
         && (selection.is_some() || !headless_staging || selected_worker_id.is_none())
     {
         return Err("Initial manual dispatch requires explicit staging with a selected Worker.".into());
@@ -4336,7 +4350,20 @@ fn admit_role_with_observed_issue(
         if selection.is_none() {
             let original = headless_dispatch::initial_manual_request(store, &ticket.id)?;
             let same_authority = match dispatch_observed {
-                ObservedDispatch::ManualServe(revision) => {
+                ObservedDispatch::ManualServe(revision, requested_limit) => {
+                    let original_limit: Option<String> = tx.query_row(
+                        "SELECT detail FROM sa_audit WHERE ticket_id=?1
+                         AND kind='manual_demand_attempt_limit' ORDER BY id LIMIT 1",
+                        [&ticket.id], |row| row.get(0),
+                    ).optional().map_err(|e| e.to_string())?;
+                    if original_limit != requested_limit.map(|limit| limit.to_string()) {
+                        return Err("Manual request key cannot change its original Demand attempt limit.".into());
+                    }
+                    if let Some(limit) = requested_limit {
+                        if roster::ticket_worker_attempt_limit(store, &ticket.id)? != limit {
+                            return Err("Original Demand attempt limit changed; inspect the native Ticket.".into());
+                        }
+                    }
                     let admitted_revision: i64 = tx.query_row(
                         "SELECT policy_revision FROM sa_tickets WHERE id=?1",
                         [&ticket.id], |row| row.get(0),
@@ -4419,11 +4446,12 @@ fn admit_role_with_observed_issue(
     if expected_team_revision.is_some_and(|revision| revision != config.policy_revision) {
         return Err("Team revision changed; review the current policy before admitting this Demand.".into());
     }
-    if let ObservedDispatch::ManualServe(revision) = dispatch_observed {
+    let requested_limit = if let ObservedDispatch::ManualServe(revision, limit) = dispatch_observed {
         if config.policy_revision != revision {
             return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
         }
-    }
+        limit
+    } else { None };
     if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         return Err("Orchestration is disabled or bots are globally paused.".into());
     }
@@ -4480,7 +4508,14 @@ fn admit_role_with_observed_issue(
         params![ticket_id,config.id,request_key,objective,config.project_id,worker.id,config.policy_revision,
             if blocked { "blocked" } else { "running" }, assignment_id,now],
     ).map_err(|e| e.to_string())?;
-    roster::capture_ticket_profile(store,&ticket_id,&config,now)?;
+    roster::capture_ticket_profile(store,&ticket_id,&config,now,requested_limit)?;
+    if let Some(limit) = requested_limit {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'manual_demand_attempt_limit',?2,?3)",
+            params![ticket_id, limit.to_string(), now],
+        ).map_err(|e| e.to_string())?;
+    }
     tx.execute(
         "INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at)
          VALUES(?1,'local-user',?2,?3,?4,?5,?6)",
@@ -4514,7 +4549,7 @@ fn admit_role_with_observed_issue(
     }
     match dispatch_observed {
         ObservedDispatch::StageOnly => {}
-        ObservedDispatch::ManualServe(_) => {
+        ObservedDispatch::ManualServe(..) => {
             headless_dispatch::enqueue_initial_manual(store, &tx, &ticket)?;
         }
         ObservedDispatch::Serve | ObservedDispatch::Desktop => {
@@ -9042,6 +9077,84 @@ mod tests {
         assert_eq!(roster::ticket_worker_attempt_limit(&reopened,&ticket.id).unwrap(),1);
         assert_eq!(get_ticket(&reopened,&ticket.id).unwrap().state,"failed");
         assert_eq!(roster::read(&reopened,&disabled.id).unwrap().max_worker_attempts,1);
+    }
+
+    #[test]
+    fn combined_demand_budget_is_narrowed_at_admission_and_never_replayed_wider() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let revision = cfg.policy_revision;
+        let queue = |key: &str, limit| headless_queue_manual_and_dispatch_with_budget(
+            &store.path, &cfg.id, "worker", "Inspect checkout", key, false, (revision, limit),
+        );
+        assert!(queue("invalid-zero", Some(0)).is_err());
+        assert!(queue("invalid-wide", Some(3)).is_err());
+        assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+        let raw = queue("one-attempt", Some(1)).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let id = view["ticketId"].as_str().unwrap();
+        assert_eq!(view["maxWorkerAttempts"], 1);
+        assert_eq!(roster::read(&store, &cfg.id).unwrap().max_worker_attempts, 2);
+        assert_eq!(roster::ticket_worker_attempt_limit(&store, id).unwrap(), 1);
+        assert_eq!(queue("one-attempt", Some(1)).unwrap(), raw);
+        assert!(queue("one-attempt", Some(2)).is_err());
+        assert!(queue("one-attempt", None).is_err());
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_tickets WHERE orchestration_id=?1", [&cfg.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+        let request = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+        assert!(assignment_session(&store, id).unwrap().is_none());
+        let (ticket, _, recipient, _) = retry_blocked_with_request(
+            &mut store, id, request.expected_revision, false, Some(&request),
+        ).unwrap();
+        assert_eq!(recipient, "worker");
+        fail_launch(&store, &ticket, "Provider unavailable").unwrap();
+        assert!(retry_blocked(&mut store, id, false).is_err());
+        assert_eq!(assignments(&store, id, 20).unwrap().len(), 1);
+        let reopened = Store::open_read_only(&store.path).unwrap();
+        assert_eq!(roster::ticket_worker_attempt_limit(&reopened, id).unwrap(), 1);
+        assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn combined_coordinator_demand_budget_caps_planning_and_preserves_legacy_replay() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let raw = headless_queue_manual_and_dispatch_with_budget(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "bounded-coordinator",
+            true, (cfg.policy_revision, Some(1)),
+        ).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let id = view["ticketId"].as_str().unwrap();
+        let request = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+        let (_, _, packet) = prepare_initial_coordinator(&mut store, &request, false).unwrap();
+        let inventory: serde_json::Value = serde_json::from_str(
+            packet.lines().find(|line| line.starts_with('{')).unwrap(),
+        ).unwrap();
+        assert_eq!(inventory["maxWorkerAttempts"], 1);
+        let session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &session, true, "Inspect checkout").unwrap());
+        let current = get_ticket(&store, id).unwrap();
+        let plan = work_items::decode_plan(
+            r#"[{"requestKey":"one","summary":"Inspect one","workerBotId":"worker","routingReason":"Admitted Worker"},{"requestKey":"two","summary":"Inspect two","workerBotId":"worker","routingReason":"Admitted Worker"}]"#,
+        ).unwrap();
+        assert!(work_items::plan_batch(&store, id, current.revision, &plan).is_err());
+        assert!(work_items::list(&store, id, 100).unwrap().0.is_empty());
+        let one = work_items::decode_plan(
+            r#"[{"requestKey":"one","summary":"Inspect one","workerBotId":"worker","routingReason":"Admitted Worker"}]"#,
+        ).unwrap();
+        assert_eq!(work_items::plan_batch(&store, id, current.revision, &one).unwrap().len(), 1);
+        let legacy = headless_queue_manual_and_dispatch(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "legacy-budget", false, cfg.policy_revision,
+        ).unwrap();
+        assert_eq!(headless_queue_manual_and_dispatch(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "legacy-budget", false, cfg.policy_revision,
+        ).unwrap(), legacy);
+        assert!(headless_queue_manual_and_dispatch_with_budget(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "legacy-budget",
+            false, (cfg.policy_revision, Some(2)),
+        ).is_err());
     }
 
     #[test]

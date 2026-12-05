@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
 import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
@@ -9,7 +9,7 @@ const answers = (page: Page) => log(page).locator('.message.agent-message[data-m
 const idle = (page: Page) => expect(page.getByRole('button', { name: 'Send to side thread', exact: true })).toBeEnabled();
 const calls = (page: Page, name: string): Promise<any[]> => page.evaluate(name => ((window as any).__btwCalls ?? []).filter((c: any) => c.command === name), name);
 
-test.beforeEach(async ({ page }) => {
+async function prepareBtwPage(page: Page) {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /switch\s*\(command\)\s*\{/;
@@ -56,6 +56,15 @@ window.__btwSnapshot = () => {
   await prompt(page).fill('Build the feature');
   await prompt(page).press('Enter');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+}
+
+// Browser startup and the held main turn are fixture setup, not the side-thread journey.
+// Give setup its own bounded budget; the 20 s test and 5 s assertion limits stay unchanged.
+const test = base.extend<{ btwReady: void }>({
+  btwReady: [async ({ page }, use) => {
+    await prepareBtwPage(page);
+    await use();
+  }, { auto: true, timeout: 15_000 }],
 });
 
 // Failure-only evidence: keep the assertion, browser timeout, and retry policy intact.

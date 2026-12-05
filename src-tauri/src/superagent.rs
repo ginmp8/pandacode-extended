@@ -9275,6 +9275,50 @@ mod tests {
     }
 
     #[test]
+    fn team_creation_and_copy_roll_back_if_persisted_policy_differs() {
+        let store = fixture();
+        let source = roster::create_with_attempt_policy_and_strategy(
+            &store, NewOrchestration {
+                name:"Original".into(),coordinator_bot_id:"router".into(),
+                worker_bot_id:"worker".into(),
+            }, None, 3, "Verified scope", "performance",
+        ).unwrap();
+        store.db.execute_batch(
+            "CREATE TRIGGER sa_test_drift_created_policy AFTER INSERT ON sa_team_strategies
+             BEGIN
+               UPDATE sa_team_attempt_limits SET max_worker_attempts=1
+                 WHERE orchestration_id=NEW.orchestration_id;
+             END;"
+        ).unwrap();
+        let result = roster::create_with_attempt_policy_and_strategy(
+            &store, NewOrchestration {
+                name:"Rejected".into(),coordinator_bot_id:"router".into(),
+                worker_bot_id:"worker".into(),
+            }, None, 3, "Verified scope", "performance",
+        );
+        assert!(result.unwrap_err().contains("creation rolled back"));
+        let copy = roster::duplicate_with_roster(
+            &store, &source.id, source.policy_revision, "Rejected copy".into(),
+        );
+        assert!(copy.unwrap_err().contains("creation rolled back"));
+        for table in ["sa_orchestrations","sa_team_attempt_limits","sa_team_strategies"] {
+            assert_eq!(store.db.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"), [], |r|r.get::<_,i64>(0),
+            ).unwrap(),1);
+        }
+        assert_eq!(roster::read(&store,&source.id).unwrap().max_worker_attempts,3);
+        store.db.execute_batch("DROP TRIGGER sa_test_drift_created_policy").unwrap();
+        let copy = roster::duplicate_with_roster(
+            &store, &source.id, source.policy_revision, "Verified copy".into(),
+        ).unwrap();
+        let saved = roster::read(&store,&copy.id).unwrap();
+        assert!(!copy.enabled);
+        assert_eq!(saved.max_worker_attempts,3);
+        assert_eq!(saved.purpose,"Verified scope");
+        assert_eq!(saved.strategy,"performance");
+    }
+
+    #[test]
     fn new_team_budget_copy_is_disabled_and_never_copies_task_authority() {
         let store=fixture();
         let original=enabled(&store);

@@ -1030,6 +1030,32 @@ fn insert_member_roles(store:&Store,id:&str,input:&RosterInput)->Result<()> {
     Ok(())
 }
 
+/// Verify the configuration actually written before committing the creation.
+/// A post-commit read is not a creation receipt: another local connection
+/// can already have changed that Team, and a failed read cannot roll it back.
+fn verify_created_team(
+    store: &Store, expected: &Orchestration, members: Option<&RosterInput>,
+    policy: (i64, &str, &str),
+) -> Result<()> {
+    let config = configuration(store, &expected.id)?;
+    let saved = read_in_snapshot(store, &expected.id)?;
+    let default_workers = [expected.worker_bot_id.clone()];
+    let workers = members.map_or(default_workers.as_slice(), |m| m.worker_bot_ids.as_slice());
+    let reviewers = members.map_or(&[][..], |m| m.reviewer_bot_ids.as_slice());
+    if config.enabled || config.policy_revision != expected.policy_revision
+        || config.name != expected.name || config.project_id != expected.project_id
+        || config.coordinator_bot_id != expected.coordinator_bot_id
+        || config.worker_bot_id != expected.worker_bot_id
+        || saved.worker_bot_ids.as_slice() != workers
+        || saved.reviewer_bot_ids.as_slice() != reviewers
+        || saved.max_worker_attempts != policy.0
+        || saved.purpose != policy.1 || saved.strategy != policy.2
+    {
+        return Err("Created Team does not match the requested configuration; creation rolled back.".into());
+    }
+    Ok(())
+}
+
 /// Atomic creation never leaves a disabled orphan Team after failed role preflight.
 pub(super) fn create_with_roster(
     store:&Store,input:NewOrchestration,roster:RosterInput,
@@ -1038,8 +1064,9 @@ pub(super) fn create_with_roster(
     let cfg=create_configuration(store,input)?;
     validate_member_ids(store,&cfg,&roster)?;
     insert_member_roles(store,&cfg.id,&roster)?;
+    verify_created_team(store,&cfg,Some(&roster),(2,"","balanced"))?;
     tx.commit().map_err(|e|e.to_string())?;
-    configuration(store,&cfg.id)
+    Ok(cfg)
 }
 
 /// Atomically create a disabled Team with a locally chosen retry policy.
@@ -1062,9 +1089,9 @@ pub(super) fn create_with_attempt_policy_and_strategy(
     }
     let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     let cfg=create_configuration(store,input)?;
-    if let Some(members)=roster {
-        validate_member_ids(store,&cfg,&members)?;
-        insert_member_roles(store,&cfg.id,&members)?;
+    if let Some(members)=roster.as_ref() {
+        validate_member_ids(store,&cfg,members)?;
+        insert_member_roles(store,&cfg.id,members)?;
     }
     tx.execute(
         "INSERT INTO sa_team_attempt_limits(orchestration_id,max_worker_attempts)
@@ -1076,8 +1103,9 @@ pub(super) fn create_with_attempt_policy_and_strategy(
          VALUES(?1,?2,?3)",
         params![&cfg.id,&purpose,&strategy],
     ).map_err(|e|e.to_string())?;
+    verify_created_team(store,&cfg,roster.as_ref(),(limit,&purpose,&strategy))?;
     tx.commit().map_err(|e|e.to_string())?;
-    configuration(store,&cfg.id)
+    Ok(cfg)
 }
 
 /// Clone one versioned Team policy and its ordered native roles in the same
@@ -1118,8 +1146,11 @@ pub(super) fn duplicate_with_roster(
          VALUES(?1,?2,?3)",
         params![&created.id,&source_roles.purpose,&source_roles.strategy],
     ).map_err(|e|e.to_string())?;
+    verify_created_team(store,&created,Some(&roster),(
+        source_roles.max_worker_attempts,&source_roles.purpose,&source_roles.strategy,
+    ))?;
     tx.commit().map_err(|e| e.to_string())?;
-    configuration(store, &created.id)
+    Ok(created)
 }
 
 pub(super) fn set(store:&Store,id:&str,expected:i64,input:&RosterInput)->Result<TeamRoster> {

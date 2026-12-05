@@ -1535,6 +1535,24 @@ pub fn git_stage(root: &Path, paths: Vec<String>, staged: bool) -> Result<(), St
     Ok(())
 }
 
+/// Recent non-merge subjects, bounded for the optional commit-message writer.
+pub fn git_recent_subjects(root: &Path, limit: usize) -> Vec<String> {
+    let count = format!("-{}", limit.clamp(1, 200));
+    let args = ["log", &count, "--no-merges", "--pretty=%s", "--no-color"];
+    let Ok(output) = run_git_inspecting(root, &args, 8 * 1024, false) else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.truncated {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout.bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn git_commit(root: &Path, message: String) -> Result<String, String> {
     if message.trim().is_empty() || message.len() > 16 * 1024 || message.contains('\0') {
         return Err("Commit message must contain 1–16,384 bytes of text".into());

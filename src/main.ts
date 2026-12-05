@@ -60,6 +60,7 @@ import { dispatchHeld, lastHandoff, markupShared, turnMessages, type HeldQueueHo
 import { parseSkyTime } from './sky-math';
 import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
+import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { call, chooseFolder, chooseSkillZip, preview, subscribe, webMode } from './bridge';
 import { jjChip, showJjPanel, type JjStatus } from './jj';
 import { $, button, escape, fileIcon, fileIconsReady, icon, isImeKey, markdown, markdownCache, markdownHtml, morph, showsHtml } from './dom';
@@ -5410,6 +5411,13 @@ async function showInspectorViews(anchor: HTMLElement): Promise<void> {
 /** One Changes view lives while the Changes tab shows the same checkout, so folds, scroll and loaded diffs survive refreshes. */
 let changesView: ChangesView | undefined, changesViewKey = '';
 function disposeChangesView(): void { changesView?.dispose(); changesView = undefined; changesViewKey = ''; }
+function commitMessageChoice(): { provider: ProviderId; model: string } {
+  const saved = readChoice();
+  if (saved) return { provider: saved.provider, model: saved.model || rememberedModel(saved.provider) };
+  if (supportsCommitMessages(state.defaultProvider)) return { provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) };
+  const installed = COMMIT_PROVIDERS.find(id => provider(id)?.installed);
+  return { provider: installed ?? COMMIT_PROVIDERS[0], model: rememberedModel(installed ?? COMMIT_PROVIDERS[0]) };
+}
 function showChangesView(target: HTMLElement, key: string): void {
   if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view')) {
     disposeChangesView();
@@ -5420,6 +5428,10 @@ function showChangesView(target: HTMLElement, key: string): void {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
       stage: (paths, staged) => stage(paths, staged),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message }); await refreshInspector(); notify(result || 'Changes committed'); },
+      generate: webMode || !context.sessionId || session()?.remoteDevice || session()?.cloud ? undefined : () => {
+        const choice = commitMessageChoice();
+        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
+      },
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify,
@@ -6510,6 +6522,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
         providerConnections: async target => (await import('./provider-settings')).mountProviderSettings(target, async () => { modelCatalogs.clear(); await discoverSettingsProviders(); renderComposer(); }, { harnesses: state.providers.map(p => ({ id: p.id, name: p.name, installed: p.installed })), saved: onNamedConnections }),
         openCodeModels: async target => (await import('./opencode-model-settings')).mountOpenCodeModels(target, () => invalidateModels('opencode')),
         harnessPrivacy: async target => (await import('./harness-privacy')).mountHarnessPrivacy(target),
+        commitMessage: webMode ? undefined : async target => (await import('./commit-message-settings')).mountCommitMessageSettings(target, {
+          providers: () => state.providers,
+          fallback: () => ({ provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) }),
+          defaultModel: id => rememberedModel(id),
+          loadModels,
+        }),
       },
       close: closeSettings,
     });

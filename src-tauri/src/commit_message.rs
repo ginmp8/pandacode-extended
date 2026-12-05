@@ -42,13 +42,13 @@ pub(crate) fn generate(root: &Path, provider: &str, model: &str, staged: bool) -
         return Err(format!("{name} cannot write commit messages. Choose another agent in Settings → Git."));
     }
     let patch = if staged {
-        workspace::git_diff(root, None, true, workspace::Trust::Desktop)?
+        workspace::git_diff(root, None, true)?
     } else {
         // The whole working tree: the index against HEAD, then the working tree
         // against the index (which also previews untracked files). A file changed
         // in both shows both diffs, and together they are everything since HEAD.
-        let index = workspace::git_diff(root, None, true, workspace::Trust::Desktop)?;
-        let working = workspace::git_diff(root, None, false, workspace::Trust::Desktop)?;
+        let index = workspace::git_diff(root, None, true)?;
+        let working = workspace::git_diff(root, None, false)?;
         format!("{index}{working}")
     };
     let patch = cut(&patch);
@@ -83,7 +83,7 @@ fn cut(patch: &str) -> String {
 
 /// The changed paths as `path (status)`, so a cut patch still names everything.
 fn changed_files(root: &Path, staged: bool) -> Vec<String> {
-    let Ok(status) = workspace::git_status(root, workspace::Trust::Desktop) else {
+    let Ok(status) = workspace::git_status(root) else {
         return Vec::new();
     };
     status

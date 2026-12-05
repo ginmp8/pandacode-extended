@@ -67,7 +67,7 @@ interface SettingsOptions {
   skills?: SkillsLibraryHost & Pick<SkillManagerHost, 'activeProject'>;
   /** PandaCode Connect: sign-in, remote control and devices. */
   remote?: RemoteHost;
-  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed };
+  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage?: Embed };
   /** Leaves Settings for the workspace. */
   clearDrafts?(): void;
   keepDrafts?: KeepDrafts;
@@ -188,6 +188,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'rules': return '<div id="skills-library"></div>';
     case 'cloud': return '<div id="cloud-settings"></div>';
     case 'remote': return '<div id="remote-settings"></div>';
+    case 'commits': return '<div class="settings-embed" data-embed="commitMessage"></div>';
     case 'github': return '<div id="github-settings"></div>';
     case 'about': return `${aboutSettingsHtml()}${resourceUsageHtml()}
       <div class="settings-group settings-support"><div class="setting-row"><div><strong>Help & support</strong></div><button type="button" class="secondary-button" data-action="support">Open issues${icon('forward')}</button></div><details class="support-details"><summary>App details for support${icon('chevron')}</summary><p>Only the app version, platform, and architecture. Nothing is sent automatically.</p><textarea aria-label="App details for support" rows="3" readonly spellcheck="false"></textarea><div class="support-details-actions"><button type="button" class="secondary-button support-copy" disabled>${icon('copy')}Copy app details</button><button type="button" class="secondary-button support-retry" hidden>Try again</button></div><p role="status" aria-live="polite"></p></details></div>`;
@@ -374,6 +375,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     for (const slot of panel.querySelectorAll<HTMLElement>('[data-embed]')) {
       const mount = () => {
         const embed = options.embed[slot.dataset.embed as keyof SettingsOptions['embed']];
+        if (!embed) return;
         slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
         embed(slot).then(cleanup => { if (disposed) cleanup(); else cleanups.push(cleanup); })
           .catch(() => { if (!disposed) slot.innerHTML = '<p class="settings-embed-error" role="alert">This section couldn’t load. Close Settings and try again.</p>'; });

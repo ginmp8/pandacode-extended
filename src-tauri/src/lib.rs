@@ -31,6 +31,7 @@ mod code_search;
 mod connections;
 mod crash_guard;
 mod command_operations;
+mod commit_message;
 mod context_recovery;
 mod conversation_fork;
 mod conversation_import;
@@ -3858,6 +3859,39 @@ async fn git_commit(
     let root = state.root(&project_id, session_id.as_deref())?;
     blocking(move || workspace::git_commit(&root, message)).await
 }
+/// The native desktop message writer does not approve assignments or commit anything.
+/// Restrict it to a local, ordinary task; its provider is outside the team run boundary.
+#[tauri::command]
+async fn commit_message_generate(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    provider: String,
+    model: String,
+    staged: Option<bool>,
+) -> Result<String> {
+    let id = session_id.ok_or("Select a local task to write a commit message.")?;
+    let root = {
+        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let session = store.session(&id)?;
+        if session.project_id != project_id || session.remote_device.is_some() || session.cloud.is_some() {
+            return Err("Commit message generation requires a local task in this project.".into());
+        }
+        architect::check_manual(&store, &id)?;
+        if superagent::read_only_policy(&store, &id)?.is_some() {
+            return Err("Commit message generation is unavailable for managed SuperAgent assignments.".into());
+        }
+        let running = agents.keys().cloned().collect::<Vec<_>>();
+        superagent::guard_run_admission(&store, &id, &running)?;
+        if agents.contains_key(&id) {
+            return Err("Wait for this task to finish before writing a commit message.".into());
+        }
+        store.workspace_root(&project_id, Some(&id))?
+    };
+    blocking(move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
+}
+
 fn create_worktree_task(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -5493,6 +5527,7 @@ pub fn run() {
                 jj_log,
                 git_stage,
                 git_commit,
+                commit_message_generate,
                 git_branches,
                 git_switch_branch,
                 git_push,

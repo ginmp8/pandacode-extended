@@ -1041,6 +1041,16 @@ pub(crate) fn glm_arguments() -> Vec<String> {
     glm::arguments()
 }
 
+/// Apply saved Claude-compatible relay credentials to the one-shot message writer.
+pub(crate) fn configure_relay(provider: &str, command: &mut Command) -> Result<(), String> {
+    match provider {
+        "glm" => glm::configure(command).map(drop),
+        "mimo" => mimo::configure(command).map(drop),
+        "alibaba" => alibaba::configure(command).map(drop),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn glm_environment() -> Result<Vec<(String, String)>, String> {
     glm::environment()
 }

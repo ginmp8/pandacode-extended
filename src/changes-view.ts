@@ -8,6 +8,7 @@ export interface ChangesViewDeps {
   loadDiff(path: string, staged: boolean): Promise<string>;
   stage(paths: string[], staged: boolean): Promise<void>;
   commit(message: string): Promise<void>;
+  generate?(): Promise<string>;
   openFile(path: string): void;
   refresh(): void;
   notify(message: string): void;
@@ -99,6 +100,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   let error: string | undefined;
   let disposed = false;
   let committing = false;
+  let generating = false;
+  let generated = '';
+  let generation = 0;
   const entries = new Map<string, Entry>();
   const collapsed = new Set<string>();
   let order: string[] = [];
@@ -116,14 +120,16 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       ${iconButton('menu', 'More actions', icon('more'), 'aria-haspopup="menu"')}
     </div>
     <form class="cv-commit" hidden>
-      <input class="cv-commit-input" type="text" placeholder="Commit message" aria-label="Commit message" autocomplete="off" spellcheck="true">
+      <textarea class="cv-commit-input" rows="1" placeholder="Commit message" aria-label="Commit message" autocomplete="off" spellcheck="true"></textarea>
+      <button type="button" class="cv-icon cv-ai" data-cv-action="ai" title="Write a commit message with AI" aria-label="Write a commit message with AI">${icon('spark')}</button>
       <button type="submit" class="cv-commit-submit">Commit</button>
     </form>
     <div class="cv-body" tabindex="-1"><div class="cv-list"></div></div>`;
   const q = <T extends HTMLElement>(s: string) => host.querySelector<T>(s)!;
   const body = q('.cv-body'), list = q('.cv-list'), scopeLabel = q('.cv-scope-label'), filesLabel = q('.cv-files');
   const addsLabel = q('.cv-adds'), delsLabel = q('.cv-dels'), branchLabel = q('.cv-branch'), foldButton = q<HTMLButtonElement>('[data-cv-action="fold-all"]');
-  const commitBar = q<HTMLFormElement>('.cv-commit'), commitInput = q<HTMLInputElement>('.cv-commit-input'), commitSubmit = q<HTMLButtonElement>('.cv-commit-submit');
+  const commitBar = q<HTMLFormElement>('.cv-commit'), commitInput = q<HTMLTextAreaElement>('.cv-commit-input'), commitSubmit = q<HTMLButtonElement>('.cv-commit-submit'), commitAi = q<HTMLButtonElement>('.cv-ai');
+  commitAi.hidden = !deps.generate;
 
   /** The list has a real box: a hidden or closed inspector gives it 0×0, where every row "intersects" the empty root.
    *  Nothing loads or mounts then, so a closed inspector never starts the diff engine. */
@@ -254,7 +260,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     foldButton.setAttribute('aria-label', foldButton.title);
     foldButton.setAttribute('aria-pressed', String(allFolded));
     foldButton.disabled = !n;
-    commitSubmit.disabled = committing || !stagedFiles().length || !commitInput.value.trim();
+    commitSubmit.disabled = committing || generating || !stagedFiles().length || !commitInput.value.trim();
+    commitAi.disabled = !deps.generate || committing || generating || !stagedFiles().length;
+    commitAi.setAttribute('aria-busy', String(generating));
   }
 
   function element(path: string): Entry['el'] {
@@ -468,19 +476,65 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     try { await task; } catch (reason) { (deps.notifyError ?? deps.notify)(errorText(reason, failure)); }
   }
 
-  function openCommit(): void {
+  function openCommit(write = false): void {
     commitBar.hidden = false;
     totals();
     commitInput.focus();
+    resizeMessage();
+    if (write) void writeMessage();
   }
   function closeCommit(): void {
+    ++generation;
     commitBar.hidden = true;
     commitInput.value = '';
+    generated = '';
+    resizeMessage();
     totals();
+  }
+  /** Grows the box with the message, up to a few lines, then it scrolls. */
+  function resizeMessage(): void {
+    commitInput.style.height = 'auto';
+    commitInput.style.height = `${Math.min(commitInput.scrollHeight, 132)}px`;
+  }
+  async function writeMessage(): Promise<void> {
+    if (!deps.generate || committing || generating || !stagedFiles().length) return;
+    const typed = commitInput.value.trim();
+    // Never throw away words the user wrote; a message the agent wrote may be replaced.
+    if (typed && typed !== generated) {
+      deps.choose(commitAi, 'Replace your message?', [
+        { id: 'replace', label: 'Write a new one', icon: 'spark' },
+        { id: 'keep', label: 'Keep mine', icon: 'close' },
+      ], id => { if (id === 'replace') void askAgent(); });
+      return;
+    }
+    await askAgent();
+  }
+  async function askAgent(): Promise<void> {
+    if (!deps.generate || disposed || commitBar.hidden || generating || committing || !stagedFiles().length) return;
+    const token = ++generation;
+    generating = true;
+    commitInput.readOnly = true;
+    totals();
+    try {
+      const message = await deps.generate();
+      // The bar may have been closed while the agent worked: a hidden box keeps nothing.
+      if (disposed || commitBar.hidden || token !== generation || !stagedFiles().length) return;
+      generated = message;
+      commitInput.value = message;
+      resizeMessage();
+      commitInput.focus();
+      commitInput.setSelectionRange(message.length, message.length);
+    } catch (reason) {
+      if (!disposed) (deps.notifyError ?? deps.notify)(errorText(reason, 'Could not write a commit message'));
+    } finally {
+      generating = false;
+      commitInput.readOnly = false;
+      if (!disposed) totals();
+    }
   }
   async function submitCommit(): Promise<void> {
     const text = commitInput.value.trim();
-    if (!text || committing || !stagedFiles().length) return;
+    if (!text || committing || generating || !stagedFiles().length) return;
     committing = true;
     totals();
     try {
@@ -565,6 +619,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     event.stopPropagation();
     const path = target.closest<HTMLElement>('.cv-file')?.dataset.path ?? '';
     switch (target.dataset.cvAction) {
+      case 'ai': void writeMessage(); break;
       case 'scope': openScopeMenu(target); break;
       case 'retry-compare': void loadCompare(); break;
       case 'fold-all': {
@@ -579,12 +634,14 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
           { id: 'stage-all', label: 'Stage all', icon: 'plus', disabled: !unstaged.length },
           { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
           { id: 'commit', label: 'Commit…', icon: 'check', disabled: !status?.isRepo },
+          ...(deps.generate ? [{ id: 'ai-commit', label: 'Write commit message with AI…', icon: 'spark', disabled: !staged.length }] : []),
           { id: 'refresh', label: 'Refresh', icon: 'refresh' },
           ...(deps.worktree ? [{ id: 'worktree', label: 'Create isolated worktree…', icon: 'branch' }] : []),
         ], id => {
           if (id === 'stage-all' && unstaged.length) void run(deps.stage(unstaged, true), 'Unable to stage files');
           else if (id === 'unstage-all' && staged.length) void run(deps.stage(staged, false), 'Unable to unstage files');
           else if (id === 'commit') openCommit();
+          else if (id === 'ai-commit') openCommit(true);
           else if (id === 'refresh') { deps.refresh(); if (scope === 'branch') void loadCompare(); }
           else if (id === 'worktree') deps.worktree?.();
         });
@@ -601,9 +658,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   const listeners = new AbortController();
   host.addEventListener('click', onClick, { signal: listeners.signal });
   commitBar.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void submitCommit(); }, { signal: listeners.signal });
-  commitInput.addEventListener('input', totals, { signal: listeners.signal });
+  commitInput.addEventListener('input', () => { resizeMessage(); totals(); }, { signal: listeners.signal });
   commitInput.addEventListener('keydown', event => {
+    if (event.isComposing) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeCommit(); }
+    else if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); void submitCommit(); }
   }, { signal: listeners.signal });
 
   render();

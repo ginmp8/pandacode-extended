@@ -79,3 +79,21 @@ test('queue drag still works without a redraw and cancels after dragend', () => 
   assert.equal(fire('drop', before.rows[0]), false);
   assert.equal(calls.length, 1);
 });
+
+test('a completed queue drop consumes its identity even if dragend never bubbles', () => {
+  const { calls } = fixture();
+  const current = list('main', ['a', 'b']);
+  lists = [current];
+  assert.equal(fire('drop', current.rows[0]), true);
+  assert.equal(fire('dragover', current.rows[0]), false);
+  assert.equal(fire('drop', current.rows[0]), false);
+  assert.equal(calls.length, 1);
+});
+
+test('a new unrelated dragstart invalidates the previous queue drag', () => {
+  const { before, calls } = fixture();
+  fire('dragstart', { closest() { return null; } });
+  assert.equal(fire('dragover', before.rows[0]), false);
+  assert.equal(fire('drop', before.rows[0]), false);
+  assert.deepEqual(calls, []);
+});

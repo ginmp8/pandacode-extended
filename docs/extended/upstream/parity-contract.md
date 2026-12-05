@@ -1,5 +1,17 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-05 — Queue drag lifecycle follow-up
+
+Frozen fork `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (app 0.3.172; tree `a07be662133fae8358f52e1e8edbffdef0118f68`); destination parent `f955dfc3e89cc984255ccb47e75b0cd76016bbf1`. No new source delta. Complete non-truncated inventories: 2,784 source paths, 2,663 exact, 121 differing content paths, 71 Extended-only, no missing paths or type/mode mismatches, 216 original release notes unchanged. All six app version fields are 0.3.172; planned Extended 0.12.0 remains DRAFT.
+
+The parent's queue identity survives a composer redraw, but a completed drop leaves that identity live until a dragend event bubbles from the original element. A later unrelated dragstart also leaves the previous identity live. Consume the drag state on drop and reset it on a new dragstart; keep same-session checks, movable-row checks and existing reorder/keyboard behavior. Six isolated Node 22.16.0 tests on the projected production interaction handlers with a DOM double: four passed and two failed before, six passed after; committed tests import the full module. Native browser execution remains pending. This is a bounded frontend interaction repair, not a diagnosis of the previous Chromium queue-restart or side-thread effort failures.
+
+| Path | Source blob | Extended blob | Classification | Review evidence |
+|---|---|---|---|---|
+| src/message-queue.ts | 26834ebc373eaa80d730432318c2cad8ac0e6a60 | 88e1695dd61a7b3eb5e88b52595f19ce3967d907 | EXTENDED_CONTROL | Preserves queue resume/send controls and same-session redraw handling; consumes completed or superseded drag identity. Browser acceptance pending. |
+
+Parent [push CI 47574174062](https://github.com/ginmp8/pandacode-extended/actions/runs/47574174062) and [PR CI 47574180098](https://github.com/ginmp8/pandacode-extended/actions/runs/47574180098) pending at inspection. Prior `eeff751356af` push/PR runs 47563737040/47563743547 completed 14/16 each; both external PandaOS guards failed, and push Chromium also failed two browser cases (side-thread effort after reopen and queue hold after reload), 282 passed. Do not classify these assertions as PandaOS checksum failures or as repaired by this patch. Remaining native work: stale sign-in start/finish and sign-out persistence, device-refresh error context, MCP On/Off acceptance; external PandaOS bundle compatibility and browser failures. Git DNS failed; Cargo, Rustc and GH CLI absent. No local full build/release/browser execution; no version, publication or external pin change.
+
 ## 2026-12-05 — Preview sign-in cancellation and presence contract
 
 Frozen fork `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (app 0.3.172; tree `a07be662133fae8358f52e1e8edbffdef0118f68`); destination parent `2bba3ada6d596257f495c3bd7f8b0a40bcc69051`. No new source delta. Complete non-truncated parent inventories: 2,784 upstream paths, 2,663 byte/type/mode-exact, 121 content differences, 69 Extended-only, zero missing or type/mode mismatches. All six manifest and lockfile identity fields match 0.3.172; Extended 0.12.0 remains DRAFT. The recorded baseline is structural, not a claim of full native functional acceptance.

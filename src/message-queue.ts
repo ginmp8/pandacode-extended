@@ -122,8 +122,10 @@ function currentDraggedRow(list: HTMLElement): HTMLElement | undefined {
 }
 function dropTarget(event: DragEvent): HTMLElement | null { return (event.target as HTMLElement | null)?.closest<HTMLElement>('.queue-list > .queue-row') ?? null; }
 const clearDropLine = (): void => document.querySelectorAll('.queue-row.drag-over').forEach(other => other.classList.remove('drag-over', 'drag-over-after'));
+function clearDrag(): void { dragged = null; clearDropLine(); document.querySelectorAll('.queue-row.dragging').forEach(row => row.classList.remove('dragging')); }
 function installQueueInteractions(): void {
   document.addEventListener('dragstart', event => {
+    if (dragged) clearDrag();
     const row = dropTarget(event), sessionId = row?.parentElement?.dataset.queueSessionId, id = row?.dataset.queueId;
     if (!row || !sessionId || !id || row.getAttribute('draggable') !== 'true') return;
     dragged = { id, sessionId }; row.classList.add('dragging');
@@ -142,12 +144,13 @@ function installQueueInteractions(): void {
     const ids = idsIn(list), down = ids.indexOf(dragged.id) < ids.indexOf(row.dataset.queueId ?? '');
     row.classList.add('drag-over'); row.classList.toggle('drag-over-after', down);
   });
-  document.addEventListener('dragend', () => { dragged = null; clearDropLine(); document.querySelectorAll('.queue-row.dragging').forEach(row => row.classList.remove('dragging')); });
+  document.addEventListener('dragend', clearDrag);
   document.addEventListener('drop', event => {
     const row = dropTarget(event), list = row?.parentElement;
-    if (!row || !list) return;
-    const source = currentDraggedRow(list);
-    if (!source) return;
+    if (!dragged) return;
+    const source = list ? currentDraggedRow(list) : undefined;
+    clearDrag();
+    if (!row || !list || !source) return;
     event.preventDefault();
     void moveTo(source, idsIn(list).indexOf(row.dataset.queueId ?? ''));
   });

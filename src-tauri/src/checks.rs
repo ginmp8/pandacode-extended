@@ -929,8 +929,13 @@ mod tests {
             program: runner.to_str().unwrap().into(),
             args: vec![],
         };
-        let report = report_for_plan_inner(&checked_root, &plan, true);
+        let report = native_task_report(&checked_root, |_| Some(plan));
         assert_eq!(report["hostObservation"]["passed"], true);
+        assert_eq!(report["hostObservation"]["scope"],
+            "bounded_source_snapshot_not_full_artifact_verification");
+        let manifest = report["hostObservation"]["manifestSha256"].as_str().unwrap();
+        let source = report["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        validate_native_check_observation(&checked_root, "npm test", manifest, source).unwrap();
 
         store.relink_project(&project.id, &replacement).unwrap();
         assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);

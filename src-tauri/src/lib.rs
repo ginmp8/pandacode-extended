@@ -4601,6 +4601,7 @@ pub fn run() {
                 superagent::events::superagent_source_preflight_demand,
                 superagent::superagent_stage_observed_issue,
                 superagent::superagent_submit_to_worker,
+                superagent::superagent_submit_bounded,
                 superagent::superagent_submit,
                 superagent::superagent_submit_coordinated,
                 superagent::superagent_dispatch_worker,

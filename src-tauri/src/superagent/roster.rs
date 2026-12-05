@@ -586,7 +586,7 @@ pub(super) fn has_additional_members(store:&Store,id:&str)->Result<bool> {
 }
 /// A missing Team row represents the original fixed policy, not permission
 /// to retry without limits. SQLite checks reject corrupted values.
-fn team_worker_attempt_limit(store:&Store,id:&str)->Result<i64> {
+pub(super) fn team_worker_attempt_limit(store:&Store,id:&str)->Result<i64> {
     let value:Option<i64>=store.db.query_row(
         "SELECT max_worker_attempts FROM sa_team_attempt_limits WHERE orchestration_id=?1",
         [id],|row|row.get(0),

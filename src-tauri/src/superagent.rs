@@ -2560,7 +2560,7 @@ fn headless_queue_demand_member(
     let mut store = open_headless_transition_store(database_path)?;
     let (ticket, launched) = admit_role_with_staging_member(
         &mut store, orchestration_id, objective, request_key, true,
-        ManualAdmissionOptions { expected_team_revision: None,
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: false, headless_staging: true, selected_worker_id,
         },
     )?;
@@ -2603,7 +2603,7 @@ pub(crate) fn headless_queue_coordinated_demand(
     let mut store = open_headless_transition_store(database_path)?;
     let (ticket, launched) = admit_role_with_staging_member(
         &mut store, orchestration_id, objective, request_key, true,
-        ManualAdmissionOptions { expected_team_revision: None,
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: true, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
     )?;
@@ -2643,7 +2643,7 @@ pub(crate) fn headless_queue_manual_and_dispatch_with_budget(
     let mut store = open_headless_transition_store(database_path)?;
     let (ticket, launched) = admit_role_with_observed_issue(
         &mut store, orchestration_id, objective, request_key, true,
-        ManualAdmissionOptions { expected_team_revision: None,
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
         (None, ObservedDispatch::ManualServe(policy.0, policy.1)),
@@ -2688,7 +2688,7 @@ fn stage_observed_issue_with_mode(
 ) -> Result<Ticket> {
     let (ticket, launched) = admit_role_with_observed_issue(
         store, orchestration_id, objective, request_key, true,
-        ManualAdmissionOptions { expected_team_revision: None,
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
         (Some(observed.0), observed.1),
@@ -4153,6 +4153,7 @@ pub struct ManualPreflight {
     pub allowed_tools: Vec<String>,
     pub allowed_side_effects: bool,
     pub attempt_budget_ms: i64,
+    pub team_worker_attempt_limit: i64,
 }
 
 fn manual_preflight(
@@ -4184,6 +4185,7 @@ fn manual_preflight(
             }), !coordinate)
         } else { (None, false) };
     Ok(ManualPreflight {
+        team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &cfg.id)?,
         orchestration_id: cfg.id, policy_revision: cfg.policy_revision,
         project_id: cfg.project_id, selected_bot_id: candidate.id.clone(),
         selected_role: if coordinate { "coordinator" } else { "worker" }.into(),
@@ -4230,6 +4232,7 @@ fn manual_preflight_worker(
         Some("Selected Worker or checkout is occupied; no implicit queue is created.".into())
     } else {None};
     Ok(ManualPreflight {
+        team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &config.id)?,
         orchestration_id:config.id,policy_revision:config.policy_revision,
         project_id:config.project_id,selected_bot_id:worker.id,
         selected_role:"worker".into(),eligible:reason.is_none(),
@@ -4265,7 +4268,7 @@ fn admit_role_with_staging(
 ) -> Result<(Ticket, bool)> {
     admit_role_with_staging_member(
         store,config_id,objective,request_key,busy,
-        ManualAdmissionOptions { expected_team_revision: None, coordinate, headless_staging, selected_worker_id:None },
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate, headless_staging, selected_worker_id:None },
     )
 }
 
@@ -4276,6 +4279,7 @@ struct ManualAdmissionOptions<'a> {
     headless_staging: bool,
     selected_worker_id: Option<&'a str>,
     expected_team_revision: Option<i64>,
+    requested_worker_attempt_limit: Option<i64>,
 }
 
 fn admit_role_with_staging_member(
@@ -4291,7 +4295,18 @@ fn admit_role_with_observed_issue(
     intake: (Option<&events::ObservedIssueSelection>, ObservedDispatch),
 ) -> Result<(Ticket, bool)> {
     let (selection, dispatch_observed) = intake;
-    let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision } = options;
+    let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision,
+        requested_worker_attempt_limit } = options;
+    if requested_worker_attempt_limit.is_some()
+        && (selection.is_some() || headless_staging || expected_team_revision.is_none()
+            || dispatch_observed != ObservedDispatch::StageOnly)
+    {
+        return Err("A Desktop Demand attempt ceiling requires explicit reviewed manual admission.".into());
+    }
+    let requested_limit = match dispatch_observed {
+        ObservedDispatch::ManualServe(_, limit) => limit,
+        _ => requested_worker_attempt_limit,
+    };
     if matches!(dispatch_observed, ObservedDispatch::ManualServe(..))
         && (selection.is_some() || !headless_staging || selected_worker_id.is_none())
     {
@@ -4349,21 +4364,21 @@ fn admit_role_with_observed_issue(
         }
         if selection.is_none() {
             let original = headless_dispatch::initial_manual_request(store, &ticket.id)?;
+            let original_limit: Option<String> = tx.query_row(
+                "SELECT detail FROM sa_audit WHERE ticket_id=?1
+                 AND kind='manual_demand_attempt_limit' ORDER BY id LIMIT 1",
+                [&ticket.id], |row| row.get(0),
+            ).optional().map_err(|e| e.to_string())?;
+            if original_limit != requested_limit.map(|limit| limit.to_string()) {
+                return Err("Manual request key cannot change its original Demand attempt limit.".into());
+            }
+            if let Some(limit) = requested_limit {
+                if roster::ticket_worker_attempt_limit(store, &ticket.id)? != limit {
+                    return Err("Original Demand attempt limit changed; inspect the native Ticket.".into());
+                }
+            }
             let same_authority = match dispatch_observed {
-                ObservedDispatch::ManualServe(revision, requested_limit) => {
-                    let original_limit: Option<String> = tx.query_row(
-                        "SELECT detail FROM sa_audit WHERE ticket_id=?1
-                         AND kind='manual_demand_attempt_limit' ORDER BY id LIMIT 1",
-                        [&ticket.id], |row| row.get(0),
-                    ).optional().map_err(|e| e.to_string())?;
-                    if original_limit != requested_limit.map(|limit| limit.to_string()) {
-                        return Err("Manual request key cannot change its original Demand attempt limit.".into());
-                    }
-                    if let Some(limit) = requested_limit {
-                        if roster::ticket_worker_attempt_limit(store, &ticket.id)? != limit {
-                            return Err("Original Demand attempt limit changed; inspect the native Ticket.".into());
-                        }
-                    }
+                ObservedDispatch::ManualServe(revision, _) => {
                     let admitted_revision: i64 = tx.query_row(
                         "SELECT policy_revision FROM sa_tickets WHERE id=?1",
                         [&ticket.id], |row| row.get(0),
@@ -4446,12 +4461,11 @@ fn admit_role_with_observed_issue(
     if expected_team_revision.is_some_and(|revision| revision != config.policy_revision) {
         return Err("Team revision changed; review the current policy before admitting this Demand.".into());
     }
-    let requested_limit = if let ObservedDispatch::ManualServe(revision, limit) = dispatch_observed {
+    if let ObservedDispatch::ManualServe(revision, _) = dispatch_observed {
         if config.policy_revision != revision {
             return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
         }
-        limit
-    } else { None };
+    }
     if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
         return Err("Orchestration is disabled or bots are globally paused.".into());
     }
@@ -7151,6 +7165,7 @@ fn manual_preflight_selected_coordination(
         Some("Coordinator is occupied; this request cannot be admitted yet.".into())
     } else { None };
     Ok(ManualPreflight {
+        team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &config.id)?,
         orchestration_id: config.id.clone(), policy_revision: config.policy_revision,
         project_id: config.project_id.clone(), selected_bot_id: coordinator.id,
         selected_role: "coordinator".into(), eligible: reason.is_none(), reason,
@@ -7247,80 +7262,117 @@ pub async fn superagent_stage_observed_issue(
     )
 }
 
-#[tauri::command]
-pub async fn superagent_submit_to_worker(
-    window:tauri::WebviewWindow,
-    state:State<'_,AppState>,orchestration_id:String,
-    objective:String,request_key:String,worker_bot_id:String,
-    expected_team_revision: i64,
-)->Result<Ticket> {
-    require_main_window(&window)?;
-    let app = window.app_handle().clone();
-    let (ticket, launch, selected) = {
+/// All Desktop manual submissions share the same native gateway and admission.
+/// A narrower ceiling changes only the immutable Ticket policy.
+async fn submit_desktop_manual_demand(
+    app: &tauri::AppHandle, state: &AppState,
+    orchestration_id: &str, objective: &str, request_key: &str,
+    options: ManualAdmissionOptions<'_>,
+) -> Result<Ticket> {
+    let coordinate = options.coordinate;
+    let (ticket, launch, recipient, packet) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
-        admit_desktop_manual_request(
-            &mut store, &active, &orchestration_id, &objective, &request_key,
-            ManualAdmissionOptions { coordinate: false, selected_worker_id: Some(&worker_bot_id), headless_staging: false,
-                expected_team_revision: Some(expected_team_revision) },
-        )?
+        let (ticket, launch, recipient) = admit_desktop_manual_request(
+            &mut store, &active, orchestration_id, objective, request_key, options,
+        )?;
+        let packet = if !launch {
+            String::new()
+        } else if coordinate {
+            match coordinator_capability_packet(&store, &ticket) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    // Snapshot drift after admission settles only this reservation.
+                    fail_launch(&store, &ticket, &error)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            initial_manual_packet(&ticket, false)
+        };
+        (ticket, launch, recipient, packet)
     };
     if !launch { return Ok(ticket); }
-    let selected = selected.ok_or("Native Worker admission has no dispatch recipient.")?;
-    let delivered=bots::gateway::deliver(&app,bots::gateway::Inbound {
-        bot_id:selected,channel_id:CHANNEL.into(),thread:ticket.id.clone(),
-        sender_id:"local-user".into(),sender_name:"Manual task".into(),
-        text:initial_manual_packet(&ticket,false),trusted:true,
-        image_ids:None,moodboard_ids:None,
+    let recipient = recipient.ok_or(if coordinate {
+        "Native Coordinator admission has no dispatch recipient."
+    } else {
+        "Native Worker admission has no dispatch recipient."
+    })?;
+    let delivered = bots::gateway::deliver(app, bots::gateway::Inbound {
+        bot_id: recipient, channel_id: CHANNEL.into(), thread: ticket.id.clone(),
+        sender_id: "local-user".into(),
+        sender_name: if coordinate { "Manual coordination" } else { "Manual task" }.into(),
+        text: packet, trusted: true, image_ids: None, moodboard_ids: None,
     }).await;
-    if let Err(error)=delivered {
-        if let Ok(store)=state.store.lock() {let _=fail_launch(&store,&ticket,&error);}
-        return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
+    if let Err(error) = delivered {
+        if let Ok(store) = state.store.lock() { let _ = fail_launch(&store, &ticket, &error); }
+        return Err(if coordinate {
+            format!("Coordinator dispatch failed; ticket {} retained: {error}", ticket.id)
+        } else {
+            format!("Dispatch failed; ticket {} retained for inspection: {error}", ticket.id)
+        });
     }
-    let store=state.store.lock().map_err(|e|e.to_string())?;
-    get_ticket(&store,&ticket.id)
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    get_ticket(&store, &ticket.id)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundedManualDemandInput {
+    orchestration_id: String,
+    objective: String,
+    request_key: String,
+    expected_team_revision: i64,
+    worker_bot_id: Option<String>,
+    coordinated: bool,
+    max_worker_attempts: i64,
 }
 
 #[tauri::command]
-pub async fn superagent_submit(window: tauri::WebviewWindow, 
-    app: tauri::AppHandle, state: State<'_,AppState>,
+pub async fn superagent_submit_bounded(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    input: BoundedManualDemandInput,
+) -> Result<Ticket> {
+    require_main_window(&window)?;
+    submit_desktop_manual_demand(window.app_handle(), &state,
+        &input.orchestration_id, &input.objective, &input.request_key,
+        ManualAdmissionOptions {
+            coordinate: input.coordinated, selected_worker_id: input.worker_bot_id.as_deref(),
+            headless_staging: false, expected_team_revision: Some(input.expected_team_revision),
+            requested_worker_attempt_limit: Some(input.max_worker_attempts),
+        },
+    ).await
+}
+
+#[tauri::command]
+pub async fn superagent_submit_to_worker(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    orchestration_id: String, objective: String, request_key: String,
+    worker_bot_id: String, expected_team_revision: i64,
+) -> Result<Ticket> {
+    require_main_window(&window)?;
+    submit_desktop_manual_demand(window.app_handle(), &state,
+        &orchestration_id, &objective, &request_key,
+        ManualAdmissionOptions { coordinate: false, selected_worker_id: Some(&worker_bot_id),
+            headless_staging: false, expected_team_revision: Some(expected_team_revision),
+            requested_worker_attempt_limit: None },
+    ).await
+}
+
+#[tauri::command]
+pub async fn superagent_submit(window: tauri::WebviewWindow,
+    app: tauri::AppHandle, state: State<'_, AppState>,
     orchestration_id: String, objective: String, request_key: String,
     expected_team_revision: i64,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
-    let (ticket, launch, worker_id) = {
-        let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
-            .keys().cloned().collect();
-        let mut store = state.store.lock().map_err(|e| e.to_string())?;
-        admit_desktop_manual_request(
-            &mut store, &active, &orchestration_id, &objective, &request_key,
-            ManualAdmissionOptions { coordinate: false, selected_worker_id: None, headless_staging: false,
-                expected_team_revision: Some(expected_team_revision) },
-        )?
-    };
-    if !launch { return Ok(ticket); }
-    let worker_id = worker_id.ok_or("Native Worker admission has no dispatch recipient.")?;
-    let delivered=bots::gateway::deliver(
-        &app,
-        bots::gateway::Inbound {
-            bot_id: worker_id,
-            channel_id: CHANNEL.into(),
-            thread: ticket.id.clone(),
-            sender_id: "local-user".into(),
-            sender_name: "Manual task".into(),
-            text: initial_manual_packet(&ticket, false),
-            trusted: true,
-            image_ids: None,
-            moodboard_ids: None,
-        },
-    ).await;
-    if let Err(error) = delivered {
-        if let Ok(store)=state.store.lock() { let _=fail_launch(&store,&ticket,&error); }
-        return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
-    }
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    get_ticket(&store, &ticket.id)
+    submit_desktop_manual_demand(&app, &state,
+        &orchestration_id, &objective, &request_key,
+        ManualAdmissionOptions { coordinate: false, selected_worker_id: None,
+            headless_staging: false, expected_team_revision: Some(expected_team_revision),
+            requested_worker_attempt_limit: None },
+    ).await
 }
 
 /// An occupied worker leaves its ticket blocked, not discarded. Only another
@@ -8056,48 +8108,12 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
     expected_team_revision: i64,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
-    let app = window.app_handle().clone();
-    let (ticket, launch, coordinator_id, packet) = {
-        let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
-            .keys().cloned().collect();
-        let mut store = state.store.lock().map_err(|e| e.to_string())?;
-        let (ticket, launch, coordinator_id) = admit_desktop_manual_request(
-            &mut store, &active, &orchestration_id, &objective, &request_key,
-            ManualAdmissionOptions { coordinate: true, selected_worker_id: worker_bot_id.as_deref(), headless_staging: false,
-                expected_team_revision: Some(expected_team_revision) },
-        )?;
-        let packet = if launch {
-            match coordinator_capability_packet(&store, &ticket) {
-                Ok(packet) => packet,
-                Err(error) => {
-                    // An external SQLite writer can invalidate a snapshot
-                    // after admission. Settle only this exact reservation.
-                    fail_launch(&store, &ticket, &error)?;
-                    return Err(error);
-                }
-            }
-        } else {
-            String::new()
-        };
-        (ticket, launch, coordinator_id, packet)
-    };
-    if !launch { return Ok(ticket); }
-    let coordinator_id = coordinator_id.ok_or("Native Coordinator admission has no dispatch recipient.")?;
-    let delivered = bots::gateway::deliver(&app,bots::gateway::Inbound {
-        bot_id: coordinator_id,
-        channel_id: CHANNEL.into(),
-        thread: ticket.id.clone(),
-        sender_id: "local-user".into(),
-        sender_name: "Manual coordination".into(),
-        text: packet,
-        trusted: true, image_ids: None, moodboard_ids: None,
-    }).await;
-    if let Err(error) = delivered {
-        if let Ok(store) = state.store.lock() { let _ = fail_launch(&store,&ticket,&error); }
-        return Err(format!("Coordinator dispatch failed; ticket {} retained: {error}",ticket.id));
-    }
-    let store = state.store.lock().map_err(|e|e.to_string())?;
-    get_ticket(&store,&ticket.id)
+    submit_desktop_manual_demand(window.app_handle(), &state,
+        &orchestration_id, &objective, &request_key,
+        ManualAdmissionOptions { coordinate: true, selected_worker_id: worker_bot_id.as_deref(),
+            headless_staging: false, expected_team_revision: Some(expected_team_revision),
+            requested_worker_attempt_limit: None },
+    ).await
 }
 
 /// Both trusted operator surfaces reserve and dispatch through this same
@@ -18377,7 +18393,7 @@ mod tests {
             let team = enabled(&store);
             let (original, launched, recipient) = admit_desktop_manual_request(
                 &mut store, &[], &team.id, "Read source", "stable-manual-key",
-                ManualAdmissionOptions { coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
             ).unwrap();
             assert!(launched);
             assert_eq!(recipient.as_deref(), Some(if coordinate { "router" } else { "worker" }));
@@ -18389,28 +18405,28 @@ mod tests {
 
             let (replayed, relaunched, recipient) = admit_desktop_manual_request(
                 &mut store, &missing_runtime, &team.id, "Read source",
-                "stable-manual-key", ManualAdmissionOptions { coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                "stable-manual-key", ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
             ).unwrap();
             assert_eq!(replayed.id, original.id);
             assert!(!relaunched);
             assert!(recipient.is_none());
             assert!(admit_desktop_manual_request(
                 &mut store, &missing_runtime, &team.id, "Different objective",
-                "stable-manual-key", ManualAdmissionOptions { coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                "stable-manual-key", ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
             ).is_err());
             assert!(admit_desktop_manual_request(
                 &mut store, &missing_runtime, &team.id, "Read source",
-                "stable-manual-key", ManualAdmissionOptions { coordinate: !coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                "stable-manual-key", ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate: !coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
             ).is_err());
             if !coordinate {
                 assert!(admit_desktop_manual_request(
                     &mut store, &missing_runtime, &team.id, "Read source",
-                    "stable-manual-key", ManualAdmissionOptions { coordinate: false, selected_worker_id: Some("router"), headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                    "stable-manual-key", ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate: false, selected_worker_id: Some("router"), headless_staging: false, expected_team_revision: Some(team.policy_revision) },
                 ).is_err());
             }
             assert!(admit_desktop_manual_request(
                 &mut store, &missing_runtime, &team.id, "Another Demand",
-                "different-request-key", ManualAdmissionOptions { coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
+                "different-request-key", ManualAdmissionOptions { requested_worker_attempt_limit: None, coordinate, selected_worker_id, headless_staging: false, expected_team_revision: Some(team.policy_revision) },
             ).is_err());
             let tickets: i64 = store.db.query_row(
                 "SELECT COUNT(*) FROM sa_tickets WHERE orchestration_id=?1",
@@ -18427,6 +18443,62 @@ mod tests {
     }
 
     #[test]
+    fn desktop_demand_attempt_ceiling_is_immutable_and_cannot_widen_team_policy() {
+        for (coordinate, selected_worker_id) in [
+            (false, None), (false, Some("worker")), (true, Some("worker")),
+        ] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            let options = |limit| ManualAdmissionOptions {
+                coordinate, selected_worker_id, headless_staging: false,
+                expected_team_revision: Some(team.policy_revision),
+                requested_worker_attempt_limit: limit,
+            };
+            for invalid in [0, 3] {
+                assert!(admit_desktop_manual_request_with_pause(
+                    &mut store, &[], &team.id, "Inspect source", "bounded-desktop",
+                    options(Some(invalid)), false,
+                ).is_err());
+            }
+            for table in ["sa_tickets", "sa_mandates", "sa_assignments"] {
+                let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"),
+                    [], |row| row.get(0)).unwrap();
+                assert_eq!(count, 0);
+            }
+            let (ticket, launch, _) = admit_desktop_manual_request_with_pause(
+                &mut store, &[], &team.id, "Inspect source", "bounded-desktop",
+                options(Some(1)), false,
+            ).unwrap();
+            assert!(launch);
+            assert_eq!(roster::ticket_worker_attempt_limit(&store, &ticket.id).unwrap(), 1);
+            assert_eq!(roster::read(&store, &team.id).unwrap().max_worker_attempts, 2);
+            if coordinate {
+                let packet = coordinator_capability_packet(&store, &ticket).unwrap();
+                let inventory: serde_json::Value = serde_json::from_str(
+                    packet.lines().find(|line| line.starts_with('{')).unwrap(),
+                ).unwrap();
+                assert_eq!(inventory["maxWorkerAttempts"], 1);
+            }
+            let (replay, relaunch, _) = admit_desktop_manual_request_with_pause(
+                &mut store, &[], &team.id, "Inspect source", "bounded-desktop",
+                options(Some(1)), true,
+            ).unwrap();
+            assert_eq!(replay.id, ticket.id);
+            assert!(!relaunch);
+            for changed in [None, Some(2)] {
+                assert!(admit_desktop_manual_request_with_pause(
+                    &mut store, &[], &team.id, "Inspect source", "bounded-desktop",
+                    options(changed), true,
+                ).is_err());
+            }
+            assert_eq!(assignments(&store, &ticket.id, 20).unwrap().len(), 1);
+            assert!(mandate(&store, &ticket.id).unwrap().allowed_tools.is_empty());
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            assert_eq!(roster::ticket_worker_attempt_limit(&reopened, &ticket.id).unwrap(), 1);
+        }
+    }
+
+    #[test]
     fn desktop_manual_admission_checks_reviewed_revision_inside_transaction() {
         for (coordinate, selected_worker_id) in [
             (false, None), (true, None), (false, Some("worker")),
@@ -18434,7 +18506,7 @@ mod tests {
             let mut store = fixture();
             let team = enabled(&store);
             let reviewed = team.policy_revision;
-            let options = |revision| ManualAdmissionOptions {
+            let options = |revision| ManualAdmissionOptions { requested_worker_attempt_limit: None,
                 coordinate, selected_worker_id, headless_staging: false,
                 expected_team_revision: Some(revision),
             };
@@ -18485,7 +18557,7 @@ mod tests {
         ] {
             let mut store = fixture();
             let team = enabled(&store);
-            let options = |coordinated| ManualAdmissionOptions { expected_team_revision: None,
+            let options = |coordinated| ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
                 coordinate: coordinated, headless_staging: false, selected_worker_id,
             };
             let (initial, dispatched, _) = admit_desktop_manual_request_with_pause(
@@ -18545,7 +18617,7 @@ mod tests {
         assert!(preflight.allowed_tools.is_empty());
         assert!(!preflight.allowed_side_effects);
         let (ticket,launch)=admit_role_with_staging_member(
-            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
+            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
         ).unwrap();
         assert!(launch);
         assert_eq!(ticket_worker(&store,&ticket.id).unwrap(),"second");
@@ -18557,7 +18629,7 @@ mod tests {
         assert!(!manual_preflight_worker(&store,&team.id,"Second demand","worker",false).unwrap().eligible);
         assert!(admit(&mut store,&team.id,"Unselected","legacy-request",false).is_err());
         let (repeated,launched)=admit_role_with_staging_member(
-            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
+            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
         ).unwrap();
         assert_eq!(repeated.id,ticket.id);
         assert!(!launched);
@@ -18567,10 +18639,10 @@ mod tests {
             .unwrap_err().contains("original explicit Worker selection"));
         assert_eq!(assignments(&store,&ticket.id,10).unwrap().len(),1);
         assert!(admit_role_with_staging_member(
-            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("worker") },
+            &mut store,&team.id,"Read safely","worker-selection",false,ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("worker") },
         ).unwrap_err().contains("another selected Worker"));
         assert!(admit_role_with_staging_member(
-            &mut store,&team.id,"Out of team","new-key",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("router") },
+            &mut store,&team.id,"Out of team","new-key",false,ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("router") },
         ).is_err());
         stop(&store,&ticket.id).unwrap();
         assert!(read_only_policy(&store,&session).is_err());
@@ -18604,7 +18676,7 @@ mod tests {
         let team = change_enabled(&store, &team.id, roles.policy_revision, true).unwrap();
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &team.id, "Inspect frontend", "capability-packet", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
         ).unwrap();
         assert!(launched);
         let packet = coordinator_capability_packet(&store, &ticket).unwrap();
@@ -18790,7 +18862,7 @@ mod tests {
                     "SELECT COUNT(*) FROM sa_tickets", [], |row| row.get::<_, i64>(0),
                 ).unwrap(), 0);
 
-                let options = |worker| ManualAdmissionOptions { expected_team_revision: None,
+                let options = |worker| ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
                     coordinate: coordinated, headless_staging: false, selected_worker_id: Some(worker),
                 };
                 assert!(admit_role_with_staging_member(
@@ -18841,13 +18913,13 @@ mod tests {
         assert!(manual_preflight_selected_coordination(&store, &team, "Inspect safely", "router", false).is_err());
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &team.id, "Inspect safely", "coordinated-member", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
         ).unwrap();
         assert!(launched);
         assert_eq!(ticket_worker(&store, &ticket.id).unwrap(), "second");
         let (replay, launched_again) = admit_role_with_staging_member(
             &mut store, &team.id, "Inspect safely", "coordinated-member", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("second") },
         ).unwrap();
         assert_eq!(replay.id, ticket.id);
         assert!(!launched_again);
@@ -18858,7 +18930,7 @@ mod tests {
         assert!(prepare_coordinated_worker(&mut store, &ticket.id, false).is_err());
         assert!(admit_role_with_staging_member(
             &mut store, &team.id, "Inspect safely", "coordinated-member", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("worker") },
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("worker") },
         ).is_err());
         assert!(on_run_finished(&store, &coordinator_session, true, "Inspect the source").unwrap());
         store.db.execute("UPDATE bots SET paused=1 WHERE id='second'", []).unwrap();
@@ -18906,7 +18978,7 @@ mod tests {
         assert!(change_enabled(&store,&team.id,reviewers.policy_revision,true).is_err());
         assert!(manual_preflight_worker(&store,&team.id,"Task","second",false).is_err());
         assert!(admit_role_with_staging_member(
-            &mut store,&team.id,"Task","guarded",false,ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
+            &mut store,&team.id,"Task","guarded",false,ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:false, selected_worker_id:Some("second") },
         ).is_err());
         assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_tickets",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
@@ -19788,7 +19860,7 @@ mod tests {
     fn selected_worker_request_replay_remains_read_only_after_member_revocation() {
         let mut store = fixture();
         let cfg = enabled(&store);
-        let options = || ManualAdmissionOptions { expected_team_revision: None,
+        let options = || ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: false, headless_staging: false,
             selected_worker_id: Some("worker"),
         };
@@ -21009,7 +21081,7 @@ mod tests {
         ).unwrap();
         let (ticket, started) = admit_role_with_staging_member(
             &mut store, &cfg.id, "Inspect both components", "structured-peer-plan", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("worker") },
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("worker") },
         ).unwrap();
         assert!(started);
         let id = &ticket.id;
@@ -21250,7 +21322,7 @@ mod tests {
         ).unwrap();
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &cfg.id, "Inspect both components", "explicit-peer-extension", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: false, headless_staging: true,
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: false, headless_staging: true,
                 selected_worker_id: Some("worker") },
         ).unwrap();
         assert!(!launched);
@@ -21300,7 +21372,7 @@ mod tests {
         ).unwrap();
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &cfg.id, "Inspect two components", "peer-work-items", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: false, headless_staging: true,
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: false, headless_staging: true,
                 selected_worker_id: Some("worker") },
         ).unwrap();
         assert!(!launched);
@@ -22590,7 +22662,7 @@ mod tests {
             ).unwrap();
             let (ticket, launched) = admit_role_with_staging_member(
                 &mut store, &team.id, "Inspect independent components", "live-reviewed-route",
-                false, ManualAdmissionOptions { expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
+                false, ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
                     selected_worker_id: Some("worker") },
             ).unwrap();
             assert_eq!(launched, coordinated);
@@ -22688,7 +22760,7 @@ mod tests {
             ).unwrap();
             let (ticket, launched) = admit_role_with_staging_member(
                 &mut store, &team.id, "Inspect independent components", "paused-reviewed-route",
-                false, ManualAdmissionOptions { expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
+                false, ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
                     selected_worker_id: Some("worker") },
             ).unwrap();
             assert_eq!(launched, coordinated);
@@ -22792,7 +22864,7 @@ mod tests {
             ).unwrap();
             let (ticket, launched) = admit_role_with_staging_member(
                 &mut store, &team.id, "Inspect independent components", "drifted-reviewed-route",
-                false, ManualAdmissionOptions { expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
+                false, ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: coordinated, headless_staging: !coordinated,
                     selected_worker_id: Some("worker") },
             ).unwrap();
             assert_eq!(launched, coordinated);
@@ -22927,7 +22999,7 @@ mod tests {
         ).unwrap();
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &team.id, "Inspect independent components", "skill-drift-route",
-            false, ManualAdmissionOptions { expected_team_revision: None, coordinate:false, headless_staging:true,
+            false, ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate:false, headless_staging:true,
                 selected_worker_id:Some("worker") },
         ).unwrap();
         assert!(!launched);
@@ -23008,7 +23080,7 @@ mod tests {
         let (ticket, launched) = admit_role_with_staging_member(
             &mut store, &team.id, "Inspect dependent and independent components",
             "missing-parent-evidence-frontier", false,
-            ManualAdmissionOptions { expected_team_revision: None, coordinate: false, headless_staging: true,
+            ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: false, headless_staging: true,
                 selected_worker_id: Some("worker") },
         ).unwrap();
         assert!(!launched);

@@ -1950,7 +1950,7 @@ mod headless_tests {
         ).unwrap();
         let (ticket, launched) = superagent::admit_role_with_staging_member(
             &mut store, &config.id, "Inspect checkout", "staged-coordinator-plan", false,
-            superagent::ManualAdmissionOptions {
+            superagent::ManualAdmissionOptions { requested_worker_attempt_limit: None,
                 coordinate: true, headless_staging: true, selected_worker_id: Some("worker"),
                 expected_team_revision: None,
             },

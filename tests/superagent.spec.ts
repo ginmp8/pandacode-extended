@@ -2995,6 +2995,70 @@ test('manual Demand cannot dispatch a blocked or revision-stale native preflight
   expect(calls.filter(command=>command.includes('submit'))).toHaveLength(0);
 });
 
+test('Desktop Demand attempt ceiling requires a fresh native preflight and exact confirmation', async ({page}) => {
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent} = await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-demand-budget-test'; document.body.appendChild(host);
+    const submissions:Array<{command:string;args:unknown}>=[];
+    mountSuperagent(host, async (command,args) => {
+      if(command==='bots_list') return [
+        {id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false},
+      ] as never;
+      if(command==='superagent_list') return [{
+        id:'team',name:'Bounded Team',coordinatorBotId:'router',
+        workerBotId:'worker',enabled:true,policyRevision:3,
+      }] as never;
+      if(command==='superagent_tickets') return [] as never;
+      if(command==='superagent_preflight') return {
+        orchestrationId:'team',policyRevision:3,projectId:'project',
+        selectedBotId:args?.coordinated?'router':'worker',
+        selectedRole:args?.coordinated?'coordinator':'worker',
+        eligible:true,reason:null,allowedTools:[],allowedSideEffects:false,
+        attemptBudgetMs:1800000,teamWorkerAttemptLimit:2,
+      } as never;
+      if(command.startsWith('superagent_submit')) {
+        submissions.push({command,args});
+        throw Error('Native fixture denied dispatch');
+      }
+      throw Error('Unexpected native command '+command);
+    });
+    (window as unknown as {saBudgetSubmissions:()=>unknown[]}).saBudgetSubmissions=()=>submissions;
+  });
+  const host=page.locator('#sa-demand-budget-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('textbox',{name:'Task objective'}).fill('Inspect a bounded checkout');
+  const ceiling=host.getByRole('combobox',{name:'Worker attempt ceiling for this Demand'});
+  const dispatch=host.getByRole('button',{name:'Dispatch manually'});
+  await ceiling.selectOption('3');
+  await host.getByRole('button',{name:'Review native preflight'}).click();
+  await expect(host.getByRole('alert')).toContainText('exceeds the reviewed native Team ceiling');
+  await expect(dispatch).toBeDisabled();
+  await ceiling.selectOption('1');
+  await host.getByRole('button',{name:'Review native preflight'}).click();
+  await expect(host.getByRole('region',{name:'Native demand preflight'})).toContainText('1 / Team ceiling 2');
+  await expect(dispatch).toBeEnabled();
+  await ceiling.selectOption('2');
+  await expect(dispatch).toBeDisabled();
+  await ceiling.selectOption('1');
+  await host.getByRole('button',{name:'Review native preflight'}).click();
+  await dispatch.click();
+  await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'}))
+    .toContainText('Worker attempt ceiling: 1.');
+  const before=await page.evaluate(()=>(window as unknown as {saBudgetSubmissions:()=>unknown[]}).saBudgetSubmissions());
+  expect(before).toHaveLength(0);
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host.getByRole('alert')).toContainText('Native fixture denied dispatch');
+  const after=await page.evaluate(()=>(window as unknown as {saBudgetSubmissions:()=>unknown[]}).saBudgetSubmissions());
+  expect(after).toEqual([{command:'superagent_submit_bounded',args:{input:{
+    orchestrationId:'team',objective:'Inspect a bounded checkout',
+    requestKey:expect.any(String),expectedTeamRevision:3,
+    coordinated:true,maxWorkerAttempts:1,
+  }}}]);
+});
+
 test('manual Demand preserves native blocked-Ticket staging without granting write authority', async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {

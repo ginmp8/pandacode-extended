@@ -107,7 +107,14 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
       (w.__remoteResubscribes ??= []).push(args);
       if (w.__remoteResubscribeHold) return new Promise<void>(resolve => { w.__remoteResubscribeRelease = () => { w.__remoteResubscribeHold = false; resolve(); }; });
       return {};
-    case 'remote_revoke_device': devices = devices.filter(d => d.id !== args.deviceId); links.delete(args.deviceId); emit('remote://presence', devices); return {};
+    case 'remote_revoke_device': {
+      revoked.add(args.deviceId);
+      links.delete(args.deviceId);
+      devices = visibleDevices();
+      emit('remote://presence', devices);
+      emit('orchestration://status', orchestrationStatus());
+      return {};
+    }
     // Other online computers with remote control on; preview.ts mocks remote_repo_check and remote_start_task.
     case 'remote_targets': return visibleDevices().filter(d => !d.current && d.host && d.online).map((d): RemoteTarget => ({ deviceId: d.id, name: d.name, platform: d.platform, online: d.online, lastSeen: d.lastSeen }));
     case 'orchestration_status': installOrchestrationHooks(emit); return orchestrationStatus();

@@ -55,3 +55,35 @@ test('signing out cancels a pending preview sign-in', async t => {
   assert.equal(await outcome, 'Sign-in cancelled');
   assert.equal((await call('remote_status')).signedIn, false);
 });
+
+test('revoking a remote device removes its link and keeps it absent after presence refresh', async t => {
+  const previous = globalThis.window;
+  globalThis.window = { __signInDelay: 1 };
+  t.after(() => { globalThis.window = previous; });
+  const { invokeRemote } = await import('../src/preview-remote.ts');
+  const events = [];
+  const call = (command, args = {}) => invokeRemote(command, args, (name, payload) => events.push({ name, payload }));
+  const deviceId = 'dev-nas';
+  await call('remote_status');
+  await call('remote_set_connection_enabled', { enabled: true });
+  await call('remote_sign_in_start');
+  await call('remote_sign_in_finish');
+  try {
+    assert.ok((await call('remote_targets')).some(device => device.deviceId === deviceId));
+    await call('orchestration_set_link', { deviceId, access: 'read' });
+    events.length = 0;
+    await call('remote_revoke_device', { deviceId });
+    assert.ok(events.some(event => event.name === 'remote://presence' && !event.payload.some(device => device.id === deviceId)));
+    assert.ok(events.some(event => event.name === 'orchestration://status' && !event.payload.links.some(link => link.deviceId === deviceId)));
+    assert.ok(!(await call('remote_devices')).some(device => device.id === deviceId));
+    assert.ok(!(await call('remote_targets')).some(device => device.deviceId === deviceId));
+    window.__remoteOnline(deviceId, true);
+    await call('remote_set_connection_enabled', { enabled: false });
+    await call('remote_set_connection_enabled', { enabled: true });
+    assert.ok(!(await call('remote_devices')).some(device => device.id === deviceId));
+    assert.ok(!(await call('remote_targets')).some(device => device.deviceId === deviceId));
+    await assert.rejects(call('orchestration_set_link', { deviceId, access: 'read' }), /Turn on remote control/);
+  } finally {
+    await call('remote_sign_out');
+  }
+});

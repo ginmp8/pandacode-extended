@@ -176,12 +176,33 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     else if (target.hasAttribute('data-sign-in')) void signIn();
     else if (target.hasAttribute('data-cancel')) cancelSignIn();
     else if (target.hasAttribute('data-copy') && code) void navigator.clipboard.writeText(code.userCode).then(() => host.notify('Code copied'), () => (host.notifyError ?? host.notify)('Couldn’t copy; select the code instead'));
-    else if (target.hasAttribute('data-sign-out')) void host.call<RemoteStatus>('remote_sign_out').then(next => { apply(next); devices = []; devicesLoaded = true; devicesError = ''; error = ''; render(); }, e => fail(e, '[data-sign-out]'));
+    else if (target.hasAttribute('data-sign-out')) {
+      const request = connectionRequest, revision = statusRevision;
+      const current = () => !disposed && request === connectionRequest;
+      void host.call<RemoteStatus>('remote_sign_out').then(next => {
+        if (!current()) return;
+        const accept = (latest: RemoteStatus) => {
+          apply(latest);
+          if (!canReadDevices()) { devices = []; devicesLoaded = true; devicesError = ''; error = ''; }
+          render();
+        };
+        if (revision === statusRevision) { accept(next); return; }
+        // A newer sign-in or status event may have superseded the sign-out snapshot.
+        const refresh = ++statusRevision;
+        void host.call<RemoteStatus>('remote_status').then(latest => {
+          if (current() && refresh === statusRevision) accept(latest);
+        }, () => undefined);
+      }, e => { if (current() && revision === statusRevision) fail(e, '[data-sign-out]'); });
+    }
     else if (target.dataset.revoke) void host.call('remote_revoke_device', { deviceId: target.dataset.revoke }).then(() => { devices = devices.filter(d => d.id !== target.dataset.revoke); render(); }, e => fail(e, attr('data-revoke', target.dataset.revoke!)));
     else if (target.dataset.approve) setGrant(target.dataset.approve, row?.querySelector<HTMLSelectElement>('select[data-pick]')?.value ?? 'control');
     else if (target.dataset.block) setGrant(target.dataset.block, 'blocked');
     else if (target.hasAttribute('data-code-new')) requestPairCode();
-    else if (target.hasAttribute('data-code-cancel')) { showCode(undefined); void host.call('remote_pair_code_cancel').catch(e => fail(e, '[data-code-new]')); }
+    else if (target.hasAttribute('data-code-cancel')) {
+      const mine = ++pairCodeRevision;
+      showCode(undefined);
+      void host.call('remote_pair_code_cancel').catch(e => { if (mine === pairCodeRevision && canShowCode()) fail(e, '[data-code-new]'); });
+    }
     else if (target.hasAttribute('data-pair') && !pairing) {
       const name = devices.find(device => device.id === pairTarget)?.name ?? 'that computer';
       error = ''; pairing = true; render();

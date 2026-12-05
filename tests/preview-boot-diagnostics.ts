@@ -1,5 +1,10 @@
 import type { ConsoleMessage, Page, Request, Response } from '@playwright/test';
 
+// Browser startup is a test precondition, not the duration budget of a user journey.
+// Keep this bounded and leave Playwright's normal action and assertion limits intact.
+export const PREVIEW_BOOT_TIMEOUT_MS = 15_000;
+export const PREVIEW_FIXTURE_TIMEOUT_MS = 30_000;
+
 /** Preserve the original boot assertion and expose bounded browser evidence only when it fails. */
 export async function withPreviewBootDiagnostics(page: Page, boot: () => Promise<void>): Promise<void> {
   const events: string[] = [];

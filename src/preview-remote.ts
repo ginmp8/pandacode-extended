@@ -74,7 +74,7 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
       cancelSignIn = () => { clearTimeout(timer); reject(new Error('Sign-in cancelled')); };
     });
     case 'remote_sign_in_cancel': cancelSignIn?.(); cancelSignIn = undefined; return {};
-    case 'remote_sign_out': signedIn = false; hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; devices = []; links.clear(); emit('remote://status', status()); return status();
+    case 'remote_sign_out': signedIn = false; hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; devices = []; links.clear(); emit('remote://status', status()); return settingReply();
     case 'remote_set_connection_enabled':
       connectionEnabled = Boolean(args.enabled);
       if (!connectionEnabled) { cancelSignIn?.(); cancelSignIn = undefined; }

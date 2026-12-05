@@ -747,7 +747,8 @@ fn native_reviewer_authority_rounds(
 }
 
 /// A native reviewer must have one exact owner and no ordinary bot task,
-/// conversation or Shared Channel delivery, including terminal deliveries.
+/// conversation, Shared Channel delivery or foreign execution context.
+/// A valid issued grant cannot be reused by a remote, cloud or machine thread.
 fn native_reviewer_has_exclusive_owner(
     store: &Store, parent_session_id: &str, worker: &Worker,
 ) -> bool {
@@ -757,6 +758,13 @@ fn native_reviewer_has_exclusive_owner(
             SELECT 1 FROM bot_threads WHERE session_id=?1
             UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1
             UNION ALL SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1
+         )
+         AND EXISTS (
+            SELECT 1 FROM sessions WHERE id=?1
+              AND remote_device IS NULL AND remote_session IS NULL AND cloud IS NULL
+         )
+         AND NOT EXISTS (
+            SELECT 1 FROM machine_threads WHERE session_id=?1 OR parent_session_id=?1
          )",
         [&worker.session_id], |row| row.get(0),
     ).unwrap_or(0);

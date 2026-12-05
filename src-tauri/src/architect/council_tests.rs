@@ -4841,6 +4841,34 @@ fn selected_m2_native_terminal_denies_revoked_replayed_and_foreign_review_proof(
     assert_eq!(team.council_status.as_ref().unwrap().state, "passed");
     assert!(verified_council_pass(&store, &team));
 
+    // A receipt and an exact issued owner do not authorize a foreign execution context.
+    let reviewed_session = &team.workers[0].session_id;
+    for (sql, restore) in [
+        ("UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
+         "UPDATE sessions SET remote_device=NULL WHERE id=?1"),
+        ("UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+         "UPDATE sessions SET remote_session=NULL WHERE id=?1"),
+        ("UPDATE sessions SET cloud='{}' WHERE id=?1",
+         "UPDATE sessions SET cloud=NULL WHERE id=?1"),
+        ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
+         "DELETE FROM machine_threads WHERE parent_session_id=?2 AND session_id=?1"),
+        ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+         "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2"),
+    ] {
+        let execute = |statement: &str| {
+            if statement.contains("?2") {
+                store.db.execute(statement, rusqlite::params![reviewed_session, &sid])
+            } else {
+                store.db.execute(statement, [reviewed_session])
+            }.unwrap()
+        };
+        assert_eq!(execute(sql), 1, "{sql}");
+        assert!(!selected_direct_native_authority_current(&store, &team), "{sql}");
+        assert!(!verified_council_pass(&store, &team), "{sql}");
+        assert_eq!(execute(restore), 1, "{restore}");
+        assert!(verified_council_pass(&store, &team));
+    }
+
     // A mutable worker and its embedded binding agreeing is not sufficient:
     // the independently issued native authority must still match exactly.
     for change in ["round", "lens", "provider", "model"] {
@@ -18098,6 +18126,33 @@ fn opt_in_root_review_requires_exclusive_native_authority_before_launch_and_call
                     "UPDATE sessions SET provider=?2,model=?3 WHERE id=?1",
                     rusqlite::params![&action.sid, &original.provider, &original.model],
                 ).unwrap();
+            }
+            for (sql, restore) in [
+                ("UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
+                 "UPDATE sessions SET remote_device=NULL WHERE id=?1"),
+                ("UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+                 "UPDATE sessions SET remote_session=NULL WHERE id=?1"),
+                ("UPDATE sessions SET cloud='{}' WHERE id=?1",
+                 "UPDATE sessions SET cloud=NULL WHERE id=?1"),
+                ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
+                 "DELETE FROM machine_threads WHERE parent_session_id=?2 AND session_id=?1"),
+                ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+                 "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2"),
+            ] {
+                let execute = |statement: &str| {
+                    if statement.contains("?2") {
+                        store.db.execute(statement, rusqlite::params![&action.sid, &sid])
+                    } else {
+                        store.db.execute(statement, [&action.sid])
+                    }.unwrap()
+                };
+                assert_eq!(execute(sql), 1, "{sql}");
+                assert!(reviewer_security::validate_recorded_authority(&store, &sid, binding).is_ok(),
+                    "the original grant alone does not establish a local execution context");
+                assert_denied();
+                assert!(!native_root_reviewer_session_is_current(&store, &sid, worker), "{sql}");
+                assert_eq!(execute(restore), 1, "{restore}");
+                assert!(require_composed_root_reviewer_authority(&store, &scheduled, worker).is_ok());
             }
             store.db.execute(
                 "DELETE FROM architect_requests WHERE parent_session_id=?1 AND worker_id=?2 AND kind='reviewer_authority'",

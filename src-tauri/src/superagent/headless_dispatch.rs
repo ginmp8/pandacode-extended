@@ -91,6 +91,29 @@ CREATE TRIGGER IF NOT EXISTS sa_desktop_source_dispatch_immutable_delete
  BEGIN SELECT RAISE(ABORT,'Desktop source authorization is immutable'); END;
 ";
 
+/// Manual intake has its own immutable Desktop host authorization.
+pub(crate) const DESKTOP_MANUAL_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sa_desktop_manual_dispatch (
+ request_id TEXT PRIMARY KEY REFERENCES sa_headless_dispatch_requests(id) ON DELETE RESTRICT
+);
+CREATE TRIGGER IF NOT EXISTS sa_desktop_manual_dispatch_validate
+ BEFORE INSERT ON sa_desktop_manual_dispatch
+ WHEN NOT EXISTS(
+   SELECT 1 FROM sa_headless_dispatch_requests r
+   JOIN sa_audit a ON a.ticket_id=r.ticket_id
+     AND a.kind='manual_dispatch_authorized' AND a.detail=r.id
+   WHERE r.id=NEW.request_id AND r.request_key='manual-create.initial'
+     AND r.state='pending'
+ )
+ BEGIN SELECT RAISE(ABORT,'Desktop manual authorization requires its initial receipt'); END;
+CREATE TRIGGER IF NOT EXISTS sa_desktop_manual_dispatch_immutable_update
+ BEFORE UPDATE ON sa_desktop_manual_dispatch
+ BEGIN SELECT RAISE(ABORT,'Desktop manual authorization is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_desktop_manual_dispatch_immutable_delete
+ BEFORE DELETE ON sa_desktop_manual_dispatch
+ BEGIN SELECT RAISE(ABORT,'Desktop manual authorization is immutable'); END;
+";
+
 /// Database-local pause authority shared by Desktop and detached hosts.
 /// NULL is the legacy state: use the existing local feature control until
 /// the first explicit pause/resume operation records a durable decision.
@@ -246,7 +269,7 @@ pub(super) fn initial_manual_request(store: &Store, ticket_id: &str) -> Result<O
 /// Called only inside the fresh manual Ticket admission transaction.
 /// Capacity failure or a failed audit insertion rolls back the entire intake.
 pub(super) fn enqueue_initial_manual(
-    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket, desktop: bool,
 ) -> Result<()> {
     if by_key(store, &ticket.id, MANUAL_INITIAL_KEY)?.is_some() {
         return Err("Manual Demand initial dispatch already exists.".into());
@@ -259,6 +282,10 @@ pub(super) fn enqueue_initial_manual(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'manual_dispatch_authorized',?2,?3)",
         params![&ticket.id,&request.id,now],
     ).map_err(|e| e.to_string())?;
+    if desktop {
+        tx.execute("INSERT INTO sa_desktop_manual_dispatch(request_id) VALUES(?1)",
+            [&request.id]).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -558,7 +585,8 @@ pub(super) fn enqueue_plan_continuing_independent(
 pub(super) fn desktop_authorized(db: &rusqlite::Connection, request_id: &str) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch WHERE request_id=?1)
-            OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch WHERE request_id=?1)",
+            OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch WHERE request_id=?1)
+            OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch WHERE request_id=?1)",
         [request_id], |r| r.get(0),
     ).map_err(|e| e.to_string())
 }
@@ -1389,6 +1417,8 @@ pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<
             EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch d
                    WHERE d.request_id=sa_headless_dispatch_requests.id)
             OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch d
+                      WHERE d.request_id=sa_headless_dispatch_requests.id)
+             OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
                       WHERE d.request_id=sa_headless_dispatch_requests.id))
          ORDER BY created_at,id LIMIT 200"
     )).map_err(|e| e.to_string())?;
@@ -1518,6 +1548,16 @@ pub(super) fn consume(
         return Err("Headless dispatch request is stale, expired or bound to a different Demand.".into());
     }
     require_current_initial_source_dispatch(tx, request, ticket)?;
+    if request.request_key == MANUAL_INITIAL_KEY {
+        let authorized: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+             AND kind='manual_dispatch_authorized' AND detail=?2)",
+            params![ticket.id,request.id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !authorized {
+            return Err("Initial manual dispatch authorization receipt missing; explicit recovery required.".into());
+        }
+    }
     if let Some(digest)=checked_plan_binding(tx,request)? {
         let previous=previous_item_attempt(tx,&ticket.id,assignment_id)?;
         if (previous.is_some() && expected_kind!="retry")

@@ -1814,6 +1814,7 @@ fn format_headless_demand_preflight(
         "requestedWorkerBotId": requested_worker_id,
         "eligibleAtSnapshot": status.eligible,
         "canStageBlocked": status.can_stage_blocked,
+        "canQueueDispatch": status.can_queue_dispatch,
         "reason": status.reason,
         "objectiveBytes": objective.trim().len(),
         "allowedTools": status.allowed_tools,
@@ -2680,7 +2681,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>) }
+enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>), ManualDesktop(i64, Option<i64>) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -4203,6 +4204,7 @@ pub struct ManualPreflight {
     /// Only an occupied direct Worker can safely stage a blocked Ticket.
     /// This is a read-only observation, not an admission or grant.
     pub can_stage_blocked: bool,
+    pub can_queue_dispatch: bool,
     pub allowed_tools: Vec<String>,
     pub allowed_side_effects: bool,
     pub attempt_budget_ms: i64,
@@ -4220,29 +4222,29 @@ fn manual_preflight(
     let coordinator = bots::get(store, &cfg.coordinator_bot_id)?;
     let worker = bots::get(store, &cfg.worker_bot_id)?;
     let candidate = if coordinate { &coordinator } else { &worker };
-    let (reason, can_stage_blocked) =
+    let (reason, can_stage_blocked, can_queue_dispatch) =
         if !execution_permitted(cfg.enabled, headless_dispatch::globally_paused(store)?) {
-            (Some("Team is disabled or bots are globally paused.".to_owned()), false)
+            (Some("Team is disabled or bots are globally paused.".to_owned()), false, false)
         } else if coordinator.paused || worker.paused || worker.project_id != cfg.project_id {
-            (Some("Selected bot is paused or outside the Team project.".to_owned()), false)
+            (Some("Selected bot is paused or outside the Team project.".to_owned()), false, false)
         } else if let Some(issue)=roster::member_execution_issue(&coordinator)
             .or_else(||roster::member_execution_issue(&worker)) {
-            (Some(issue.to_owned()), false)
+            (Some(issue.to_owned()), false, false)
         } else if roster::has_additional_members(store, config_id)? {
-            (Some("Multi-member execution requires native scoped role admission; manual runner is single-worker.".to_owned()), false)
+            (Some("Multi-member execution requires native scoped role admission; manual runner is single-worker.".to_owned()), false, false)
         } else if busy || manual_candidate_occupied(store, &candidate.id, &cfg.project_id, &candidate.project_id)? {
             (Some(if coordinate {
                 "Coordinator is occupied; this request cannot be admitted yet.".to_owned()
             } else {
                 "Worker or checkout is occupied; manual admission may create a blocked Ticket.".to_owned()
-            }), !coordinate)
-        } else { (None, false) };
+            }), !coordinate, true)
+        } else { (None, false, true) };
     Ok(ManualPreflight {
         team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &cfg.id)?,
         orchestration_id: cfg.id, policy_revision: cfg.policy_revision,
         project_id: cfg.project_id, selected_bot_id: candidate.id.clone(),
         selected_role: if coordinate { "coordinator" } else { "worker" }.into(),
-        eligible: reason.is_none(), reason, can_stage_blocked,
+        eligible: reason.is_none(), reason, can_stage_blocked, can_queue_dispatch,
         allowed_tools: Vec::new(), allowed_side_effects: false,
         attempt_budget_ms: MAX_ASSIGNMENT_RUN_MS,
     })
@@ -4277,19 +4279,19 @@ fn manual_preflight_worker(
     }
     let config=configuration(store,config_id)?;
     let worker=direct_team_member(store,&config,worker_id)?;
-    let reason=if !execution_permitted(config.enabled,headless_dispatch::globally_paused(store)?) {
-        Some("Team is disabled or bots are globally paused.".to_owned())
+    let (reason, can_queue_dispatch)=if !execution_permitted(config.enabled,headless_dispatch::globally_paused(store)?) {
+        (Some("Team is disabled or bots are globally paused.".to_owned()), false)
     } else if let Some(reason)=manual_configuration_blocker(store,&config,Some(&worker.id))? {
-        Some(reason)
+        (Some(reason), false)
     } else if busy || manual_candidate_occupied(store,&worker.id,&config.project_id,&worker.project_id)? {
-        Some("Selected Worker or checkout is occupied; no implicit queue is created.".into())
-    } else {None};
+        (Some("Selected Worker or checkout is occupied; no implicit queue is created.".into()), true)
+    } else {(None, true)};
     Ok(ManualPreflight {
         team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &config.id)?,
         orchestration_id:config.id,policy_revision:config.policy_revision,
         project_id:config.project_id,selected_bot_id:worker.id,
         selected_role:"worker".into(),eligible:reason.is_none(),
-        reason,can_stage_blocked:false,allowed_tools:Vec::new(),
+        reason,can_stage_blocked:false,can_queue_dispatch,allowed_tools:Vec::new(),
         allowed_side_effects:false,attempt_budget_ms:MAX_ASSIGNMENT_RUN_MS,
     })
 }
@@ -4357,10 +4359,10 @@ fn admit_role_with_observed_issue(
         return Err("A Desktop Demand attempt ceiling requires explicit reviewed manual admission.".into());
     }
     let requested_limit = match dispatch_observed {
-        ObservedDispatch::ManualServe(_, limit) => limit,
+        ObservedDispatch::ManualServe(_, limit) | ObservedDispatch::ManualDesktop(_, limit) => limit,
         _ => requested_worker_attempt_limit,
     };
-    if matches!(dispatch_observed, ObservedDispatch::ManualServe(..))
+    if matches!(dispatch_observed, ObservedDispatch::ManualServe(..) | ObservedDispatch::ManualDesktop(..))
         && (selection.is_some() || !headless_staging || selected_worker_id.is_none())
     {
         return Err("Initial manual dispatch requires explicit staging with a selected Worker.".into());
@@ -4431,12 +4433,17 @@ fn admit_role_with_observed_issue(
                 }
             }
             let same_authority = match dispatch_observed {
-                ObservedDispatch::ManualServe(revision, _) => {
+                ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _) => {
                     let admitted_revision: i64 = tx.query_row(
                         "SELECT policy_revision FROM sa_tickets WHERE id=?1",
                         [&ticket.id], |row| row.get(0),
                     ).map_err(|e| e.to_string())?;
-                    original.is_some() && admitted_revision == revision
+                    match original.as_ref() {
+                        Some(request) => admitted_revision == revision &&
+                            headless_dispatch::desktop_authorized(&tx, &request.id)? ==
+                                matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)),
+                        None => false,
+                    }
                 }
                 ObservedDispatch::StageOnly => original.is_none(),
                 _ => false,
@@ -4514,7 +4521,7 @@ fn admit_role_with_observed_issue(
     if expected_team_revision.is_some_and(|revision| revision != config.policy_revision) {
         return Err("Team revision changed; review the current policy before admitting this Demand.".into());
     }
-    if let ObservedDispatch::ManualServe(revision, _) = dispatch_observed {
+    if let ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _) = dispatch_observed {
         if config.policy_revision != revision {
             return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
         }
@@ -4616,8 +4623,9 @@ fn admit_role_with_observed_issue(
     }
     match dispatch_observed {
         ObservedDispatch::StageOnly => {}
-        ObservedDispatch::ManualServe(..) => {
-            headless_dispatch::enqueue_initial_manual(store, &tx, &ticket)?;
+        ObservedDispatch::ManualServe(..) | ObservedDispatch::ManualDesktop(..) => {
+            headless_dispatch::enqueue_initial_manual(store, &tx, &ticket,
+                matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
         }
         ObservedDispatch::Serve | ObservedDispatch::Desktop => {
             headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
@@ -7216,19 +7224,19 @@ fn manual_preflight_selected_coordination(
     }
     let _worker = direct_team_member(store, config, worker_id)?;
     let coordinator = bots::get(store, &config.coordinator_bot_id)?;
-    let reason = if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
-        Some("Team is disabled or bots are globally paused.".into())
+    let (reason, can_queue_dispatch) = if !execution_permitted(config.enabled, headless_dispatch::globally_paused(store)?) {
+        (Some("Team is disabled or bots are globally paused.".into()), false)
     } else if let Some(reason) = manual_configuration_blocker(store, config, Some(worker_id))? {
-        Some(reason)
+        (Some(reason), false)
     } else if busy || manual_candidate_occupied(store, &coordinator.id, &config.project_id, &coordinator.project_id)? {
-        Some("Coordinator is occupied; this request cannot be admitted yet.".into())
-    } else { None };
+        (Some("Coordinator is occupied; this request cannot be admitted yet.".into()), true)
+    } else { (None, true) };
     Ok(ManualPreflight {
         team_worker_attempt_limit: roster::team_worker_attempt_limit(store, &config.id)?,
         orchestration_id: config.id.clone(), policy_revision: config.policy_revision,
         project_id: config.project_id.clone(), selected_bot_id: coordinator.id,
         selected_role: "coordinator".into(), eligible: reason.is_none(), reason,
-        can_stage_blocked: false, allowed_tools: Vec::new(), allowed_side_effects: false,
+        can_stage_blocked: false, can_queue_dispatch, allowed_tools: Vec::new(), allowed_side_effects: false,
         attempt_budget_ms: MAX_ASSIGNMENT_RUN_MS,
     })
 }
@@ -7386,6 +7394,40 @@ pub struct BoundedManualDemandInput {
     worker_bot_id: Option<String>,
     coordinated: bool,
     max_worker_attempts: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueuedManualDemandInput {
+    orchestration_id: String,
+    objective: String,
+    request_key: String,
+    expected_team_revision: i64,
+    worker_bot_id: String,
+    coordinated: bool,
+    max_worker_attempts: Option<i64>,
+}
+
+fn queue_desktop_manual_demand(store: &mut Store, input: &QueuedManualDemandInput) -> Result<Ticket> {
+    let (ticket, launched) = admit_role_with_observed_issue(
+        store, &input.orchestration_id, &input.objective, &input.request_key, true,
+        ManualAdmissionOptions { requested_worker_attempt_limit: None, expected_team_revision: None,
+            coordinate: input.coordinated, headless_staging: true,
+            selected_worker_id: Some(&input.worker_bot_id) },
+        (None, ObservedDispatch::ManualDesktop(input.expected_team_revision, input.max_worker_attempts)),
+    )?;
+    debug_assert!(!launched);
+    Ok(ticket)
+}
+
+#[tauri::command]
+pub fn superagent_queue_manual_demand(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    input: QueuedManualDemandInput,
+) -> Result<Ticket> {
+    require_main_window(&window)?;
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    queue_desktop_manual_demand(&mut store, &input)
 }
 
 #[tauri::command]
@@ -9630,6 +9672,62 @@ mod tests {
             [&team.id], |row| row.get(0),
         ).unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn desktop_manual_queue_respects_lease_and_original_authority() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (occupied, started) = admit(&mut store, &cfg.id, "Hold checkout", "hold", false).unwrap();
+        assert!(started);
+        let mut input = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+            request_key: "desktop-worker".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: false, max_worker_attempts: Some(1),
+        };
+        let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+        assert_eq!(ticket.state, "blocked");
+        assert!(assignment_session(&store, &ticket.id).unwrap().is_none());
+        let request = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+        assert!(headless_dispatch::desktop_authorized(&store.db, &request.id).unwrap());
+        assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(), 1);
+        assert_eq!(queue_desktop_manual_demand(&mut store, &input).unwrap().id, ticket.id);
+        assert!(headless_queue_manual_and_dispatch_with_budget(&store.path, &cfg.id, "worker",
+            &input.objective, &input.request_key, false, (cfg.policy_revision, Some(1))).is_err());
+        input.max_worker_attempts = None;
+        assert!(queue_desktop_manual_demand(&mut store, &input).is_err());
+        input.max_worker_attempts = Some(1);
+        assert!(retry_blocked_with_request(&mut store, &ticket.id, request.expected_revision,
+            true, Some(&request)).is_err());
+        assert!(assignment_session(&store, &ticket.id).unwrap().is_none());
+        stop(&store, &occupied.id).unwrap();
+        let (running, _, recipient, _) = retry_blocked_with_request(&mut store, &ticket.id,
+            request.expected_revision, false, Some(&request)).unwrap();
+        assert_eq!(running.state, "running");
+        assert_eq!(recipient, "worker");
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &session).unwrap().is_some());
+        stop(&store, &ticket.id).unwrap();
+        assert_eq!(queue_desktop_manual_demand(&mut store, &input).unwrap().state, "stopped");
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn desktop_manual_queue_marker_failure_is_atomic() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        store.db.execute_batch("CREATE TRIGGER deny_desktop_manual_marker BEFORE INSERT ON sa_desktop_manual_dispatch
+            BEGIN SELECT RAISE(ABORT,'test rollback'); END;").unwrap();
+        let input = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+            request_key: "desktop-rollback".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: None,
+        };
+        assert!(queue_desktop_manual_demand(&mut store, &input).is_err());
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_tickets WHERE request_key='desktop-rollback'",
+            [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert!(headless_dispatch::pending_batch(&store).unwrap().is_empty());
     }
 
     #[test]

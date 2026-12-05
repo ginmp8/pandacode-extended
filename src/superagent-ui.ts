@@ -111,7 +111,7 @@ interface AssignmentInsight {
 interface ManualPreflight {
   orchestrationId: string; policyRevision: number; projectId: string;
   selectedBotId: string; selectedRole: string; eligible: boolean; reason: string | null;
-  canStageBlocked?: boolean; allowedTools: string[]; allowedSideEffects: boolean; attemptBudgetMs: number;
+  canStageBlocked?: boolean; canQueueDispatch?: boolean; allowedTools: string[]; allowedSideEffects: boolean; attemptBudgetMs: number;
   teamWorkerAttemptLimit?: number;
 }
 function allowsDemandAttemptLimit(preflight: ManualPreflight, limit: number | null): boolean {
@@ -1400,6 +1400,9 @@ let demandArchived = false;
     const manualAdmissionReady = Boolean(chosen?.enabled && preflightCurrent &&
       demandPreflight && (demandPreflight.eligible || demandPreflight.canStageBlocked === true) &&
       demandPreflight.allowedTools.length === 0 && !demandPreflight.allowedSideEffects);
+    const manualQueueReady = Boolean(chosen?.enabled && preflightCurrent &&
+      demandPreflight?.canQueueDispatch === true && demandPreflight.allowedTools.length === 0 &&
+      !demandPreflight.allowedSideEffects);
     const nativePreflight = preflightCurrent && demandPreflight
       ? '<section class="sa-pane" role="region" aria-label="Native demand preflight">' +
         '<h4>Native demand preflight</h4><p role="status">' +
@@ -1475,7 +1478,8 @@ let demandArchived = false;
       '<button type="button" data-sa-preflight>Review native preflight</button>' +
       '<button class="primary-button" type="submit"' + (manualAdmissionReady ? '' : ' disabled') +
       '>' + (demandPreflight?.canStageBlocked && preflightCurrent
-        ? 'Submit busy Demand' : 'Dispatch manually') + '</button></form>' +
+        ? 'Submit busy Demand' : 'Dispatch manually') + '</button>' +
+      (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' : '') + '</form>' +
       (chosen.enabled && !manualAdmissionReady
         ? '<p role="status">Review an eligible native read-only preflight before dispatch. ' +
           'Changes to the objective, role, attempt ceiling or Team policy require a new review.</p>'
@@ -2533,9 +2537,8 @@ let demandArchived = false;
       demandDraftGeneration++;
       demandPreflight = null;
       host.querySelector('[aria-label="Native demand preflight"]')?.remove();
-      const dispatch = host.querySelector<HTMLButtonElement>(
-        'form[data-sa-form="run"] button[type="submit"]');
-      if (dispatch) dispatch.disabled = true;
+      host.querySelectorAll<HTMLButtonElement>('form[data-sa-form="run"] button[type="submit"]')
+        .forEach(button => { button.disabled = true; });
     }
     if (target instanceof HTMLInputElement && target.name === 'name' &&
         target.closest<HTMLFormElement>('form[data-sa-form="create"]')) {
@@ -4718,6 +4721,7 @@ let demandArchived = false;
       });
     }
     if (form.dataset.saForm === 'run') {
+      const queue = (event as SubmitEvent).submitter?.hasAttribute('data-sa-queue-manual') === true;
       const selectedConfig = current(), objective = String(data.get('objective') ?? '').trim();
       const coordinated = data.get('mode') !== 'direct';
       const isMulti=(selectedConfig?.workerCount ?? 1)>1;
@@ -4736,17 +4740,17 @@ let demandArchived = false;
           preflightObjective !== objective || preflightWorkerId !== workerId ||
           preflightAttemptLimit !== limit || !allowsDemandAttemptLimit(reviewed, limit) ||
           preflightMode !== (coordinated ? 'coordinated' : 'direct') ||
-          (!reviewed.eligible && !reviewed.canStageBlocked) ||
+          (queue ? reviewed.canQueueDispatch !== true : (!reviewed.eligible && !reviewed.canStageBlocked)) ||
           reviewed.allowedSideEffects || reviewed.allowedTools.length !== 0) {
         error = 'Review an eligible native read-only preflight before submitting this Demand.';
         render();
         return;
       }
       const key = taskKey;
-      ask((reviewed.canStageBlocked ? 'Submit a manual read-only Demand for busy Team ' :
+      ask((queue ? 'Queue a read-only Demand for Team ' : reviewed.canStageBlocked ? 'Submit a manual read-only Demand for busy Team ' :
         'Start this manual read-only Demand for Team ') + selectedConfig.name +
         ' at policy revision ' + reviewed.policyRevision +
-        (reviewed.canStageBlocked
+        (queue ? '? Authorize a finite-lived native dispatch that may start when a checkout becomes available.' : reviewed.canStageBlocked
           ? '? A blocked Ticket is stored if still busy. If capacity opens before native admission, the Worker may start immediately.'
           : '? Native admission will recheck scope and availability.') +
         (limit === null ? '' : ' Worker attempt ceiling: ' + limit + '.') +
@@ -4768,9 +4772,10 @@ let demandArchived = false;
           : await call<ManualPreflight>('superagent_preflight', {
             orchestrationId:selectedConfig.id,objective,coordinated,
           });
-        if ((!latest.eligible && !latest.canStageBlocked) ||
-            latest.eligible !== reviewed.eligible ||
-            Boolean(latest.canStageBlocked) !== Boolean(reviewed.canStageBlocked) ||
+        if ((queue ? latest.canQueueDispatch !== true :
+              ((!latest.eligible && !latest.canStageBlocked) ||
+               latest.eligible !== reviewed.eligible ||
+               Boolean(latest.canStageBlocked) !== Boolean(reviewed.canStageBlocked))) ||
             latest.orchestrationId !== reviewed.orchestrationId ||
             latest.policyRevision !== reviewed.policyRevision ||
             latest.projectId !== reviewed.projectId ||
@@ -4789,8 +4794,11 @@ let demandArchived = false;
           expectedTeamRevision:reviewed.policyRevision,
           ...(isMulti ? {workerBotId:workerId} : {}),
         };
-        const admitted = limit === null
-          ? await call<Ticket>(command, admission)
+        const admitted = queue
+          ? await call<Ticket>('superagent_queue_manual_demand', {input:{
+            ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit,
+          }})
+          : limit === null ? await call<Ticket>(command, admission)
           : await call<Ticket>('superagent_submit_bounded', {input:{
             ...admission, coordinated, maxWorkerAttempts:limit,
           }});

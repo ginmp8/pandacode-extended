@@ -585,10 +585,17 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
         "failed" if state != "Limit reached" => "Failed".into(),
         _ => state,
     };
-    let followup: Option<(String, Option<String>, Option<String>)> = store.db.query_row(
-        "SELECT state,issue_url,error FROM extended_channel_council_followups WHERE delivery_id=?1",
-        [delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional().map_err(|e| e.to_string())?;
+    // A historical external claim is retained durably, but its private
+    // URL and error are visible only through the original native request.
+    let followup: Option<(String, Option<String>, Option<String>)> =
+        if report_session_id.is_empty() {
+            None
+        } else {
+            store.db.query_row(
+                "SELECT state,issue_url,error FROM extended_channel_council_followups WHERE delivery_id=?1",
+                [delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional().map_err(|e| e.to_string())?
+        };
     let (followup_status, followup_url, followup_error) =
         followup.map_or((None,None,None), |(s,u,e)| (Some(s),u,e));
     let notice = if delivery_status == "failed" && notice.is_none() {

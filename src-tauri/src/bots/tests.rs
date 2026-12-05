@@ -196,6 +196,16 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
     assert!(crate::architect::council_requests::inspect_channel(
         &f.store, &first_request.request_id, &first_id, &second_session,
     ).is_err(), "a foreign task cannot inspect another request");
+    // Verify both report routes while their original native requests are current.
+    let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
+    let first = detail.messages.iter().find(|item| item.id==first_id).unwrap();
+    let second = detail.messages.iter().find(|item| item.id==second_id).unwrap();
+    assert_ne!(first.council.as_ref().unwrap().cycle_id,second.council.as_ref().unwrap().cycle_id);
+    assert_ne!(first.council.as_ref().unwrap().session_id,second.council.as_ref().unwrap().session_id);
+    assert!(owned.iter().any(|(_,sid)| sid == &first.council.as_ref().unwrap().session_id));
+    assert!(owned.iter().any(|(_,sid)| sid == &second.council.as_ref().unwrap().session_id));
+    assert_eq!(first.council.as_ref().unwrap().session_id, first_session);
+    assert_eq!(second.council.as_ref().unwrap().session_id, second_session);
     f.store.db.execute(
         "UPDATE extended_channel_council_deliveries SET objective='replaced objective' WHERE delivery_id=?1",
         [&first_id],
@@ -214,8 +224,10 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
     let second = detail.messages.iter().find(|item| item.id==second_id).unwrap();
     assert_ne!(first.council.as_ref().unwrap().cycle_id,second.council.as_ref().unwrap().cycle_id);
     assert_ne!(first.council.as_ref().unwrap().session_id,second.council.as_ref().unwrap().session_id);
-    assert!(owned.iter().any(|(_,sid)| sid == &first.council.as_ref().unwrap().session_id));
-    assert!(owned.iter().any(|(_,sid)| sid == &second.council.as_ref().unwrap().session_id));
+    assert!(first.council.as_ref().unwrap().session_id.is_empty(),
+        "a tampered request must not expose a navigable native task");
+    assert_eq!(second.council.as_ref().unwrap().session_id, second_session,
+        "revocation of one delivery must preserve the sibling's exact route");
     let tampered = first.council.as_ref().unwrap();
     assert_eq!(tampered.state, "Inconclusive",
         "an altered native request cannot appear to be actively reviewing");
@@ -1479,6 +1491,39 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
     assert_eq!(view.followup_status.as_deref(),Some("unknown"));
     assert!(view.followup_error.as_deref().unwrap().contains("uncertain"),
         "the delivery card exposes a trustworthy follow-up error independently of Council verdict");
+
+    // Follow-up metadata belongs to the same frozen request as the report.
+    // Changing the objective revokes disclosure, not the durable external claim.
+    let original_objective: String = f.store.db.query_row(
+        "SELECT objective FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET objective='foreign objective' WHERE delivery_id=?1",
+        [&delivery_id],
+    ).unwrap();
+    let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
+    let view = detail.messages.iter().find(|entry| entry.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert!(view.session_id.is_empty() && view.followup_status.is_none()
+        && view.followup_url.is_none() && view.followup_error.is_none(),
+        "a stale native request cannot disclose private follow-up metadata");
+    let persisted: (String, String) = f.store.db.query_row(
+        "SELECT state,error FROM extended_channel_council_followups WHERE delivery_id=?1",
+        [&delivery_id], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).unwrap();
+    assert_eq!(persisted.0, "unknown");
+    assert!(persisted.1.contains("uncertain"));
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET objective=?2 WHERE delivery_id=?1",
+        params![delivery_id,original_objective],
+    ).unwrap();
+    let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
+    let view = detail.messages.iter().find(|entry| entry.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(view.session_id, sid);
+    assert_eq!(view.followup_status.as_deref(), Some("unknown"));
+    assert_eq!(view.followup_error.as_deref(), Some(persisted.1.as_str()));
 }
 
 #[test]

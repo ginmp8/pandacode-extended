@@ -966,11 +966,38 @@ fn authenticated_issue_pull_resources_stable(
     Ok(id)
 }
 
+/// GitHub exposes a PR through two REST resources with distinct numeric IDs.
+/// Correlate the common immutable node ID before trusting a timeline's issue ID.
+fn authenticated_pull_issue_id(
+    repository: &str, pull_key: &str, pull: &serde_json::Value,
+    issue: &serde_json::Value,
+) -> Option<u64> {
+    let number: u64 = pull_key.strip_prefix("pull:")
+        .filter(|_| valid_thread_key(pull_key))?.parse().ok()?;
+    let repo_url = format!("https://api.github.com/repos/{repository}");
+    let issue_url = format!("{repo_url}/issues/{number}");
+    let pull_url = format!("{repo_url}/pulls/{number}");
+    let html_url = format!("https://github.com/{repository}/pull/{number}");
+    let node = pull.get("node_id")?.as_str()?;
+    if node.is_empty()
+        || pull.get("number")?.as_u64()? != number
+        || !pull.get("issue_url")?.as_str()?.eq_ignore_ascii_case(&issue_url)
+        || issue.get("node_id")?.as_str()? != node
+        || issue.get("number")?.as_u64()? != number
+        || !issue.get("repository_url")?.as_str()?.eq_ignore_ascii_case(&repo_url)
+        || !issue.get("html_url")?.as_str()?.eq_ignore_ascii_case(&html_url)
+        || !issue.pointer("/pull_request/url")?.as_str()?.eq_ignore_ascii_case(&pull_url)
+        || !issue.pointer("/pull_request/html_url")?.as_str()?.eq_ignore_ascii_case(&html_url) {
+        return None;
+    }
+    issue.get("id")?.as_u64().filter(|id| *id > 0)
+}
+
 /// GitHub's issue timeline represents a PR as a source issue with a nested
 /// pull_request object. The exact repository and PR URLs must agree with
 /// the independently verified PR. Never search body text or infer closure.
 fn github_timeline_cross_reference(
-    repository: &str, pull_key: &str, page: &serde_json::Value,
+    repository: &str, pull_key: &str, expected_pull_issue_id: u64, page: &serde_json::Value,
 ) -> Option<GitHubCrossReference> {
     let number: u64 = pull_key.strip_prefix("pull:")
         .filter(|_| valid_thread_key(pull_key))?.parse().ok()?;
@@ -991,7 +1018,7 @@ fn github_timeline_cross_reference(
             return None;
         }
         let pull_issue_id = source.get("id")?.as_u64()?;
-        if pull_issue_id == 0 { return None; }
+        if pull_issue_id == 0 || pull_issue_id != expected_pull_issue_id { return None; }
         let occurred_at = verified_github_event_timestamp(event.get("created_at")?.as_str()?).ok()?;
         Some(GitHubCrossReference { pull_issue_id, occurred_at })
     })
@@ -1001,6 +1028,7 @@ fn github_timeline_cross_reference(
 /// truncated history does not prove the absence of a reference.
 fn fetch_github_timeline_cross_reference(
     root: &std::path::Path, repository: &str, issue_key: &str, pull_key: &str,
+    expected_pull_issue_id: u64,
 ) -> Option<GitHubCrossReference> {
     const PAGE_SIZE: usize = 30;
     for page in 1..=3 {
@@ -1012,7 +1040,7 @@ fn fetch_github_timeline_cross_reference(
         let value = crate::github::json(&capture).ok()?;
         let length = value.as_array()?.len();
         if length > PAGE_SIZE { return None; }
-        if let Some(reference) = github_timeline_cross_reference(repository, pull_key, &value) {
+        if let Some(reference) = github_timeline_cross_reference(repository, pull_key, expected_pull_issue_id, &value) {
             return Some(reference);
         }
         if length < PAGE_SIZE { break; }
@@ -1050,7 +1078,18 @@ fn fetch_authenticated_issue_pull_resources(
     )?)?;
     // Only inspect the timeline after validating the two requested objects.
     authenticated_issue_pull_resources(repository, issue_key, pull_key, &repo, &issue, &pull)?;
-    let reference = fetch_github_timeline_cross_reference(&root, repository, issue_key, pull_key);
+    // The timeline's numeric ID belongs to the PR's issue representation,
+    // not the numeric ID returned by the pulls endpoint. Require a matching
+    // immutable node across both resources before accepting positive evidence.
+    // If the optional lookup is unavailable, retain only the operator assertion.
+    let pull_issue_endpoint = format!("repos/{repository}/issues/{}",
+        pull_key.trim_start_matches("pull:"));
+    let reference = crate::github::run_github_com_api_read(
+        &root, &pull_issue_endpoint, crate::github::TIMEOUT,
+    ).ok().and_then(|capture| crate::github::json(&capture).ok())
+        .and_then(|pull_issue| authenticated_pull_issue_id(repository, pull_key, &pull, &pull_issue))
+        .and_then(|id| fetch_github_timeline_cross_reference(
+            &root, repository, issue_key, pull_key, id));
     let current_repo = crate::github::json(&crate::github::run_github_com_api_read(
         &root, &repo_endpoint, crate::github::TIMEOUT,
     )?)?;
@@ -11344,13 +11383,14 @@ mod tests {
                     "html_url":"https://github.com/test/fixture/pull/99"}}}
         });
         let parse = |value: &serde_json::Value| github_timeline_cross_reference(
-            "test/fixture", "pull:99", &serde_json::json!([value]));
+            "test/fixture", "pull:99", 1234, &serde_json::json!([value]));
         assert_eq!(parse(&event).unwrap().pull_issue_id, 1234);
         for (pointer, wrong) in [
             ("/event", serde_json::json!("commented")),
             ("/source/type", serde_json::json!("repository")),
             ("/source/issue/number", serde_json::json!(100)),
             ("/source/issue/id", serde_json::json!(0)),
+            ("/source/issue/id", serde_json::json!(9876)),
             ("/source/issue/repository_url", serde_json::json!("https://api.github.com/repos/other/fixture")),
             ("/source/issue/html_url", serde_json::json!("https://github.com/test/fixture/issues/99")),
             ("/source/issue/pull_request/url", serde_json::json!("https://api.github.com/repos/other/fixture/pulls/99")),
@@ -11362,8 +11402,44 @@ mod tests {
             *invalid.pointer_mut(pointer).unwrap() = wrong;
             assert!(parse(&invalid).is_none(), "Accepted mismatched field {pointer}");
         }
-        assert!(github_timeline_cross_reference("test/fixture", "pull:99",
+        assert!(github_timeline_cross_reference("test/fixture", "pull:99", 1234,
             &serde_json::json!({"body":"Fixes #99"})).is_none());
+    }
+
+    #[test]
+    fn authenticated_pull_issue_identity_requires_same_native_pr_node() {
+        let pull = serde_json::json!({
+            "id": 200, "node_id": "PR_node",
+            "number": 99, "issue_url": "https://api.github.com/repos/test/fixture/issues/99"
+        });
+        let issue = serde_json::json!({
+            "id": 1234, "node_id": "PR_node", "number": 99,
+            "repository_url": "https://api.github.com/repos/test/fixture",
+            "html_url": "https://github.com/test/fixture/pull/99",
+            "pull_request": {
+                "url": "https://api.github.com/repos/test/fixture/pulls/99",
+                "html_url": "https://github.com/test/fixture/pull/99"
+            }
+        });
+        let verify = |value: &serde_json::Value|
+            authenticated_pull_issue_id("test/fixture", "pull:99", &pull, value);
+        assert_eq!(verify(&issue), Some(1234));
+        for (pointer, wrong) in [
+            ("/id", serde_json::json!(0)),
+            ("/node_id", serde_json::json!("different_node")),
+            ("/number", serde_json::json!(100)),
+            ("/repository_url", serde_json::json!("https://api.github.com/repos/other/fixture")),
+            ("/html_url", serde_json::json!("https://github.com/test/fixture/issues/99")),
+            ("/pull_request/url", serde_json::json!("https://api.github.com/repos/test/fixture/pulls/100")),
+            ("/pull_request/html_url", serde_json::json!("https://github.com/other/fixture/pull/99")),
+        ] {
+            let mut invalid = issue.clone();
+            *invalid.pointer_mut(pointer).unwrap() = wrong;
+            assert_eq!(verify(&invalid), None, "Accepted mismatched field {pointer}");
+        }
+        let mut wrong_pull = pull.clone();
+        wrong_pull["issue_url"] = serde_json::json!("https://api.github.com/repos/other/fixture/issues/99");
+        assert_eq!(authenticated_pull_issue_id("test/fixture", "pull:99", &wrong_pull, &issue), None);
     }
 
     #[test]

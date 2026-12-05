@@ -262,9 +262,25 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
       }, e => { if (current() && revision === statusRevision) fail(e, '#remote-connection'); });
       return;
     }
-    const args = input.id === 'remote-host' ? { enabled: (input as HTMLInputElement).checked } : input.id === 'remote-full-access' ? { fullAccess: (input as HTMLInputElement).checked } : undefined;
-    if (args) void host.call<RemoteStatus>('remote_set_host_enabled', args).then(next => { apply(next); render(); }, e => { (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked; fail(e, `#${input.id}`); });
-    if (input.id === 'remote-notify') void host.call<RemoteStatus>('remote_set_notify_enabled', { enabled: (input as HTMLInputElement).checked }).then(next => { apply(next); render(); }, e => { (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked; fail(e, `#${input.id}`); });
+    const args = input.id === 'remote-host' ? { enabled: (input as HTMLInputElement).checked } : input.id === 'remote-full-access' ? { fullAccess: (input as HTMLInputElement).checked } : input.id === 'remote-notify' ? { enabled: (input as HTMLInputElement).checked } : undefined;
+    if (!args) return;
+    const command = input.id === 'remote-notify' ? 'remote_set_notify_enabled' : 'remote_set_host_enabled';
+    const request = connectionRequest, revision = statusRevision;
+    const current = () => canReadDevices() && request === connectionRequest;
+    void host.call<RemoteStatus>(command, args).then(next => {
+      if (!current()) return;
+      if (revision === statusRevision) { apply(next); render(); return; }
+      // A newer status or setting reply won the race. Read the current state rather
+      // than restoring an obsolete snapshot (including changes to other settings).
+      const refresh = ++statusRevision;
+      void host.call<RemoteStatus>('remote_status').then(latest => {
+        if (current() && refresh === statusRevision) { apply(latest); render(); }
+      }, () => undefined);
+    }, e => {
+      if (!current() || revision !== statusRevision) return;
+      (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked;
+      fail(e, `#${input.id}`);
+    });
   });
   const unlisten: Promise<() => void>[] = [
     host.listen('remote://status', next => { if (!next.connectionEnabled || !signingIn || next.signedIn) { apply(next); render(); } }),

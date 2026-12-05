@@ -1,5 +1,17 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-05 — Connect settings reply ordering
+
+Frozen source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` and destination parent `8a3899ed5160d24bf3a82f2c869c21866349219c` remain at app 0.3.172; the source tree is `a07be662133fae8358f52e1e8edbffdef0118f68`, with no new source delta. All 2,784 source paths exist; 2,665 are exact, 119 differ in content, and 69 paths are Extended-only. No type/mode mismatches. The hosting, notification and Full access switches now reject command completions from a retired Connect master request; when a newer status has already been accepted in the same active context, they refresh authoritative status instead of applying the obsolete full snapshot. Active command arguments and normal current replies are unchanged. A one-shot browser-preview fixture delay and four browser regressions exercise pause/resume and overlapping replies without weakening existing assertions. Exact handler excerpt exercised in an isolated Node 22.16 adapter: 7/17 before, 17/17 after; actual Playwright, complete TypeScript and native Rust validation remain pending. The source/parent diff of remote-settings.ts retains sign-in, relay, pairing, device and orchestration paths behind the existing master switch; other asynchronous mutations and native event provenance still require acceptance.
+
+| Path | Source blob | Extended blob | Classification |
+|---|---|---|---|
+| src/remote-settings.ts | a1b5a9399765dc6bccc3654ce3a6b84181019347 | 50ad861ea4de280b576e2937f75281973f30b66c | EXTENDED_CONTROL, current-pair line review; native acceptance open |
+| src/preview-remote.ts | d0ddcfbbe0d634f219afb37b6ce21e5bba1f4f | e8e24db349435848041ac548e13f96357226447e | EXTENDED_CONTROL; retains prior reviewed content, only adds opt-in reply delay |
+| tests/remote.spec.ts | ad6799bb6242831a2bdff7f7ba9ca00f3b0f0679 | 21a460a02674b7c9a649d715ff2d656aa8caf55a | EXTENDED_CONTROL; prior test content retained and four regressions appended |
+
+Current-pair evidence coverage 87/119 (32 unpinned; structural review, not functional completion). Exact-parent [push CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47502181670) and [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47502188583) both completed 12/14. Push Chromium reported 232 passed, 38 failed and 10 flaky; WebKit 263 passed, but its external PandaOS drift guard failed. Linux Rust, all Clippy jobs, dependency audits, mobile and Node jobs passed on the parent, not the candidate. Native Connect authentication/device generations, external MCP acceptance, Chromium boot and PandaOS drift remain open; no policy or dependency changes. Direct Git DNS fails, and Cargo, Rustc and GH CLI are absent. Planned distribution 0.12.0 remains DRAFT. Candidate CI and 0.3.172 installer acceptance are not yet verified.
+
 ## 2026-12-05 — Current-pair reviews and exact-parent CI
 
 Source `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (tree `a07be662133fae8358f52e1e8edbffdef0118f68`) and destination parent `d53be58b4e75c8c5cf7605fbee46ff9abb608e88` remain at application 0.3.172; all six manifest/lock version fields independently match. Both recursive trees are complete (2,784 source paths, 2,665 exact, 119 divergent, 69 Extended-only, zero missing/mode/type mismatches); all 216 original release notes match. No source delta or application version update. The explicit planned distribution marker remains 0.12.0 DRAFT.

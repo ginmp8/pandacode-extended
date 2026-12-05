@@ -50,6 +50,15 @@ export function invokeRemote<T>(command: string, args: Record<string, any>, emit
 }
 function handle(command: string, args: Record<string, any>, emit: (name: string, payload: unknown) => void): unknown {
   const w = window as any;
+  // Test-only one-shot reply delay: capture the real preview snapshot before the next action.
+  const settingReply = () => {
+    const snapshot = status();
+    if (!w.__remoteSettingReplyHold) return snapshot;
+    w.__remoteSettingReplyHold = false;
+    return new Promise<RemoteStatus>(resolve => {
+      w.__remoteSettingReplyRelease = () => { delete w.__remoteSettingReplyRelease; resolve(snapshot); };
+    });
+  };
   switch (command) {
     case 'remote_status':
       if (w.__remoteStatusFailures > 0) { w.__remoteStatusFailures--; throw new Error('The relay is unavailable.'); }
@@ -83,10 +92,10 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
     case 'remote_set_host_enabled':
       if (args.fullAccess !== undefined) remoteFullAccess = Boolean(args.fullAccess);
       if (args.enabled !== undefined) { hostEnabled = Boolean(args.enabled); devices = sampleDevices(); emit('remote://presence', devices); }
-      return status();
+      return settingReply();
     case 'remote_set_notify_enabled':
       notifyEnabled = Boolean(args.enabled);
-      return status();
+      return settingReply();
     case 'remote_devices':
       if (w.__remoteDevicesFailures > 0) { w.__remoteDevicesFailures--; throw new Error('The device list could not be loaded.'); }
       return devices = signedIn && connectionEnabled ? sampleDevices() : [];

@@ -20448,7 +20448,7 @@ mod tests {
         let digest = preview["proposalSha256"].as_str().unwrap();
         assert_eq!(digest, work_items::evidence_digest(raw));
         let submit = |rev, key: &str, id: &str, hash: &str| {
-            work_items::headless_accept_coordinator_plan(&path, &ticket.id, rev, key, id, hash)
+            work_items::headless_accept_coordinator_plan(&path, &ticket.id, rev, key, id, hash, false)
         };
         assert!(submit(revision - 1, "stale", assignment, digest).is_err());
         assert!(submit(revision, "foreign", "foreign-assignment", digest).is_err());
@@ -20480,6 +20480,83 @@ mod tests {
         let waiting = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(waiting.state, "waiting_approval");
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+
+    #[test]
+    fn exact_headless_coordinator_plan_continues_independent_work_only_with_explicit_consent() {
+        for continue_on_failure in [false, true] {
+            let mut store = fixture();
+            let initial = enabled(&store);
+            let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+            let configured = roster::set_worker_attempt_limit(
+                &store, &disabled.id, disabled.policy_revision, 4,
+            ).unwrap();
+            let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+            let (ticket, started) = admit_role(
+                &mut store, &cfg.id, "Inspect independent components", "exact-plan-failure", false, true,
+            ).unwrap();
+            assert!(started);
+            let id = &ticket.id;
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            let raw = r#"[{"requestKey":"root","summary":"Inspect root","workerBotId":"worker","routingReason":"Admitted Worker"},{"requestKey":"peer","summary":"Inspect peer","workerBotId":"worker","routingReason":"Admitted Worker"},{"requestKey":"join","summary":"Inspect join","parentRequestKey":"root","dependencyRequestKeys":["peer"],"workerBotId":"worker","routingReason":"Admitted Worker"}]"#;
+            assert!(on_run_finished(&store, &session, true, raw).unwrap());
+            let revision = get_ticket(&store, id).unwrap().revision;
+            let proposal = ticket_snapshot(&store, id, 50).unwrap().coordinator_plan_proposal.unwrap();
+            let result: serde_json::Value = serde_json::from_str(
+                &work_items::headless_accept_coordinator_plan(
+                    &store.path, id, revision, "reviewed", &proposal.assignment_id,
+                    &proposal.proposal_sha256, continue_on_failure,
+                ).unwrap(),
+            ).unwrap();
+            assert_eq!(result["continueOnFailure"], continue_on_failure);
+            assert_eq!(result["grantIssued"], false);
+            assert!(work_items::headless_accept_coordinator_plan(
+                &store.path, id, revision, "reviewed", &proposal.assignment_id,
+                &proposal.proposal_sha256, !continue_on_failure,
+            ).is_err());
+            let items = work_items::list(&store, id, 100).unwrap().0;
+            let join = items.iter().find(|item| item.request_key == "join").unwrap();
+            let request = headless_dispatch::next_pending(&store).unwrap().unwrap();
+            let (_, _, _, packet) = prepare_coordinated_worker_with_request(
+                &mut store, id, request.expected_revision, false, Some(&request),
+            ).unwrap();
+            let failed = items.iter().find(|item| packet.contains(item.id.as_str())).unwrap();
+            assert_ne!(failed.id, join.id);
+            let peer = items.iter().find(|item| item.id != failed.id && item.id != join.id).unwrap();
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, false, "Provider failed").unwrap());
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert!(blocked.evidence.is_none());
+            assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+            assert!(accept(&store, id, blocked.revision).is_err());
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            let next = headless_dispatch::next_pending(&reopened).unwrap();
+            drop(reopened);
+            if !continue_on_failure {
+                assert!(next.is_none());
+                continue;
+            }
+            let next = next.unwrap();
+            assert_eq!(next.expected_revision, blocked.revision);
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&next),
+            ).unwrap();
+            assert!(packet.contains(peer.id.as_str()));
+            assert!(!packet.contains(failed.id.as_str()));
+            assert!(!packet.contains(join.id.as_str()));
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            assert!(on_run_finished(&store, &session, true, "Independent evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(waiting.state, "waiting_approval");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "blocked");
+            assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
     }
 
     #[test]

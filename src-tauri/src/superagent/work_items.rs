@@ -864,10 +864,11 @@ pub(crate) fn headless_plan_and_dispatch(
 pub(crate) fn headless_accept_coordinator_plan(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
     request_key: &str, assignment_id: &str, proposal_sha256: &str,
+    continue_on_failure: bool,
 ) -> Result<String> {
     let store = super::open_headless_transition_store(database_path)?;
     let receipt = accept_coordinator_plan(&store, ticket_id, expected_revision,
-        request_key, assignment_id, proposal_sha256, (false, false))?;
+        request_key, assignment_id, proposal_sha256, (false, continue_on_failure))?;
     serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
 }
 

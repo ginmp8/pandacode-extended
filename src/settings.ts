@@ -388,7 +388,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   let shown: SettingsPage | undefined;
   function show(id: SettingsSection, focus = false): void {
     if (disposed) return;
-    const page = id === 'connections' ? 'cloud' : id, section = sectionOf(page);
+    const page = id === 'connections' ? 'cloud' : id === 'git' ? 'commits' : id, section = sectionOf(page);
     tabs.forEach(tab => {
       const on = tab.dataset.section === section.id;
       tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;

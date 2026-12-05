@@ -6,7 +6,7 @@ const dialog = (page: Page) => page.getByRole('region', { name: 'Settings', exac
 const tab = (page: Page, name: string) => dialog(page).getByRole('tab', { name, exact: true });
 const panel = (page: Page, name: string) => dialog(page).getByRole('tabpanel', { name, exact: true });
 const back = (page: Page) => dialog(page).getByRole('button', { name: 'Back to the workspace', exact: true });
-const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Connections', 'About'];
+const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Git', 'Connections', 'About'];
 const FIRST: Record<string,string> = { Agents: 'Harnesses', Tools: 'Add-ons', Connections: 'Cloud sandboxes' };
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
 const tokenColor = (target: Locator, token: string) => target.evaluate((node, token) => {
@@ -623,6 +623,10 @@ test('settings organization lists groups in order, moves between them by keyboar
     await expect(tab(page, name)).toBeFocused();
     await expect(tab(page, name)).toHaveAttribute('aria-selected', 'true');
     await expect(panel(page, FIRST[name] ?? name)).toBeVisible();
+    if (name === 'Git') {
+      await expect(tab(page, 'Git')).toHaveAttribute('aria-controls', 'settings-panel-commits');
+      await expect(panel(page, 'Git').getByRole('heading', { name: 'Commits', exact: true })).toBeVisible();
+    }
   }
   await page.keyboard.press('ArrowDown');
   await expect(tab(page, 'Recommended')).toBeFocused();

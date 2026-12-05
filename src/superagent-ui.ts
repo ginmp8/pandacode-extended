@@ -313,6 +313,7 @@ let demandArchived = false;
   let demandObjective = '', demandMode: 'coordinated' | 'direct' = 'coordinated';
   let selectedDemandWorkerId = '';
   let demandAttemptLimit: number | null = null, preflightAttemptLimit: number | null = null;
+  let demandDuration: number | null = null, preflightDuration: number | null = null;
   let demandPreflight: ManualPreflight | null = null;
   let preflightObjective = '', preflightMode: 'coordinated' | 'direct' = 'coordinated';
   let preflightWorkerId = '';
@@ -324,7 +325,7 @@ let demandArchived = false;
     demandObjective = ''; demandMode = 'coordinated';
     taskKey = crypto.randomUUID();
     selectedDemandWorkerId = ''; demandPreflight = null;
-    demandAttemptLimit = null; preflightAttemptLimit = null;
+    demandAttemptLimit = null; preflightAttemptLimit = null; demandDuration = null; preflightDuration = null;
     preflightObjective = ''; preflightMode = 'coordinated'; preflightWorkerId = '';
   };
   // Preserve only a failed roster refresh's read intent, never its data.
@@ -1417,7 +1418,7 @@ let demandArchived = false;
       demandPreflight.orchestrationId === chosen.id &&
       demandPreflight.policyRevision === chosen.policyRevision &&
       preflightObjective === demandObjective.trim() && preflightMode === demandMode &&
-      preflightAttemptLimit === demandAttemptLimit &&
+      preflightAttemptLimit === demandAttemptLimit && preflightDuration === demandDuration &&
       allowsDemandAttemptLimit(demandPreflight, demandAttemptLimit) &&
       preflightWorkerId === ((chosen.workerCount ?? 1) > 1 ? selectedDemandWorkerId : chosen.workerBotId) &&
       demandPreflight.selectedRole === (demandMode === 'coordinated' ? 'coordinator' : 'worker') &&
@@ -1452,7 +1453,8 @@ let demandArchived = false;
         (typeof demandPreflight.teamWorkerAttemptLimit === 'number' ?
           '<dt>Worker attempt ceiling</dt><dd>' +
           safe(String(demandAttemptLimit ?? demandPreflight.teamWorkerAttemptLimit)) +
-          ' / Team ceiling ' + safe(String(demandPreflight.teamWorkerAttemptLimit)) + '</dd>' : '') + '</dl>' +
+          ' / Team ceiling ' + safe(String(demandPreflight.teamWorkerAttemptLimit)) + '</dd>' : '') +
+        '<dt>Authorization lifetime (including queue and review)</dt><dd>' + safe(String(demandDuration ?? 240)) + ' minutes</dd></dl>' +
         '<p>This is a read-only snapshot, not a grant, Ticket or guaranteed reservation. ' +
         'Native admission rechecks all policy, availability and checkout limits.</p></section>' : '';
     // A live native directory projection explains disabled controls. Missing
@@ -1503,6 +1505,11 @@ let demandArchived = false;
       [1,2,3,4].map(limit => '<option value="' + limit + '"' +
         (demandAttemptLimit === limit ? ' selected' : '') + '>' + limit + '</option>').join('') +
       '</select></label><p>Explicit limits must not exceed the reviewed native Team ceiling.</p>' +
+      '<label>Demand authorization lifetime<select name="demandDurationMinutes">' +
+      '<option value=""' + (demandDuration === null ? ' selected' : '') + '>Default (240 minutes)</option>' +
+      [5,15,30,60,120,180].map(minutes => '<option value="' + minutes + '"' +
+        (demandDuration === minutes ? ' selected' : '') + '>' + minutes + ' minutes</option>').join('') +
+      '</select></label><p>Includes waiting in the queue, execution and review. Expiration cannot be extended by replay.</p>' +
       '<button type="button" data-sa-preflight>Review native preflight</button>' +
       '<button class="primary-button" type="submit"' + (manualAdmissionReady ? '' : ' disabled') +
       '>' + (demandPreflight?.canStageBlocked && preflightCurrent
@@ -2490,6 +2497,16 @@ let demandArchived = false;
         ?.focus({preventScroll:true});
       return;
     }
+    if (target instanceof HTMLSelectElement && target.name === 'demandDurationMinutes' &&
+        target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
+      demandDuration = target.value === '' ? null : Number(target.value);
+      demandDraftGeneration++;
+      demandPreflight = null;
+      render();
+      host.querySelector<HTMLSelectElement>('form[data-sa-form="run"] select[name="demandDurationMinutes"]')
+        ?.focus({preventScroll:true});
+      return;
+    }
     if (target instanceof HTMLSelectElement && target.name === 'demandAttemptLimit' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       demandAttemptLimit = target.value === '' ? null : Number(target.value);
@@ -2803,7 +2820,7 @@ let demandArchived = false;
         render(); return;
       }
       const workerId = isMulti ? selectedDemandWorkerId : chosen.workerBotId;
-      const limit = demandAttemptLimit;
+      const limit = demandAttemptLimit, duration = demandDuration;
       const reviewedGeneration = demandDraftGeneration;
       demandPreflight = null;
       void work(async () => {
@@ -2823,7 +2840,7 @@ let demandArchived = false;
           throw new Error('Native preflight identity, policy or read-only scope changed. Refresh the Team.');
         }
         if (demandDraftGeneration !== reviewedGeneration || selected !== chosen.id ||
-            current()?.policyRevision !== chosen.policyRevision || demandAttemptLimit !== limit) {
+            current()?.policyRevision !== chosen.policyRevision || demandAttemptLimit !== limit || demandDuration !== duration) {
           throw new Error('Demand draft or Team changed during native preflight. Review native preflight again.');
         }
         if (!allowsDemandAttemptLimit(snapshot, limit)) {
@@ -2831,6 +2848,7 @@ let demandArchived = false;
         }
         demandPreflight = snapshot;
         preflightAttemptLimit = limit;
+        preflightDuration = duration;
         preflightObjective = objective;
         preflightMode = coordinated ? 'coordinated' : 'direct';
         preflightWorkerId = workerId;
@@ -4767,7 +4785,7 @@ let demandArchived = false;
       const command = coordinated ? 'superagent_submit_coordinated'
         : isMulti ? 'superagent_submit_to_worker' : 'superagent_submit';
       const reviewed = demandPreflight;
-      const limit = demandAttemptLimit;
+      const limit = demandAttemptLimit, duration = demandDuration;
       if (isMulti && (roleRoster?.orchestrationId !== selectedConfig?.id ||
           !roleRoster?.workerBotIds.includes(workerId))) return;
       if (!selectedConfig?.enabled || !objective || !reviewed ||
@@ -4776,7 +4794,7 @@ let demandArchived = false;
           reviewed.selectedRole !== (coordinated ? 'coordinator' : 'worker') ||
           reviewed.selectedBotId !== (coordinated ? selectedConfig.coordinatorBotId : workerId) ||
           preflightObjective !== objective || preflightWorkerId !== workerId ||
-          preflightAttemptLimit !== limit || !allowsDemandAttemptLimit(reviewed, limit) ||
+          preflightAttemptLimit !== limit || preflightDuration !== duration || !allowsDemandAttemptLimit(reviewed, limit) ||
           preflightMode !== (coordinated ? 'coordinated' : 'direct') ||
           (queue ? reviewed.canQueueDispatch !== true : (!reviewed.eligible && !reviewed.canStageBlocked)) ||
           reviewed.allowedSideEffects || reviewed.allowedTools.length !== 0) {
@@ -4792,11 +4810,13 @@ let demandArchived = false;
           ? '? A blocked Ticket is stored if still busy. If capacity opens before native admission, the Worker may start immediately.'
           : '? Native admission will recheck scope and availability.') +
         (limit === null ? '' : ' Worker attempt ceiling: ' + limit + '.') +
+        ' Authorization lifetime: ' + (duration ?? 240) + ' minutes, including queue and review.' +
         ' No write grant is issued.', async () => {
         if (selected !== selectedConfig.id || demandPreflight !== reviewed ||
             (isMulti && selectedDemandWorkerId !== workerId) ||
             demandObjective.trim() !== objective ||
             demandAttemptLimit !== limit || preflightAttemptLimit !== limit ||
+            demandDuration !== duration || preflightDuration !== duration ||
             preflightObjective !== objective || preflightWorkerId !== workerId ||
             preflightMode !== (coordinated ? 'coordinated' : 'direct')) {
           throw new Error('Demand or Team changed before confirmation. Review native preflight again.');
@@ -4821,7 +4841,7 @@ let demandArchived = false;
             latest.selectedBotId !== reviewed.selectedBotId ||
             latest.attemptBudgetMs !== reviewed.attemptBudgetMs ||
             latest.teamWorkerAttemptLimit !== reviewed.teamWorkerAttemptLimit ||
-            demandAttemptLimit !== limit || demandPreflight !== reviewed ||
+            demandAttemptLimit !== limit || demandDuration !== duration || demandPreflight !== reviewed ||
             !allowsDemandAttemptLimit(latest, limit) ||
             latest.allowedTools.length !== 0 || latest.allowedSideEffects) {
           demandPreflight = null;
@@ -4832,13 +4852,14 @@ let demandArchived = false;
           expectedTeamRevision:reviewed.policyRevision,
           ...(isMulti ? {workerBotId:workerId} : {}),
         };
+        const durationOption = duration === null ? {} : {maxDurationMinutes:duration};
         const admitted = queue
           ? await call<Ticket>('superagent_queue_manual_demand', {input:{
-            ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit,
+            ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit, ...durationOption,
           }})
-          : limit === null ? await call<Ticket>(command, admission)
+          : limit === null && duration === null ? await call<Ticket>(command, admission)
           : await call<Ticket>('superagent_submit_bounded', {input:{
-            ...admission, coordinated, maxWorkerAttempts:limit,
+            ...admission, coordinated, maxWorkerAttempts:limit, ...durationOption,
           }});
         // A successful provider dispatch is not a verified Ticket identity.
         // Keep the request key if the native ACK is malformed or a subsequent
@@ -4864,7 +4885,7 @@ let demandArchived = false;
             ' was admitted, but its native Ticket could not be verified. Refresh history before retrying.');
         }
         taskKey = crypto.randomUUID(); demandObjective = ''; demandPreflight = null;
-        demandAttemptLimit = null; preflightAttemptLimit = null;
+        demandAttemptLimit = null; preflightAttemptLimit = null; demandDuration = null; preflightDuration = null;
         feedback = 'Native Demand ' + admitted.id +
           ' opened for inspection. Current state: ' + verifiedTicket.state +
           '. No completion or Council approval inferred.';

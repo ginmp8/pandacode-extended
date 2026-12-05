@@ -3002,7 +3002,7 @@ test('manual Demand cannot dispatch a blocked or revision-stale native preflight
   expect(calls.filter(command=>command.includes('submit'))).toHaveLength(0);
 });
 
-test('Desktop Demand attempt ceiling requires a fresh native preflight and exact confirmation', async ({page}) => {
+test('Desktop Demand attempt and duration ceilings require a fresh native preflight and exact confirmation', async ({page}) => {
   await page.route('**/__superagent_preflight_fixture__', route => route.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'}));
   await page.goto('/__superagent_preflight_fixture__');
   await page.evaluate(async () => {
@@ -3052,7 +3052,12 @@ test('Desktop Demand attempt ceiling requires a fresh native preflight and exact
   await expect(dispatch).toBeDisabled();
   await ceiling.selectOption('1');
   await host.getByRole('button',{name:'Review native preflight'}).click();
+  await host.getByRole('combobox',{name:'Demand authorization lifetime'}).selectOption('15');
+  await expect(dispatch).toBeDisabled();
+  await host.getByRole('button',{name:'Review native preflight'}).click();
+  await expect(host.getByRole('region',{name:'Native demand preflight'})).toContainText('15 minutes');
   await dispatch.click();
+  await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'})).toContainText('Authorization lifetime: 15 minutes');
   await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'}))
     .toContainText('Worker attempt ceiling: 1.');
   const before=await page.evaluate(()=>(window as unknown as {saBudgetSubmissions:()=>unknown[]}).saBudgetSubmissions());
@@ -3063,7 +3068,7 @@ test('Desktop Demand attempt ceiling requires a fresh native preflight and exact
   expect(after).toEqual([{command:'superagent_submit_bounded',args:{input:{
     orchestrationId:'team',objective:'Inspect a bounded checkout',
     requestKey:expect.any(String),expectedTeamRevision:3,
-    coordinated:true,maxWorkerAttempts:1,
+    coordinated:true,maxWorkerAttempts:1,maxDurationMinutes:15,
   }}}]);
 });
 

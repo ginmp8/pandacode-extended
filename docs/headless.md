@@ -179,6 +179,25 @@ verification. The CLI does **not** stop a live external provider, launch work,
 acknowledge a remote effect or allow automatic replay. Uncertain effects need
 independent reconciliation.
 
+### Quarantine invalid authority on a linked running Assignment
+
+When the native recovery inspection reports an invalid execution authority
+(for example a revoked or expired Mandate, paused Worker, or changed admitted
+profile), use the Desktop recovery action or the same native CLI transition:
+
+```sh
+pandacode serve --quarantine-revoked-ticket <ticket-id> <expected-revision>
+```
+
+The transition rechecks the exact linked running Assignment and native policy
+inside the write transaction. A restored authority, stale Ticket revision,
+missing Mandate, detached thread, or elapsed Assignment budget requires
+reinspection rather than applying this action. Pending external effects
+become uncertain and queued dispatches are fenced. The operator must still
+verify the live provider and independently reconcile uncertain effects.
+No new grant, automatic replay, remote acknowledgement, or terminal approval
+is issued.
+
 ### Quarantine an orphaned running Ticket
 
 A legacy or corrupted native store can leave a Ticket marked running with no

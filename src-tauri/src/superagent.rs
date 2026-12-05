@@ -1938,6 +1938,7 @@ fn potentially_live_unresolved_tickets(
                q.kind IN ('headless_stop_provider_unverified',
                           'headless_orphan_running_quarantined',
                           'headless_detached_quarantined',
+                          'headless_authority_quarantined',
                           'headless_expired_quarantined',
                           'headless_orphan_quarantined',
                           'headless_inactive_orphan_quarantined',
@@ -3213,8 +3214,29 @@ pub(crate) fn headless_quarantine_detached_ticket(
 fn quarantine_detached_ticket(
     store: &Store, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
+    quarantine_linked_assignment(store, ticket_id, expected_revision, false)
+}
+
+/// Contain a still-linked Assignment whose native admission is no longer
+/// valid. This is not an unconditional Stop or authorization to retry.
+pub(crate) fn headless_quarantine_revoked_ticket(
+    database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
+) -> Result<String> {
+    let store = open_headless_transition_store(database_path)?;
+    quarantine_revoked_ticket(&store, ticket_id, expected_revision)
+}
+
+fn quarantine_revoked_ticket(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+) -> Result<String> {
+    quarantine_linked_assignment(store, ticket_id, expected_revision, true)
+}
+
+fn quarantine_linked_assignment(
+    store: &Store, ticket_id: &str, expected_revision: i64, invalid_authority: bool,
+) -> Result<String> {
     // A detached operator may compete with the owning host restoring a
-    // thread. Hold the write transaction before verifying either identity.
+    // thread or authority. Hold the write transaction before checking either.
     let tx = rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e| e.to_string())?;
@@ -3227,7 +3249,7 @@ fn quarantine_detached_ticket(
         return Err("SuperAgent Ticket revision changed before quarantine.".into());
     }
     if state != "running" {
-        return Err("Only a running Ticket with a detached session or thread may be quarantined.".into());
+        return Err("Only a running Ticket may have its linked Assignment quarantined.".into());
     }
     let active = active.ok_or("Missing active Assignment; inspect recovery state first.")?;
     let running: i64 = tx.query_row(
@@ -3246,10 +3268,25 @@ fn quarantine_detached_ticket(
     if running != 1 {
         return Err("Expected exactly one linked running Assignment.".into());
     }
-    let detachment_reason = if missing_session {
-        "missing_native_session"
-    } else if !assignment_thread_current(store, &session_id, ticket_id)? {
-        "detached_native_thread"
+    let linked_thread = !missing_session && assignment_thread_current(store, &session_id, ticket_id)?;
+    let (audit_kind, detachment_reason) = if invalid_authority {
+        if !linked_thread {
+            return Err("Native session or thread is detached; inspect the structural fault first.".into());
+        }
+        let ticket = get_ticket(store, ticket_id)?;
+        let recovery = headless_recovery_summary(store, &ticket, storage::now())?;
+        if recovery["mandateMissing"] == true
+            || recovery["expiredNativeAssignments"].as_i64().unwrap_or(0) > 0
+            || recovery["missedNativeTurnStarts"].as_i64().unwrap_or(0) > 0
+            || recovery["activeNativeReadOnlyAdmissionValid"] != false
+        {
+            return Err("Native authority fault changed or requires a different quarantine; inspect recovery again.".into());
+        }
+        ("headless_authority_quarantined", "invalid_native_authority")
+    } else if missing_session {
+        ("headless_detached_quarantined", "missing_native_session")
+    } else if !linked_thread {
+        ("headless_detached_quarantined", "detached_native_thread")
     } else {
         return Err("Native session and task thread are still linked; quarantine denied.".into());
     };
@@ -3280,8 +3317,8 @@ fn quarantine_detached_ticket(
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-         VALUES(?1,'headless_detached_quarantined',?2,?3)",
-        params![ticket_id,
+         VALUES(?1,?2,?3,?4)",
+        params![ticket_id, audit_kind,
             format!("{detachment_reason}; revoked without provider or effect replay"),
             now],
     ).map_err(|e| e.to_string())?;
@@ -6806,6 +6843,7 @@ pub enum LocalRecoveryAction {
     OrphanRunning,
     Detached,
     Expired,
+    RevokedAuthority,
     TerminalOrphan,
     InactiveOrphan,
 }
@@ -6851,6 +6889,8 @@ fn local_recovery_status(
             || recovery["missedNativeTurnStarts"].as_i64().unwrap_or(0) > 0
         {
             Some(LocalRecoveryAction::Expired)
+        } else if recovery["activeNativeReadOnlyAdmissionValid"] == false {
+            Some(LocalRecoveryAction::RevokedAuthority)
         } else {
             None
         }
@@ -6891,6 +6931,8 @@ fn quarantine_local_assignment_fault(
             quarantine_detached_ticket(store, ticket_id, expected_revision)?,
         LocalRecoveryAction::Expired =>
             quarantine_expired_ticket(store, ticket_id, expected_revision)?,
+        LocalRecoveryAction::RevokedAuthority =>
+            quarantine_revoked_ticket(store, ticket_id, expected_revision)?,
         LocalRecoveryAction::TerminalOrphan =>
             quarantine_nonrunning_orphan(store, ticket_id, expected_revision, true)?,
         LocalRecoveryAction::InactiveOrphan =>
@@ -15207,6 +15249,7 @@ mod tests {
         for (fault, action) in [
             ("orphan", OrphanRunning), ("detached", Detached),
             ("expired", Expired), ("terminal", TerminalOrphan),
+            ("authority", RevokedAuthority),
             ("inactive", InactiveOrphan),
         ] {
             let mut store = fixture();
@@ -15229,6 +15272,8 @@ mod tests {
                 "expired" => { store.db.execute(
                     "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
                     params![&ticket.id, storage::now()-MAX_ASSIGNMENT_RUN_MS-1]).unwrap(); }
+                "authority" => { store.db.execute(
+                    "UPDATE bots SET paused=1 WHERE id=?1", [&cfg.worker_bot_id]).unwrap(); }
                 "terminal" => { store.db.execute(
                     "UPDATE sa_tickets SET state='completed',revision=revision+1,
                         evidence='Original evidence' WHERE id=?1", [&ticket.id]).unwrap(); }
@@ -15278,6 +15323,66 @@ mod tests {
             assert_eq!(local_recovery_status(&reopened, &ticket.id, &cfg.id, after.revision).unwrap().action, None);
             assert_eq!(effects::unresolved_count(&reopened, &ticket.id).unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn headless_revoked_quarantine_rechecks_authority_and_rolls_back_on_audit_failure() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &cfg.id,
+            "Contain an invalid native grant", "revoked-authority-recovery", false).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let path = store.path.clone();
+        let set_paused = |store: &Store, paused: i64| {
+            store.db.execute("UPDATE bots SET paused=?2 WHERE id=?1",
+                params![&cfg.worker_bot_id, paused]).unwrap();
+        };
+        assert!(headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision).is_err());
+        set_paused(&store, 1);
+        assert_eq!(local_recovery_status(&store, &ticket.id, &cfg.id, ticket.revision)
+            .unwrap().action, Some(LocalRecoveryAction::RevokedAuthority));
+        set_paused(&store, 0);
+        assert!(headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision).is_err());
+        assert!(!mandate(&store, &ticket.id).unwrap().revoked);
+        set_paused(&store, 1);
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'unverified-authority-effect',?2,'pending',?3,?3)",
+            params![&ticket.id, "a".repeat(64), storage::now()],
+        ).unwrap();
+        assert!(headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision+1).is_err());
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_authority_audit BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_authority_quarantined'
+             BEGIN SELECT RAISE(ABORT,'injected audit failure'); END;",
+        ).unwrap();
+        assert!(headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision).is_err());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+        assert_eq!(assignments(&store, &ticket.id, 10).unwrap()[0].state, "running");
+        assert!(!mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "pending");
+        store.db.execute_batch("DROP TRIGGER reject_authority_audit").unwrap();
+        let result: serde_json::Value = serde_json::from_str(
+            &headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision).unwrap(),
+        ).unwrap();
+        assert_eq!(result["detachmentReason"], "invalid_native_authority");
+        assert_eq!(result["revision"], ticket.revision+1);
+        assert_eq!(result["state"], "interrupted");
+        assert_eq!(result["providerStoppedByCommand"], false);
+        assert_eq!(result["externalEffectReplayAllowed"], false);
+        assert_eq!(result["pendingEffectsMarkedUncertain"], 1);
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "uncertain");
+        assert_eq!(potentially_live_unresolved_tickets(&store, Some(&ticket.id), None).unwrap(), 1);
+        assert!(headless_quarantine_revoked_ticket(&path, &ticket.id, ticket.revision+1).is_err());
+        assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+        assert_eq!(history(&store, &ticket.id, 20).unwrap().iter()
+            .filter(|entry| entry.kind == "headless_authority_quarantined").count(), 1);
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(potentially_live_unresolved_tickets(&reopened, Some(&ticket.id), None).unwrap(), 1);
+        assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().state, "interrupted");
     }
 
     #[test]

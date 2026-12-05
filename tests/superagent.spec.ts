@@ -6160,16 +6160,17 @@ test('Desktop selected WorkItem retry is exact, confirmed, and cancellable throu
   await expect(action).toBeVisible();
 });
 
-test('Desktop assignment fault recovery uses exact native revision and requires confirmation', async ({page}) => {
+for (const fault of ['inactive_orphan','revoked_authority'] as const) {
+test(`Desktop ${fault} recovery uses exact native revision and requires confirmation`, async ({page}) => {
   await page.goto('/?bots=sample');
-  await page.evaluate(async () => {
+  await page.evaluate(async (fault) => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');
     host.id='sa-assignment-recovery-test'; document.body.appendChild(host);
     let repaired=false;
     const writes:unknown[]=[];
     const row=()=>({id:'ticket',orchestrationId:'team',objective:'Recover orphan',
-      state:repaired?'interrupted':'waiting_approval',revision:repaired?8:7,evidence:null});
+      state:repaired?'interrupted':fault==='inactive_orphan'?'waiting_approval':'running',revision:repaired?8:7,evidence:null});
     mountSuperagent(host, async(command,args)=>{
       if(command==='bots_list')return [{id:'router',name:'Router',paused:false},
         {id:'worker',name:'Worker',paused:false}] as never;
@@ -6180,28 +6181,28 @@ test('Desktop assignment fault recovery uses exact native revision and requires 
         if(args?.ticketId!=='ticket' || args?.orchestrationId!=='team' ||
             args?.expectedRevision!==row().revision)throw Error('Wrong recovery scope');
         return {ticketId:'ticket',orchestrationId:'team',revision:row().revision,
-          state:row().state,action:repaired?null:'inactive_orphan',
+          state:row().state,action:repaired?null:fault,
           recovery:{observationalOnly:true,automaticReplayAllowed:false}} as never;
       }
       if(command==='superagent_quarantine_assignment_fault') {
         writes.push(args);
         if(args?.ticketId!=='ticket' || args?.orchestrationId!=='team' ||
-            args?.expectedRevision!==7 || args?.action!=='inactive_orphan' || repaired)
+            args?.expectedRevision!==7 || args?.action!==fault || repaired)
           throw Error('Wrong quarantine authority');
         repaired=true;
         return {ticketId:'ticket',orchestrationId:'team',revision:8,state:'interrupted',
-          action:'inactive_orphan',providerStoppedByCommand:false,liveProviderState:'unknown',
+          action:fault,providerStoppedByCommand:false,liveProviderState:'unknown',
           externalEffectReplayAllowed:false,quarantinedAssignments:1,pendingEffectsMarkedUncertain:1} as never;
       }
       throw Error('Unexpected native command: '+command);
     });
     (window as unknown as {saRecoveryWrites:()=>unknown[]}).saRecoveryWrites=()=>writes;
-  });
+  }, fault);
   const host=page.locator('#sa-assignment-recovery-test');
   await host.getByRole('button',{name:'Demands / Runs'}).click();
   await host.getByRole('button',{name:'Inspect assignment recovery'}).click();
   const region=host.getByRole('region',{name:'Native assignment recovery'});
-  await expect(region).toContainText('Non-running Demand retains an orphaned assignment');
+  await expect(region).toContainText(fault==='inactive_orphan' ? 'Non-running Demand retains an orphaned assignment' : 'Running Demand lost its native execution authority');
   await region.getByRole('button',{name:'Quarantine native assignment fault'}).click();
   await expect(host.getByRole('alertdialog')).toContainText('does not verify provider stop');
   await host.getByRole('button',{name:'Cancel',exact:true}).click();
@@ -6213,6 +6214,7 @@ test('Desktop assignment fault recovery uses exact native revision and requires 
   await host.getByRole('button',{name:'Inspect assignment recovery'}).click();
   await expect(region).toContainText('No supported native assignment quarantine');
   expect(await page.evaluate(()=>(window as unknown as {saRecoveryWrites:()=>unknown[]}).saRecoveryWrites())).toEqual([
-    {ticketId:'ticket',orchestrationId:'team',expectedRevision:7,action:'inactive_orphan'},
+    {ticketId:'ticket',orchestrationId:'team',expectedRevision:7,action:fault},
   ]);
 });
+}

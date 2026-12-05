@@ -47,7 +47,7 @@ interface Mandate {
 }
 interface Assignment { id: string; botId: string; sessionId: string; state: string;
   attempt: number; createdAt?: number; updatedAt?: number; workItemId?: string }
-type RecoveryAction = 'orphan_running' | 'detached' | 'expired' | 'terminal_orphan' | 'inactive_orphan';
+type RecoveryAction = 'orphan_running' | 'detached' | 'expired' | 'revoked_authority' | 'terminal_orphan' | 'inactive_orphan';
 interface RecoveryInspection {
   ticketId:string; orchestrationId:string; revision:number; state:string;
   action:RecoveryAction|null;
@@ -57,6 +57,7 @@ const recoveryActionLabels: Record<RecoveryAction,string> = {
   orphan_running:'Running Demand lost its Team, Mandate or unique active assignment',
   detached:'Running Demand lost its native session or task thread',
   expired:'Native assignment exceeded its run or start budget',
+  revoked_authority:'Running Demand lost its native execution authority',
   terminal_orphan:'Terminal Demand retains an orphaned assignment',
   inactive_orphan:'Non-running Demand retains an orphaned assignment',
 };

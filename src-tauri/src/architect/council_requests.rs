@@ -491,6 +491,18 @@ fn native_task_candidate(
     {
         return Err("council_task_denied: artifact digest must be 64 lowercase hex characters.".into());
     }
+    // A local checkout and task digest do not authorize a foreign execution.
+    // Check persisted markers independently: a remote mirror may have no
+    // device marker, and an incoming machine thread is a distinct owner.
+    let foreign_execution: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
+             AND (remote_session IS NOT NULL OR cloud IS NOT NULL))
+         OR EXISTS(SELECT 1 FROM machine_threads WHERE session_id=?1)",
+        [session_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if foreign_execution {
+        return Err("council_task_denied: native task has a foreign execution context.".into());
+    }
     let session = store.session(session_id)?;
     if session.project_id != project_id || session.remote_device.is_some() {
         return Err("council_task_denied: native task owner or project does not match.".into());
@@ -647,9 +659,11 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
          )
          AND EXISTS (
              SELECT 1 FROM sessions WHERE id=?1 AND project_id=?7
-               AND remote_device IS NULL AND archived=0 AND task_stage<>'completed'
+               AND remote_device IS NULL AND remote_session IS NULL AND cloud IS NULL
+               AND archived=0 AND task_stage<>'completed'
                AND status NOT IN ('interrupted','error','completed','stopped','paused')
          )
+         AND NOT EXISTS (SELECT 1 FROM machine_threads WHERE session_id=?1)
          AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?1)
          AND NOT EXISTS (
              SELECT 1 FROM architect_requests
@@ -1024,7 +1038,9 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
                     OR json_extract(content,'$.request.cycleId')=?6
                 ) ELSE 1 END) = 1
          AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND project_id=?7 AND remote_device IS NULL
+                     AND remote_session IS NULL AND cloud IS NULL
                      AND archived=0 AND status NOT IN ('interrupted','error','paused','stopped'))
+         AND NOT EXISTS (SELECT 1 FROM machine_threads WHERE session_id=?2)
          AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?2)
          AND NOT EXISTS (SELECT 1 FROM architect_requests WHERE kind='council_child' AND worker_id=?2)
          AND NOT EXISTS (

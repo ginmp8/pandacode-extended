@@ -11902,6 +11902,30 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
                 rusqlite::params![owner, key],
             ).unwrap();
         }
+        // Local native authority cannot be inherited by a foreign execution
+        // context, even with no remote-device marker and an unchanged team.
+        for sql in [
+            "UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+            "UPDATE sessions SET cloud='{}' WHERE id=?1",
+        ] {
+            store.db.execute_batch("SAVEPOINT foreign_native_admission").unwrap();
+            assert_eq!(store.db.execute(sql, [&sid]).unwrap(), 1);
+            let denied = council_requests::admit_native_task(
+                &store, &sid, &project, "racing-task", &"a".repeat(64),
+            ).unwrap_err();
+            assert!(denied.contains("foreign execution context"), "{denied}");
+            assert_eq!(insert(), 0, "foreign execution revokes stale admission: {sql}");
+            store.db.execute_batch("ROLLBACK TO foreign_native_admission; RELEASE foreign_native_admission").unwrap();
+        }
+        store.db.execute(
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+            rusqlite::params![parent.id, sid],
+        ).unwrap();
+        assert!(council_requests::admit_native_task(
+            &store, &sid, &project, "racing-task", &"a".repeat(64),
+        ).unwrap_err().contains("foreign execution context"));
+        assert_eq!(insert(), 0, "machine-owned task cannot inherit local admission");
+        store.db.execute("DELETE FROM machine_threads WHERE session_id=?1", [&sid]).unwrap();
         // An isolated Channel thread can appear after preflight without a delivery.
         store.db.execute(
             "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
@@ -12165,6 +12189,29 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
             rusqlite::params![owner, conflict_key],
         ).unwrap();
     }
+    // A foreign execution binding revokes both read and atomic receipt
+    // authority, even if all frozen task policy and workspace fields match.
+    for sql in [
+        "UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+        "UPDATE sessions SET cloud='{}' WHERE id=?1",
+    ] {
+        store.db.execute_batch("SAVEPOINT foreign_native_receipt").unwrap();
+        assert_eq!(store.db.execute(sql, [&sid]).unwrap(), 1);
+        assert!(council_requests::inspect_native_task(
+            &store, &sid, &project, "racing-receipt", &"a".repeat(64), &request.request_id,
+        ).unwrap_err().contains("foreign execution context"));
+        assert_eq!(persist(), 0, "foreign execution revokes stale receipt: {sql}");
+        store.db.execute_batch("ROLLBACK TO foreign_native_receipt; RELEASE foreign_native_receipt").unwrap();
+    }
+    store.db.execute(
+        "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+        rusqlite::params![parent.id, sid],
+    ).unwrap();
+    assert!(council_requests::inspect_native_task(
+        &store, &sid, &project, "racing-receipt", &"a".repeat(64), &request.request_id,
+    ).unwrap_err().contains("foreign execution context"));
+    assert_eq!(persist(), 0, "machine-owned task cannot inherit local receipt authority");
+    store.db.execute("DELETE FROM machine_threads WHERE session_id=?1", [&sid]).unwrap();
     // An isolated Channel thread can appear after preflight without a delivery.
     store.db.execute(
         "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
@@ -18679,6 +18726,25 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                                     &artifact, &request.request_id,
                                 ).unwrap(), receipt);
                             }
+                        }
+
+                        // A previously issued receipt cannot authorize a
+                        // foreign machine/cloud execution with unchanged scores.
+                        for sql in [
+                            "UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+                            "UPDATE sessions SET cloud='{}' WHERE id=?1",
+                        ] {
+                            store.db.execute_batch("SAVEPOINT foreign_terminal_scope").unwrap();
+                            store.db.execute(sql, [&sid]).unwrap();
+                            assert!(council_requests::read_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).is_err(), "{mode}/{strategy:?}: foreign scope cannot replay a local receipt");
+                            store.db.execute_batch("ROLLBACK TO foreign_terminal_scope; RELEASE foreign_terminal_scope").unwrap();
+                            assert_eq!(council_requests::read_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).unwrap(), receipt);
                         }
 
                         // All nine root-only mode/strategy paths must revoke

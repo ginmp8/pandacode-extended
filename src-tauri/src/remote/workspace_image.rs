@@ -1,4 +1,4 @@
-//! Source-derived file-read policy for the active task.workspaceImage dispatcher.
+//! Source-derived file-read policy for the active workspace image and text-search dispatchers.
 //! Kept separate until the upstream file-method registry is integrated.
 use crate::Result;
 use std::path::{Path, PathBuf};
@@ -151,8 +151,8 @@ pub(super) fn allow_root(root: &Path, full: bool) -> Result<()> {
 /// Check the canonical target and read from one open handle. On Unix, compare the
 /// pre-open and opened file identity and refuse multiple hard links. The final-component
 /// no-follow and nonblocking flags reduce path-swap and FIFO risks; these checks do not
-/// make concurrent directory replacement impossible. Non-Unix retains the upstream
-/// metadata fallback, without Unix inode/link-count guarantees.
+/// make concurrent directory replacement impossible. Windows also checks the actual opened
+/// handle's link count and resolved path; other platforms retain the metadata fallback.
 fn open_checked(root: &Path, path: &str, full: bool, not_regular: &str) -> Result<(PathBuf, std::fs::File)> {
     let base = root.canonicalize().map_err(|e| e.to_string())?;
     let target = root.join(path).canonicalize().map_err(|e| e.to_string())?;
@@ -182,6 +182,8 @@ fn open_checked(root: &Path, path: &str, full: bool, not_regular: &str) -> Resul
     if !same_file(&opened, &checked) || target.canonicalize().ok().as_ref() != Some(&target) {
         return Err(FILE_CHANGED.into());
     }
+    #[cfg(windows)]
+    check_windows_handle(&file, &target)?;
     Ok((target, file))
 }
 
@@ -192,7 +194,13 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -221,12 +229,63 @@ fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn check_windows_handle(file: &std::fs::File, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        GETFINALPATHNAMEBYHANDLE_FLAGS,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file keeps the handle open and info is writable for this call.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| FILE_CHANGED.to_owned())?;
+    if info.nNumberOfLinks != 1 {
+        return Err(HARD_LINK_REFUSED.into());
+    }
+    let mut name = vec![0u16; target.as_os_str().encode_wide().count() + 2];
+    // SAFETY: the borrowed file keeps the handle open and name is a writable buffer.
+    let len = unsafe { GetFinalPathNameByHandleW(handle, &mut name, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
+    if len == 0 || len >= name.len() {
+        return Err(FILE_CHANGED.into());
+    }
+    let opened_path = std::ffi::OsString::from_wide(&name[..len]);
+    if Path::new(&opened_path) != target {
+        return Err(FILE_CHANGED.into());
+    }
+    Ok(())
+}
+
 /// Reads up to `limit` bytes from the handle; None when the file is (or grew) larger.
 fn read_bounded(file: std::fs::File, limit: u64) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// Search walks the project without following symlinks. Apply the same remote file policy as
+/// an image read before reading a match, including Git metadata aliases and actual link counts.
+pub(super) fn checked_search_file(root: &Path, path: &Path, full: bool, limit: u64) -> Option<Vec<u8>> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.components().any(|part| part.as_os_str().to_str().is_some_and(super::host::names_git_dir)) {
+        return None;
+    }
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let (target, file) = open_checked(root, relative.to_str()?, full, "Not a regular file.").ok()?;
+    // The search already admitted this canonical root. Refuse a root that moved or was
+    // replaced by a link between walking it and opening this file.
+    if !target.starts_with(root) || root.canonicalize().ok().as_deref() != Some(root) {
+        return None;
+    }
+    if file.metadata().ok()?.len() > limit {
+        return None;
+    }
+    read_bounded(file, limit).ok().flatten()
 }
 
 fn image_mime(target: &Path) -> Result<&'static str> {

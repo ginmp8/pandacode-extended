@@ -698,7 +698,7 @@ impl Run for Grep {
             crate::blocking(move || {
                 allow_root(&root, full)?;
                 // Hard-linked files are never read for a phone, as `files.read` refuses them.
-                let result = crate::workspace::search_text_for_phone(&root, &query, match_case, whole_word, regex)?;
+                let result = crate::workspace::search_text_for_phone(&root, &query, match_case, whole_word, regex, |root, path, limit| super::super::workspace_image::checked_search_file(root, path, full, limit))?;
                 let mut result = serde_json::to_value(result).map_err(|e| e.to_string())?;
                 if let Some(files) = result["files"].as_array_mut() {
                     let hidden = |path: &str| into_git(&root, path) || (!full && is_secret(&root, path));
@@ -1182,7 +1182,7 @@ mod tests {
             assert!(gate < body.find("read_page(").or_else(|| body.find("image_data_url_checked(")).unwrap(), "{method}: before reading");
         }
         // files.grep: a hard link named notes.txt pointing outside the project is never returned.
-        let found = crate::workspace::search_text_for_phone(&dir, "PRIVATE", true, false, false).unwrap();
+        let found = crate::workspace::search_text_for_phone(&dir, "PRIVATE", true, false, false, |root, path, limit| super::super::super::workspace_image::checked_search_file(root, path, true, limit)).unwrap();
         assert!(found.files.iter().all(|file| file.path != "notes.txt" && file.path != "via-link.txt"), "{:?}", found.files.iter().map(|f| &f.path).collect::<Vec<_>>());
         let grep = &source[source.find("impl Run for Grep").unwrap()..];
         assert!(grep[..grep.find("\n}\n").unwrap()].contains("search_text_for_phone("), "files.grep searches as a phone");

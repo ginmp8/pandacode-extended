@@ -39,8 +39,9 @@ export type DemoHandlers = Readonly<Record<string, DemoHandler>>;
 const { 'slash.list': slashList, 'slash.resolve': slashResolve, 'usage.get': usageGet, ...composerFeatures } = composer;
 const { 'terminal.list': terminalList, ...terminalFeatures } = terminal;
 const { 'orchestration.respond': orchestrationRespond, ...adminFeatures } = admin;
-export const DEMO_RECONCILED_CORE = { 'slash.list': slashList, 'slash.resolve': slashResolve, 'usage.get': usageGet, 'terminal.list': terminalList, 'orchestration.respond': orchestrationRespond } as const;
-export const DEMO_GROUPS: Readonly<Record<string, DemoHandlers>> = { threads, composer: composerFeatures, git, github, schedules, files, tools, terminal: terminalFeatures, admin: adminFeatures, design, projects, team, settings, rewind, search, rooms };
+const { 'files.grep': filesGrep, ...fileFeatures } = files;
+export const DEMO_RECONCILED_CORE = { 'slash.list': slashList, 'slash.resolve': slashResolve, 'usage.get': usageGet, 'terminal.list': terminalList, 'orchestration.respond': orchestrationRespond, 'files.grep': filesGrep } as const;
+export const DEMO_GROUPS: Readonly<Record<string, DemoHandlers>> = { threads, composer: composerFeatures, git, github, schedules, files: fileFeatures, tools, terminal: terminalFeatures, admin: adminFeatures, design, projects, team, settings, rewind, search, rooms };
 
 /** Every feature handler by method name; a name in two groups is a bug (tests/demo-host.test.ts). */
 export const DEMO_HANDLERS: ReadonlyMap<string, DemoHandler> = new Map(Object.values(DEMO_GROUPS).flatMap(group => Object.entries(group)));

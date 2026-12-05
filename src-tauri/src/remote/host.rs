@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
-pub(crate) const METHODS: [&str; 38] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "orchestration.respond", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 39] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "files.grep", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "orchestration.respond", "batch", "pair.redeem"];
 /// Only methods registered in the active native dispatcher are exposed.
 pub(crate) fn is_method(method: &str) -> bool {
     method == "host.hello" || METHODS.contains(&method)
@@ -177,6 +177,7 @@ pub(crate) enum Call {
     WorkerMessages { session_id: String, worker_id: String, after_id: i64, before_id: Option<i64>, limit: i64 },
     Attachment { session_id: String, id: String, variant: crate::attachments::Variant, offset: u64 },
     WorkspaceImage { session_id: String, path: String, variant: crate::attachments::Variant, offset: u64 },
+    FilesGrep(super::workspace_search::Grep),
     Send { session_id: String, text: String, image_ids: Vec<String> },
     PutImage(images::Chunk),
     SlashList { session_id: String, force: bool },
@@ -220,6 +221,7 @@ impl Call {
             Self::WorkerMessages { .. } => "task.workerMessages",
             Self::Attachment { .. } => "task.attachment",
             Self::WorkspaceImage { .. } => "task.workspaceImage",
+            Self::FilesGrep(_) => "files.grep",
             Self::Send { .. } => "task.send",
             Self::PutImage(_) => "image.put",
             Self::SlashList { .. } => "slash.list",
@@ -264,6 +266,7 @@ pub(crate) fn is_read_only_method(method: &str) -> bool {
             | "task.workerMessages"
             | "task.attachment"
             | "task.workspaceImage"
+            | "files.grep"
             | "task.pull"
             | "task.pullDiff"
             | "task.pullDetect"
@@ -531,6 +534,7 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
             let path = path_param(params, "path")?.ok_or("Missing path.")?;
             Call::WorkspaceImage { session_id: id_param(params, "sessionId")?, path, variant, offset }
         }
+        "files.grep" => Call::FilesGrep(super::workspace_search::Grep::parse(params)?),
         "task.send" => Call::Send { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")?, image_ids: images::ids_param(params)? },
         "image.put" => Call::PutImage(images::parse_chunk(params)?),
         "slash.list" => Call::SlashList { session_id: id_param(params, "sessionId")?, force: force_param(params)? },
@@ -1856,6 +1860,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 crate::attachments::chunk_reply(&bytes, &mime, offset)
             }).await
         }
+        Call::FilesGrep(grep) => grep.run(app, from).await,
         Call::PutImage(chunk) => images::put(app, from, chunk).await,
         Call::Send { session_id, text, image_ids } => {
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
@@ -5027,6 +5032,21 @@ mod tests {
         let source = include_str!("host.rs");
         let listing = source.split("Call::TerminalList => {").nth(1).unwrap();
         assert!(listing.find("if !full_access").unwrap() < listing.find("crate::terminal::output_list()").unwrap());
+    }
+
+    #[test]
+    fn file_grep_is_negotiated_read_only_and_validates_requests() {
+        let params = json!({"projectId":"p1","query":"needle","matchCase":true});
+        assert!(is_method("files.grep"));
+        assert!(is_read_only_method("files.grep"));
+        assert_eq!(super::super::grants::method_access("files.grep"), "view");
+        assert_eq!(hello_reply("9.9.9", false, "view")["methodAccess"]["files.grep"], "view");
+        assert_eq!(parse(true, "files.grep", &params).unwrap().method_name(), "files.grep");
+        assert!(parse(false, "files.grep", &params).is_err());
+        assert!(parse(true, "files.grep", &json!({"query":"needle"})).is_err());
+        assert!(parse(true, "files.grep", &json!({"projectId":"p1","query":" "})).is_err());
+        assert!(parse(true, "files.grep", &json!({"projectId":"p1","query":"needle","regex":"yes"})).is_err());
+        assert!(!is_method("files.write"), "the dormant write registry is not enabled");
     }
 
     #[test]

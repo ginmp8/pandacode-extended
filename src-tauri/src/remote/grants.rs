@@ -25,8 +25,8 @@ const MAX_TRIES: u8 = 5;
 pub(crate) const REDEEM: &str = "pair.redeem";
 const INVALID_CODE: &str = "That pairing code is not valid or has expired.";
 
-const VIEW: [&str; 21] = [
-    "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "projects.icons", "providers.list", "providers.models",
+const VIEW: [&str; 22] = [
+    "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "files.grep", "projects.icons", "providers.list", "providers.models",
     "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "slash.list", "usage.get", "batch", "host.hello",
 ];
 const CONTROL: [&str; 11] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect", "slash.resolve"];

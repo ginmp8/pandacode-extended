@@ -7,7 +7,7 @@ import { randomBytes, uuid } from './crypto.ts';
  * declared by their src/connect/api/<feature>.ts file with `registerMethods`, so this list never
  * needs editing for them. */
 export const METHODS = ['subscribe', 'tasks.list', 'projects.icons', 'providers.list', 'providers.models', 'task.start', 'task.startStatus', 'task.cancelStart',
-  'task.messages', 'task.team', 'task.workerMessages', 'task.attachment', 'task.workspaceImage', 'task.send', 'task.stop', 'task.teamResume', 'task.steer',
+  'task.messages', 'task.team', 'task.workerMessages', 'task.attachment', 'task.workspaceImage', 'files.grep', 'task.send', 'task.stop', 'task.teamResume', 'task.steer',
   'task.configure', 'approval.respond', 'input.respond', 'orchestration.respond', 'task.pull', 'task.pullDiff', 'task.pullMerge', 'task.pullDetect', 'task.changes', 'task.diff',
   'bots.list', 'bot.thread', 'bot.message', 'bot.pause', 'image.put', 'slash.list', 'slash.resolve', 'terminal.list', 'usage.get', 'batch', 'pair.redeem', 'host.hello'] as const;
 export type CoreMethod = (typeof METHODS)[number];

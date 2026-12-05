@@ -17,10 +17,13 @@ const PREVIEW_CHARS: usize = 300;
 const CONTEXT_BEFORE: usize = 40;
 const DEADLINE: Duration = Duration::from_secs(5);
 
-/// A new search in a folder supersedes the one still walking it; the UI only shows the latest query.
-fn generations() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
-    static LATEST: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    LATEST.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// A new search in a folder supersedes the one still walking it in the same origin.
+/// Phone requests must never cancel a desktop user's search.
+fn generations(phone: bool) -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+    static DESKTOP: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    static PHONE: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    let latest = if phone { &PHONE } else { &DESKTOP };
+    latest.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Debug, Serialize)]
@@ -50,19 +53,20 @@ pub fn search_text(
     whole_word: bool,
     regex: bool,
 ) -> Result<TextSearchResult, String> {
-    search_text_with(root, query, match_case, whole_word, regex, false)
+    search_text_with(root, query, match_case, whole_word, regex, false, |root, path| read_inside(root, path, false))
 }
 
-/// [`search_text`] for a phone (`files.grep`): files with more than one hard link are never
-/// read, as `files.read` refuses them (docs/remote-access.md, "No hard-linked files").
+/// [`search_text`] for a phone (`files.grep`), using the remote workspace's checked reader.
+/// The same handle-based path, scope and hard-link policy applies before any bytes are returned.
 pub fn search_text_for_phone(
     root: &Path,
     query: &str,
     match_case: bool,
     whole_word: bool,
     regex: bool,
+    read: impl Fn(&Path, &Path, u64) -> Option<Vec<u8>>,
 ) -> Result<TextSearchResult, String> {
-    search_text_with(root, query, match_case, whole_word, regex, true)
+    search_text_with(root, query, match_case, whole_word, regex, true, |root, path| read(root, path, MAX_FILE_BYTES))
 }
 
 fn search_text_with(
@@ -71,7 +75,8 @@ fn search_text_with(
     match_case: bool,
     whole_word: bool,
     regex: bool,
-    skip_links: bool,
+    phone: bool,
+    read: impl Fn(&Path, &Path) -> Option<Vec<u8>>,
 ) -> Result<TextSearchResult, String> {
     if query.is_empty() || query.len() > 512 || query.contains('\0') {
         return Err("Search text must be 1 to 512 bytes and contain no null characters.".into());
@@ -107,7 +112,7 @@ fn search_text_with(
         })
         .build();
     let generation = {
-        let mut latest = generations();
+        let mut latest = generations(phone);
         let next = latest.get(&root).copied().unwrap_or(0) + 1;
         latest.insert(root.clone(), next);
         next
@@ -116,7 +121,7 @@ fn search_text_with(
     let (mut files, mut total, mut scanned, mut entries, mut bytes_read) = (Vec::<TextFileMatches>::new(), 0, 0, 0usize, 0u64);
     for entry in walker.flatten() {
         // Directories count too, so a huge tree of empty folders still stops.
-        if generations().get(&root) != Some(&generation) {
+        if generations(phone).get(&root) != Some(&generation) {
             return Err("Search was replaced by a newer one.".into());
         }
         entries += 1;
@@ -132,7 +137,7 @@ fn search_text_with(
             files.sort_by(|a, b| a.path.cmp(&b.path));
             return Ok(TextSearchResult { files, truncated: true });
         }
-        let Some(bytes) = read_inside(&root, entry.path(), skip_links) else { continue };
+        let Some(bytes) = read(&root, entry.path()) else { continue };
         bytes_read += bytes.len() as u64;
         // Binary and non-UTF-8 files are skipped, as in VS Code's default search.
         if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -392,6 +397,18 @@ mod tests {
         assert!(f.search("needle", false, false, false).files.is_empty());
     }
 
+    #[test]
+    fn phone_searches_do_not_supersede_desktop_searches() {
+        let f = Fixture::new();
+        f.write("plain.txt", "needle");
+        let root = f.0.canonicalize().unwrap();
+        search_text(&root, "needle", false, false, false).unwrap();
+        let desktop_generation = generations(false).get(&root).copied();
+        search_text_for_phone(&root, "needle", false, false, false, |root, path, _| read_inside(root, path, true)).unwrap();
+        assert_eq!(generations(false).get(&root).copied(), desktop_generation);
+        assert!(generations(true).contains_key(&root));
+    }
+
     #[cfg(unix)]
     #[test]
     fn phone_searches_skip_hard_linked_files() {
@@ -401,7 +418,7 @@ mod tests {
         f.write("plain.txt", "needle");
         std::fs::hard_link(outside.0.join("id_rsa"), f.0.join("notes.txt")).unwrap();
         let paths = |result: TextSearchResult| result.files.into_iter().map(|file| file.path).collect::<Vec<_>>();
-        assert_eq!(paths(search_text_for_phone(&f.0, "needle", false, false, false).unwrap()), ["plain.txt"], "the hard link is never read for a phone");
+        assert_eq!(paths(search_text_for_phone(&f.0, "needle", false, false, false, |root, path, _| read_inside(root, path, true)).unwrap()), ["plain.txt"], "the hard link is never read for a phone");
         assert_eq!(paths(f.search("needle", false, false, false)), ["notes.txt", "plain.txt"], "the desktop's search is unchanged");
         assert!(read_inside(&f.0, &f.0.join("notes.txt"), true).is_none());
     }

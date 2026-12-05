@@ -369,7 +369,7 @@ fn lane(method: &str) -> Lane {
     match method {
         "task.start" => Lane::Start,
         "task.pullMerge" => Lane::Background,
-        "usage.get" | "slash.list" => Lane::SlowRead,
+        "usage.get" | "slash.list" | "files.grep" => Lane::SlowRead,
         "batch" | "task.cancelStart" => Lane::Read,
         method if host::is_read_only_method(method) => Lane::Read,
         _ => Lane::Ordered,
@@ -1220,6 +1220,7 @@ mod tests {
             assert_eq!(lane(method), Lane::Ordered, "{method}");
         }
         assert_eq!(lane("task.pullMerge"), Lane::Background);
+        assert_eq!(lane("files.grep"), Lane::SlowRead);
         // Cancelling and asking about a start overlap with it.
         for method in ["task.cancelStart", "task.startStatus", "subscribe", "batch"] {
             assert_eq!(lane(method), Lane::Read, "{method}");

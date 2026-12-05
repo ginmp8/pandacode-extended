@@ -172,15 +172,17 @@ test('reconciled core demo methods are advertised once and dispatch', async () =
   const { h } = host();
   const { demoHello, demoMethodAccess } = await import('../src/demo-host.ts');
   const methods = demoHello().methods;
-  for (const method of ['slash.list', 'slash.resolve', 'usage.get', 'terminal.list', 'orchestration.respond']) {
+  for (const method of ['slash.list', 'slash.resolve', 'usage.get', 'terminal.list', 'orchestration.respond', 'files.grep']) {
     assert.equal(methods.filter(name => name === method).length, 1, method);
   }
-  assert.deepEqual(['slash.list', 'slash.resolve', 'usage.get', 'terminal.list', 'orchestration.respond'].map(demoMethodAccess), ['view', 'control', 'view', 'full', 'full']);
+  assert.deepEqual(['slash.list', 'slash.resolve', 'usage.get', 'terminal.list', 'orchestration.respond', 'files.grep'].map(demoMethodAccess), ['view', 'control', 'view', 'full', 'full', 'view']);
   assert.ok(Array.isArray((await demoCall(h, 'mac', 'slash.list', { sessionId: 'a' }) as { commands: unknown[] }).commands));
   assert.ok(await demoCall(h, 'mac', 'slash.resolve', { sessionId: 'a', text: '/unknown' }));
   assert.ok((await demoCall(h, 'mac', 'usage.get', {}) as { ledger: unknown }).ledger);
   assert.ok(Array.isArray((await demoCall(h, 'mac', 'terminal.list', {}) as { terminals: unknown[] }).terminals));
   await assert.rejects(demoCall(h, 'mac', 'orchestration.respond', { requestId: 'missing-link', accept: false }), /This link request was already answered/);
+  const grep = await demoCall(h, 'mac', 'files.grep', { projectId: 'p', query: 'npm test' }) as { files: { path: string }[] };
+  assert.ok(grep.files.some(file => file.path === 'README.md'));
 });
 
 test('feature methods fall through to src/demo handlers; unknown ones answer Unknown method.', async () => {

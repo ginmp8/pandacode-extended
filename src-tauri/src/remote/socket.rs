@@ -943,7 +943,12 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
         return Err("PandaCode Connect is disabled.".into());
     }
     let build = config::build().ok_or("Remote access is not configured in this build.")?;
-    let token = remote(app).lock().token.clone().ok_or("Sign in to PandaCode Connect first.")?;
+    let (token, generation) = {
+        let state = remote(app);
+        let inner = state.lock();
+        if !inner.settings.connection_enabled { return Err("PandaCode Connect is disabled.".into()); }
+        (inner.token.clone().ok_or("Sign in to PandaCode Connect first.")?, inner.generation)
+    };
     let reply = match auth::relay(&build, &token, reqwest::Method::GET, "/v1/devices").await {
         Err(error) if error == auth::SIGNED_OUT => {
             sign_out_local(app, Some(&token));
@@ -955,17 +960,24 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
     {
         let state = remote(app);
         let mut inner = state.lock();
-        // An in-flight HTTP request may finish after Connect was disabled.
-        if !inner.settings.connection_enabled { return Ok(()); }
-        // Presence that arrived meanwhile is newer.
-        if !inner.presence {
-            inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
-            super::remember_names(&devices);
-            inner.devices = devices;
-        }
+        if !apply_refreshed_devices(&mut inner, generation, &token, devices) { return Ok(()); }
     }
     emit_presence(app);
     Ok(())
+}
+
+/// Accepts a successful HTTP refresh only in the connection context that requested it.
+fn apply_refreshed_devices(inner: &mut Inner, generation: u64, token: &str, devices: Vec<Device>) -> bool {
+    if !inner.settings.connection_enabled || inner.generation != generation || inner.token.as_deref() != Some(token) {
+        return false;
+    }
+    // Presence that arrived meanwhile is newer.
+    if !inner.presence {
+        inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
+        super::remember_names(&devices);
+        inner.devices = devices;
+    }
+    true
 }
 
 /// The pair key with a device, derived from its current presence key. Keys are cached
@@ -1367,6 +1379,41 @@ mod tests {
         }
         assert_eq!(jitter(s(0), 0.7), s(0));
         assert_eq!((jitter(s(8), 0.0), jitter(s(8), 1.0)), (s(6), s(10)));
+    }
+
+    #[test]
+    fn http_device_refresh_rejects_retired_connection_contexts() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        inner.subscribers.insert("refresh-current".into(), super::super::Subscriber::default());
+        let stale = || parse_devices(&[json!({"id": "refresh-stale"})]);
+        // Off/on may retain the same account token but always retires the connection generation.
+        assert!(!apply_refreshed_devices(&mut inner, 7, "current", stale()));
+        assert!(!apply_refreshed_devices(&mut inner, 8, "previous", stale()));
+        inner.settings.connection_enabled = false;
+        assert!(!apply_refreshed_devices(&mut inner, 8, "current", stale()));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(inner.subscribers.contains_key("refresh-current"));
+    }
+
+    #[test]
+    fn current_http_device_refresh_applies_before_presence_only() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-previous"})]);
+        inner.subscribers.insert("refresh-previous".into(), super::super::Subscriber::default());
+        let devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", devices));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(!inner.subscribers.contains_key("refresh-previous"));
+        apply_presence(&mut inner, &[json!({"id": "refresh-presence"})]);
+        let older_http = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", older_http));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-presence");
     }
 
     #[test]

@@ -2709,26 +2709,40 @@ fn review_observation(event: &EventEnvelope, raw: &serde_json::Value)
         return Ok(None);
     }
     let Some(review) = raw.pointer("/payload/review") else { return Ok(None); };
-    let (Some(id), Some(state), Some(commit)) =
-        (review.get("id"), review.get("state"), review.get("commit_id"))
-    else { return Ok(None); };
-    if id.is_null() || state.is_null() || commit.is_null() { return Ok(None); }
-    let id = id.as_i64().filter(|id| *id > 0)
-        .ok_or("Authenticated review has an invalid identity.")?;
-    let state = state.as_str().filter(|state| state.len() <= 32)
-        .ok_or("Authenticated review has an invalid state.")?.to_ascii_lowercase();
-    if !matches!(state.as_str(), "approved" | "changes_requested" | "commented" | "dismissed" | "pending") {
-        return Err("Authenticated review has an unsupported state.".into());
+    if review.is_null() { return Ok(None); }
+    if !review.is_object() {
+        return Err("Authenticated review metadata is not an object.".into());
     }
-    let commit = commit.as_str().filter(|sha| sha.len() == 40
-        && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or("Authenticated review has an invalid commit identity.")?.to_ascii_lowercase();
-    Ok(Some((id, state, commit)))
+    // Validate each supplied field before deciding whether the tuple is
+    // complete. A missing field must not mask malformed supplied evidence.
+    let id = review.get("id").filter(|value| !value.is_null())
+        .map(|value| value.as_i64().filter(|id| *id > 0)
+            .ok_or("Authenticated review has an invalid identity."))
+        .transpose()?;
+    let state = review.get("state").filter(|value| !value.is_null())
+        .map(|value| {
+            let state = value.as_str().filter(|state| state.len() <= 32)
+                .ok_or("Authenticated review has an invalid state.")?.to_ascii_lowercase();
+            if !matches!(state.as_str(), "approved" | "changes_requested" | "commented" | "dismissed" | "pending") {
+                return Err("Authenticated review has an unsupported state.");
+            }
+            Ok(state)
+        }).transpose()?;
+    let commit = review.get("commit_id").filter(|value| !value.is_null())
+        .map(|value| value.as_str().filter(|sha| sha.len() == 40
+            && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .ok_or("Authenticated review has an invalid commit identity."))
+        .transpose()?;
+    Ok(match (id, state, commit) {
+        (Some(id), Some(state), Some(commit)) => Some((id, state, commit)),
+        _ => None,
+    })
 }
 
 fn record_review_observation(
     tx: &rusqlite::Transaction<'_>, event: &EventEnvelope,
-    review: &ReviewObservation, duplicate: bool,
+    review: Option<&ReviewObservation>, duplicate: bool,
 ) -> Result<()> {
     if duplicate {
         let previous: Option<ReviewObservation> = tx.query_row(
@@ -2737,12 +2751,13 @@ fn record_review_observation(
             params![&event.source_id,&event.delivery_id],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional().map_err(|e| e.to_string())?;
-        if previous.as_ref().is_some_and(|old| old != review) {
+        if previous.as_ref().is_some_and(|old| Some(old) != review) {
             return Err("Authenticated review replay conflicts with its original observation.".into());
         }
         // A replay cannot retroactively attest missing legacy metadata.
         return Ok(());
     }
+    let Some(review) = review else { return Ok(()); };
     // GitHub's review ID identifies one review of one PR revision. Separate
     // source classes (created, updated, dismissed) may observe the same ID,
     // but must not relocate it to another thread or commit. Check only this
@@ -2918,10 +2933,10 @@ fn poll_authenticated_events_with_repository_id_scoped(
             &tx, &current_policy, event, signed_in, verified_self_actor,
         )?;
         record_authenticated_event_occurrence(&tx, event, *occurred_at, result.duplicate)?;
-        if result.decision == "observed_permitted" {
-            if let Some(review) = &review {
-                record_review_observation(&tx, event, review, result.duplicate)?;
-            }
+        if operator_id.is_some() && result.decision == "observed_permitted"
+            && event.event_kind.starts_with("pull_request_review.")
+        {
+            record_review_observation(&tx, event, review.as_ref(), result.duplicate)?;
         }
         if result.duplicate { duplicates += 1; }
         else {
@@ -8550,6 +8565,14 @@ mod tests {
         conflict[0]["payload"]["review"]["commit_id"] = serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(poll(&conflict).is_err());
         assert_eq!(source(&store, &src.id).unwrap().last_sequence, 5_000_189_991);
+        // A malformed supplied field cannot hide behind an absent tuple member.
+        let mut malformed = event.clone();
+        malformed[0]["id"] = serde_json::json!("5000189992");
+        malformed[0]["payload"]["review"] = serde_json::json!({"id":0,"state":"approved"});
+        let window = serde_json::json!([malformed[0].clone(), event[0].clone()]);
+        assert!(poll(&window).is_err());
+        assert_eq!(source(&store, &src.id).unwrap().last_sequence, 5_000_189_991);
+        assert_eq!(list_decisions(&store, &src.id, 10).unwrap().len(), 1);
         // A legacy receipt without a complete review identity remains unknown.
         let mut legacy = event.clone();
         legacy[0]["id"] = serde_json::json!("5000189992");
@@ -8790,14 +8813,21 @@ mod tests {
         fresh["id"] = serde_json::json!("5000085003");
         fresh["created_at"] = serde_json::json!((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339());
         fresh["payload"]["review"]["id"] = serde_json::json!(9003);
-        for variation in 0..5 {
+        for variation in 0..9 {
             let mut conflicting = original.clone();
             match variation {
                 0 => conflicting["payload"]["pull_request"]["number"] = serde_json::json!(99),
                 1 => conflicting["payload"]["review"]["state"] = serde_json::json!("changes_requested"),
                 2 => conflicting["created_at"] = serde_json::json!("2026-11-12T08:59:00Z"),
                 3 => conflicting["actor"] = serde_json::json!({"login":"other-bot","id":202}),
-                _ => conflicting["payload"]["action"] = serde_json::json!("updated"),
+                4 => conflicting["payload"]["action"] = serde_json::json!("updated"),
+                5 => { conflicting["payload"].as_object_mut().unwrap().remove("review"); }
+                6 => conflicting["payload"]["review"]["commit_id"] = serde_json::Value::Null,
+                7 => {
+                    conflicting["payload"]["review"]["commit_id"] = serde_json::Value::Null;
+                    conflicting["payload"]["review"]["id"] = serde_json::json!(-1);
+                }
+                _ => conflicting["payload"]["review"] = serde_json::json!("not an object"),
             }
             let window = serde_json::json!([fresh.clone(), unseen.clone(), conflicting]);
             assert!(poll_authenticated_events_with_repository_id_scoped(

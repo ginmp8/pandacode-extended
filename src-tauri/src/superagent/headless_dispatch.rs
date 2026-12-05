@@ -257,7 +257,12 @@ pub(super) fn initial_manual_request(store: &Store, ticket_id: &str) -> Result<O
          ORDER BY id LIMIT 1",
         [ticket_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    let Some(id) = marker else { return Ok(None); };
+    let Some(id) = marker else {
+        if by_key(store, ticket_id, MANUAL_INITIAL_KEY)?.is_some() {
+            return Err("Manual Demand dispatch authorization receipt missing.".into());
+        }
+        return Ok(None);
+    };
     let request = by_key(store, ticket_id, MANUAL_INITIAL_KEY)?
         .ok_or("Manual Demand initial dispatch receipt missing.")?;
     if request.id != id {
@@ -421,6 +426,15 @@ fn retire_invalid_authority(
           AND o.enabled=1 AND m.allowed_side_effects=0
           -- Native read-only admission requires the exact canonical grant.
           AND m.allowed_tools='[]'
+          -- Reserved intake keys cannot stand in for their exact native consent receipts.
+          AND (sa_headless_dispatch_requests.request_key<>'manual-create.initial'
+               OR EXISTS(SELECT 1 FROM sa_audit marker
+                         WHERE marker.ticket_id=t.id AND marker.kind='manual_dispatch_authorized'
+                           AND marker.detail=sa_headless_dispatch_requests.id))
+          AND (sa_headless_dispatch_requests.request_key<>'source-create.initial'
+               OR EXISTS(SELECT 1 FROM sa_audit marker
+                         WHERE marker.ticket_id=t.id AND marker.kind='source_dispatch_authorized'
+                           AND marker.detail=sa_headless_dispatch_requests.id))
           -- Match native admission: a modern strategy without its frozen profile is invalid.
           AND (NOT EXISTS(SELECT 1 FROM sa_ticket_strategies strategy WHERE strategy.ticket_id=t.id)
                OR EXISTS(SELECT 1 FROM sa_ticket_profiles profile WHERE profile.ticket_id=t.id))
@@ -811,6 +825,9 @@ fn enqueue_mode(
     }
     if key == OBSERVED_INITIAL_KEY && by_key(store,ticket_id,key)?.is_none() {
         return Err("This request key is reserved for native observed Demand intake.".into());
+    }
+    if key == MANUAL_INITIAL_KEY && by_key(store,ticket_id,key)?.is_none() {
+        return Err("This request key is reserved for native manual Demand intake.".into());
     }
     let request = enqueue_mode_in_transaction(store, &tx, ticket_id, revision, key, mode)?;
     tx.commit().map_err(|e|e.to_string())?;
@@ -1915,6 +1932,16 @@ mod stale_capacity_tests {
         let missing_budget = stage("missing-budget");
         let stale_budget = stage("stale-budget");
         let legacy = stage("legacy");
+        let mut unbound_manual = stage("unbound-manual");
+        let mut unbound_source = stage("unbound-source");
+        for (request, reserved) in [(&mut unbound_manual, MANUAL_INITIAL_KEY), (&mut unbound_source, OBSERVED_INITIAL_KEY)] {
+            // Emulate a receipt persisted by a legacy writer without native intake consent.
+            store.db.execute("UPDATE sa_headless_dispatch_requests SET request_key=?2 WHERE id=?1",
+                params![&request.id,reserved]).unwrap();
+            request.request_key = reserved.into();
+        }
+        assert!(initial_manual_request(&store, &unbound_manual.ticket_id).is_err());
+        assert!(initial_observed_request(&store, &unbound_source.ticket_id).is_err());
         assert_eq!(store.db.execute(
             "DELETE FROM sa_ticket_attempt_limits WHERE ticket_id=?1",
             [&missing_budget.ticket_id],
@@ -1980,7 +2007,7 @@ mod stale_capacity_tests {
         ).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(pending_batch(&reopened).unwrap().len(), 14);
+        assert_eq!(pending_batch(&reopened).unwrap().len(), 16);
         reopened.db.execute_batch("DROP TRIGGER fail_restart_dispatch_audit").unwrap();
         drop(reopened);
 
@@ -1999,6 +2026,8 @@ mod stale_capacity_tests {
             (&missing_profile, "Native dispatch authority no longer current"),
             (&missing_budget, "Native dispatch authority no longer current"),
             (&stale_budget, "Native dispatch authority no longer current"),
+            (&unbound_manual, "Native dispatch authority no longer current"),
+            (&unbound_source, "Native dispatch authority no longer current"),
         ] {
             let receipt = by_key(&reopened, &request.ticket_id, &request.request_key).unwrap().unwrap();
             assert_eq!(receipt.id, request.id);
@@ -2027,7 +2056,7 @@ mod stale_capacity_tests {
         assert_eq!(again.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE kind='headless_dispatch_rejected'",
             [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 13);
+        ).unwrap(), 15);
     }
 
     #[test]
@@ -2092,6 +2121,10 @@ mod stale_capacity_tests {
         let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let id = view["ticketId"].as_str().unwrap();
         let revision = view["revision"].as_i64().unwrap();
+        for reserved in [MANUAL_INITIAL_KEY, OBSERVED_INITIAL_KEY] {
+            assert!(enqueue(&store, id, revision, reserved).is_err());
+            assert!(by_key(&store, id, reserved).unwrap().is_none());
+        }
         let request = enqueue(&store, id, revision, "current").unwrap();
         assert_eq!(request.state, "pending");
         // Idempotent inspection of an existing key is not a new grant,

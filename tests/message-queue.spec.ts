@@ -1,5 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
-import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+import { expect, test as base, type Page } from '@playwright/test';
+import { PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -11,12 +11,14 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
   (window as any).__queueEmit('agent-event', event);
 }, event);
 
-test.beforeEach(async ({ page }) => {
-  await page.route('**/src/preview.ts*', async route => {
-    const response = await route.fetch(), source = await response.text();
-    const marker = /switch\s*\(command\)\s*\{/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
+// Preview boot is a fixture precondition, not part of the queue interaction budget.
+const test = base.extend<{ queueReady: void }>({
+  queueReady: [async ({ page }, use) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
@@ -36,19 +38,21 @@ test.beforeEach(async ({ page }) => {
         return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
       }
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
-  });
-  await page.addInitScript(() => { (window as any).__holdAgent = true; });
-  // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
-  await withPreviewBootDiagnostics(page, async () => {
-    await page.goto('/');
-    // Queue scenarios drive the known local preview task, not the default-selection policy.
-    // Select it through the same UI as a user and wait for its own composer to be mounted.
-    await page.locator('.task-item[data-id="session-1"]').click();
-    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
-    await expect(prompt(page)).toBeEnabled();
-  });
-  await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);
+      await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
+    });
+    await page.addInitScript(() => { (window as any).__holdAgent = true; });
+    // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
+    await withPreviewBootDiagnostics(page, async () => {
+      await page.goto('/');
+      // Queue scenarios drive the known local preview task, not the default-selection policy.
+      // Select it through the same UI as a user and wait for its own composer to be mounted.
+      await page.locator('.task-item[data-id="session-1"]').click();
+      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await expect(prompt(page)).toBeEnabled();
+    });
+    await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
 });
 
 async function startRun(page: Page): Promise<void> {

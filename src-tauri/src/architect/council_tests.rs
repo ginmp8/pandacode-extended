@@ -13179,11 +13179,106 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
             rusqlite::params![sid, pin_key, pin.0, pin.1, pin.2],
         ).unwrap();
     }
+    // Both child-local grants can be internally valid while their worker IDs
+    // collide across the root hierarchy. Exercise this before admission to
+    // the provider and again at the callback boundary of a real native launch.
+    let assert_sibling_collision = |store: &Store, root: &TeamSnapshot, running: Option<(&str, &Admission)>| {
+        let views = child_council::inspect(store, root).unwrap();
+        assert_eq!(views.len(), 2);
+        let first = load(store, &views[0].child_session_id).unwrap().unwrap();
+        let mut second = load(store, &views[1].child_session_id).unwrap().unwrap();
+        let original: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&second.session_id], |row| row.get(0),
+        ).unwrap();
+        let old = second.workers[0].clone();
+        let alias = first.workers[0].id.clone();
+        assert_ne!(alias, old.id);
+        let old_key = format!("native-reviewer-authority:{}", old.id);
+        let new_key = format!("native-reviewer-authority:{alias}");
+        let original_grant: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&second.session_id, &old_key], |row| row.get(0),
+        ).unwrap();
+        let forged = &mut second.workers[0];
+        forged.id = alias.clone();
+        let binding = forged.reviewer_binding.as_mut().unwrap();
+        binding.seat_id = alias.clone();
+        let (prefix, _) = binding.artifact_revision.rsplit_once(':').unwrap();
+        binding.artifact_revision = format!("{prefix}:{alias}");
+        let forged = forged.clone();
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![&second.session_id, &old.session_id, &alias],
+        ).unwrap();
+        store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&second.session_id, &old_key],
+        ).unwrap();
+        let binding = forged.reviewer_binding.as_ref().unwrap();
+        reviewer_security::record_native_child_authority(
+            store, &second.session_id, binding, &forged.assignment,
+        ).unwrap();
+        binding.validate(&second, &forged).unwrap();
+        reviewer_security::validate_recorded_child_authority(
+            store, &second.session_id, binding, &forged.assignment,
+        ).unwrap();
+        let forged_content = serde_json::to_string(&second).unwrap();
+        store.db.execute(
+            "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+            rusqlite::params![&second.session_id, &forged_content],
+        ).unwrap();
+        let denied = child_council::next_leaf_launch(store, &std::collections::HashMap::new(), root)
+            .err().expect("a sibling alias must block native provider launch");
+        assert!(denied.contains("aliases a sibling Council reviewer"), "{denied}");
+        if let Some((sid, admission)) = running {
+            let denied = child_council::authorize_leaf(store, sid, admission).unwrap_err();
+            assert!(denied.contains("aliases a sibling Council reviewer"), "{denied}");
+        }
+        let after: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&second.session_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(after, forged_content, "denial must not consume or alter sibling review state");
+        assert!(child_council::inspect(store, root).is_err());
+        // Restore the exact original native ownership, grant and team before
+        // exercising the positive, independent review/callback path below.
+        store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&second.session_id, &new_key],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![&second.session_id, &old.session_id, &old.id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,?2,'reviewer_authority',?3,?4)",
+            rusqlite::params![&second.session_id, &old_key, &original_grant, &old.id],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+            rusqlite::params![&second.session_id, &original],
+        ).unwrap();
+        assert!(child_council::inspect(store, root).is_ok());
+        if let Some((sid, admission)) = running {
+            child_council::authorize_leaf(store, sid, admission).unwrap();
+        }
+    };
+    {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        assert_sibling_collision(&store, &root, None);
+    }
     // A single scored leaf is not a child receipt or a parent vote.
     for completed in 1..=4 {
         let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
         {
             let store = state.store.lock().unwrap();
+            if completed == 1 {
+                let root = load(&store, &sid).unwrap().unwrap();
+                assert_sibling_collision(&store, &root, Some((&launch.sid, &launch.admission)));
+            }
             store.message(&launch.sid, "assistant",
                 "Council findings JSON: [{\"severity\":\"low\",\"category\":\"tests\",\"title\":\"Leaf review note\",\"explanation\":\"Independent review observation\"}]\nCouncil score: 9.5/10").unwrap();
         }

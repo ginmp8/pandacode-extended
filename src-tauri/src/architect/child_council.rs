@@ -1188,6 +1188,26 @@ fn validate_admitted(
     if root_identity_collision {
         return Err("child_council_stale: native child leaf aliases a root worker identity.".into());
     }
+    // Native ownership keys are scoped to each parent. A sibling can therefore
+    // carry the same worker ID under an independently valid grant. Reject that
+    // collision before any launch or callback, not only at root aggregation.
+    let reservation_prefix = format!("native-council-child:{}:", root.council_since);
+    let sibling_identity_collision: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM architect_workers AS leaf
+         JOIN architect_workers AS sibling_leaf ON sibling_leaf.worker_id=leaf.worker_id
+             AND sibling_leaf.parent_session_id<>leaf.parent_session_id
+         JOIN architect_workers AS sibling_owner ON sibling_owner.session_id=sibling_leaf.parent_session_id
+             AND sibling_owner.parent_session_id=?1
+         JOIN architect_requests AS reservation ON reservation.parent_session_id=?1
+             AND reservation.worker_id=sibling_owner.session_id
+             AND reservation.kind='council_child' AND substr(reservation.key,1,length(?3))=?3
+         WHERE leaf.parent_session_id=?2)",
+        params![root.session_id, record.child_session_id, reservation_prefix],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if sibling_identity_collision {
+        return Err("child_council_stale: native leaf identity aliases a sibling Council reviewer.".into());
+    }
     let coordinator = store.session(&record.child_session_id)?;
     let policy = team.config.council.as_ref().ok_or_else(invalid)?;
     let user_lenses = if policy.criteria_source == super::council::CouncilCriteriaSource::User {

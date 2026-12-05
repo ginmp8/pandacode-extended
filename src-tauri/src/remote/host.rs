@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
-pub(crate) const METHODS: [&str; 37] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 38] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "orchestration.respond", "batch", "pair.redeem"];
 /// Only methods registered in the active native dispatcher are exposed.
 pub(crate) fn is_method(method: &str) -> bool {
     method == "host.hello" || METHODS.contains(&method)
@@ -198,6 +198,7 @@ pub(crate) enum Call {
     BotThread { bot_id: String },
     BotMessage { bot_id: String, text: String },
     BotPause { bot_id: String, paused: bool },
+    OrchestrationRespond(super::orchestrate::links::RemoteResponse),
     Batch(Vec<std::result::Result<Call, String>>),
 }
 
@@ -240,6 +241,7 @@ impl Call {
             Self::BotThread { .. } => "bot.thread",
             Self::BotMessage { .. } => "bot.message",
             Self::BotPause { .. } => "bot.pause",
+            Self::OrchestrationRespond(_) => "orchestration.respond",
             Self::Batch(_) => "batch",
         }
     }
@@ -563,6 +565,7 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         "bot.thread" => Call::BotThread { bot_id: id_param(params, "botId")? },
         "bot.message" => Call::BotMessage { bot_id: id_param(params, "botId")?, text: text_param(params, "text")? },
         "bot.pause" => Call::BotPause { bot_id: id_param(params, "botId")?, paused: params.get("paused").and_then(Value::as_bool).ok_or("Missing paused.")? },
+        "orchestration.respond" => Call::OrchestrationRespond(super::orchestrate::links::RemoteResponse::parse(params)?),
         "batch" => Call::Batch(batch_calls(params)?),
         _ => return Err("Unknown method.".into()),
     })
@@ -2057,6 +2060,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let _ = app.emit("bots-changed", ());
             Ok(json!({}))
         }
+        Call::OrchestrationRespond(response) => response.run(app, full_access).await,
         Call::Batch(_) => Err("Nested batch calls are not supported.".into()),
     }
 }
@@ -5023,6 +5027,29 @@ mod tests {
         let source = include_str!("host.rs");
         let listing = source.split("Call::TerminalList => {").nth(1).unwrap();
         assert!(listing.find("if !full_access").unwrap() < listing.find("crate::terminal::output_list()").unwrap());
+    }
+
+    #[test]
+    fn orchestration_respond_is_validated_and_requires_a_full_device_grant() {
+        let method = "orchestration.respond";
+        assert!(is_method(method));
+        assert!(!is_read_only_method(method));
+        assert_eq!(super::super::grants::method_access(method), "full");
+        assert_eq!(hello_reply("9.9.9", false, "full")["methodAccess"][method], "full");
+        let decline = json!({"requestId":"r1","accept":false});
+        assert_eq!(parse(true, method, &decline).unwrap().method_name(), method);
+        assert!(parse(false, method, &decline).is_err());
+        let accept = json!({"requestId":"r1","accept":true,"deviceId":"d1","access":"ask"});
+        assert_eq!(parse(true, method, &accept).unwrap().method_name(), method);
+        for invalid in [
+            json!({"requestId":"r1"}),
+            json!({"requestId":"r1","accept":true,"access":"ask"}),
+            json!({"requestId":"r1","accept":true,"deviceId":"d1","access":"owner"}),
+            json!({"requestId":"bad id","accept":false}),
+        ] {
+            assert!(parse(true, method, &invalid).is_err(), "{invalid}");
+        }
+        assert!(parse(true, "batch", &json!({"calls":[{"method":method,"params":accept}]})).is_err());
     }
 
     #[test]

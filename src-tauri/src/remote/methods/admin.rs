@@ -612,47 +612,15 @@ impl Run for Frame {
 // ---- orchestration.respond ----
 
 #[derive(Debug)]
-struct Respond {
-    request_id: String,
-    /// Accept: the computer to link and its access (`read`, `ask` or `full`). None declines.
-    link: Option<(String, String)>,
-}
+struct Respond(crate::remote::orchestrate::links::RemoteResponse);
 
 fn parse_respond(params: &Value) -> Result<Box<dyn Run>> {
-    let request_id = id_param(params, "requestId")?;
-    let link = if bool_param(params, "accept")? {
-        let access = params["access"].as_str().filter(|a| matches!(*a, "read" | "ask" | "full")).ok_or("Choose read, ask or full access.")?;
-        Some((id_param(params, "deviceId")?, access.to_owned()))
-    } else {
-        None
-    };
-    Ok(Box::new(Respond { request_id, link }))
-}
-
-/// Why a phone may not give another computer `full` access over this one.
-const LINK_NEEDS_FULL_ACCESS: &str = "Turn on Full access for remote tasks on this computer to link another computer with full access.";
-
-/// A link with `full` access lets the other computer run tasks here without approval, which
-/// a phone may only grant while the host lets remote tasks run with Full access.
-fn allow_link_access(access: Option<&str>, full_access: bool) -> Result<()> {
-    if access == Some("full") && !full_access {
-        return Err(LINK_NEEDS_FULL_ACCESS.into());
-    }
-    Ok(())
+    Ok(Box::new(Respond(crate::remote::orchestrate::links::RemoteResponse::parse(params)?)))
 }
 
 impl Run for Respond {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
-        Box::pin(async move {
-            allow_link_access(self.link.as_ref().map(|(_, access)| access.as_str()), ctx.full_access)?;
-            if self.link.is_some() && !ctx.full_access {
-                let (store, id) = (ctx.state().store.clone(), self.request_id.clone());
-                crate::blocking(move || crate::remote::orchestrate::links::allow_remote_accept(&*store.lock().map_err(|e| e.to_string())?, &id, false)).await?;
-            }
-            let (device, access) = self.link.map_or((None, None), |(device, access)| (Some(device), Some(access)));
-            let status = crate::remote::orchestrate::links::orchestration_link_respond(ctx.app.clone(), self.request_id, device, access).await?;
-            Ok(json!({"orchestration": status}))
-        })
+        Box::pin(self.0.run(ctx.app, ctx.full_access))
     }
 }
 
@@ -797,6 +765,7 @@ mod tests {
 
     #[test]
     fn linking_with_full_access_needs_full_access_for_remote_tasks() {
+        use crate::remote::orchestrate::links::{allow_link_access, LINK_NEEDS_FULL_ACCESS};
         assert_eq!(allow_link_access(Some("full"), false).unwrap_err(), LINK_NEEDS_FULL_ACCESS);
         assert!(allow_link_access(Some("full"), true).is_ok());
         for access in [Some("read"), Some("ask"), None] {

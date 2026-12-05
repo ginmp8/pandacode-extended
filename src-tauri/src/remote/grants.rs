@@ -33,7 +33,7 @@ const CONTROL: [&str; 11] = ["task.send", "task.steer", "task.stop", "task.teamR
 /// Needs `full`: starting work, merging, and acting as a bot. Anything not listed anywhere
 /// is `full`-only too.
 #[cfg(test)]
-const FULL_ONLY: [&str; 5] = ["task.start", "task.pullMerge", "bot.message", "bot.pause", "terminal.list"];
+const FULL_ONLY: [&str; 6] = ["task.start", "task.pullMerge", "bot.message", "bot.pause", "terminal.list", "orchestration.respond"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

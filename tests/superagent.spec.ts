@@ -5047,6 +5047,8 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
     let decision={id:'human-review',orchestrationId:'team-b',objective:'Review release evidence',
       state:'waiting_approval',revision:7,updatedAt:2000,
       evidence:'Evidence <img src=x onerror=alert(1)> not executable'};
+    let council={id:'council-review',orchestrationId:'team-a',objective:'Council pending',
+      state:'waiting_review',revision:4,updatedAt:1000,evidence:'Council artifact A'};
     (window as unknown as {saGlobalReviewTest:{trace:Trace[];setMode:(next:Mode)=>void}})
       .saGlobalReviewTest={trace,setMode:next=>{mode=next;reads=0;}};
     mountSuperagent(host,async(command,args)=>{
@@ -5064,10 +5066,13 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
       if(command==='superagent_tickets')return [] as never;
       if(command==='superagent_review_inbox')return [
         ...(decision.state==='waiting_approval'?[{...decision}]:[]),
-        {id:'council-review',orchestrationId:'team-a',objective:'Council pending',
-          state:'waiting_review',revision:4,updatedAt:1000},
+        ...(council.state==='waiting_review'?[{...council}]:[]),
       ] as never;
       if(command==='superagent_snapshot'){
+        if(args?.ticketId==='council-review')return {ticket:{...council},
+          mandate:{actor:'operator',authorizationId:'manual',policyRevision:2,projectId:'project',
+            expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+          finalizationGate:'council_required',assignments:[],activity:[]} as never;
         if(args?.ticketId!=='human-review')throw Error('Foreign Ticket read');
         reads++;
         const stale=mode==='stale-first'||(mode==='stale-confirm'&&reads>=2);
@@ -5077,6 +5082,12 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
           assignments:[],activity:[]} as never;
       }
       if(command==='superagent_reject'){
+        if(args?.ticketId===council.id){
+          if(args?.expectedRevision!==council.revision||args?.reason!=='Correct Council artifact'||
+              args?.continueIndependent!==undefined)throw Error('Unexpected Council rejection');
+          council={...council,state:'blocked',revision:council.revision+1};
+          return {...council} as never;
+        }
         if(mode==='native-denied')throw Error('Native revision CAS denied');
         if(args?.ticketId!==decision.id||args?.expectedRevision!==decision.revision||
             args?.reason!=='Incorrect evidence')throw Error('Unexpected native rejection');
@@ -5140,6 +5151,20 @@ test('cross-Team native review rejection is evidence-bound, revision-guarded and
   expect(calls.filter(item=>item.command==='superagent_reject')[0]?.args?.continueIndependent).toBeUndefined();
   expect(calls.filter(item=>item.command==='superagent_reject')[1]?.args)
     .toMatchObject({ticketId:'human-review',expectedRevision:7,reason:'Incorrect evidence',continueIndependent:true});
+  await inbox.getByRole('button',{name:'Request changes',exact:true}).click();
+  await expect(form).toContainText('Council artifact A');
+  await expect(form.getByRole('checkbox',{name:/Continue independent reviewed WorkItems/})).toHaveCount(0);
+  await form.getByRole('textbox',{name:'Reason for rejecting evidence'}).fill('Correct Council artifact');
+  await form.getByRole('button',{name:'Review rejection'}).click();
+  await host.getByRole('alertdialog').getByRole('button',{name:'Confirm'}).click();
+  await expect(inbox.getByRole('button',{name:'Request changes',exact:true})).toHaveCount(0);
+  calls=await page.evaluate(()=>
+    (window as unknown as {saGlobalReviewTest:{trace:{command:string;args?:Record<string,unknown>}[]}})
+      .saGlobalReviewTest.trace);
+  expect(calls.filter(item=>item.command==='superagent_reject')).toHaveLength(3);
+  expect(calls.filter(item=>item.command==='superagent_reject')[2]?.args)
+    .toMatchObject({ticketId:'council-review',expectedRevision:4,reason:'Correct Council artifact'});
+  expect(calls.filter(item=>item.command==='superagent_reject')[2]?.args?.continueIndependent).toBeUndefined();
   expect(calls.some(item=>/superagent_accept|dispatch|effect_reserve|council_pass/.test(item.command)))
     .toBe(false);
 });

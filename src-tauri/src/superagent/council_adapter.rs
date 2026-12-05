@@ -174,7 +174,8 @@ pub(super) fn requires_task_review(
     store: &Store, ticket_id: &str, worker_session_id: &str,
 ) -> Result<bool> {
     let frozen: bool = store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_council_targets WHERE ticket_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM sa_council_targets WHERE ticket_id=?1)
+           OR EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='council_evidence_rejected')",
         [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if frozen { return Ok(true); }
@@ -511,6 +512,66 @@ mod tests {
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1
              AND kind='human_accepted'", [&ticket.id], |r| r.get::<_, i64>(0),
         ).unwrap(), 0);
+    }
+
+    #[test]
+    fn council_pending_evidence_can_be_rejected_without_grant_or_finalization() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Council correction".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute("UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id]).unwrap();
+        let (ticket, launched) = superagent::admit(
+            &mut store, &cfg.id, "Review artifact", "council-correction", false,
+        ).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        assert!(superagent::on_run_finished(&store, &session, true, "Artifact A").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_review");
+        assert!(superagent::reject(&store, &ticket.id, waiting.revision - 1, "Correct it").is_err());
+        assert!(superagent::reject(&store, &ticket.id, waiting.revision, " ").is_err());
+        assert!(superagent::reject_with_continuation(
+            &store, &ticket.id, waiting.revision, "Correct it", true,
+        ).is_err());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        let result = superagent::headless_reject_ticket(
+            &store.path, &ticket.id, waiting.revision, "Correct it",
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(receipt["state"], "blocked");
+        let blocked = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(blocked.revision, waiting.revision + 1);
+        assert_eq!(blocked.evidence, waiting.evidence);
+        assert!(superagent::reject(&store, &ticket.id, waiting.revision, "Replay").is_err());
+        assert!(!superagent::on_run_finished(&store, &session, true, "Late success").unwrap());
+        assert!(superagent::accept(&store, &ticket.id, blocked.revision).is_err());
+        let reopened = Store::open(&store.path).unwrap();
+        let detail: String = reopened.db.query_row(
+            "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='council_evidence_rejected'",
+            [&ticket.id], |row| row.get(0),
+        ).unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["actor"], "local-user");
+        assert_eq!(detail["rejectedRevision"], waiting.revision);
+        assert_eq!(detail["reason"], "Correct it");
+        assert_eq!(detail["artifactSha256"], sha256(b"Artifact A"));
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        // The durable decision keeps review required even if an old advisory
+        // target is lost; it cannot authorize a manual approval on a new session.
+        reopened.db.execute("DELETE FROM sa_council_targets WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        assert!(requires_task_review(&reopened, &ticket.id, "future-session").unwrap());
     }
 
     #[test]

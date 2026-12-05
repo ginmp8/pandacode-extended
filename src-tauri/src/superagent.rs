@@ -5998,14 +5998,56 @@ fn reject_with_continuation(
         return Err("Provide a nonempty rejection reason of at most 500 bytes.".into());
     }
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ticket = get_ticket(store, ticket_id)?;
+    if ticket.revision != expected_revision
+        || !matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review") {
+        return Err("Task is not awaiting a decision at the expected revision.".into());
+    }
+    let council_detail = if ticket.state == "waiting_review" {
+        use sha2::{Digest, Sha256};
+        // Negative decisions cannot grant or launch work or waive Council.
+        if continue_independent || has_unsettled_assignment(store, &ticket)? {
+            return Err("Council evidence rejection requires settled work and cannot continue automatically.".into());
+        }
+        let evidence = ticket.evidence.as_deref().filter(|text| !text.is_empty())
+            .ok_or("Council evidence is missing.")?;
+        let original: Option<(String, String)> = tx.query_row(
+            "SELECT a.id,a.session_id FROM sa_assignments a
+             JOIN sa_assignment_worker_authority authority ON authority.assignment_id=a.id
+               AND authority.worker_bot_id=a.bot_id
+             JOIN sessions s ON s.id=a.session_id
+             JOIN sa_tickets t ON t.id=a.ticket_id AND s.project_id=t.project_id
+             WHERE a.ticket_id=?1 AND a.state='finished' AND a.result=?2
+               AND a.attempt=(SELECT MAX(n.attempt) FROM sa_assignments n WHERE n.ticket_id=a.ticket_id)",
+            params![ticket_id,evidence], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        let (assignment_id, session_id) = original.ok_or("Original Council artifact assignment is missing.")?;
+        if !assignment_thread_current(store, &session_id, ticket_id)?
+            || !council_adapter::requires_task_review(store, ticket_id, &session_id)? {
+            return Err("Original Council artifact identity is no longer current.".into());
+        }
+        Some(serde_json::json!({
+            "actor":"local-user","assignmentId":assignment_id,
+            "rejectedRevision":expected_revision,"reason":reason,
+            "artifactSha256":format!("{:x}",Sha256::digest(evidence.as_bytes())),
+        }).to_string())
+    } else { None };
     let now = storage::now();
     let changed = tx.execute(
         "UPDATE sa_tickets SET state='blocked',revision=revision+1,updated_at=?3
-         WHERE id=?1 AND state='waiting_approval' AND revision=?2",
-        params![ticket_id,expected_revision,now],
+         WHERE id=?1 AND state=?4 AND revision=?2",
+        params![ticket_id,expected_revision,now,&ticket.state],
     ).map_err(|e| e.to_string())?;
     if changed != 1 {
         return Err("Task is not awaiting a decision at the expected revision.".into());
+    }
+    if let Some(detail) = council_detail {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'council_evidence_rejected',?2,?3)",
+            params![ticket_id,detail,now],
+        ).map_err(|e| e.to_string())?;
+        headless_dispatch::reject_stale_pending(&tx, ticket_id, now)?;
     }
     // Pin the local rejection to the exact finished WorkItem attempt. Keep
     // the existing plain rejection audit for legacy callers and UI history.

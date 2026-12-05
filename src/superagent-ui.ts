@@ -299,7 +299,7 @@ let demandArchived = false;
   // Human rejection is scoped to one native review receipt, never to a board label.
   const independentContinuationChoice = '<label><input type="checkbox" name="continueIndependent"> Continue independent reviewed WorkItems (if eligible)</label>' +
     '<p>Optional: only unattempted items from the same previously authorized plan; no retry, grant or approval. Otherwise the Demand stays blocked.</p>';
-  let globalRejection: {id:string; teamId:string; revision:number; evidence:string | null; filter:string} | null = null;
+  let globalRejection: {id:string; teamId:string; revision:number; evidence:string | null; filter:string; state:string} | null = null;
   let globalAcceptance: {id:string; teamId:string; revision:number; evidence:string; filter:string} | null = null;
   let globalDemandLayout: 'board' | 'list' = 'board';
   let selected = '', busy = false, loading = true, error = '', feedback = '', importText = '';
@@ -1745,11 +1745,12 @@ let demandArchived = false;
           (item.state === 'waiting_approval'
             ? '<button type="button" data-sa-global-accept="' + safe(item.id) +
               '">Accept evidence</button><button type="button" data-sa-global-reject="' +
-              safe(item.id) + '">Reject evidence</button>' : '') + '</li>').join('') ||
+              safe(item.id) + '">Reject evidence</button>' : '<button type="button" data-sa-global-reject="' +
+              safe(item.id) + '">Request changes</button>') + '</li>').join('') ||
           '<li>No native Tickets currently awaiting a decision.</li>') + '</ul>' +
           (capturedRejection && reviewQueue.some(row => row.id === capturedRejection.id &&
               row.orchestrationId === capturedRejection.teamId &&
-              row.revision === capturedRejection.revision && row.state === 'waiting_approval')
+              row.revision === capturedRejection.revision && row.state === capturedRejection.state)
             ? '<form data-sa-form="global-review-reject" class="sa-global-review-reject" ' +
               'aria-label="Reject native Demand evidence"><h4>Reject Demand ' +
               safe(capturedRejection.id) + '</h4><p>Original Team ' +
@@ -1764,7 +1765,7 @@ let demandArchived = false;
                 ? '<p>Evidence truncated. Open Demand to inspect the complete native record.</p>' : '') +
               '<label>Reason for rejecting evidence<textarea name="reason" rows="3" ' +
               'maxlength="500" required></textarea></label>' +
-              independentContinuationChoice +
+              (capturedRejection.state === 'waiting_approval' ? independentContinuationChoice : '') +
               '<div class="sa-actions"><button type="submit" class="primary-button">' +
               'Review rejection</button><button type="button" ' +
               'data-sa-global-reject-cancel>Cancel rejection</button></div></form>'
@@ -2992,7 +2993,7 @@ let demandArchived = false;
     }
     if (target.dataset.saGlobalReject) {
       const row = reviewQueue.find(item => item.id === target.dataset.saGlobalReject);
-      if (!row || row.state !== 'waiting_approval' || busy ||
+      if (!row || !['waiting_approval','waiting_review'].includes(row.state) || busy ||
           (reviewTeamFilter && row.orchestrationId !== reviewTeamFilter)) return;
       void work(async () => {
         // Index rows are untrusted until an exact native Ticket snapshot agrees.
@@ -3001,12 +3002,12 @@ let demandArchived = false;
         if (snapshot.ticket.id !== row.id ||
             snapshot.ticket.orchestrationId !== row.orchestrationId ||
             snapshot.ticket.revision !== row.revision ||
-            snapshot.ticket.state !== 'waiting_approval') {
+            snapshot.ticket.state !== row.state) {
           throw new Error('Native review decision changed; refresh the inbox before rejecting.');
         }
         globalAcceptance = null;
         globalRejection = {id:row.id, teamId:row.orchestrationId,
-          revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter};
+          revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter, state:row.state};
       });
       return;
     }
@@ -4279,13 +4280,13 @@ let demandArchived = false;
           !reviewQueue.some(item => item.id === currentDecision.id &&
             item.orchestrationId === currentDecision.teamId &&
             item.revision === currentDecision.revision &&
-            item.state === 'waiting_approval')) return;
+            item.state === currentDecision.state)) return;
       if (!reason || new TextEncoder().encode(reason).length > 500 ||
           Array.from(reason).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
         error = 'Enter a nonempty rejection reason of at most 500 bytes without control characters.';
         render(); return;
       }
-      const continueIndependent=data.has('continueIndependent');
+      const continueIndependent=currentDecision.state === 'waiting_approval' && data.has('continueIndependent');
       ask('Reject native evidence for Demand ' + currentDecision.id +
         ' at revision ' + currentDecision.revision +
         (continueIndependent
@@ -4300,7 +4301,7 @@ let demandArchived = false;
         if (fresh.ticket.id !== currentDecision.id ||
             fresh.ticket.orchestrationId !== currentDecision.teamId ||
             fresh.ticket.revision !== currentDecision.revision ||
-            fresh.ticket.state !== 'waiting_approval' ||
+            fresh.ticket.state !== currentDecision.state ||
             fresh.ticket.evidence !== currentDecision.evidence) {
           throw new Error('Native review evidence changed before confirmation; refresh the inbox.');
         }

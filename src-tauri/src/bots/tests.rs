@@ -1083,6 +1083,72 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
     ).is_err(), "a sibling or foreign delivery cannot read this receipt");
     assert!(shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap(),
         "a task-bound accepted Council remains eligible for its original callback");
+
+    // A previously accepted delivery cannot lend its request or receipt to
+    // a different bot thread or to a foreign execution owner. The original
+    // immutable receipt remains readable when the exact owner is restored.
+    let assert_owner_denied = || {
+        assert!(!crate::architect::council_requests::channel_request_is_current(
+            &f.store, &delivery_id, &session_id));
+        assert!(crate::architect::council_requests::admit_channel(
+            &f.store, &delivery_id).is_err());
+        assert!(crate::architect::council_requests::inspect_channel(
+            &f.store, &request_id, &delivery_id, &session_id).is_err());
+        assert!(shared_channels::inspect_channel_delivery(
+            &f.store, &channel.id, &delivery_id).is_err());
+        assert!(!shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap());
+        assert!(crate::architect::council_requests::read_terminal_channel(
+            &f.store, &request_id, &delivery_id, &session_id).is_err());
+        let detail = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+        let view = detail.messages.iter().find(|message| message.id == delivery_id)
+            .unwrap().council.as_ref();
+        assert!(view.is_none_or(|view| view.lowest.is_none() && view.reviewers.is_empty()),
+            "a foreign owner cannot expose Council scores or reviewer identities");
+    };
+    let assert_owner_restored = || {
+        assert!(crate::architect::council_requests::channel_request_is_current(
+            &f.store, &delivery_id, &session_id));
+        assert!(shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap());
+        assert_eq!(crate::architect::council_requests::read_terminal_channel(
+            &f.store, &request_id, &delivery_id, &session_id,
+        ).unwrap(), terminal);
+    };
+    let thread_id = format!("channel-council:{delivery_id}");
+    for (column, foreign, original) in [
+        ("bot_id", foreign_bot.id.as_str(), executor.id.as_str()),
+        ("channel_id", "foreign-route", DESKTOP),
+        ("external_id", "ordinary-thread", thread_id.as_str()),
+    ] {
+        f.store.db.execute(&format!("UPDATE bot_threads SET {column}=?2 WHERE session_id=?1"),
+            params![session_id, foreign]).unwrap();
+        assert_owner_denied();
+        f.store.db.execute(&format!("UPDATE bot_threads SET {column}=?2 WHERE session_id=?1"),
+            params![session_id, original]).unwrap();
+        assert_owner_restored();
+    }
+    for (column, marker) in [
+        ("remote_device", "foreign"), ("remote_session", "foreign"), ("cloud", "{}"),
+    ] {
+        f.store.db.execute(&format!("UPDATE sessions SET {column}=?2 WHERE id=?1"),
+            params![session_id, marker]).unwrap();
+        assert_owner_denied();
+        f.store.db.execute(&format!("UPDATE sessions SET {column}=NULL WHERE id=?1"),
+            [&session_id]).unwrap();
+        assert_owner_restored();
+    }
+    let project = f.store.session(&session_id).unwrap().project_id;
+    let foreign_session = f.store.create_session(&project, "codex", "", "full").unwrap();
+    for (parent, child) in [(&foreign_session.id, &session_id), (&session_id, &foreign_session.id)] {
+        f.store.db.execute(
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+            params![parent, child]).unwrap();
+        assert_owner_denied();
+        assert_eq!(f.store.db.execute(
+            "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2",
+            params![parent, child]).unwrap(), 1);
+        assert_owner_restored();
+    }
+
     f.store.db.execute(
         "UPDATE extended_channel_council_deliveries
          SET objective='Unapproved replacement objective' WHERE delivery_id=?1",

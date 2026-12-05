@@ -68,6 +68,8 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+// Every request, projection and receipt must retain the original local bot
+// thread owner, not just a matching delivery ID and cached Council policy.
 fn channel_scope(store: &Store, delivery_id: &str) -> Result<ChannelScope> {
     store.db.query_row(
         "SELECT d.session_id,d.channel_id,d.message_id,d.bot_id,c.cycle_id,c.objective
@@ -76,7 +78,13 @@ fn channel_scope(store: &Store, delivery_id: &str) -> Result<ChannelScope> {
            AND c.channel_id=d.channel_id
            AND c.source_message_id=d.message_id
            AND c.executor_bot_id=d.bot_id
-         WHERE d.id=?1",
+         JOIN bot_threads t ON t.session_id=d.session_id AND t.bot_id=d.bot_id
+           AND t.channel_id='desktop' AND t.external_id='channel-council:' || d.id
+         JOIN sessions s ON s.id=d.session_id
+           AND s.remote_device IS NULL AND s.remote_session IS NULL AND s.cloud IS NULL
+         WHERE d.id=?1
+           AND NOT EXISTS (SELECT 1 FROM machine_threads m
+                           WHERE m.session_id=s.id OR m.parent_session_id=s.id)",
         [delivery_id],
         |row| Ok(ChannelScope {
             session_id: row.get(0)?, channel_id: row.get(1)?,

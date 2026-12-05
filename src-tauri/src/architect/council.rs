@@ -1012,7 +1012,7 @@ pub(super) fn current_finding_origin_is_authorized(
         } else if legacy_automatic {
             super::reviewer_security::validate_issued_authority(store, &team.session_id, binding)
         } else {
-            super::reviewer_security::validate_recorded_authority(store, &team.session_id, binding)
+            super::reviewer_security::validate_recorded_root_authority(store, team, binding)
         };
         if authority.is_err() {
             return false;
@@ -2912,7 +2912,7 @@ pub(super) fn phase_one_challenge_handoff(
         let binding = worker.reviewer_binding.as_ref()
             .ok_or("S3 challenge handoff requires frozen native reviewer authority.")?;
         binding.validate(team, worker)?;
-        super::reviewer_security::validate_recorded_authority(store, &team.session_id, binding)?;
+        super::reviewer_security::validate_recorded_root_authority(store, team, binding)?;
         // A grant for one Council seat does not authorize reading an arbitrary
         // session's private report. Check the durable native owner link before
         // constructing the challenge handoff, including after a restart.

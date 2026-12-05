@@ -813,7 +813,7 @@ fn require_composed_root_reviewer_authority(
     let binding = worker.reviewer_binding.as_ref()
         .ok_or("capability_not_authorized: a composed reviewer has no native binding.")?;
     binding.validate(team, worker)?;
-    reviewer_security::validate_recorded_authority(store, &team.session_id, binding)?;
+    reviewer_security::validate_recorded_root_authority(store, team, binding)?;
     bot_reviewers::validate_frozen_seat(store, binding, false)?;
     Ok(())
 }
@@ -899,7 +899,7 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
                 && worker.wrote_at == 0 && worker.files.is_empty()
                 && binding.reviewer_bot_id.is_none()
                 && binding.validate(team, worker).is_ok()
-                && reviewer_security::validate_recorded_authority(store, &team.session_id, binding).is_ok()
+                && reviewer_security::validate_recorded_root_authority(store, team, binding).is_ok()
                 && native_root_reviewer_session_is_current(store, &team.session_id, worker)
                 && worker.council.as_ref().is_some_and(|seat|
                     council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report()))
@@ -945,7 +945,7 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
             }
             let Some(binding) = worker.reviewer_binding.as_ref() else { return false };
             if binding.validate(team, worker).is_err()
-                || reviewer_security::validate_recorded_authority(store, &team.session_id, binding).is_err()
+                || reviewer_security::validate_recorded_root_authority(store, team, binding).is_err()
                 || !native_root_reviewer_session_is_current(store, &team.session_id, worker)
             {
                 return false;
@@ -1007,8 +1007,8 @@ fn selected_direct_native_authority_current(store: &Store, team: &TeamSnapshot) 
                     && binding.required_reviewers == Some(config.needed())
                     && binding.validate(team, worker).is_ok()
                     && native_root_reviewer_session_is_current(store, &team.session_id, worker)
-                    && reviewer_security::validate_recorded_authority(
-                        store, &team.session_id, binding,
+                    && reviewer_security::validate_recorded_root_authority(
+                        store, team, binding,
                     ).is_ok()
                     && bot_reviewers::validate_frozen_seat(store, binding, false).is_ok()
                     && council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report())

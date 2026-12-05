@@ -304,11 +304,12 @@ fn record_authority(
     Ok(())
 }
 pub(crate) fn validate_issued_authority(store: &Store, parent: &str, binding: &ReviewerBinding) -> Result<()> {
-    validate_issued_authority_with_assignment(store, parent, binding, None)
+    validate_issued_authority_with_assignment(store, parent, binding, None, false)
 }
 
 fn validate_issued_authority_with_assignment(
     store: &Store, parent: &str, binding: &ReviewerBinding, child_assignment: Option<&str>,
+    require_root_pin: bool,
 ) -> Result<()> {
     let row: Option<(String, String, String)> = store.db.query_row(
         "SELECT kind,content,worker_id FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
@@ -336,6 +337,16 @@ fn validate_issued_authority_with_assignment(
                     != original.native_session_id.as_deref()
             {
                 return Err("reviewer_session_mismatch: native reviewer authority belongs to a different session.".into());
+            }
+            // Mutable scheduler ownership cannot upgrade a historical unpinned
+            // grant to fresh composed or criteria-bound review authority.
+            if child_assignment.is_none()
+                && original.native_session_id.as_deref().is_none_or(str::is_empty)
+                && (require_root_pin || super::load(store, parent)?
+                    .and_then(|team| team.config.council)
+                    .is_some_and(|config| root_session_pin_required(&config)))
+            {
+                return Err("reviewer_session_mismatch: composed native reviewer session was not pinned at issuance; start a fresh Council task.".into());
             }
             if let Some(assignment) = child_assignment {
                 // Child Councils are not a legacy M1/M2 review path. An
@@ -385,17 +396,34 @@ fn validate_issued_authority_with_assignment(
 pub(crate) fn validate_recorded_authority(
     store: &Store, parent: &str, binding: &ReviewerBinding,
 ) -> Result<()> {
-    validate_recorded_authority_with_assignment(store, parent, binding, None)
+    validate_recorded_authority_with_assignment(store, parent, binding, None, false)
+}
+
+fn root_session_pin_required(config: &super::council::CouncilConfig) -> bool {
+    config.requires_bounded_report()
+        || config.criteria_source != super::council::CouncilCriteriaSource::Architect
+        || !config.criteria.is_empty()
+}
+
+/// Check the current policy even before the candidate snapshot is persisted.
+pub(super) fn validate_recorded_root_authority(
+    store: &Store, team: &TeamSnapshot, binding: &ReviewerBinding,
+) -> Result<()> {
+    let require_pin = team.config.council.as_ref().is_some_and(root_session_pin_required);
+    validate_recorded_authority_with_assignment(
+        store, &team.session_id, binding, None, require_pin,
+    )
 }
 
 pub(super) fn validate_recorded_child_authority(
     store: &Store, parent: &str, binding: &ReviewerBinding, assignment: &str,
 ) -> Result<()> {
-    validate_recorded_authority_with_assignment(store, parent, binding, Some(assignment))
+    validate_recorded_authority_with_assignment(store, parent, binding, Some(assignment), true)
 }
 
 fn validate_recorded_authority_with_assignment(
     store: &Store, parent: &str, binding: &ReviewerBinding, child_assignment: Option<&str>,
+    require_root_pin: bool,
 ) -> Result<()> {
     let recorded: i64 = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM architect_requests
@@ -406,7 +434,7 @@ fn validate_recorded_authority_with_assignment(
     if recorded != 1 {
         return Err("capability_not_authorized: a composed reviewer has no recorded native authority.".into());
     }
-    validate_issued_authority_with_assignment(store, parent, binding, child_assignment)
+    validate_issued_authority_with_assignment(store, parent, binding, child_assignment, require_root_pin)
 }
 
 /// Called by the future S2/S4 trusted user-action adapter; never from a model

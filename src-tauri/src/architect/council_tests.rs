@@ -220,6 +220,25 @@ fn nonlegacy_findings_require_recorded_reviewer_authority() {
         assert_eq!(council::reported_findings(&store, &team).len(), 1,
             "{name}: the exact issued reviewer can expose its report");
 
+        let grant_key = format!("native-reviewer-authority:{}", team.workers[0].id);
+        let original: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &grant_key], |row| row.get(0),
+        ).unwrap();
+        let mut unpinned: serde_json::Value = serde_json::from_str(&original).unwrap();
+        assert!(unpinned.as_object_mut().unwrap().remove("nativeSessionId").is_some());
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &grant_key, unpinned.to_string()],
+        ).unwrap();
+        assert_eq!(council::reported_findings(&store, &team).len(), expected_without_grant,
+            "{name}: legacy compatibility must not authorize composed unpinned grants");
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &grant_key, &original],
+        ).unwrap();
+        assert_eq!(council::reported_findings(&store, &team).len(), 1);
+
         store.message(&session.id, "coordination", "New turn").unwrap();
         assert!(council::reported_findings(&store, &team).is_empty());
         assert_eq!(council::historical_reported_findings(&store, &team).len(), 1);
@@ -3007,12 +3026,12 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
             &team, &reviewer.id, reviewer.created_at, &reviewer.provider,
             &reviewer.model, reviewer.council.as_ref().unwrap(),
         );
-        reviewer_security::record_native_authority(&store, &sid, &binding).unwrap();
         store.db.execute(
             "INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
              VALUES(?1,?2,?3)",
             rusqlite::params![&sid, &reviewer.id, &worker_session.id],
         ).unwrap();
+        reviewer_security::record_native_authority(&store, &sid, &binding).unwrap();
         reviewer.reviewer_binding = Some(binding);
         store.message(&worker_session.id, "assistant", report).unwrap();
         sessions.push(worker_session.id);
@@ -3750,7 +3769,6 @@ Council score: 9.4/10"#),
             soul: String::new(), reasoning_effort: String::new(),
             skill_ids: Vec::new(),
         });
-        reviewer_security::record_native_authority(&store, &sid, &binding).unwrap();
         // The native report must have the same durable session ownership as
         // the issued grant; a TeamSnapshot alone is not an authority link.
         store.db.execute(
@@ -3758,6 +3776,7 @@ Council score: 9.4/10"#),
              VALUES(?1,?2,?3)",
             rusqlite::params![&sid, &reviewer.id, &session.id],
         ).unwrap();
+        reviewer_security::record_native_authority(&store, &sid, &binding).unwrap();
         reviewer.reviewer_binding = Some(binding);
         store.message(&session.id, "assistant", report).unwrap();
         team.workers.push(reviewer);
@@ -15307,6 +15326,30 @@ fn assert_native_root_reviewer_checkout(
             "{assignment}: restoring exclusive native ownership must recover the same receipt");
     }
     for reviewer in reviewers {
+        if root.config.council.as_ref().is_some_and(|config| config.requires_bounded_report()) {
+            let key = format!("native-reviewer-authority:{}", reviewer.id);
+            let original: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, &key], |row| row.get(0),
+            ).unwrap();
+            let mut unpinned: serde_json::Value = serde_json::from_str(&original).unwrap();
+            assert!(unpinned.as_object_mut().unwrap().remove("nativeSessionId").is_some());
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, &key, unpinned.to_string()],
+            ).unwrap();
+            assert!(!verified_council_pass(store, &root));
+            assert!(council_requests::read_native_terminal(
+                store, sid, project, assignment, artifact, request_id,
+            ).is_err(), "{assignment}: an unpinned reviewer cannot replay terminal proof");
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, &key, &original],
+            ).unwrap();
+            assert_eq!(council_requests::read_native_terminal(
+                store, sid, project, assignment, artifact, request_id,
+            ).unwrap(), expected.clone());
+        }
         let original = store.session(&reviewer.session_id).unwrap().worktree_path;
         let different = format!("{}-foreign-review-checkout", original.as_deref().unwrap_or(""));
         store.db.execute(
@@ -18116,6 +18159,31 @@ fn opt_in_root_review_requires_exclusive_native_authority_before_launch_and_call
                 assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
                 assert_eq!(store.session(&action.sid).unwrap().mode, original.mode);
             };
+            let grant_key = format!("native-reviewer-authority:{}", worker.id);
+            let original_grant: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![&sid, &grant_key], |row| row.get(0),
+            ).unwrap();
+            for missing in [true, false] {
+                let mut unpinned: serde_json::Value = serde_json::from_str(&original_grant).unwrap();
+                if missing {
+                    assert!(unpinned.as_object_mut().unwrap().remove("nativeSessionId").is_some());
+                } else {
+                    unpinned["nativeSessionId"] = json!("");
+                }
+                store.db.execute(
+                    "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                    rusqlite::params![&sid, &grant_key, unpinned.to_string()],
+                ).unwrap();
+                assert!(reviewer_security::validate_recorded_authority(&store, &sid, binding).is_err());
+                assert_denied();
+                assert!(require_composed_root_reviewer_authority(&store, &scheduled, worker).is_err());
+            }
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![&sid, &grant_key, &original_grant],
+            ).unwrap();
+            assert!(reviewer_security::validate_recorded_authority(&store, &sid, binding).is_ok());
             for tamper in [
                 "UPDATE sessions SET provider='foreign-provider' WHERE id=?1",
                 "UPDATE sessions SET model='foreign-model' WHERE id=?1",

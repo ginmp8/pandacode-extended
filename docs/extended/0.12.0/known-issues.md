@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Native device-refresh context acceptance
+
+A candidate change rejects successful HTTP device refreshes from retired generations/tokens, without changing the normal current-context fallback or newer socket presence. Two source-contract checks passed after failing on the original function; two native Rust unit tests are added but not executed locally. Native auth/error and credential ordering, MCP On/Off and PandaOS external bundle equality remain open. The parent push browser tests passed (Chromium 284, WebKit 263); the external equality guard still failed both jobs. App 0.3.172 and Extended 0.12.0 DRAFT are unchanged. See the [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-05 — Connect sign-out reply ordering
 
 The settings handler discards stale sign-out snapshots after a new Connect context and refreshes current status when a newer event intervenes. Isolated handler validation passed 7/7 after four reproduced failures; the appended Playwright case and full application validation are pending. Native sign-out, device-refresh generation and PandaOS external integrity remain open. App 0.3.172 and planned Extended 0.12.0 DRAFT are unchanged. See the [parity contract](../upstream/parity-contract.md).

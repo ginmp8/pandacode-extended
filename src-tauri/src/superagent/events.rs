@@ -1026,26 +1026,34 @@ fn github_timeline_cross_reference(
 
 /// Optional positive evidence only: missing, inaccessible, oversized, or
 /// truncated history does not prove the absence of a reference.
+fn collect_timeline_reference(
+    repository: &str, pull_key: &str, expected_pull_issue_id: u64,
+    mut fetch_page: impl FnMut(usize) -> Option<serde_json::Value>,
+) -> Option<GitHubCrossReference> {
+    for page in 1..=GITHUB_MAX_PAGES {
+        let value = fetch_page(page)?;
+        let length = value.as_array()?.len();
+        if length > GITHUB_PAGE_SIZE { return None; }
+        if let Some(reference) = github_timeline_cross_reference(repository, pull_key, expected_pull_issue_id, &value) {
+            return Some(reference);
+        }
+        if length < GITHUB_PAGE_SIZE { break; }
+    }
+    None
+}
+
 fn fetch_github_timeline_cross_reference(
     root: &std::path::Path, repository: &str, issue_key: &str, pull_key: &str,
     expected_pull_issue_id: u64,
 ) -> Option<GitHubCrossReference> {
-    const PAGE_SIZE: usize = 30;
-    for page in 1..=3 {
-        let endpoint = format!("repos/{repository}/issues/{}/timeline?per_page={PAGE_SIZE}&page={page}",
+    collect_timeline_reference(repository, pull_key, expected_pull_issue_id, |page| {
+        let endpoint = format!("repos/{repository}/issues/{}/timeline?per_page={GITHUB_PAGE_SIZE}&page={page}",
             issue_key.trim_start_matches("issue:"));
         let capture = crate::github::run_github_com_api_read(
             root, &endpoint, crate::github::TIMEOUT,
         ).ok()?;
-        let value = crate::github::json(&capture).ok()?;
-        let length = value.as_array()?.len();
-        if length > PAGE_SIZE { return None; }
-        if let Some(reference) = github_timeline_cross_reference(repository, pull_key, expected_pull_issue_id, &value) {
-            return Some(reference);
-        }
-        if length < PAGE_SIZE { break; }
-    }
-    None
+        crate::github::json(&capture).ok()
+    })
 }
 
 /// Authenticated read-only gh API calls; recheck the immutable user identity
@@ -11404,6 +11412,50 @@ mod tests {
         }
         assert!(github_timeline_cross_reference("test/fixture", "pull:99", 1234,
             &serde_json::json!({"body":"Fixes #99"})).is_none());
+    }
+
+    #[test]
+    fn timeline_reference_search_reaches_later_pages_without_unbounded_reads() {
+        let event = serde_json::json!({
+            "event":"cross-referenced", "created_at":"2025-01-01T00:00:00Z",
+            "source":{"type":"issue","issue":{"id":1234,"number":99,
+                "repository_url":"https://api.github.com/repos/test/fixture",
+                "html_url":"https://github.com/test/fixture/pull/99",
+                "pull_request":{"url":"https://api.github.com/repos/test/fixture/pulls/99",
+                    "html_url":"https://github.com/test/fixture/pull/99"}}}
+        });
+        let mut requests = Vec::new();
+        let found = collect_timeline_reference("test/fixture", "pull:99", 1234, |page| {
+            requests.push(page);
+            let mut events = vec![serde_json::json!({"event":"commented"}); GITHUB_PAGE_SIZE];
+            if page == 2 { events[50] = event.clone(); }
+            Some(serde_json::Value::Array(events))
+        }).unwrap();
+        assert_eq!(found.pull_issue_id, 1234);
+        assert_eq!(requests, vec![1, 2]);
+        let mut requests = Vec::new();
+        assert!(collect_timeline_reference("test/fixture", "pull:99", 1234, |page| {
+            requests.push(page);
+            Some(serde_json::Value::Array(vec![serde_json::Value::Null; GITHUB_PAGE_SIZE]))
+        }).is_none());
+        assert_eq!(requests.len(), GITHUB_MAX_PAGES);
+    }
+
+    #[test]
+    fn timeline_reference_search_stops_at_short_invalid_or_unavailable_pages() {
+        for first in [
+            Some(serde_json::json!([])),
+            Some(serde_json::json!({"error":"unavailable"})),
+            Some(serde_json::Value::Array(vec![serde_json::Value::Null; GITHUB_PAGE_SIZE + 1])),
+            None,
+        ] {
+            let mut requests = Vec::new();
+            assert!(collect_timeline_reference("test/fixture", "pull:99", 1234, |page| {
+                requests.push(page);
+                first.clone()
+            }).is_none());
+            assert_eq!(requests, vec![1]);
+        }
     }
 
     #[test]

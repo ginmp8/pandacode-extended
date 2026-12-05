@@ -4227,3 +4227,39 @@ for (const width of [1280, 560]) {
   });
 }
 });
+
+test('native local usage coverage keeps missing attempts and estimated billing distinct', async ({ page }) => {
+  const summary = { admittedAttempts: 3, observedAttempts: 1, observedTokens: 123,
+    pricedAttempts: 1, estimatedApiCostUsd: 0.0123, source: 'local_harness_log', priceSource: 'bundled_litellm' };
+  const attempt = { workerId: 'log-a', name: 'Reviewer', lens: 'Security', round: 1, reviewerSource: 'automatic',
+    status: 'completed', score: 9.8, abandoned: false, provider: 'codex', model: 'gpt-model',
+    attempt: 1, createdAt: 1001, startedAt: 1002, lastUpdatedAt: 1010,
+    queueWaitMs: 1, observedSpanMs: 8, tokenCount: null, costAmount: null,
+    costCurrency: null, usageProvenance: 'unknown' };
+  const inspection = {
+    sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 5,
+    status: { state: 'reviewing', round: 1, lowest: null, target: 9, stale: false },
+    verifiedPass: false, criteria: [], attempts: [attempt,
+      { ...attempt, workerId: 'log-b', status: 'queued', score: null },
+      { ...attempt, workerId: 'log-c', status: 'queued', score: null }],
+    usage: { uniqueAttempts: 3, queueMeasuredAttempts: 0, spanMeasuredAttempts: 0,
+      cumulativeQueueWaitMs: null, cumulativeObservedSpanMs: null, settledReviewWindowMs: null,
+      tokenCount: null, costAmount: null, costCurrency: null, usageProvenance: 'unknown' },
+    localLogObservations: [{ workerId: 'log-a', provider: 'codex', tokenCount: 123,
+      source: 'local_harness_log', estimatedApiCostUsd: 0.0123, priceSource: 'bundled_litellm' }],
+    localLogUsage: { root: summary, composed: summary,
+      byRoundSource: [
+        { round: 1, reviewerSource: 'automatic', usage: summary },
+        { round: 2, reviewerSource: 'direct_bot', usage: { ...summary, observedAttempts: 4 } },
+      ], children: [] },
+  };
+  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  await button(page).click();
+  await panel(page).getByText('Review evidence and usage').click();
+  const usage = panel(page).getByRole('region', { name: 'Local reviewer usage logs' });
+  await expect(usage).toContainText('Root: 1/3 admitted attempts observed · 123 observed tokens');
+  await expect(usage).toContainText('Round 1 · automatic: 1/3 admitted attempts observed');
+  await expect(usage).not.toContainText('Round 2 · direct bot');
+  await expect(panel(page).locator('.council-usage-totals')).toContainText('Provider tokens unknown');
+  await expect(panel(page).locator('.council-usage-totals')).toContainText('Cost unknown');
+});

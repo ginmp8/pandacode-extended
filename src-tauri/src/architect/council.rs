@@ -654,6 +654,9 @@ pub struct CouncilInspection {
     /// Optional local log observations are not provider receipts or approval evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) local_log_observations: Option<Vec<crate::usage_ledger::CouncilLogObservation>>,
+    /// Native coverage and subtotals of local observations, never provider billing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_log_usage: Option<CouncilLocalLogUsage>,
     /// Summed native observations, not wall-clock elapsed time or a provider billing receipt.
     pub usage: CouncilUsageTotals,
     /// Root and task-owned current/retired child leaf attempts counted once;
@@ -1348,11 +1351,139 @@ pub(super) fn inspection(team: &TeamSnapshot, verified_pass: bool) -> Option<Cou
         usage_by_round_source: usage_by_round_source(&attempts),
         composed_usage_by_round_source: Vec::new(),
         usage: usage_totals(&attempts), attempts, composed_usage: None,
-        retired_child_attempts: None, local_log_observations: None,
+        retired_child_attempts: None, local_log_observations: None, local_log_usage: None,
         reserved_children: Vec::new(), reported_findings: Vec::new(),
         historical_reported_findings: Vec::new(),
         finding_triage: CouncilFindingTriage::default(),
     })
+}
+
+/// Local log coverage is separate from lifecycle totals and provider receipts.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLocalLogTotals {
+    pub admitted_attempts: usize,
+    pub observed_attempts: usize,
+    pub observed_tokens: Option<u64>,
+    pub priced_attempts: usize,
+    pub estimated_api_cost_usd: Option<f64>,
+    pub source: &'static str,
+    pub price_source: Option<&'static str>,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLocalLogGroup {
+    pub round: usize,
+    pub reviewer_source: &'static str,
+    pub usage: CouncilLocalLogTotals,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLocalLogChild {
+    pub child_session_id: String,
+    pub usage: CouncilLocalLogTotals,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLocalLogUsage {
+    pub root: CouncilLocalLogTotals,
+    pub composed: CouncilLocalLogTotals,
+    pub by_round_source: Vec<CouncilLocalLogGroup>,
+    pub children: Vec<CouncilLocalLogChild>,
+}
+
+fn local_log_totals<'a>(
+    admitted_attempts: usize,
+    samples: impl Iterator<Item = &'a crate::usage_ledger::CouncilLogObservation>,
+) -> CouncilLocalLogTotals {
+    let mut observed_attempts = 0;
+    let mut priced_attempts = 0;
+    let mut tokens = Some(0u64);
+    let mut cost = Some(0.0_f64);
+    for sample in samples {
+        observed_attempts += 1;
+        tokens = tokens.and_then(|sum| sum.checked_add(sample.token_count))
+            .filter(|sum| *sum <= 9_007_199_254_740_991);
+        if let Some(estimate) = sample.estimated_api_cost_usd {
+            priced_attempts += 1;
+            cost = cost.map(|sum| sum + estimate).filter(|sum| sum.is_finite());
+        }
+    }
+    let estimated_api_cost_usd = if priced_attempts > 0 { cost } else { None };
+    CouncilLocalLogTotals {
+        admitted_attempts, observed_attempts,
+        observed_tokens: if observed_attempts > 0 { tokens } else { None },
+        priced_attempts, estimated_api_cost_usd, source: "local_harness_log",
+        price_source: estimated_api_cost_usd.map(|_| "bundled_litellm"),
+    }
+}
+
+/// Attach observations only after host revalidation of the exact native scopes.
+/// Keep unobserved and retired attempts in the denominators, while excluding
+/// ambiguous identities. Local estimates never become billing or approval.
+pub(super) fn attach_local_log_usage(
+    inspection: &mut CouncilInspection,
+    scopes: &[crate::usage_ledger::CouncilLogScope],
+    observations: Vec<crate::usage_ledger::CouncilLogObservation>,
+) {
+    use crate::usage_ledger::Agent;
+    let native: Vec<_> = inspection.attempts.iter().map(|a| (a, a.reviewer_source))
+        .chain(inspection.reserved_children.iter().flat_map(|child|
+            child.leaf_attempts.iter().map(|a| (a, "nested_child")))).collect();
+    let mut counts = std::collections::HashMap::new();
+    for sample in &observations {
+        *counts.entry(sample.worker_id.clone()).or_insert(0usize) += 1;
+    }
+    let accepted: Vec<_> = observations.into_iter().filter(|sample| {
+        if counts.get(&sample.worker_id) != Some(&1)
+            || sample.source != "local_harness_log"
+            || sample.token_count == 0 || sample.token_count > 9_007_199_254_740_991 {
+            return false;
+        }
+        let mut matching = native.iter().filter(|(attempt, _)| attempt.worker_id == sample.worker_id);
+        let Some((attempt, _)) = matching.next() else { return false };
+        matching.next().is_none() && !attempt.worker_id.trim().is_empty() && attempt.round > 0
+            && attempt.attempt == 1
+            && matches!(attempt.status.as_str(), "completed" | "failed" | "stopped")
+            && matches!((sample.provider, attempt.provider.as_str()),
+                (Agent::Claude, "claude") | (Agent::Codex, "codex"))
+            && scopes.iter().filter(|scope| scope.worker_id == sample.worker_id
+                && scope.agent == sample.provider
+                && scope.started_at == attempt.started_at
+                && scope.ended_at == attempt.last_updated_at).count() == 1
+    }).map(|mut sample| {
+        if sample.price_source != Some("bundled_litellm")
+            || !sample.estimated_api_cost_usd.is_some_and(|cost| cost.is_finite() && cost >= 0.0) {
+            sample.estimated_api_cost_usd = None;
+            sample.price_source = None;
+        }
+        sample
+    }).collect();
+    let root = local_log_totals(inspection.usage.unique_attempts, accepted.iter().filter(|sample|
+        inspection.attempts.iter().any(|a| a.worker_id == sample.worker_id)));
+    let composed = local_log_totals(
+        inspection.composed_usage.as_ref().unwrap_or(&inspection.usage).unique_attempts,
+        accepted.iter(),
+    );
+    let native_groups = if inspection.composed_usage.is_some() {
+        &inspection.composed_usage_by_round_source
+    } else {
+        &inspection.usage_by_round_source
+    };
+    let by_round_source = native_groups.iter().map(|group| CouncilLocalLogGroup {
+        round: group.round, reviewer_source: group.reviewer_source,
+        usage: local_log_totals(group.usage.unique_attempts, accepted.iter().filter(|sample|
+            native.iter().any(|(attempt, source)| attempt.worker_id == sample.worker_id
+                && attempt.round == group.round && *source == group.reviewer_source))),
+    }).collect();
+    let children = inspection.reserved_children.iter().map(|child| CouncilLocalLogChild {
+        child_session_id: child.child_session_id.clone(),
+        usage: local_log_totals(usage_totals(&child.leaf_attempts).unique_attempts,
+            accepted.iter().filter(|sample| child.leaf_attempts.iter().any(|a|
+                a.worker_id == sample.worker_id))),
+    }).collect();
+    inspection.local_log_usage = Some(CouncilLocalLogUsage { root, composed, by_round_source, children });
+    inspection.local_log_observations = Some(accepted);
 }
 
 /// Derive log access from the already authorized root and child projection.
@@ -1367,9 +1498,15 @@ pub(super) fn local_log_scopes(
     if root.council_since != inspection.cycle_started_at || root.revision != inspection.team_revision {
         return Ok(Vec::new());
     }
+    if super::child_council::require_local_root_context(store, &root.session_id).is_err() {
+        return Ok(Vec::new());
+    }
     let mut teams = vec![root];
     for child in &inspection.reserved_children {
         let Some(team) = super::load(store, &child.child_session_id)? else { return Ok(Vec::new()) };
+        if super::child_council::require_local_root_context(store, &team.session_id).is_err() {
+            return Ok(Vec::new());
+        }
         teams.push(team);
     }
     let mut scopes = Vec::new();

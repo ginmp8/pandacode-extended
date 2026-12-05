@@ -1743,7 +1743,11 @@ pub(crate) async fn inspect_with_local_usage(
         && fresh.cycle_started_at == initial.cycle_started_at
         && fresh.team_revision == initial.team_revision
         && council::local_log_scopes(&store, &fresh).is_ok_and(|current| current == scopes);
-    fresh.local_log_observations = Some(if same { observations } else { Vec::new() });
+    if same {
+        council::attach_local_log_usage(&mut fresh, &scopes, observations);
+    } else {
+        council::attach_local_log_usage(&mut fresh, &[], Vec::new());
+    }
     Ok(Some(fresh))
 }
 

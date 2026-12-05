@@ -177,7 +177,15 @@ The direct-chat and opt-in Shared Channel UI use the same read-only inspector.
 The Channel dialog preserves the previous **View Council report** navigation.
 The inspector escapes untrusted review strings. Measured native queue wait and
 settled observation span are distinguished from provider tokens/billing:
-unknown provider usage or cost remains unknown. The added fields are optional;
+unknown provider usage or cost remains unknown. On an explicit local-usage refresh,
+`localLogUsage` reports admitted versus observed attempts and token subtotals for
+root, composed root/child, round/source and current child sessions. Retired child
+attempts remain in the composed denominators but do not acquire a local log sample.
+Duplicate, foreign or ambiguous observations are omitted; absent and overflowing
+subtotals remain unknown. Cost estimates cover only priced observations using
+bundled LiteLLM standard API rates, not actual provider charges or subscriptions.
+Local log reads require a local root and child execution context and exact reviewer
+scope. These measurements are not approval evidence. The added fields are optional;
 older saved Council configuration and review history require no migration.
 The gate and task session remain authoritative after UI rollback. Relevant
 regressions are in `src-tauri/src/architect/council_tests.rs`,

@@ -352,7 +352,7 @@ fn read(store: &Store, root: &TeamSnapshot, child: &CouncilNestedReviewer) -> Re
 // machine thread or persisted remote/cloud mirror is not that local owner.
 // Keep this check independent of terminal status so historical inspection
 // cannot certify a child receipt after the root changes execution authority.
-fn require_local_root_context(store: &Store, root_id: &str) -> Result<()> {
+pub(super) fn require_local_root_context(store: &Store, root_id: &str) -> Result<()> {
     let local: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
              AND remote_device IS NULL AND remote_session IS NULL AND cloud IS NULL)

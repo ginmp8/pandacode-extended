@@ -136,7 +136,16 @@ export interface CouncilChildReservation {
   /** Native-authenticated composite seat; it is not another leaf or a terminal root approval. */
   authenticatedParentSeat?: CouncilAuthenticatedParentSeat | null;
 }
+/** Native subtotal of local log observations, not provider billing. */
+export interface CouncilLocalLogTotals {
+  admittedAttempts: number; observedAttempts: number; observedTokens: number | null;
+  pricedAttempts: number; estimatedApiCostUsd: number | null;
+  source: 'local_harness_log'; priceSource: 'bundled_litellm' | null;
+}
 export interface CouncilInspection {
+  localLogUsage?: { root: CouncilLocalLogTotals; composed: CouncilLocalLogTotals;
+    byRoundSource: { round: number; reviewerSource: string; usage: CouncilLocalLogTotals }[];
+    children: { childSessionId: string; usage: CouncilLocalLogTotals }[] };
   /** Optional local session log observations; never provider receipts or billing. */
   localLogObservations?: { workerId: string; provider: 'claude' | 'codex'; tokenCount: number; source: 'local_harness_log';
     estimatedApiCostUsd?: number | null; priceSource?: 'bundled_litellm' | null }[];

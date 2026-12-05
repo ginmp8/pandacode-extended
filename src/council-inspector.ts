@@ -1,5 +1,5 @@
 import { escape } from './dom';
-import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
+import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilLocalLogTotals, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
 function observedDuration(label: string, ms: number | null | undefined): string {
@@ -19,6 +19,23 @@ const UNKNOWN_PROVIDER_USAGE = 'Provider tokens unknown · Cost unknown';
 
 function apiEstimate(amount: number): string {
   return 'USD ' + amount.toLocaleString('en-US', { maximumSignificantDigits: 4 });
+}
+
+/** Validate native coverage before showing a subtotal; an absent sum is unknown, not zero. */
+function localLogCoverage(totals: CouncilLocalLogTotals | null | undefined): string | null {
+  if (!totals || totals.source !== 'local_harness_log'
+    || ![totals.admittedAttempts, totals.observedAttempts, totals.pricedAttempts]
+      .every(n => Number.isSafeInteger(n) && n >= 0)
+    || totals.pricedAttempts > totals.observedAttempts || totals.observedAttempts > totals.admittedAttempts) return null;
+  const tokens = totals.observedAttempts > 0 && typeof totals.observedTokens === 'number'
+    && Number.isSafeInteger(totals.observedTokens) && totals.observedTokens > 0
+    ? totals.observedTokens + ' observed tokens' : 'Observed tokens unknown';
+  const estimate = totals.pricedAttempts > 0 && totals.priceSource === 'bundled_litellm'
+    && typeof totals.estimatedApiCostUsd === 'number' && Number.isFinite(totals.estimatedApiCostUsd)
+    && totals.estimatedApiCostUsd >= 0 ? 'Estimated API cost for priced observations: ' + apiEstimate(totals.estimatedApiCostUsd)
+    : 'API cost estimate unknown';
+  return totals.observedAttempts + '/' + totals.admittedAttempts + ' admitted attempts observed · ' + tokens
+    + ' · ' + estimate + ' (' + totals.pricedAttempts + '/' + totals.observedAttempts + ' observed reviewers priced)';
 }
 
 /** The native aggregate includes retired attempts, but only current reservations may expose leaves. */
@@ -602,11 +619,33 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   }
   const costGroupsHtml = [locationGroups, roundGroups].map(groups =>
     '<ul>' + Array.from(groups, ([name, rows]) => '<li>' + escape(name + ': ' + costSummary(rows)) + '</li>').join('') + '</ul>').join('');
+  const nativeLog = inspection.localLogUsage;
+  const rootCoverage = localLogCoverage(nativeLog?.root);
+  const composedCoverage = localLogCoverage(nativeLog?.composed);
+  const nativeLogHtml = nativeLog && rootCoverage && composedCoverage
+    && nativeLog.root.admittedAttempts === inspection.usage?.uniqueAttempts
+    && nativeLog.root.observedAttempts === logRows.filter(row => row.location === 'Root').length
+    && nativeLog.composed.admittedAttempts === (inspection.composedUsage ?? inspection.usage)?.uniqueAttempts
+    && nativeLog.composed.observedAttempts === logRows.length
+    ? '<div class="council-local-log-coverage"><p>' + escape('Root: ' + rootCoverage) + '</p>'
+      + (inspection.composedUsage ? '<p>' + escape('Root + child: ' + composedCoverage) + '</p>' : '')
+      + '<ul>' + (Array.isArray(nativeLog.byRoundSource) ? nativeLog.byRoundSource : []).flatMap(group => {
+        if (!group || !Number.isSafeInteger(group.round) || group.round < 1
+          || !['automatic', 'direct_bot', 'nested_child'].includes(group.reviewerSource)) return [];
+        const coverage = localLogCoverage(group.usage);
+        return coverage ? ['<li>' + escape('Round ' + group.round + ' · ' + group.reviewerSource.replace('_', ' ') + ': ' + coverage) + '</li>'] : [];
+      }).join('') + (Array.isArray(nativeLog.children) ? nativeLog.children : []).flatMap(group => {
+        const matches = childReservations.filter(child => group && child.childSessionId === group.childSessionId);
+        const coverage = localLogCoverage(group?.usage);
+        return coverage && matches.length === 1
+          ? ['<li>' + escape('Child ' + matches[0].botId + ': ' + coverage) + '</li>'] : [];
+      }).join('') + '</ul></div>' : '';
   const localUsageHtml = logInputs === null ? '' :
     '<section aria-label="Local reviewer usage logs"><h4>Local harness log token observations (not provider billing or approval)</h4>'
     + '<p>Partial current-cycle coverage; hourly log records, not authenticated receipts. Missing or ambiguous usage stays unknown.</p>'
     + '<p>API cost estimates use bundled LiteLLM standard rates, not actual charges or subscription pricing. Unpriced and unobserved attempts are excluded.</p>'
-    + (logRows.length ? '<p>' + escape(costSummary(logRows)) + '</p>' + costGroupsHtml + '<ul>' + logRows.map(row => row.html).join('') + '</ul>'
+    + (nativeLogHtml || (logRows.length ? '<p>' + escape(costSummary(logRows)) + '</p>' + costGroupsHtml : ''))
+    + (logRows.length ? '<ul>' + logRows.map(row => row.html).join('') + '</ul>'
       : '<p>Local usage unavailable for current reviewers.</p>') + '</section>';
   const usage = inspection.usage;
   const usageHtml = usage

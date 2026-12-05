@@ -19304,6 +19304,23 @@ fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
     let scopes = council::local_log_scopes(&store, &inspection).unwrap();
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].worker_id, "local-log-reviewer");
+    // A mirrored root cannot authorize local log reads, even with a local-looking reviewer.
+    for column in ["remote_device", "remote_session", "cloud"] {
+        store.db.execute(&format!("UPDATE sessions SET {column}='foreign' WHERE id=?1"), [&sid]).unwrap();
+        assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+        store.db.execute(&format!("UPDATE sessions SET {column}=NULL WHERE id=?1"), [&sid]).unwrap();
+        assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
+    }
+    store.db.execute(
+        "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+        rusqlite::params![&foreign.id, &sid],
+    ).unwrap();
+    assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+    assert_eq!(store.db.execute(
+        "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2",
+        rusqlite::params![&foreign.id, &sid],
+    ).unwrap(), 1);
+    assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);
     // A local log link is not sufficient if the reviewer checkout changed.
     store.db.execute("UPDATE sessions SET worktree_branch='foreign-branch' WHERE id=?1",
         [&session.id]).unwrap();
@@ -19345,4 +19362,97 @@ fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
     store.db.execute("UPDATE task_usage_links SET created_at=?1 WHERE session_id=?2",
         rusqlite::params![created-1, session.id]).unwrap();
     assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
+}
+
+#[test]
+fn native_local_log_usage_keeps_unobserved_retired_and_unpriced_attempts_visible() {
+    use crate::usage_ledger::{Agent, CouncilLogObservation, CouncilLogScope};
+    let mut first = seat("root-log", 1, Some(9.0), SINCE + 1);
+    first.attempt = 1;
+    first.provider = "codex".into();
+    first.council.as_mut().unwrap().started_at = SINCE + 2;
+    first.updated_at = SINCE + 5;
+    let mut missing = first.clone();
+    missing.id = "unobserved-root".into();
+    missing.session_id = "task-unobserved-root".into();
+    let mut inspected = council::inspection(&team_with(on(9.0, 3, 2),
+        vec![first, missing]), false).unwrap();
+    let root_attempt = inspected.attempts[0].clone();
+    let mut leaf = root_attempt.clone();
+    leaf.worker_id = "leaf-log".into();
+    leaf.provider = "claude".into();
+    leaf.round = 2;
+    let mut retired = leaf.clone();
+    retired.worker_id = "retired-leaf".into();
+    retired.reviewer_source = "nested_child";
+    inspected.reserved_children.push(child_council::ChildReservationView {
+        bot_id: "child-bot".into(), child_session_id: "child-task".into(),
+        root_cycle_id: format!("{}:{}", inspected.session_id, inspected.cycle_started_at),
+        required_leaf_reviewers: 2, status: "reviewing",
+        automatic_escalation_triggers: Vec::new(), observed_leaf_usage: None,
+        leaf_attempts: vec![leaf.clone()], reported_findings: Vec::new(),
+        historical_reported_findings: Vec::new(), verified_child_receipt: None,
+        verified_escalation_receipt: None, verified_challenge_receipt: None,
+        authenticated_parent_seat: None,
+    });
+    inspected.composed_usage = Some(council::composed_usage(
+        &inspected.attempts, &inspected.reserved_children, &[retired.clone()]));
+    inspected.composed_usage_by_round_source = council::composed_usage_by_round_source(
+        &inspected.attempts, &inspected.reserved_children, &[retired]);
+    let scope = |attempt: &council::CouncilInspectionAttempt, agent| CouncilLogScope {
+        worker_id: attempt.worker_id.clone(), session_id: format!("{}-session", attempt.worker_id),
+        agent, link: format!("{}-link", attempt.worker_id),
+        started_at: attempt.started_at, ended_at: attempt.last_updated_at,
+    };
+    let scopes = [scope(&root_attempt, Agent::Codex), scope(&leaf, Agent::Claude)];
+    let root = CouncilLogObservation {
+        worker_id: root_attempt.worker_id.clone(), provider: Agent::Codex, token_count: 40,
+        source: "local_harness_log", estimated_api_cost_usd: Some(0.25),
+        price_source: Some("bundled_litellm"),
+    };
+    let child = CouncilLogObservation {
+        worker_id: leaf.worker_id.clone(), provider: Agent::Claude, token_count: 60,
+        source: "local_harness_log", estimated_api_cost_usd: None, price_source: None,
+    };
+    let foreign = CouncilLogObservation { worker_id: "retired-leaf".into(), ..child.clone() };
+    council::attach_local_log_usage(&mut inspected, &scopes,
+        vec![root.clone(), child.clone(), foreign]);
+    let usage = inspected.local_log_usage.as_ref().unwrap();
+    assert_eq!(usage.root.admitted_attempts, 2);
+    assert_eq!(usage.root.observed_attempts, 1);
+    assert_eq!(usage.root.observed_tokens, Some(40));
+    assert_eq!(usage.composed.admitted_attempts, 4);
+    assert_eq!(usage.composed.observed_attempts, 2);
+    assert_eq!(usage.composed.observed_tokens, Some(100));
+    assert_eq!(usage.composed.priced_attempts, 1);
+    assert_eq!(usage.composed.estimated_api_cost_usd, Some(0.25));
+    assert_eq!(usage.children[0].usage.admitted_attempts, 1);
+    assert_eq!(usage.children[0].usage.observed_tokens, Some(60));
+    assert!(usage.children[0].usage.estimated_api_cost_usd.is_none());
+    let child_group = usage.by_round_source.iter().find(|g| g.reviewer_source == "nested_child").unwrap();
+    assert_eq!(child_group.usage.admitted_attempts, 2);
+    assert_eq!(child_group.usage.observed_attempts, 1);
+    assert_eq!(inspected.local_log_observations.as_ref().unwrap().len(), 2);
+    assert!(inspected.usage.token_count.is_none() && inspected.usage.cost_amount.is_none());
+    assert!(!inspected.verified_pass);
+
+    let wrong = CouncilLogObservation { provider: Agent::Codex, ..child.clone() };
+    council::attach_local_log_usage(&mut inspected, &scopes, vec![root.clone(), root.clone(), wrong]);
+    let usage = inspected.local_log_usage.as_ref().unwrap();
+    assert_eq!(usage.composed.admitted_attempts, 4);
+    assert_eq!(usage.composed.observed_attempts, 0);
+    assert!(usage.composed.observed_tokens.is_none());
+    assert!(usage.composed.estimated_api_cost_usd.is_none());
+
+    let huge_root = CouncilLogObservation { token_count: 9_007_199_254_740_991,
+        estimated_api_cost_usd: Some(f64::MAX), ..root };
+    let huge_child = CouncilLogObservation { estimated_api_cost_usd: Some(f64::MAX),
+        price_source: Some("bundled_litellm"), ..child };
+    council::attach_local_log_usage(&mut inspected, &scopes, vec![huge_root, huge_child]);
+    let usage = inspected.local_log_usage.as_ref().unwrap();
+    assert_eq!(usage.composed.observed_attempts, 2);
+    assert_eq!(usage.composed.priced_attempts, 2);
+    assert!(usage.composed.observed_tokens.is_none());
+    assert!(usage.composed.estimated_api_cost_usd.is_none());
+    assert!(usage.composed.price_source.is_none());
 }

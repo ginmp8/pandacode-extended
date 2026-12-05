@@ -4354,7 +4354,10 @@ test('Team effective policy view is native-backed and never grants or launches t
 });
 
 async function mountMemberActivityFixture(page: import('@playwright/test').Page, archived = false) {
-  await page.goto('/?bots=sample');
+  await page.route('**/__superagent_member_activity_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_member_activity_fixture__');
   await page.evaluate(async (archived) => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');
@@ -6232,7 +6235,10 @@ test('Desktop selected WorkItem retry is exact, confirmed, and cancellable throu
 
 for (const fault of ['inactive_orphan','revoked_authority'] as const) {
 test(`Desktop ${fault} recovery uses exact native revision and requires confirmation`, async ({page}) => {
-  await page.goto('/?bots=sample');
+  await page.route('**/__superagent_assignment_recovery_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_assignment_recovery_fixture__');
   await page.evaluate(async (fault) => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');

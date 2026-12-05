@@ -2390,26 +2390,28 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 let mut max_worker_attempts = None;
                 let mut max_duration_minutes = None;
                 let mut tail = index + 5 + offset;
-                while combined {
-                    match args.get(tail).map(String::as_str) {
-                        Some("--max-worker-attempts") if max_worker_attempts.is_none() => {
-                            max_worker_attempts = Some(args.get(tail + 1)
-                                .and_then(|value| value.parse::<i64>().ok())
-                                .filter(|limit| (1..=4).contains(limit))
-                                .ok_or("--max-worker-attempts needs a value between 1 and 4.")?);
+                if combined {
+                    loop {
+                        match args.get(tail).map(String::as_str) {
+                            Some("--max-worker-attempts") if max_worker_attempts.is_none() => {
+                                max_worker_attempts = Some(args.get(tail + 1)
+                                    .and_then(|value| value.parse::<i64>().ok())
+                                    .filter(|limit| (1..=4).contains(limit))
+                                    .ok_or("--max-worker-attempts needs a value between 1 and 4.")?);
+                            }
+                            Some("--max-duration-minutes") if max_duration_minutes.is_none() => {
+                                max_duration_minutes = Some(args.get(tail + 1)
+                                    .and_then(|value| value.parse::<i64>().ok())
+                                    .filter(|limit| (1..=240).contains(limit))
+                                    .ok_or("--max-duration-minutes needs a value between 1 and 240.")?);
+                            }
+                            Some("--max-worker-attempts" | "--max-duration-minutes") => {
+                                return Err("Duplicate Demand limit option.".into());
+                            }
+                            _ => break,
                         }
-                        Some("--max-duration-minutes") if max_duration_minutes.is_none() => {
-                            max_duration_minutes = Some(args.get(tail + 1)
-                                .and_then(|value| value.parse::<i64>().ok())
-                                .filter(|limit| (1..=240).contains(limit))
-                                .ok_or("--max-duration-minutes needs a value between 1 and 240.")?);
-                        }
-                        Some("--max-worker-attempts" | "--max-duration-minutes") => {
-                            return Err("Duplicate Demand limit option.".into());
-                        }
-                        _ => break,
+                        tail += 2;
                     }
-                    tail += 2;
                 }
                 command = Command::QueueSelectedWorkerDemand {
                     orchestration_id: orchestration_id.clone(),

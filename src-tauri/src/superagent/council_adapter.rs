@@ -53,7 +53,8 @@ fn reviewers_started_after_binding<'a>(
     let mut seen = std::collections::HashSet::new();
     let mut total = 0_usize;
     for (id, started_at) in seats {
-        if id.is_empty() || started_at < bound_at || !seen.insert(id) {
+        // Equal millisecond timestamps cannot establish causal ordering.
+        if id.is_empty() || started_at <= bound_at || !seen.insert(id) {
             return false;
         }
         total += 1;
@@ -99,7 +100,14 @@ pub(super) fn bind_finished(
         .map_err(|_| "Council generation exceeds supported range.")?;
     let config_bytes = serde_json::to_vec(council).map_err(|e| e.to_string())?;
     let policy_revision = super::mandate(store, ticket_id)?.policy_revision;
-    store.db.execute(
+    let artifact_sha256 = sha256(ticket.evidence.as_deref().unwrap_or_default().as_bytes());
+    let config_sha256 = sha256(&config_bytes);
+    let bound_at = storage::now();
+    // A repeat binding of an already finished attempt cannot move its
+    // immutable review target to a later native cycle or policy revision.
+    // Only new Worker evidence from a newer assignment and Ticket revision
+    // may replace the current target; retain each pin in the durable audit.
+    let changed = store.db.execute(
         "INSERT INTO sa_council_targets(
            ticket_id,assignment_id,session_id,ticket_revision,policy_revision,
            artifact_sha256,council_since,council_generation,council_config_sha256,bound_at
@@ -109,11 +117,22 @@ pub(super) fn bind_finished(
            ticket_revision=excluded.ticket_revision,policy_revision=excluded.policy_revision,
            artifact_sha256=excluded.artifact_sha256,council_since=excluded.council_since,
            council_generation=excluded.council_generation,
-           council_config_sha256=excluded.council_config_sha256,bound_at=excluded.bound_at",
+           council_config_sha256=excluded.council_config_sha256,bound_at=excluded.bound_at
+         WHERE excluded.ticket_revision > sa_council_targets.ticket_revision
+           AND excluded.assignment_id <> sa_council_targets.assignment_id",
         params![ticket_id,assignment_id,session_id,ticket.revision,policy_revision,
-            sha256(ticket.evidence.as_deref().unwrap_or_default().as_bytes()),
-            team.council_since,generation,sha256(&config_bytes),storage::now()],
+            artifact_sha256,team.council_since,generation,config_sha256,bound_at],
     ).map_err(|e| e.to_string())?;
+    if changed == 1 {
+        store.db.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'council_target_bound',?2,?3)",
+            params![ticket_id, format!(
+                "Assignment {assignment_id}; session {session_id}; Ticket revision {}; policy revision {policy_revision}; artifact SHA-256 {artifact_sha256}; Council since {}; generation {generation}; config SHA-256 {config_sha256}; advisory target only",
+                ticket.revision, team.council_since,
+            ), bound_at],
+        ).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -248,7 +267,8 @@ mod tests {
         assert!(!reviewers_started_after_binding(2, [("a",10),("a",11)].into_iter(), 10));
         assert!(!reviewers_started_after_binding(2, [("a",9),("b",11)].into_iter(), 10));
         assert!(!reviewers_started_after_binding(2, [("a",10),("b",11),("c",12)].into_iter(), 10));
-        assert!(reviewers_started_after_binding(2, [("a",10),("b",11)].into_iter(), 10));
+        assert!(!reviewers_started_after_binding(2, [("a",10),("b",11)].into_iter(), 10));
+        assert!(reviewers_started_after_binding(2, [("a",11),("b",12)].into_iter(), 10));
     }
 
     fn fixture() -> Store {
@@ -363,6 +383,60 @@ mod tests {
             [&saved.id]).unwrap();
         let revised=superagent::get_ticket(&store,&saved.id).unwrap();
         assert!(!inspect(&store,&revised).unwrap().unwrap().ticket_artifact_bound);
+    }
+
+    #[test]
+    fn finished_assignment_cannot_rebind_its_frozen_review_to_another_cycle() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Immutable native review target".into(),
+            coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit(
+            &mut store, &cfg.id, "Review original artifact", "immutable-review", false,
+        ).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        assert!(superagent::on_run_finished(&store, &session, true, "Original artifact").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let original = inspect(&store, &waiting).unwrap().unwrap();
+        let assignment = original.frozen_assignment_id.unwrap();
+        let pinned = || store.db.query_row(
+            "SELECT council_since,council_generation,council_config_sha256,bound_at
+             FROM sa_council_targets WHERE ticket_id=?1",
+            [&waiting.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+        ).unwrap();
+        let initial = pinned();
+        // Native cycle reconfiguration is not new Worker evidence.
+        store.db.execute(
+            "UPDATE architect_teams SET content=json_set(content,
+              '$.councilSince',json_extract(content,'$.councilSince')+1,
+              '$.generation',json_extract(content,'$.generation')+1)
+             WHERE session_id=?1", [&session],
+        ).unwrap();
+        bind_finished(&store, &waiting.id, &assignment, &session).unwrap();
+        assert_eq!(pinned(), initial);
+        assert!(!inspect(&store, &waiting).unwrap().unwrap().ticket_artifact_bound);
+        // Even a new Ticket revision cannot reuse an old finished Assignment.
+        store.db.execute("UPDATE sa_tickets SET revision=revision+1 WHERE id=?1",
+            [&waiting.id]).unwrap();
+        bind_finished(&store, &waiting.id, &assignment, &session).unwrap();
+        assert_eq!(pinned(), initial);
+        let revised = superagent::get_ticket(&store, &waiting.id).unwrap();
+        assert_eq!(revised.state, "waiting_review");
+        assert!(superagent::accept(&store, &revised.id, revised.revision).is_err());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='council_target_bound'",
+            [&waiting.id], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
     }
 
     #[test]

@@ -1,13 +1,16 @@
 /** Browser preview for PandaCode Connect: in-memory sample account and computers, no network. Native builds use src-tauri/src/remote. */
 import type { RemoteDevice, RemoteSignIn, RemoteStatus, RemoteTarget } from './remote-types';
 import type { Access, LinkRequest, OrchestrationStatus } from './machine-orchestration';
+import { cancelPreviewRelayAttempt, previewOnPandaOs, previewRelay, previewRelayConnecting, previewRelayView } from './preview-relay';
 
 const THIS = 'dev-this';
 let signedIn = false, connectionEnabled = false, hostEnabled = false, notifyEnabled = false, remoteFullAccess = false;
 let devices: RemoteDevice[] = [], cancelSignIn: (() => void) | undefined;
 const offline = new Set<string>(), revoked = new Set<string>();
-const status = (): RemoteStatus => ({ configured: true, signedIn, account: signedIn ? { login: 'octocat' } : undefined, device: { id: THIS, name: 'This Mac', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' }, connectionEnabled, hostEnabled, notifyEnabled, remoteFullAccess, connected: signedIn && connectionEnabled });
+const status = (): RemoteStatus => ({ configured: true, signedIn, account: signedIn ? { login: previewOnPandaOs() ? 'pandaos' : 'octocat' } : undefined, device: { id: THIS, name: 'This Mac', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' }, connectionEnabled, hostEnabled, notifyEnabled, remoteFullAccess, connected: signedIn && connectionEnabled, relay: previewRelayView(), relayConnecting: connectionEnabled && previewRelayConnecting() });
 const sampleDevices = (): RemoteDevice[] => allDevices().filter(device => !revoked.has(device.id));
+const visibleDevices = (): RemoteDevice[] => signedIn && connectionEnabled ? sampleDevices() : [];
+function cancelPreviewSignIn(): void { cancelSignIn?.(); cancelSignIn = undefined; }
 const allDevices = (): RemoteDevice[] => [
   { id: THIS, name: 'This Mac', platform: 'macOS', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66', host: hostEnabled, online: true, lastSeen: Date.now(), current: true },
   { id: 'dev-studio', name: 'Studio iMac', platform: 'macOS', fingerprint: '9b02e4aa71c3d6050c8e2b7f41a96d13', host: true, online: !offline.has('dev-studio'), lastSeen: Date.now(), current: false },
@@ -19,9 +22,9 @@ const allDevices = (): RemoteDevice[] => [
 let orchestration = false, pending: LinkRequest[] = [];
 const hostOff = new Set<string>(['dev-mini']);
 const links = new Map<string, Access>();
-const targets = () => (signedIn ? sampleDevices() : []).filter(d => !d.current && d.host);
+const targets = () => visibleDevices().filter(d => !d.current && d.host);
 /** Stored links whose computer left the account (`__remoteRevoke`), as `links::status_of` lists them. */
-const departedLinks = () => signedIn ? allDevices().filter(d => revoked.has(d.id) && links.has(d.id)).map(d => ({ deviceId: d.id, name: d.name, platform: '', online: false, access: links.get(d.id)!, departed: true })) : [];
+const departedLinks = () => signedIn && connectionEnabled ? allDevices().filter(d => revoked.has(d.id) && links.has(d.id)).map(d => ({ deviceId: d.id, name: d.name, platform: '', online: false, access: links.get(d.id)!, departed: true })) : [];
 const orchestrationStatus = (): OrchestrationStatus => ({ enabled: orchestration, links: [...targets().filter(d => links.has(d.id)).map(d => ({ deviceId: d.id, name: d.name, platform: d.platform, online: d.online, access: links.get(d.id)! })), ...departedLinks()] });
 function setLink(deviceId: string, access: Access | null, emit: (name: string, payload: unknown) => void): OrchestrationStatus {
   if (access && !targets().some(d => d.id === deviceId)) throw new Error('Turn on remote control on that computer before linking it.');
@@ -39,7 +42,7 @@ function installOrchestrationHooks(emit: (name: string, payload: unknown) => voi
     emit('machine-link-request', request);
     return request.requestId;
   };
-  w.__machineHost = (id: string, on: boolean) => { if (on) hostOff.delete(id); else hostOff.add(id); devices = sampleDevices(); emit('remote://presence', devices); emit('orchestration://status', orchestrationStatus()); };
+  w.__machineHost = (id: string, on: boolean) => { if (on) hostOff.delete(id); else hostOff.add(id); devices = visibleDevices(); emit('remote://presence', devices); emit('orchestration://status', orchestrationStatus()); };
   w.__machineLinkResponses ??= [];
   w.__machineLinkSettle = (requestId: string) => { pending = pending.filter(item => item.requestId !== requestId); emit('machine-link-settled', { requestId }); };
   w.__orchestrationEnable = (on: boolean) => { orchestration = on; emit('orchestration://status', orchestrationStatus()); };
@@ -49,47 +52,64 @@ export function invokeRemote<T>(command: string, args: Record<string, any>, emit
 }
 function handle(command: string, args: Record<string, any>, emit: (name: string, payload: unknown) => void): unknown {
   const w = window as any;
+  // Test-only one-shot reply delay: capture the real preview snapshot before the next action.
+  const settingReply = () => {
+    const snapshot = status();
+    if (!w.__remoteSettingReplyHold) return snapshot;
+    w.__remoteSettingReplyHold = false;
+    return new Promise<RemoteStatus>(resolve => {
+      w.__remoteSettingReplyRelease = () => { delete w.__remoteSettingReplyRelease; resolve(snapshot); };
+    });
+  };
   switch (command) {
     case 'remote_status':
       if (w.__remoteStatusFailures > 0) { w.__remoteStatusFailures--; throw new Error('The relay is unavailable.'); }
       w.__remoteOnline = (id: string, online: boolean) => setPreviewOnline(id, online, emit);
-      w.__remoteRevoke = (id: string) => { revoked.add(id); devices = sampleDevices(); emit('remote://presence', devices); };
+      w.__remoteRevoke = (id: string) => { revoked.add(id); devices = visibleDevices(); emit('remote://presence', devices); };
       return status();
+    case 'remote_relay_connect_start': case 'remote_relay_connect_finish': case 'remote_relay_connect_cancel': case 'remote_relay_reset':
+    case 'remote_relay_host_key_scan': case 'remote_relay_host_key_trust': case 'remote_relay_host_key_replace':
+    case 'remote_relay_setup_key': case 'remote_relay_setup_install': case 'remote_relay_setup_relay': case 'remote_relay_setup_grant':
+      if ((command === 'remote_relay_connect_start' || command === 'remote_relay_connect_finish') && !connectionEnabled) throw new Error('Enable PandaCode Connect in Settings first.');
+      return previewRelay(command, args, { emit, status, switchTo: on => { signedIn = on; devices = visibleDevices(); links.clear(); if (!on) { hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; } emit('remote://status', status()); emit('remote://presence', devices); } });
     case 'remote_sign_in_start':
       if (!connectionEnabled) throw new Error('Enable PandaCode Connect in Settings first.');
+      if (previewOnPandaOs()) throw new Error('This computer is connected to a PandaOS relay, which signs in by pairing. Connect to PandaOS again, or switch back to PandaCode Connect first.');
+      cancelPreviewSignIn();
       return { userCode: 'WDJB-MJHT', verificationUri: 'https://github.com/login/device', expiresIn: 900 } satisfies RemoteSignIn;
     case 'remote_sign_in_finish':
       if (!connectionEnabled) throw new Error('Enable PandaCode Connect in Settings first.');
+      cancelPreviewSignIn();
       return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { cancelSignIn = undefined; signedIn = true; devices = sampleDevices(); emit('remote://status', status()); resolve(status()); }, (window as any).__signInDelay ?? 400);
-      cancelSignIn = () => { clearTimeout(timer); reject(new Error('Sign-in cancelled')); };
-    });
-    case 'remote_sign_in_cancel': cancelSignIn?.(); cancelSignIn = undefined; return {};
-    case 'remote_sign_out': signedIn = false; hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; devices = []; links.clear(); emit('remote://status', status()); return status();
+        const timer = setTimeout(() => { cancelSignIn = undefined; signedIn = true; devices = visibleDevices(); emit('remote://status', status()); resolve(status()); }, w.__signInDelay ?? 400);
+        cancelSignIn = () => { clearTimeout(timer); reject(new Error('Sign-in cancelled')); };
+      });
+    case 'remote_sign_in_cancel': cancelPreviewSignIn(); return {};
+    case 'remote_sign_out': cancelPreviewSignIn(); signedIn = false; hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; devices = []; links.clear(); emit('remote://status', status()); return settingReply();
     case 'remote_set_connection_enabled':
       connectionEnabled = Boolean(args.enabled);
-      if (!connectionEnabled) { cancelSignIn?.(); cancelSignIn = undefined; }
-      devices = signedIn && connectionEnabled ? sampleDevices() : [];
+      if (!connectionEnabled) { cancelPreviewSignIn(); cancelPreviewRelayAttempt(); }
+      devices = visibleDevices();
       emit('remote://status', status());
       emit('remote://presence', devices);
       return status();
     case 'remote_set_host_enabled':
       if (args.fullAccess !== undefined) remoteFullAccess = Boolean(args.fullAccess);
-      if (args.enabled !== undefined) { hostEnabled = Boolean(args.enabled); devices = sampleDevices(); emit('remote://presence', devices); }
-      return status();
+      if (args.enabled !== undefined) { hostEnabled = Boolean(args.enabled); devices = visibleDevices(); emit('remote://presence', devices); }
+      return settingReply();
     case 'remote_set_notify_enabled':
       notifyEnabled = Boolean(args.enabled);
-      return status();
+      return settingReply();
     case 'remote_devices':
       if (w.__remoteDevicesFailures > 0) { w.__remoteDevicesFailures--; throw new Error('The device list could not be loaded.'); }
-      return devices = signedIn && connectionEnabled ? sampleDevices() : [];
+      return devices = visibleDevices();
     case 'remote_resubscribe':
       (w.__remoteResubscribes ??= []).push(args);
       if (w.__remoteResubscribeHold) return new Promise<void>(resolve => { w.__remoteResubscribeRelease = () => { w.__remoteResubscribeHold = false; resolve(); }; });
       return {};
     case 'remote_revoke_device': devices = devices.filter(d => d.id !== args.deviceId); links.delete(args.deviceId); emit('remote://presence', devices); return {};
     // Other online computers with remote control on; preview.ts mocks remote_repo_check and remote_start_task.
-    case 'remote_targets': return (signedIn && connectionEnabled ? sampleDevices() : []).filter(d => !d.current && d.host && d.online).map((d): RemoteTarget => ({ deviceId: d.id, name: d.name, platform: d.platform, online: d.online, lastSeen: d.lastSeen }));
+    case 'remote_targets': return visibleDevices().filter(d => !d.current && d.host && d.online).map((d): RemoteTarget => ({ deviceId: d.id, name: d.name, platform: d.platform, online: d.online, lastSeen: d.lastSeen }));
     case 'orchestration_status': installOrchestrationHooks(emit); return orchestrationStatus();
     case 'orchestration_set_enabled': orchestration = Boolean(args.enabled); emit('orchestration://status', orchestrationStatus()); return orchestrationStatus();
     case 'orchestration_set_link': return setLink(args.deviceId, args.access ?? null, emit);
@@ -149,5 +169,5 @@ export async function previewRemoteStart(args: Record<string, any>, emit: (name:
 /** Test hook: a computer going offline or coming back. */
 export function setPreviewOnline(id: string, online: boolean, emit: (name: string, payload: unknown) => void): void {
   if (online) offline.delete(id); else offline.add(id);
-  devices = sampleDevices(); emit('remote://presence', devices); emit('orchestration://status', orchestrationStatus());
+  devices = visibleDevices(); emit('remote://presence', devices); emit('orchestration://status', orchestrationStatus());
 }

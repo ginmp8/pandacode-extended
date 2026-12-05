@@ -24,7 +24,7 @@ const MAX_NAME: usize = 60;
 // on task deletion if this ever matters.
 const MAX_TASKS: usize = 5000;
 const PROVIDERS: &[&str] = &[
-    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes",
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -136,7 +136,7 @@ pub fn pool_excluded(provider: &str) -> BTreeSet<String> {
 pub async fn connection_pool_member_set(provider: String, id: String, included: bool) -> Result<Snapshot> {
     crate::blocking(move || {
         let mut runtime = runtime()?;
-        if !crate::account_pool::POOLED.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
+        if !crate::account_pool::MULTI_ACCOUNT.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
             return Err("This account is not in the pool.".into());
         }
         let mut next = runtime.data.clone();
@@ -187,6 +187,7 @@ const MAX_ACCOUNT_DIRS: u32 = 99;
 fn new_account_dir(home: &Path, provider: &str) -> Result<(PathBuf, u32)> {
     for n in 2..=MAX_ACCOUNT_DIRS {
         let dir = home.join(format!(".{provider}-pandacode-{n}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -248,7 +249,7 @@ pub async fn connection_new_account(provider: String) -> Result<NewAccount> {
 /// The folder variable each harness reads for its own config and login.
 fn config_dir_var(provider: &str) -> Option<&'static str> {
     match provider {
-        "claude" | "glm" | "mimo" => Some("CLAUDE_CONFIG_DIR"),
+        "claude" | "glm" | "mimo" | "alibaba" => Some("CLAUDE_CONFIG_DIR"),
         "codex" => Some("CODEX_HOME"),
         "pi" => Some("PI_CODING_AGENT_DIR"),
         "opencode" => Some("OPENCODE_CONFIG_DIR"),
@@ -461,7 +462,7 @@ pub async fn connection_delete(state: tauri::State<'_, crate::AppState>, id: Str
     // The running-agent check and the save happen under the agents lock (agents → connections,
     // the order `connection_assign` uses), so no task can start on this connection in between.
     let (snapshot, affected, removed) = {
-        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         let mut runtime = runtime()?;
         let affected: Vec<String> = runtime.data.tasks.iter().filter(|(_, c)| **c == id).map(|(task, _)| task.clone()).collect();
         if affected.iter().any(|task| agents.contains_key(task)) {
@@ -484,7 +485,9 @@ pub async fn connection_delete(state: tauri::State<'_, crate::AppState>, id: Str
     // pool left one there) may be stale: start fresh and carry the conversation forward.
     let store = state.store.lock().map_err(|e| e.to_string())?;
     for task in &affected {
-        if store.session(task).is_ok() {
+        // Only a missing task has no context to start fresh; an unreadable field does not make
+        // the task missing.
+        if store.require_session(task).is_ok() {
             fresh_context(&store, task)?;
         }
     }
@@ -498,7 +501,7 @@ pub async fn connection_assign(
     session_id: String,
     connection_id: Option<String>,
 ) -> Result<Snapshot> {
-    if state.agents.lock().map_err(|e| e.to_string())?.contains_key(&session_id) {
+    if crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before changing its connection.".into());
     }
     if session_id.is_empty() || session_id.len() > 128 {
@@ -507,7 +510,7 @@ pub async fn connection_assign(
     let current = runtime()?.data.tasks.get(&session_id).cloned();
     if current != connection_id {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id).is_ok() {
+        if store.require_session(&session_id).is_ok() {
             fresh_context(&store, &session_id)?;
         }
     }
@@ -731,6 +734,9 @@ mod tests {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            no_fresh_resume_fallback: false,
+            install_lock: None,
+            auto_retry: false,
         };
         let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink: crate::providers::Sink = std::sync::Arc::new(move |_| {

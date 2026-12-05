@@ -1,5 +1,5 @@
 /** The queue above the composer: follow-ups typed while an agent works, delivered in order. */
-import { escape, icon } from './dom';
+import { escape, icon } from './dom.ts';
 
 export interface QueuedMessage {
   id: string;
@@ -13,12 +13,13 @@ export interface QueuedMessage {
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 
-export type HoldReason = 'restart' | 'failed' | 'stopped' | 'limited';
+export type HoldReason = 'restart' | 'failed' | 'stopped' | 'limited' | 'reset';
 export const HOLD_LABEL: Record<HoldReason, string> = {
   restart: 'Paused after restart',
   failed: 'Paused after the run failed',
   stopped: 'Paused after you stopped the run',
   limited: 'Paused until the usage limit resets',
+  reset: 'The usage limit has reset',
 };
 
 export interface QueueView {
@@ -26,8 +27,10 @@ export interface QueueView {
   hold: HoldReason | null;
   running: boolean;
   steerable: boolean;
-  /** Send now can start a turn here (bot conversations drain natively, so they cannot). */
+  /** Send now can start a turn here (not for native bot queues or offline computers). */
   sendable: boolean;
+  /** The window owns the queue hold; native bot queues do not have a window-side Resume path. */
+  resumable: boolean;
   editingId: string | null;
   busy: boolean;
   /** Entries whose steer is in flight; they leave the queue once it is taken. */
@@ -71,7 +74,7 @@ export function queuePanel(view: QueueView): string {
   const count = view.entries.length;
   // A limit is resolved from its banner (Continue now or Resume at reset), so the queue offers no Resume then.
   // Native bot queues have no window-side Resume path; do not offer an inert button.
-  const resume = view.hold === 'limited' || !view.sendable ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
+  const resume = view.hold === 'limited' || !view.resumable ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
   const status = view.hold ? `<span class="queue-hold">${HOLD_LABEL[view.hold]}</span>${resume}`
     : `<span class="queue-next">${view.running ? (view.agentName ? `Waiting – ${escape(view.agentName)} is working` : 'Sends when the agent finishes') : view.busy ? `${SPINNER}Sending next…` : 'Queued for delivery'}</span>`;
   return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;

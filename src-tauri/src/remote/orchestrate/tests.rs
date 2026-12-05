@@ -3,6 +3,11 @@ use super::*;
 use crate::storage::Store;
 use std::path::Path;
 
+// The link-request registry is process-global, even when these tests use separate
+// in-memory stores. A recovery scan must not observe another test's unread answer.
+// Serialize only the tests that exercise that registry, not the application or the suite.
+static LINK_REQUEST_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn store() -> (Store, String, String) {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -214,14 +219,14 @@ fn version_36_adds_machine_threads() {
         store.db.execute_batch("DROP TABLE machine_threads; ALTER TABLE sessions DROP COLUMN restart_interrupted; ALTER TABLE sessions DROP COLUMN stop_requested; PRAGMA user_version=35;").unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (37, 37));
+    assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (crate::storage::SCHEMA_VERSION, crate::storage::SCHEMA_VERSION));
     let columns: i64 = store.db.query_row("SELECT (SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('restart_interrupted','stop_requested'))+(SELECT COUNT(*) FROM pragma_table_info('machine_threads') WHERE name='reported_by')", [], |r| r.get(0)).unwrap();
     assert_eq!(columns, 3);
     // Running the step again (a half-applied upgrade) changes nothing.
     store.db.execute_batch("PRAGMA user_version=35;").unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
     let indexed: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='machine_threads_parent')", [], |r| r.get(0)).unwrap();
     assert!(indexed);
     let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -327,6 +332,7 @@ fn the_lineage_lists_every_live_thread_and_the_newest_settled_ones() {
 
 #[tokio::test]
 async fn lists_are_empty_while_orchestration_is_off() {
+    let _link_requests = LINK_REQUEST_TESTS.lock().await;
     links::insert_for_test("task-off");
     assert!(orchestration_pending_off().await.is_empty());
     links::cancel_for("task-off");
@@ -339,6 +345,7 @@ async fn orchestration_pending_off() -> Vec<Value> {
 
 #[test]
 fn exactly_one_answer_wins_a_link_request() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (id, call) = links::join_for_test("task-d");
     let declined = json!({"linked": false, "reason": "The user declined."});
     assert!(!links::answer_for_test(&id, declined.clone()).unwrap(), "a call was waiting: no wake");
@@ -349,6 +356,7 @@ fn exactly_one_answer_wins_a_link_request() {
 
 #[test]
 fn every_call_joined_to_a_request_gets_its_answer() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (id, first) = links::join_for_test("task-g");
     let (joined, second) = links::join_for_test("task-g");
     assert_eq!(id, joined);
@@ -359,6 +367,7 @@ fn every_call_joined_to_a_request_gets_its_answer() {
 
 #[test]
 fn a_call_leaving_while_the_answer_is_saved_still_gets_it() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (id, call) = links::join_for_test("task-h");
     links::take_for_test(&id);
     // A call made while the answer is being saved joins the same request: no second card.
@@ -375,6 +384,7 @@ fn a_call_leaving_while_the_answer_is_saved_still_gets_it() {
 
 #[test]
 fn a_dropped_link_call_never_holds_back_the_wake() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     // The client closed while waiting: the call no longer counts, so a later answer wakes.
     let (id, call) = links::join_for_test("task-x");
     drop(call);
@@ -389,6 +399,7 @@ fn a_dropped_link_call_never_holds_back_the_wake() {
 
 #[test]
 fn a_link_request_outlives_its_calls() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let id = links::insert_for_test("task-e");
     assert_eq!(links::insert_for_test("task-e"), id, "a second call joins the same request: no second card");
     assert_eq!(links::detach_for_test("task-e", &id), None);
@@ -407,6 +418,7 @@ fn a_link_request_outlives_its_calls() {
 
 #[test]
 fn a_failed_answer_is_not_put_back_after_a_cancel_or_while_off() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let id = links::insert_for_test("task-f");
     assert!(!links::restore_for_test(&id, true), "cancelled meanwhile");
     assert!(!links::pending_for_test(&id));
@@ -552,6 +564,7 @@ fn a_long_message_is_read_to_its_end() {
 
 #[test]
 fn link_requests_end_when_their_task_stops() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let id = links::insert_for_test("task-a");
     let other = links::insert_for_test("task-b");
     assert_eq!(links::cancel_for("task-a"), vec![id.clone()]);
@@ -600,6 +613,7 @@ fn a_wake_that_never_reached_its_agent_is_given_back_once() {
 
 #[test]
 fn startup_gives_back_wakes_cut_off_by_a_quit() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (store, project, parent) = store();
     child(&store, &project, &parent, "idle");
     let (text, ids) = claim(&store, &parent).unwrap();
@@ -626,6 +640,7 @@ fn startup_gives_back_wakes_cut_off_by_a_quit() {
 
 #[test]
 fn an_unread_answer_in_memory_is_delivered_by_recovery() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (store, _, _) = store();
     let session = format!("task-{}", uuid::Uuid::new_v4());
     assert!(links::restore_answer(&session, "The user answered.".into()));
@@ -852,6 +867,7 @@ fn a_dead_host_wakes_its_idle_parent_once_and_its_thread_reports_later() {
 
 #[test]
 fn an_offline_wake_waits_for_every_running_thread_and_is_given_back_if_undelivered() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
     let (store, project, parent) = store();
     let thread = child(&store, &project, &parent, "running");
     let live = child(&store, &project, &parent, "running");
@@ -1152,4 +1168,19 @@ fn an_idle_tick_needs_no_links_and_no_threads() {
     let id = store.create_session(&project, "codex", "gpt", "ask").unwrap().id;
     record_child(&store, &parent, &id).unwrap();
     assert!(!threads::check_none(&store).unwrap());
+}
+
+#[test]
+fn a_phone_without_full_access_cannot_accept_a_team_leads_link_request() {
+    let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
+    let (store, project, lead) = store();
+    let plain = store.create_session(&project, "codex", "gpt", "ask").unwrap().id;
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&lead]).unwrap();
+    let (lead_request, plain_request) = (links::insert_for_test(&lead), links::insert_for_test(&plain));
+    assert_eq!(links::allow_remote_accept(&store, &lead_request, false), Err(super::super::host::TEAM_NEEDS_FULL_ACCESS.into()));
+    assert!(links::allow_remote_accept(&store, &lead_request, true).is_ok(), "allowed with full access for remote tasks");
+    assert!(links::allow_remote_accept(&store, &plain_request, false).is_ok(), "a task without a team is unaffected");
+    assert!(links::allow_remote_accept(&store, "gone", false).is_ok());
+    links::take_for_test(&lead_request);
+    links::take_for_test(&plain_request);
 }

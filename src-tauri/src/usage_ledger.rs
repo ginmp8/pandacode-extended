@@ -10,6 +10,21 @@
 
 mod parse;
 mod pricing;
+/// Read only the frozen provider's exact native Assignment log identities.
+/// Unlike ordinary task history this does not combine different harness types.
+pub(crate) async fn assignment_task_usage(
+    dir: PathBuf, agent: Agent, links: Vec<String>, since_ms: Option<i64>,
+) -> crate::Result<TaskUsage> {
+    let mut state = state().lock().await;
+    let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+    with_cache(&mut state, &dir, move |cache| {
+        let keep = |actual, path: &Path| assignment_log_matches(agent, &links, actual, path);
+        let changed = refresh_matching(cache, &agent_roots(), since_scan, &keep);
+        let since_hour = since_ms.map_or(0, |ms| ms.div_euclid(3_600_000));
+        (changed, native_assignment_usage_from_cache(cache, since_hour, &keep))
+    }).await
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -462,9 +477,22 @@ pub(crate) async fn usage_ledger(app: tauri::AppHandle, window: tauri::WebviewWi
 
 /// Token totals for the harness sessions one task has run under, summed from the
 /// cached log records.
+/// Public API-rate estimate for observed log records, never a billing receipt.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CostEstimate {
+    estimated_usd: Option<f64>,
+    priced_records: usize,
+    unpriced_records: usize,
+    source: pricing::Source,
+    fetched_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaskUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_estimate: Option<CostEstimate>,
     pub input: u64,
     pub cache_read: u64,
     pub cache_write: u64,
@@ -486,11 +514,39 @@ fn file_belongs_to(link: &str, agent: Agent, path: &Path) -> bool {
 /// Sums the cached records of every log file belonging to one of `links`, keeping
 /// only records from `since_hour` on. Pure so tests can build the cache by hand.
 fn task_usage_from_cache(cache: &Cache, links: &[String], since_hour: i64) -> TaskUsage {
+    task_usage_from_matching_cache(cache, since_hour, &|agent, path| {
+        links.iter().any(|link| file_belongs_to(link, agent, path))
+    })
+}
+
+fn assignment_log_matches(expected: Agent, links: &[String], agent: Agent, path: &Path) -> bool {
+    if expected != agent {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { return false };
+    links.iter().any(|link| match agent {
+        Agent::Claude => stem == link,
+        Agent::Codex => stem.strip_suffix(link.as_str()).is_some_and(|prefix| {
+            prefix.starts_with("rollout-") && prefix.ends_with('-')
+        }),
+    })
+}
+
+fn task_usage_from_matching_cache(
+    cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
+) -> TaskUsage {
+    task_usage_from_matching_cache_with_prices(cache, since_hour, keep, None)
+}
+
+fn task_usage_from_matching_cache_with_prices(
+    cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
+    book: Option<&pricing::PriceBook>,
+) -> TaskUsage {
     let mut usage = TaskUsage::default();
     let mut replies = HashSet::new();
     for (path, entry) in &cache.files {
         let Some(agent) = entry.agent else { continue };
-        if !links.iter().any(|link| file_belongs_to(link, agent, Path::new(path))) {
+        if !keep(agent, Path::new(path)) {
             continue;
         }
         for record in &entry.records {
@@ -503,6 +559,25 @@ fn task_usage_from_cache(cache: &Cache, links: &[String], since_hour: i64) -> Ta
                     continue;
                 }
             }
+            if let Some(book) = book {
+                let estimate = usage.cost_estimate.get_or_insert(CostEstimate {
+                    estimated_usd: None,
+                    priced_records: 0,
+                    unpriced_records: 0,
+                    source: book.source,
+                    fetched_at: book.fetched_at,
+                });
+                let priced_total = book.cost(record).map(|(cost, _)| cost)
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    .map(|cost| estimate.estimated_usd.unwrap_or(0.0) + cost)
+                    .filter(|total| total.is_finite());
+                if let Some(total) = priced_total {
+                    estimate.estimated_usd = Some(total);
+                    estimate.priced_records += 1;
+                } else {
+                    estimate.unpriced_records += 1;
+                }
+            }
             usage.input += record.input;
             usage.cache_read += record.cache_read;
             usage.cache_write += record.cache_write + record.cache_write_1h;
@@ -513,6 +588,149 @@ fn task_usage_from_cache(cache: &Cache, links: &[String], since_hour: i64) -> Ta
         }
     }
     usage
+}
+
+/// Native aggregate inputs contain only canonical UUIDs validated by the
+/// SuperAgent attribution boundary. Extract the exact filename identity
+/// without trying every known Assignment against every cached file.
+fn demand_log_identity(agent: Agent, path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    match agent {
+        Agent::Claude => Some(stem),
+        Agent::Codex => {
+            let start = stem.len().checked_sub(36)?;
+            let prefix = stem.get(..start)?;
+            let id = stem.get(start..)?;
+            (prefix.starts_with("rollout-") && prefix.ends_with('-')).then_some(id)
+        }
+    }
+}
+
+fn demand_log_identities(assignments: &[(Agent, Vec<String>)]) -> HashSet<(Agent, &str)> {
+    assignments.iter().flat_map(|(agent, links)| {
+        links.iter().map(move |link| (*agent, link.as_str()))
+    }).collect()
+}
+
+/// Select one path per provider/session identity only when all parsed copies
+/// agree. A rollout can briefly exist in both active and archived roots.
+/// Conflicting copies are not a verified token total; exclude their identity
+/// rather than choosing a convenient file or summing the same session twice.
+fn native_usage_paths<'a>(
+    cache: &'a Cache, keep: &dyn Fn(Agent, &Path) -> bool,
+) -> (HashSet<&'a str>, bool) {
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    for (path, entry) in &cache.files {
+        let Some(agent) = entry.agent else { continue };
+        let file = Path::new(path);
+        if !keep(agent, file) { continue; }
+        let Some(id) = demand_log_identity(agent, file) else { continue };
+        groups.entry((agent, id)).or_default().push((path.as_str(), entry));
+    }
+    let mut paths = HashSet::new();
+    let mut ambiguous = false;
+    for candidates in groups.into_values() {
+        let (_, first) = candidates[0];
+        if candidates.iter().all(|(_, entry)| {
+            entry.records == first.records && entry.codex == first.codex
+        }) {
+            paths.extend(candidates.iter().map(|(path, _)| *path).min());
+        } else {
+            ambiguous = true;
+        }
+    }
+    (paths, ambiguous)
+}
+
+fn native_assignment_usage_from_cache(
+    cache: &Cache, since_hour: i64, keep: &dyn Fn(Agent, &Path) -> bool,
+) -> TaskUsage {
+    let (paths, ambiguous) = native_usage_paths(cache, keep);
+    // Individual chat totals have no partial-coverage field. An ambiguous
+    // owned session must not be displayed as an apparently complete total.
+    if ambiguous {
+        return TaskUsage::default();
+    }
+    task_usage_from_matching_cache(cache, since_hour, &|_, path| {
+        path.to_str().is_some_and(|path| paths.contains(path))
+    })
+}
+
+/// Sum the union of all exclusively attributed Assignment log identities.
+/// Do not add independent Assignment totals: resumed Claude replies may be
+/// present in more than one log. The existing ledger deduplicates reply keys.
+fn demand_usage_from_cache(
+    cache: &Cache, assignments: &[(Agent, Vec<String>)], book: &pricing::PriceBook,
+) -> (TaskUsage, usize) {
+    let identities = demand_log_identities(assignments);
+    let (paths, _) = native_usage_paths(cache, &|agent, path| {
+        demand_log_identity(agent, path).is_some_and(|id| identities.contains(&(agent, id)))
+    });
+    let usage = task_usage_from_matching_cache_with_prices(cache, 0, &|_, path| {
+        path.to_str().is_some_and(|path| paths.contains(path))
+    }, Some(book));
+    let observed_links: HashSet<_> = cache.files.iter().filter_map(|(path, entry)| {
+        let agent = entry.agent?;
+        let id = demand_log_identity(agent, Path::new(path))?;
+        (paths.contains(path.as_str()) && entry.records.iter().any(|record| record.hour >= 0))
+            .then_some((agent, id))
+    }).collect();
+    let observed = assignments.iter().filter(|(expected, links)| {
+        !links.is_empty() && links.iter().all(|link| {
+            observed_links.contains(&(*expected, link.as_str()))
+        })
+    }).count();
+    (usage, observed)
+}
+
+/// A detached operator must not share the desktop/serve process's writable
+/// usage cache or janitor. Parse only the admitted log identities into a
+/// private ephemeral cache, then reuse the native aggregate and pricing logic.
+fn scan_detached_demand_usage(
+    roots: &Roots, since_scan: i64, assignments: &[(Agent, Vec<String>)],
+    book: &pricing::PriceBook,
+) -> (TaskUsage, usize) {
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let identities = demand_log_identities(assignments);
+    refresh_matching(&mut cache, roots, since_scan, &|agent, path| {
+        demand_log_identity(agent, path).is_some_and(|id| identities.contains(&(agent, id)))
+    });
+    demand_usage_from_cache(&cache, assignments, book)
+}
+
+pub(crate) fn detached_demand_task_usage(
+    dir: &Path, assignments: &[(Agent, Vec<String>)],
+) -> (TaskUsage, usize) {
+    if assignments.is_empty() {
+        return (TaskUsage::default(), 0);
+    }
+    let book = pricing::load_saved(&dir.join("usage-prices.json"))
+        .unwrap_or_else(pricing::PriceBook::bundled);
+    let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+    scan_detached_demand_usage(&agent_roots(), since_scan, assignments, &book)
+}
+
+pub(crate) async fn demand_task_usage(
+    dir: PathBuf, assignments: Vec<(Agent, Vec<String>)>,
+) -> crate::Result<(TaskUsage, usize)> {
+    if assignments.is_empty() {
+        return Ok((TaskUsage::default(), 0));
+    }
+    let dir_for_prices = dir.clone();
+    let mut state = state().lock().await;
+    let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+    with_cache(&mut state, &dir, move |cache| {
+        let identities = demand_log_identities(&assignments);
+        let keep = |actual, path: &Path| {
+            demand_log_identity(actual, path).is_some_and(|id| identities.contains(&(actual, id)))
+        };
+        let changed = refresh_matching(cache, &agent_roots(), since_scan, &keep);
+        // Reuse the existing public price cache, with offline bundled fallback.
+        // Inspecting a Team or Demand must not initiate a price-list network request.
+        let book = pricing::load_saved(&dir_for_prices.join("usage-prices.json"))
+            .unwrap_or_else(pricing::PriceBook::bundled);
+        (changed, demand_usage_from_cache(cache, &assignments, &book))
+    }).await
 }
 
 /// Task totals sharing the ledger's log cache; `since_ms` trims older records.

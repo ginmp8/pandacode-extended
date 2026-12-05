@@ -32,7 +32,7 @@ const groupCode = (code: string) => code.length > 3 ? `${code.slice(0, 3)} ${cod
 export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => void {
   let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', errorTarget = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
   // A status event or a newer load supersedes an outstanding status read.
-  let statusRevision = 0;
+  let statusRevision = 0, connectionRequest = 0;
   let devicesRevision = 0, grantsRevision = 0;
   let pairCode: PairCode | undefined, codeScope: GrantScope = 'control', pairTarget = '', pairInput = '', pairing = false, expiry: number | undefined;
   /** Switch back to PandaCode Connect: the inline question is open / the reset is running. */
@@ -247,12 +247,19 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (input instanceof HTMLSelectElement && input.dataset.grant) { setGrant(input.dataset.grant, input.value); return; }
     if (input.id === 'remote-connection') {
       const enabled = (input as HTMLInputElement).checked;
+      const mine = ++connectionRequest;
+      const revision = ++statusRevision;
+      const current = () => !disposed && mine === connectionRequest;
       void host.call<RemoteStatus>('remote_set_connection_enabled', { enabled }).then(async next => {
-        apply(next);
-        if (next.connectionEnabled && next.signedIn) await loadDevices();
+        if (!current()) return;
+        // Native status events can arrive before the command reply. Never replace
+        // a newer snapshot; a matching current context can still load its devices.
+        if (revision === statusRevision) apply(next);
+        else if (status?.connectionEnabled !== enabled) return;
+        if (canReadDevices()) await loadDevices();
         else { devices = []; devicesLoaded = true; grants = []; }
         render();
-      }, e => { (input as HTMLInputElement).checked = !enabled; fail(e, '#remote-connection'); });
+      }, e => { if (current() && revision === statusRevision) fail(e, '#remote-connection'); });
       return;
     }
     const args = input.id === 'remote-host' ? { enabled: (input as HTMLInputElement).checked } : input.id === 'remote-full-access' ? { fullAccess: (input as HTMLInputElement).checked } : undefined;

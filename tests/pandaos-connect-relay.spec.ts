@@ -918,3 +918,70 @@ for (const scenario of ['off-on', 'off-on-error', 'signout-signin', 'host-off-on
     expect(observed).toEqual({ code: scenario === 'new-request' ? '222222' : scenario === 'ordinary' ? '111111' : null, staleError: false });
   });
 }
+
+for (const scenario of ['late-reply', 'late-error', 'out-of-order', 'same-context', 'ordinary', 'current-error'] as const) {
+  test('Remote access orders Connect switch replies: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const enabled = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'fixture' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' } };
+      const disabled = { ...enabled, connectionEnabled: false, connected: false };
+      const pending: { resolve: (value: unknown) => void; reject: (reason: Error) => void }[] = [];
+      let deviceReads = 0;
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === 'remote_status') return Promise.resolve(disabled);
+          if (command === 'remote_set_connection_enabled') return new Promise<unknown>((resolve, reject) => pending.push({ resolve, reject }));
+          if (command === 'remote_devices') { deviceReads++; return Promise.resolve([]); }
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+      const toggle = (checked: boolean) => {
+        const input = root.querySelector<HTMLInputElement>('#remote-connection')!;
+        input.checked = checked;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      try {
+        await flush();
+        toggle(true);
+        if (scenario === 'late-reply' || scenario === 'late-error') emit('remote://status', disabled);
+        if (scenario === 'out-of-order') {
+          toggle(false);
+          pending[1].resolve(disabled);
+          await flush();
+        }
+        if (scenario === 'same-context') emit('remote://status', { ...enabled, hostEnabled: true });
+        if (scenario === 'late-error' || scenario === 'current-error') pending[0].reject(new Error('switch failure'));
+        else pending[0].resolve(enabled);
+        await flush();
+        return {
+          checked: root.querySelector<HTMLInputElement>('#remote-connection')?.checked,
+          hosting: root.querySelector<HTMLInputElement>('#remote-host')?.checked ?? false,
+          deviceReads,
+          error: root.textContent?.includes('switch failure'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({
+      checked: scenario === 'same-context' || scenario === 'ordinary',
+      hosting: scenario === 'same-context',
+      deviceReads: scenario === 'same-context' || scenario === 'ordinary' ? 1 : 0,
+      error: scenario === 'current-error',
+    });
+  });
+}

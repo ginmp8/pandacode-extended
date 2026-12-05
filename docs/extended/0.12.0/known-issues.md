@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Connect sign-out reply ordering
+
+The settings handler discards stale sign-out snapshots after a new Connect context and refreshes current status when a newer event intervenes. Isolated handler validation passed 7/7 after four reproduced failures; the appended Playwright case and full application validation are pending. Native sign-out, device-refresh generation and PandaOS external integrity remain open. App 0.3.172 and planned Extended 0.12.0 DRAFT are unchanged. See the [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-05 — Connect settings reply ordering
 
 Late hosting, notification and Full access command replies no longer overwrite a newer master-switch context in the frontend handler. The isolated exact-handler regression matrix passed 17/17 after 10 reproduced failures; four browser cases are added but not executed locally. Native operation generation, event provenance, full browser validation and PandaOS external drift remain open. See the [parity contract](../upstream/parity-contract.md). App 0.3.172 and planned Extended 0.12.0 DRAFT are unchanged.

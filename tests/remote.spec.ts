@@ -315,3 +315,26 @@ test('Connect pairing-code cancellation discards a delayed replacement reply', a
   await show.click();
   await expect(code).toHaveText('654 321');
 });
+
+test('Connect sign-out ignores a delayed reply after signing in again', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  const signIn = panel.getByRole('button', { name: 'Sign in with GitHub' });
+  const signOut = panel.getByRole('button', { name: 'Sign out' });
+  const studio = panel.locator('.remote-device[data-device="dev-studio"]');
+  await signIn.click();
+  await expect(studio).toBeVisible();
+  await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+  await signOut.click();
+  await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+  await expect(signIn).toBeVisible();
+  await signIn.click();
+  await expect(signOut).toBeVisible();
+  await expect(studio).toBeVisible();
+  await page.evaluate(async () => {
+    (window as any).__remoteSettingReplyRelease();
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  });
+  await expect(signOut).toBeVisible();
+  await expect(studio).toBeVisible();
+});

@@ -169,6 +169,20 @@ pub(crate) const HISTORY_GAP_RECONCILIATION_COLUMNS: [(&str, &str); 2] = [
     ("verified_sequence", "INTEGER CHECK(verified_sequence>0)"),
 ];
 
+/// v71: one bounded historical failure diagnostic per Events source.
+/// Raw provider responses and error text are deliberately never persisted.
+pub(crate) const EVENTS_FAILURE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sa_source_events_failures (
+  source_id TEXT PRIMARY KEY REFERENCES sa_event_sources(id) ON DELETE RESTRICT,
+  policy_revision INTEGER NOT NULL CHECK(policy_revision>0),
+  cursor_sequence INTEGER NOT NULL CHECK(cursor_sequence>=0),
+  stage TEXT NOT NULL CHECK(stage IN ('fetch_failed','receipt_rejected')),
+  first_at INTEGER NOT NULL CHECK(first_at>0),
+  last_at INTEGER NOT NULL CHECK(last_at>=first_at),
+  occurrences INTEGER NOT NULL CHECK(occurrences>0)
+);
+"#;
+
 const MAX_LINKS_PER_TICKET: i64 = 16;
 const MAX_SOURCES: i64 = 64;
 const MAX_RECEIPTS: i64 = 10_000;
@@ -1386,10 +1400,23 @@ pub struct SourceIntegrity {
     pub history_gap_occurrences: i64,
     pub history_gap_verified_at: Option<i64>,
     pub history_gap_verified_sequence: Option<i64>,
+    /// Last settled Events failure for the captured source scope, not a live health verdict.
+    pub last_events_failure: Option<EventsPollFailure>,
     /// Mirrors native periodic source selection; not proof of successful delivery.
     pub background_selected: bool,
     pub next_action: &'static str,
     pub observational_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsPollFailure {
+    pub policy_revision: i64,
+    pub cursor_sequence: i64,
+    pub stage: String,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub occurrences: i64,
 }
 
 fn inspect_source_integrity(store: &Store, source_id: &str) -> Result<SourceIntegrity> {
@@ -1427,6 +1454,15 @@ fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Resul
          FROM sa_event_decisions WHERE source_id=?1",
         [source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).map_err(|e| e.to_string())?;
+    let last_events_failure = store.db.query_row(
+        "SELECT policy_revision,cursor_sequence,stage,first_at,last_at,occurrences
+         FROM sa_source_events_failures WHERE source_id=?1",
+        [source_id], |row| Ok(EventsPollFailure {
+            policy_revision: row.get(0)?, cursor_sequence: row.get(1)?,
+            stage: row.get(2)?, first_at: row.get(3)?, last_at: row.get(4)?,
+            occurrences: row.get(5)?,
+        }),
+    ).optional().map_err(|e| e.to_string())?;
     let gap = store.db.query_row(
         "SELECT cursor_sequence,last_detected_at,reason,occurrences,
                 verified_at,verified_sequence
@@ -1486,7 +1522,7 @@ fn inspect_source_integrity_in_snapshot(store: &Store, source_id: &str) -> Resul
         max_receipt_sequence, cursor_consistent, receipt_capacity_reached,
         history_gap_cursor, history_gap_detected_at, history_gap_reason,
         history_gap_occurrences, history_gap_verified_at, history_gap_verified_sequence,
-        background_selected, next_action, observational_only:true,
+        last_events_failure, background_selected, next_action, observational_only:true,
     })
 }
 
@@ -3196,18 +3232,8 @@ where
             // Do not hold a SQLite transaction across network IO.
             // Native receipt admission rechecks policy and cursor continuity.
             let fetched = fetch(&selected, since);
-            if let Err(failure) = &fetched {
-                record_observe_fetch_failure_scoped(
-                    store, &selected, failure, None, verification.as_ref(),
-                )?;
-            }
-            let (signed_in, response, pages, repository_id, operator_id) = fetched?;
-            poll_authenticated_events_with_repository_id_scoped(
-                store, &selected, since, &response, &signed_in, pages,
-                ObserveFeedContext {
-                    repository_id, operator_id: Some(operator_id),
-                    background_team_revision: None,
-                },
+            settle_authenticated_events_fetch(
+                store, &selected, since, fetched, None, verification.as_ref(),
             )
         })();
         match result {
@@ -3271,18 +3297,8 @@ pub(crate) fn headless_observe_source(
     let fetched = fetch_authenticated_github_window(
         &snapshot.repository, since, snapshot.last_sequence,
     );
-    if let Err(failure) = &fetched {
-        record_observe_fetch_failure_scoped(
-            &store, &snapshot, failure, None, verification.as_ref(),
-        )?;
-    }
-    let (signed_in, response, pages_fetched, repository_id, operator_id) = fetched?;
-    let receipt = poll_authenticated_events_with_repository_id_scoped(
-        &store, &snapshot, since, &response, &signed_in, pages_fetched,
-        ObserveFeedContext {
-            repository_id, operator_id: Some(operator_id),
-            background_team_revision: None,
-        },
+    let receipt = settle_authenticated_events_fetch(
+        &store, &snapshot, since, fetched, None, verification.as_ref(),
     )?;
     serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
 }
@@ -3394,6 +3410,45 @@ fn require_observe_host_running(shutdown: &std::sync::atomic::AtomicU8) -> Resul
     Ok(())
 }
 
+/// Store only fixed native failure categories. No provider text, source
+/// payload, credentials, or inferred delivery authority enters this row.
+/// A late failure cannot write across a changed policy/cursor or revoked
+/// background Team. The last settled failure is historical, not a claim
+/// that a concurrent or later poll could not have succeeded.
+fn record_events_poll_failure(
+    store: &Store, expected: &EventSource, stage: &'static str,
+    background_team_revision: Option<i64>,
+) -> Result<()> {
+    store.db.execute(
+        "INSERT INTO sa_source_events_failures
+         (source_id,policy_revision,cursor_sequence,stage,first_at,last_at,occurrences)
+         SELECT id,?2,?3,?4,?5,?5,1 FROM sa_event_sources
+         WHERE id=?1 AND mode='observe' AND policy_revision=?2
+           AND last_sequence=?3 AND event_kind<>'check_run.completed'
+           AND (?6 IS NULL OR EXISTS (
+               SELECT 1 FROM sa_orchestrations o
+               WHERE o.id=sa_event_sources.orchestration_id
+                 AND o.enabled=1 AND o.policy_revision=?6
+           ))
+         ON CONFLICT(source_id) DO UPDATE SET
+           first_at=CASE WHEN policy_revision=excluded.policy_revision
+             AND cursor_sequence=excluded.cursor_sequence AND stage=excluded.stage
+             THEN MIN(first_at,excluded.first_at) ELSE excluded.first_at END,
+           last_at=CASE WHEN policy_revision=excluded.policy_revision
+             AND cursor_sequence=excluded.cursor_sequence AND stage=excluded.stage
+             THEN MAX(last_at,excluded.last_at) ELSE excluded.last_at END,
+           occurrences=CASE WHEN policy_revision=excluded.policy_revision
+             AND cursor_sequence=excluded.cursor_sequence AND stage=excluded.stage
+             THEN occurrences+1 ELSE 1 END,
+           policy_revision=excluded.policy_revision,
+           cursor_sequence=excluded.cursor_sequence,
+           stage=excluded.stage",
+        params![&expected.id,expected.policy_revision,expected.last_sequence,stage,
+                storage::now(),background_team_revision],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn settle_authenticated_events_fetch(
     store: &Store, snapshot: &EventSource, since: i64,
     fetched: Result<AuthenticatedGithubWindow>,
@@ -3414,15 +3469,20 @@ fn settle_authenticated_events_fetch(
         record_observe_fetch_failure_scoped(
             store, snapshot, failure, team_revision, expected_verification,
         )?;
+        record_events_poll_failure(store, snapshot, "fetch_failed", team_revision)?;
     }
     let (signed_in, response, pages_fetched, repository_id, operator_id) = fetched?;
-    poll_authenticated_events_with_repository_id_scoped(
+    let result = poll_authenticated_events_with_repository_id_scoped(
         store, snapshot, since, &response, &signed_in, pages_fetched,
         ObserveFeedContext {
             repository_id, operator_id: Some(operator_id),
             background_team_revision: team_revision,
         },
-    )
+    );
+    if result.is_err() {
+        record_events_poll_failure(store, snapshot, "receipt_rejected", team_revision)?;
+    }
+    result
 }
 
 /// One source uses the same authenticated, revision-bound admission in
@@ -10525,6 +10585,81 @@ mod tests {
             event_kind:"issues.opened".into(),subject_key:"issue:42".into(),
             sequence:seq,
         }
+    }
+
+    #[test]
+    fn events_failure_receipt_survives_restart_and_is_fenced_by_source_and_team() {
+        let (store, path) = fixture();
+        let off = create_source(&store, "orch", "owner/repo", "trusted-bot", "issues.opened").unwrap();
+        let on = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
+        // Simulate an existing v70 database without changing its source policy.
+        store.db.execute_batch("DROP TABLE sa_source_events_failures; PRAGMA user_version=70;").unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let snapshot = source(&store, &on.id).unwrap();
+        let failure = || Err("private-provider-error-marker".into());
+        for _ in 0..2 {
+            assert!(settle_authenticated_events_fetch(
+                &store, &snapshot, 0, failure(), None, None,
+            ).is_err());
+        }
+        let report = headless_inspect_source_integrity(&path, &on.id).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(json["lastEventsFailure"]["stage"], "fetch_failed");
+        assert_eq!(json["lastEventsFailure"]["occurrences"], 2);
+        assert_eq!(json["lastEventsFailure"]["policyRevision"], snapshot.policy_revision);
+        assert_eq!(json["lastEventsFailure"]["cursorSequence"], 0);
+        assert!(!report.contains("private-provider-error-marker"));
+        assert_eq!(json["lastSequence"], 0);
+        assert_eq!(json["receiptCount"], 0);
+        assert!(json["historyGapCursor"].is_null());
+        // An authenticated response that cannot pass receipt validation must
+        // also be recorded, without turning it into a permitted event.
+        let malformed = Ok(("operator".into(), serde_json::json!({}), 1, 73, 303));
+        assert!(settle_authenticated_events_fetch(
+            &store, &snapshot, 0, malformed, None, None,
+        ).is_err());
+        let read_failure = || inspect_source_integrity(&store, &on.id).unwrap().last_events_failure.unwrap();
+        let rejected = read_failure();
+        assert_eq!(rejected.stage, "receipt_rejected");
+        assert_eq!(rejected.occurrences, 1);
+        let disabled = set_mode(&store, &on.id, snapshot.policy_revision, "off").unwrap();
+        let reenabled = set_mode(&store, &on.id, disabled.policy_revision, "observe").unwrap();
+        assert!(settle_authenticated_events_fetch(
+            &store, &snapshot, 0, failure(), None, None,
+        ).is_err());
+        assert_eq!(read_failure(), rejected);
+        store.db.execute("UPDATE sa_orchestrations SET enabled=1 WHERE id='orch'", []).unwrap();
+        let revision: i64 = store.db.query_row(
+            "SELECT policy_revision FROM sa_orchestrations WHERE id='orch'", [], |r| r.get(0),
+        ).unwrap();
+        let shutdown = std::sync::atomic::AtomicU8::new(0);
+        store.db.execute("UPDATE sa_orchestrations SET enabled=0 WHERE id='orch'", []).unwrap();
+        assert!(settle_authenticated_events_fetch(
+            &store, &reenabled, 0, failure(), Some((&shutdown, revision)), None,
+        ).is_err());
+        assert_eq!(read_failure(), rejected);
+        // Explicit local polling does not inherit background Team authority.
+        assert!(settle_authenticated_events_fetch(
+            &store, &reenabled, 0, failure(), None, None,
+        ).is_err());
+        let latest = read_failure();
+        assert_eq!(latest.policy_revision, reenabled.policy_revision);
+        assert_eq!(latest.stage, "fetch_failed");
+        assert_eq!(latest.occurrences, 1);
+        // A later valid empty poll does not erase historical failure evidence.
+        let empty = Ok(("operator".into(), serde_json::json!([]), 1, 73, 303));
+        assert!(settle_authenticated_events_fetch(
+            &store, &reenabled, 0, empty, None, None,
+        ).is_ok());
+        assert_eq!(read_failure(), latest);
+        assert_eq!(source(&store, &on.id).unwrap().last_sequence, 0);
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_tickets", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(inspect_source_integrity(&reopened, &on.id).unwrap().last_events_failure,
+            Some(latest));
     }
 
     #[test]

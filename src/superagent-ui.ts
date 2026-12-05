@@ -252,6 +252,10 @@ interface SourceIntegrity {
   historyGapReason?: 'cursor_missing' | 'window_unverified' | null;
   historyGapOccurrences?: number;
   historyGapVerifiedAt?: number | null; historyGapVerifiedSequence?: number | null;
+  lastEventsFailure?: {
+    stage: 'fetch_failed' | 'receipt_rejected'; policyRevision: number;
+    cursorSequence: number; firstAt: number; lastAt: number; occurrences: number;
+  } | null;
   backgroundSelected: boolean; nextAction: string;
   observationalOnly: boolean;
 }
@@ -1272,6 +1276,16 @@ let demandArchived = false;
                   ' time(s). Operator reconciliation required; no lost events have been inferred or replayed. New ' +
                   (sources.find(src => src.id === sourceIntegrity?.sourceId)?.eventKind.startsWith('pull_request.') ? 'pull request' : 'issue') +
                   ' Demand staging is blocked until the exact cursor is verified.</p>')
+              : '') +
+            (sourceIntegrity.lastEventsFailure
+              ? '<p>Last recorded Events failure: ' +
+                (sourceIntegrity.lastEventsFailure.stage === 'fetch_failed'
+                  ? 'Authenticated fetch failed' : 'Native receipt validation rejected the response') +
+                ' · Revision ' + safe(sourceIntegrity.lastEventsFailure.policyRevision) +
+                ' · Cursor ' + safe(sourceIntegrity.lastEventsFailure.cursorSequence) +
+                ' · ' + safe(sourceIntegrity.lastEventsFailure.occurrences) + ' occurrence(s)' +
+                ' · Last recorded ' + safe(new Date(sourceIntegrity.lastEventsFailure.lastAt).toLocaleString()) +
+                '. Historical diagnostic, not current connectivity or an authorization.</p>'
               : '') +
             '<p>Observation only. No GitHub subscription completeness, worker admission, Council pass, or Auto authorization is implied.</p>' +
             '</section>' : '') +

@@ -55,6 +55,19 @@ polling fails without advancing the cursor or writing any new decision;
 the operator must investigate/reconcile the source history explicitly.
 No inferred task, replay or Auto write is attempted.
 
+Source health also retains the last settled Events polling failure across
+restarts, for explicit Desktop/headless and periodic Events polling. The
+bounded record reports the exact source policy revision, cursor, phase
+(authenticated fetch failed or receipt validation rejected), timestamps and
+occurrence count for the latest matching scope. It stores no raw provider
+error or payload. Source revocation, cursor movement or a revoked background
+Team prevents a late failure from overwriting the diagnostic for another
+scope. A later successful poll does not erase the historical diagnostic;
+it does not represent current connectivity or an unresolved history gap.
+Existing continuity quarantine and explicit reconciliation remain unchanged.
+This diagnostic does not cover the separate Checks adapter or authorize any
+effect. Database migration v71 adds only the diagnostic table.
+
 Reference: https://docs.github.com/en/rest/using-the-rest-api/github-event-types
 
 ## Explicit Ticket thread correlation across sources

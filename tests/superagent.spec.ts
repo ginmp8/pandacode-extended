@@ -1337,7 +1337,9 @@ test('Off and Observe source controls expose durable native receipts without Aut
           policyRevision:src.policyRevision,cursorKind:'github_event_identity_high_watermark',
           lastSequence:src.lastSequence,receiptCount:1,permittedReceiptCount:1,
           maxReceiptSequence:3,cursorConsistent:false,receiptCapacityReached:false,
-          nextAction:'investigate_cursor_receipt_mismatch',observationalOnly:true
+          nextAction:'investigate_cursor_receipt_mismatch',observationalOnly:true,
+          lastEventsFailure:{stage:'fetch_failed',policyRevision:2,cursorSequence:2,
+            firstAt:1794444000000,lastAt:1794444001000,occurrences:2}
         } as never;
       }
       if(command==='superagent_source_decisions') return [{
@@ -1383,6 +1385,10 @@ test('Off and Observe source controls expose durable native receipts without Aut
   await expect(integrity).toContainText('GitHub Events high-watermark');
   await expect(integrity).toContainText('investigate_cursor_receipt_mismatch');
   await expect(integrity).toContainText('Cursor behind durable receipts');
+  await expect(integrity).toContainText('Last recorded Events failure');
+  await expect(integrity).toContainText('Authenticated fetch failed');
+  await expect(integrity).toContainText('2 occurrence(s)');
+  await expect(integrity).toContainText('Historical diagnostic, not current connectivity');
   await expect(integrity).toContainText('Observation only.');
   await expect(host.locator('[data-sa-next-mode="auto"]')).toHaveCount(0);
   await host.getByRole('button',{name:'View decisions'}).click();

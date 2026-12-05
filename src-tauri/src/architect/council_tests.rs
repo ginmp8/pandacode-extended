@@ -16902,6 +16902,47 @@ fn run_nested_child_triggered_s2_with_root_sources(mode: &str, root_triggered: b
         let round = {
             let store = state.store.lock().unwrap();
             let child = load(&store, &launch.admission.parent).unwrap().unwrap();
+            let root = load(&store, &sid).unwrap().unwrap();
+            let pinned: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, format!("native-council-child-s2-trigger:{}:security-child", root.council_since)],
+                |row| row.get(0),
+            ).unwrap();
+            let pins: Vec<child_council::VerifiedChildReportPin> = serde_json::from_str(&pinned).unwrap();
+            assert_eq!(pins.len(), 2);
+            assert_eq!(child.workers.iter().filter(|worker|
+                worker.council.as_ref().is_some_and(|seat| seat.round == 2)).count(), 2);
+            {
+                let leaf = child.workers.iter().find(|worker| worker.session_id == launch.sid).unwrap();
+                let (_, payload) = leaf.assignment.split_once("S2 NATIVE CHILD ESCALATION HANDOFF: ").unwrap();
+                let evidence: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(evidence["rootCycleId"], format!("{}:{}", sid, root.council_since));
+                assert_eq!(evidence["childSessionId"], child.session_id);
+                assert_eq!(evidence["triggers"], if child_conflict {
+                    json!(["below_target", "conflicting_verdict"])
+                } else { json!(["below_target"]) });
+                assert_eq!(evidence["artifactContentHashVerified"], false);
+                let reports = evidence["phaseOneReports"].as_array().unwrap();
+                assert_eq!(reports.len(), pins.len());
+                for pin in &pins {
+                    let report = reports.iter().find(|report| report["workerId"] == pin.worker_id).unwrap();
+                    assert_eq!(report["reportMessageId"], pin.message_id);
+                    assert_eq!(report["reportSha256"], pin.report_sha256);
+                    assert!(report["artifactRevisionToken"].is_string());
+                    assert!(report.get("score").is_none());
+                    assert!(report.get("sessionId").is_none());
+                    let claims = report["reportedFindings"].as_array().unwrap();
+                    if child_conflict {
+                        assert_eq!(claims.len(), 1);
+                        assert_eq!(claims[0]["title"], "Conflicting verdict");
+                        assert_eq!(claims[0]["evidenceVerified"], false);
+                    } else {
+                        assert!(claims.is_empty());
+                    }
+                }
+                assert!(!leaf.assignment.contains("Council score: 8.5/10"));
+                assert!(!leaf.assignment.contains("Below-target first-wave child report."));
+            }
             child.workers.iter().find(|worker| worker.session_id == launch.sid)
                 .unwrap().council.as_ref().unwrap().round
         };

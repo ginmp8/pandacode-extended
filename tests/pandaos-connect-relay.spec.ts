@@ -985,3 +985,70 @@ for (const scenario of ['late-reply', 'late-error', 'out-of-order', 'same-contex
     });
   });
 }
+
+for (const scenario of ['ordinary', 'late-reply', 'late-error', 'current-error'] as const) {
+  test('Remote access orders relay reset replies: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const initial = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'pandaos' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' },
+        relay: { kind: 'pandaos', name: 'Server', via: 'ssh' } };
+      const reset = { ...initial, signedIn: false, connected: false, account: undefined, relay: { kind: 'connect' } };
+      const newer = { ...reset, signedIn: true, connected: true, account: { login: 'new account' } };
+      const peer = { id: 'peer', name: 'Current peer', platform: 'Linux', fingerprint: initial.device.fingerprint, host: false, online: true, lastSeen: null, current: false };
+      let latest: unknown = initial;
+      let resolveReset!: (value: unknown) => void, rejectReset!: (reason: Error) => void;
+      const pending = new Promise<unknown>((resolve, reject) => { resolveReset = resolve; rejectReset = reject; });
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === 'remote_status') return Promise.resolve(latest);
+          if (command === 'remote_relay_reset') return pending;
+          if (command === 'remote_devices') return Promise.resolve([peer]);
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+      try {
+        await flush();
+        root.querySelector<HTMLButtonElement>('[data-relay-reset]')!.click();
+        root.querySelector<HTMLButtonElement>('[data-relay-reset-confirm]')!.click();
+        if (scenario === 'late-reply' || scenario === 'late-error') {
+          latest = newer;
+          emit('remote://status', newer);
+          emit('remote://presence', [peer]);
+        }
+        if (scenario.endsWith('error')) rejectReset(new Error('reset failure'));
+        else resolveReset(reset);
+        await flush();
+        return {
+          signedIn: !!root.querySelector('[data-sign-out]'),
+          newAccount: root.textContent?.includes('new account'),
+          peer: !!root.querySelector('[data-device="peer"]'),
+          failure: root.textContent?.includes('reset failure'),
+          question: !!root.querySelector('[data-relay-reset-confirm]'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({
+      signedIn: scenario !== 'ordinary',
+      newAccount: scenario === 'late-reply' || scenario === 'late-error',
+      peer: scenario !== 'ordinary',
+      failure: scenario === 'current-error',
+      question: false,
+    });
+  });
+}

@@ -175,15 +175,33 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
   }
   async function switchBack(): Promise<void> {
     resetting = true; error = ''; render();
+    const request = connectionRequest, revision = statusRevision;
+    const current = () => !disposed && request === connectionRequest;
+    let focusTarget = '';
     try {
-      apply(await host.call<RemoteStatus>('remote_relay_reset'));
-      devices = []; devicesLoaded = true; devicesError = '';
-      confirmReset = false; resetting = false; render();
-      host.notify('Switched back to PandaCode Connect');
-      main.querySelector<HTMLElement>('[data-sign-in]')?.focus();
+      const next = await host.call<RemoteStatus>('remote_relay_reset');
+      if (!current()) return;
+      if (revision === statusRevision) apply(next);
+      else {
+        // The reset reply may precede a newer sign-in or relay status event.
+        const refresh = ++statusRevision;
+        const latest = await host.call<RemoteStatus>('remote_status').catch(() => undefined);
+        if (!current() || refresh !== statusRevision || !latest) return;
+        apply(latest);
+      }
+      if (!canReadDevices()) { devices = []; devicesLoaded = true; devicesError = ''; }
+      if (status?.relay?.kind !== 'pandaos') {
+        host.notify('Switched back to PandaCode Connect');
+        focusTarget = '[data-sign-in]';
+      }
     } catch (e) {
-      confirmReset = false; resetting = false; fail(e, '[data-relay-reset]');
-      main.querySelector<HTMLElement>('[data-relay-reset]')?.focus();
+      if (current() && revision === statusRevision) {
+        confirmReset = false; resetting = false; fail(e, '[data-relay-reset]');
+        focusTarget = '[data-relay-reset]';
+      }
+    } finally {
+      confirmReset = false; resetting = false; render();
+      if (current() && focusTarget) main.querySelector<HTMLElement>(focusTarget)?.focus();
     }
   }
   function cancelSignIn(): void {

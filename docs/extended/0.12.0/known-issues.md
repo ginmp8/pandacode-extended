@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Current native and browser acceptance
+
+At parent `1d78706063dcecaf0012d4fc284fe65e6441de1e`, [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47574606181) has 13 successful jobs, one failure and two running at inspection. Node 1,900 passed (two skipped), release 126/126, Linux Rust and both dedicated Connect jobs passed. WebKit browser assertions passed 263/263; the separate external PandaOS bundle equality test failed (28/29 drift tests passed). Chromium remains in progress; earlier queue-reload and side-thread effort failures are not declared resolved. Native sign-in start, sign-out/error and credential ordering remain open, as does warm MCP policy snapshot consistency; no speculative native patch or weakened gate. App 0.3.172 and Extended 0.12.0 DRAFT unchanged. See [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-05 — Preview cancellation and device projection acceptance
 
 The preview sign-in timer is retired on replacement, cancellation or sign-out; all simulated presence publishers keep devices hidden while Connect is Off or signed out, and retain the underlying simulated changes for re-enable. Four isolated Node regressions failed on the exact parent preview and passed after the fix; the committed real-relay test and full CI remain pending. The exact parent PR CI passed 14/16, with only the external PandaOS bundle equality step failing in both browser jobs. Native sign-in/error and credential ordering, MCP On/Off, and the external vendor contract are still open. This is preview fidelity, not proof of native authorization. App 0.3.172 and Extended 0.12.0 DRAFT remain unchanged. See the [parity contract](../upstream/parity-contract.md).

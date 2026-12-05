@@ -93,8 +93,12 @@ the Node unit tests, release-script tests and website build on Linux;
 real-audio smoke; the Panda Router ONNX parity tests on macOS; and Clippy
 across Apple silicon, Intel Mac, Windows x64, Windows arm64 and Linux arm64.
 Extended also runs npm lockfile and RustSec audits and the mobile dependency,
-Expo compatibility, typecheck, lint and test checks. CI does not run the
-Playwright suite or build installers, so run browser tests yourself for UI changes.
+Expo compatibility, typecheck, lint and test checks. The CI workflow runs the
+PandaOS, agent updates, queue, side-thread and unreadable-field Playwright specs
+in Chromium and WebKit, plus dedicated Connect preview regression jobs. These
+are selected browser suites, not the entire Playwright suite. Run the relevant
+browser tests yourself for UI changes. Installer builds use the separate release
+workflow.
 
 ## Pull requests
 

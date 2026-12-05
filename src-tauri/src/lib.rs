@@ -1379,17 +1379,20 @@ async fn set_task_stage(
     state: State<'_, AppState>,
     session_id: String,
     stage: String,
+    automatic: Option<bool>,
 ) -> Result<Session> {
     let task = {
         let agents = state.agents.lock().map_err(|e| e.to_string())?;
         if agents.contains_key(&session_id) {
             return Err("Stop the agent before changing its task stage.".into());
         }
-        state
-            .store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .set_task_stage(&session_id, &stage)?
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        // A merged pull request is not a SuperAgent ticket approval. Keep the native
+        // assignment lifecycle authoritative, including detached or settled assignments.
+        if automatic.unwrap_or(false) && superagent::read_only_policy(&store, &session_id)?.is_some() {
+            return Err("Use the SuperAgent controls to settle this task.".into());
+        }
+        store.set_task_stage(&session_id, &stage)?
     };
     // Reopened: machine threads that settled meanwhile are reported now.
     remote::orchestrate::retry(&app, &session_id);

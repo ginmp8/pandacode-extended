@@ -58,7 +58,7 @@ import { mountTileWindows } from './transcript-view';
 import { markupCache, turnIds, windowShort } from './transcript-rows';
 import { dispatchHeld, lastHandoff, markupShared, turnMessages, type HeldQueueHost } from './transcript-host';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
+import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, chooseSkillZip, preview, subscribe, webMode } from './bridge';
 import { jjChip, showJjPanel, type JjStatus } from './jj';
@@ -117,6 +117,7 @@ import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePo
 import { bindFileLinkContext, configureFileLinks, decorateFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
+import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
 import { mountUpdatePill, startAppUpdates } from './app-updates';
 import { mountTextUndo } from './text-undo';
 import { projectIconHtml } from './project-icons';
@@ -626,6 +627,7 @@ const github = createGithub({
   upsert: saved => { upsertSession(saved); pullView.forget(saved.id); },
   changed: () => { renderNavigation(); renderHeader(); },
   showPull: task => openPullRequest(task.id),
+  pullMerged: (task, link, prevState) => { run(maybeAutoSettle(task.id, link, prevState, link.state)); },
 });
 /* Per-thread token saving: packs ride along with messages as folded guidance. */
 const tokenSaver = createTokenSaver({
@@ -754,7 +756,11 @@ const pullView = createPullView({
     renderNavigation(); renderHeader(); renderInspector();
     notify(`Pull request #${task.pullRequest?.number ?? ''} unlinked`);
   },
-  merged: saved => { upsertSession(saved); renderNavigation(); renderHeader(); },
+  merged: saved => {
+    const prevState = state.sessions.find(s => s.id === saved.id)?.pullRequest?.state ?? null;
+    upsertSession(saved); renderNavigation(); renderHeader();
+    if (saved.pullRequest) run(maybeAutoSettle(saved.id, saved.pullRequest, prevState, saved.pullRequest.state));
+  },
   notify,
 });
 function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; state.drafts.reclaim(saved.id); }
@@ -3387,7 +3393,7 @@ async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
 }
 /** Settle or reopen any task. Settling a worktree task first offers to remove its clean checkout
  * (unless `offer` is false: the caller already dealt with it). */
-async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Promise<void> {
+async function changeTaskStage(s: Session, stage: TaskStage, offer = true, automatic = false): Promise<void> {
   if (isRunning(s.id) || configuringSessions.has(s.id)) return;
   if (stage === 'completed' && offer && s.worktreePath) {
     const selected = s.id === state.sessionId;
@@ -3400,10 +3406,42 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
   try {
     // There is no archive any more: an archived task left over (old data, a mirror) is settled, and reopening clears the flag.
     if (stage !== 'completed' && s.archived) await call('update_session', { sessionId: s.id, archived: false });
-    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage });
+    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage, ...(automatic ? { automatic: true } : {}) });
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (s.id === state.sessionId) renderComposer();
   } finally { configuringSessions.delete(s.id); renderNavigation(); renderBoardView(); }
+}
+/** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
+ *  when auto-settle asks for it. Everything here is reactive and silent — no dialog, no error toast,
+ *  no retry; a refusal (running agent, active architect team) just leaves the task as it was. */
+async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
+  try {
+    const task = state.sessions.find(s => s.id === id);
+    // A background desktop refresh must not settle a remote or cloud-owned task.
+    if (!task || webMode || task.remoteDevice || task.cloud || task.pullRequest?.url !== link.url || task.pullRequest.state !== 'merged') return;
+    if (!mergedTransition(prevState, nextState)) return;
+    if (!shouldAutoSettle({ enabled: autoSettleEnabled(), stage: taskStage(task), prevPullState: prevState, nextPullState: nextState })) return;
+    const before = taskStage(task);
+    // Settle first: the offer is suppressed, so no dialog can come from this automatic path, and the
+    // Rust guards (running agent, active team) may still refuse. A refused settle keeps the worktree.
+    await changeTaskStage(task, 'completed', false, true);
+    const settled = state.sessions.find(s => s.id === id);
+    if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
+    // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.
+    let removed = false;
+    if (autoSettleRemoveEnabled() && settled.worktreePath) {
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      const current = state.sessions.find(s => s.id === id);
+      if (status && current && current.worktreePath === settled.worktreePath && current.pullRequest?.url === link.url && current.pullRequest.state === 'merged' && !isRunning(id) && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task is still settled. */ }
+      }
+    }
+    notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
+      // Undo restores the stage only.
+      const again = state.sessions.find(s => s.id === id); if (!again) return;
+      run(changeTaskStage(again, before).catch(() => undefined));
+    });
+  } catch { /* An automatic settle never nags. */ }
 }
 let fullTaskDescription: { id: string; value: string } | undefined;
 let sessionsReload = 0;

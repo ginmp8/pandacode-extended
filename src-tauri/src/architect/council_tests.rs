@@ -965,6 +965,58 @@ fn native_criterion_inspector_never_converts_scored_reports_to_required_evidence
 }
 
 #[test]
+fn native_required_criterion_does_not_hide_a_missing_or_failed_matching_seat() {
+    for source in [council::CouncilCriteriaSource::User, council::CouncilCriteriaSource::Hybrid] {
+        let mut config = on(9.0, 3, 2);
+        config.criteria_source = source;
+        config.criteria = vec![council::CouncilCriterion {
+            description: String::new(),
+            id: "security".into(), lens: "Security".into(),
+            required: true, target: 9.8, evidence_required: false, native_evidence: None,
+        }];
+        let mut reviewers = vec![
+            seat("security-a", 1, Some(9.9), SINCE + 1),
+            seat("security-b", 1, Some(10.0), SINCE + 2),
+        ];
+        for worker in &mut reviewers {
+            worker.council.as_mut().unwrap().lens = "Security".into();
+        }
+        let mut team = team_with(config.clone(), reviewers);
+        assert!(council::root_wave_evidence_satisfied(&team, &config, 1));
+        team.workers[1].council.as_mut().unwrap().score = None;
+        assert!(!council::root_wave_evidence_satisfied(&team, &config, 1),
+            "one completed high score must not hide a missing matching report");
+        let inspected = council::inspection(&team, false).unwrap();
+        assert_eq!(inspected.criterion_observations[0].state, "missing_root_score");
+        assert_eq!(inspected.criterion_observations[0].root_scored_seats, 1);
+        assert!(!inspected.verified_pass);
+
+        team.workers[1].council.as_mut().unwrap().score = Some(10.0);
+        team.workers[1].status = "failed".into();
+        assert!(!council::root_wave_evidence_satisfied(&team, &config, 1),
+            "a failed matching seat cannot satisfy a required criterion");
+        assert_ne!(council::status(&team).unwrap().state, "passed");
+        assert_eq!(council::inspection(&team, false).unwrap().criterion_observations[0].state,
+            "missing_root_score");
+
+        team.workers[1].status = "completed".into();
+        assert!(council::root_wave_evidence_satisfied(&team, &config, 1));
+        assert_eq!(council::inspection(&team, false).unwrap().criterion_observations[0].state,
+            "root_scores_observed");
+
+        // An unassigned root lens is not itself a root-wave blocker: an
+        // independently authenticated child may cover it in hierarchical modes.
+        for worker in &mut team.workers {
+            worker.council.as_mut().unwrap().lens = "Different lens".into();
+        }
+        assert!(council::root_wave_evidence_satisfied(&team, &config, 1));
+        assert_eq!(council::inspection(&team, false).unwrap().criterion_observations[0].state,
+            "missing_root_score");
+        assert_ne!(council::status(&team).unwrap().state, "passed");
+    }
+}
+
+#[test]
 fn native_round_and_criterion_observations_reject_invalid_persisted_scores() {
     for criteria_source in [
         council::CouncilCriteriaSource::Architect,

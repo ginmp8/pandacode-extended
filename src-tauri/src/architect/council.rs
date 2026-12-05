@@ -699,10 +699,14 @@ fn criterion_observations(
     config.criteria.iter().map(|criterion| {
         // This is deliberately not the native pass oracle: child leaves do not
         // occupy root seats, and model-produced scores cannot attest an artifact.
-        let reports: Vec<f64> = in_round(team, round)
+        let matching = in_round(team, round)
             .filter(|(worker, seat)| counts(worker, seat)
-                && worker.status == "completed"
                 && same_lens(&seat.lens, &criterion.lens))
+            .collect::<Vec<_>>();
+        let incomplete = matching.iter().any(|(worker, seat)|
+            worker.status != "completed" || seat.score.is_none());
+        let reports: Vec<f64> = matching.iter()
+            .filter(|(worker, _)| worker.status == "completed")
             .filter_map(|(_, seat)| seat.score)
             .collect();
         let invalid = reports.iter().any(|score| !valid_composed_score(*score));
@@ -711,8 +715,8 @@ fn criterion_observations(
         let state = if !criterion.required { "optional" }
             else if round == 0 { "awaiting_review" }
             else if invalid { "invalid_root_score" }
-            else if lowest.is_none() { "missing_root_score" }
             else if lowest.is_some_and(|score| score < criterion.target.max(config.target)) { "below_target" }
+            else if incomplete || lowest.is_none() { "missing_root_score" }
             else if criterion.evidence_required {
                 if native_criterion_check_verified(team, criterion, round) {
                     match criterion.native_evidence.as_ref().map(|check| check.kind.as_str()) {
@@ -1961,11 +1965,19 @@ pub(super) fn native_criterion_check_verified(
 fn criterion_blockers(team: &TeamSnapshot, config: &CouncilConfig, round: usize) -> Vec<String> {
     config.criteria.iter().filter(|criterion| criterion.required)
         .filter_map(|criterion| {
-            let scores: Vec<f64> = in_round(team, round)
+            let matching = in_round(team, round)
                 .filter(|(worker, seat)| counts(worker, seat) && !unsettled(&worker.status)
                     && same_lens(&seat.lens, &criterion.lens))
-                .filter_map(|(_, seat)| seat.score)
-                .collect();
+                .collect::<Vec<_>>();
+            // Unassigned root lenses may be covered by authenticated child
+            // receipts. An assigned, settled seat is different: neither a
+            // missing report nor a failed worker's retained score can pass.
+            if matching.iter().any(|(worker, seat)|
+                worker.status != "completed" || seat.score.is_none())
+            {
+                return Some(format!("criterion {} has an incomplete native reviewer report", criterion.id));
+            }
+            let scores: Vec<f64> = matching.iter().filter_map(|(_, seat)| seat.score).collect();
             if scores.iter().any(|score| !valid_composed_score(*score)) {
                 return Some(format!("criterion {} has an invalid native reviewer score", criterion.id));
             }

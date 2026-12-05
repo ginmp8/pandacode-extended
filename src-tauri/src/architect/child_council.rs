@@ -175,6 +175,7 @@ fn frozen_with_recovery_status(
 ) -> Result<FrozenChildReservation> {
     let council = root.config.council.as_ref().ok_or("Council is off.")?;
     council.require_supported_nested_escalation()?;
+    require_local_root_context(store, &root.session_id)?;
     require_independent_coordinator(store, &root.session_id, &child.bot_id)?;
     let parent = store.session(&root.session_id)?;
     let session = store.session(session_id)?;
@@ -347,7 +348,25 @@ fn read(store: &Store, root: &TeamSnapshot, child: &CouncilNestedReviewer) -> Re
 
 /// A settled or archived root session revokes child admission even if an old
 /// TeamSnapshot still says "running" after a crash or storage transition.
+// A root may own ordinary local bot/chat or Channel work, but an incoming
+// machine thread or persisted remote/cloud mirror is not that local owner.
+// Keep this check independent of terminal status so historical inspection
+// cannot certify a child receipt after the root changes execution authority.
+fn require_local_root_context(store: &Store, root_id: &str) -> Result<()> {
+    let local: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
+             AND remote_device IS NULL AND remote_session IS NULL AND cloud IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM machine_threads WHERE session_id=?1)",
+        [root_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !local {
+        return Err("child_council_revoked: native root task has a foreign execution context.".into());
+    }
+    Ok(())
+}
+
 fn require_live_root_session(store: &Store, root_id: &str) -> Result<()> {
+    require_local_root_context(store, root_id)?;
     let session = store.session(root_id)?;
     if session.archived || session.task_stage == "completed"
         || matches!(session.status.as_str(), "interrupted" | "error" | "paused" | "stopped" | "completed")
@@ -383,6 +402,7 @@ fn require_current_child_reservation_roster(
 /// interrupted TeamSnapshot. The ordinary Architect control checks task_stage,
 /// but independently completed sessions can retain an older active task stage.
 fn require_unsettled_root_on_resume(store: &Store, root: &TeamSnapshot) -> Result<()> {
+    require_local_root_context(store, &root.session_id)?;
     let session = store.session(&root.session_id)?;
     if session.archived || session.task_stage == "completed" || session.status == "completed" {
         return Err("child_council_revoked: completed native root session cannot resume a hierarchical Council.".into());
@@ -720,6 +740,7 @@ pub(super) fn recover_interrupted_children(store: &Store, root: &TeamSnapshot) -
         return Err("child_council_recovery_denied: only an unchanged resting hierarchical Council may recover.".into());
     }
     config.validate()?;
+    require_local_root_context(store, &root.session_id)?;
     if root.council_accepted == Some(root.council_since) {
         return Err("child_council_recovery_denied: a user-accepted Council cycle cannot restart child reviewers.".into());
     }
@@ -1511,6 +1532,7 @@ pub(super) fn require_unstarted_child_review(store: &Store, root: &TeamSnapshot)
 fn root_artifact_revision(
     store: &Store, root: &TeamSnapshot, persist: bool,
 ) -> Result<bool> {
+    require_local_root_context(store, &root.session_id)?;
     // The persisted native process may still be running after its worker
     // snapshot settled or was lost. Never pin or certify a revision while
     // an independently owned writer (or an unknown active worker) can edit it.
@@ -3857,6 +3879,7 @@ pub(super) fn reserve(store: &Store, root: &TeamSnapshot) -> Result<()> {
     let Some(council) = root.config.council.as_ref() else { return Ok(()) };
     if council.nested_bot_reviewers.is_empty() { return Ok(()) }
     council.validate()?;
+    require_local_root_context(store, &root.session_id)?;
     // Membership and the exact message-level policy are authoritative throughout
     // a Shared Channel delivery. A nested coordinator is a reviewer identity too.
     crate::bots::shared_channels::validate_delivery_council(

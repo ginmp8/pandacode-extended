@@ -10894,6 +10894,48 @@ fn settled_or_archived_root_revokes_native_child_launch_and_callback_after_admis
             child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
         }
     }
+    // The root must remain a local execution owner, not merely have a matching
+    // project and artifact. A remote mirror or incoming machine thread cannot
+    // reuse an existing child reservation or its reviewer authority.
+    let foreign_parent = store.create_session(
+        &store.session(&sid).unwrap().project_id, "codex", "default", "plan",
+    ).unwrap();
+    for (sql, restore) in [
+        ("UPDATE sessions SET remote_device='foreign-device' WHERE id=?1",
+         "UPDATE sessions SET remote_device=NULL WHERE id=?1"),
+        ("UPDATE sessions SET remote_session='foreign-task' WHERE id=?1",
+         "UPDATE sessions SET remote_session=NULL WHERE id=?1"),
+        ("UPDATE sessions SET cloud='{}' WHERE id=?1",
+         "UPDATE sessions SET cloud=NULL WHERE id=?1"),
+        ("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?2,?1,1)",
+         "DELETE FROM machine_threads WHERE parent_session_id=?2 AND session_id=?1"),
+    ] {
+        let apply = |sql: &str| {
+            if sql.contains("?2") {
+                store.db.execute(sql, rusqlite::params![&sid, &foreign_parent.id])
+            } else {
+                store.db.execute(sql, [&sid])
+            }.unwrap()
+        };
+        assert_eq!(apply(sql), 1);
+        for denied in [
+            child_council::reserve(&store, &root).unwrap_err(),
+            child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap_err(),
+            child_council::next_leaf_launch(&store, &Default::default(), &root)
+                .err().expect("foreign root must not launch child leaves"),
+            child_council::admit_leaves(&store, &root).unwrap_err(),
+            child_council::inspect(&store, &root).unwrap_err(),
+            child_council::verified_parent_seats(&store, &root).unwrap_err(),
+        ] {
+            assert!(denied.contains("foreign execution context"), "{sql}: {denied}");
+        }
+        assert_eq!(serde_json::to_value(
+            load(&store, &launch.admission.parent).unwrap().unwrap()
+        ).unwrap(), child_before, "foreign root cannot mutate a native child");
+        assert_eq!(apply(restore), 1);
+        child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    }
+
     // A stale running root team must not outlive the native root session.
     // Paused, stopped and completed sessions revoke new leaf dispatch just
     // as an interrupted provider session does.

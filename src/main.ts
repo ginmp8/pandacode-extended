@@ -7052,6 +7052,15 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
       if (acceptance?.dataset.channelId === channelId) acceptance.remove();
       closeModal();
     }
+    // Posting and refreshing are separate operations. A successful post has
+    // already consumed its draft even when the following native read fails.
+    // Release only the same Channel's settled posting controls; never restore
+    // the acknowledged text or re-submit it, and keep review evidence revoked.
+    const send = document.querySelector<HTMLButtonElement>('#shared-channel-composer button[type="submit"]');
+    if (previous?.id === channelId && !state.sharedChannelPosting.has(channelId)
+      && send?.disabled && send.closest<HTMLFormElement>('form')?.dataset.channelId === channelId) {
+      renderComposer();
+    }
     notify(error instanceof Error ? error.message : String(error));
   }
 }

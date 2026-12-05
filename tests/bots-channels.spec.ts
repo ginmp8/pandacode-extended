@@ -1263,6 +1263,45 @@ test.describe('shared bot channels', () => {
     expect(posted.nestedBotReviewers).toBeUndefined();
   });
 
+  test('an acknowledged Council post unlocks its composer even if the next detail read fails', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_post') { (window.__acknowledgedPosts ??= []).push(structuredClone(args)); window.__failAfterPost = true; }\n"
+          + "if (command === 'bot_shared_channel_detail' && window.__failAfterPost) throw new Error('Channel detail unavailable after post');\n" + match,
+      );
+      if (body === source) throw new Error('Channel post/detail interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const composer = page.locator('#shared-channel-composer');
+    await composer.getByRole('button', { name: 'Council: off' }).click();
+    const panel = composer.getByRole('dialog', { name: 'Council' });
+    await panel.getByRole('switch', { name: 'Council' }).check();
+    await page.keyboard.press('Escape');
+    const prompt = composer.getByRole('textbox', { name: 'Message channel' });
+    await prompt.fill('Review this acknowledged task.');
+    const send = composer.locator('button[type=submit]');
+    await send.click();
+    await expect(page.getByText('Channel detail unavailable after post', { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__acknowledgedPosts?.length ?? 0)).toBe(1);
+    expect(await page.evaluate(() => (window as any).__acknowledgedPosts[0].council)).toBeTruthy();
+    await expect(prompt).toBeEnabled();
+    await expect(send).toBeEnabled();
+    await expect(prompt).toHaveValue('');
+    await expect(composer.getByRole('button', { name: 'Council: off' })).toBeVisible();
+    await prompt.fill('A separate unsent draft.');
+    await page.evaluate(() => { (window as any).__failAfterPost = false; });
+    await refreshUnchangedChannel(page, 'sample-launch');
+    await expect(prompt).toHaveValue('A separate unsent draft.');
+    await expect(page.locator('.bc-history')).toContainText('Review this acknowledged task.');
+    expect(await page.evaluate(() => (window as any).__acknowledgedPosts.length)).toBe(1);
+  });
+
   test('Channel restores the rejected Council request before an explicit retry', async ({ page }) => {
     test.setTimeout(60_000);
     await page.route('**/src/preview.ts*', async route => {

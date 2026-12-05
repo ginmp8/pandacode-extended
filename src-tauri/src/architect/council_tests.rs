@@ -3121,6 +3121,20 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
     assert!(council::phase_one_challenge_handoff(&store, &redirected, 2, None)
         .unwrap_err().contains("unlinked native reviewer session"),
         "S3 must never reveal a same-project foreign session's private findings");
+    // Even a replaced scheduler ownership row must not supersede the session
+    // pinned at native issuance.
+    store.db.execute(
+        "UPDATE architect_workers SET session_id=?3 WHERE parent_session_id=?1 AND worker_id=?2",
+        rusqlite::params![&sid, &team.workers[0].id, &redirected.workers[0].session_id],
+    ).unwrap();
+    assert!(council::phase_one_challenge_handoff(&store, &redirected, 2, None)
+        .unwrap_err().contains("authority belongs to a different session"));
+    store.db.execute(
+        "UPDATE architect_workers SET session_id=?3 WHERE parent_session_id=?1 AND worker_id=?2",
+        rusqlite::params![&sid, &team.workers[0].id, &sessions[0]],
+    ).unwrap();
+    assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+        .unwrap().unwrap(), payload);
     // Archiving the legitimate reviewer also revokes its historical handoff,
     // even when the scored TeamSnapshot and native grant were not updated.
     store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&sessions[0]]).unwrap();
@@ -3154,6 +3168,28 @@ fn s3_challenge_handoff_requires_genuine_pinned_reports_and_never_transfers_scor
     assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
         .unwrap_err().contains("no recorded native authority"));
     reviewer_security::record_native_authority(&store, &sid, binding).unwrap();
+    // A session pin alone cannot upgrade a legacy grant without its frozen
+    // seat context when the in-memory strategy is S3 but storage is still M1.
+    let grant_key = format!("native-reviewer-authority:{}", team.workers[0].id);
+    let grant: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &grant_key], |row| row.get(0),
+    ).unwrap();
+    let mut historic: serde_json::Value = serde_json::from_str(&grant).unwrap();
+    assert_eq!(historic["nativeSessionId"].as_str(), Some(sessions[0].as_str()));
+    assert!(historic.as_object_mut().unwrap().remove("seatContext").is_some());
+    store.db.execute(
+        "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &grant_key, historic.to_string()],
+    ).unwrap();
+    assert!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+        .unwrap_err().contains("legacy reviewer context cannot authorize"));
+    store.db.execute(
+        "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &grant_key, &grant],
+    ).unwrap();
+    assert_eq!(council::phase_one_challenge_handoff(&store, &team, 2, None)
+        .unwrap().unwrap(), payload);
     // A replacement report with the same numeric score cannot hide a new
     // high-severity finding or conflict from the first-phase admission gate.
     for changed in [

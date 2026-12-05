@@ -366,7 +366,8 @@ fn validate_issued_authority_with_assignment(
                 None => {
                     // A pre-upgrade grant never gains composed-source, named-
                     // criterion or multi-phase authority by deserialization.
-                    let legacy = super::load(store, parent)?
+                    let legacy = !require_root_pin && child_assignment.is_none()
+                        && super::load(store, parent)?
                         .and_then(|team| team.config.council)
                         .is_some_and(|config| {
                             matches!(config.mode(), "m1" | "m2")

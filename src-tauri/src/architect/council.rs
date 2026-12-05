@@ -2912,13 +2912,13 @@ pub(super) fn phase_one_challenge_handoff(
         let binding = worker.reviewer_binding.as_ref()
             .ok_or("S3 challenge handoff requires frozen native reviewer authority.")?;
         binding.validate(team, worker)?;
-        super::reviewer_security::validate_recorded_root_authority(store, team, binding)?;
         // A grant for one Council seat does not authorize reading an arbitrary
-        // session's private report. Check the durable native owner link before
-        // constructing the challenge handoff, including after a restart.
+        // session's private report. Preserve the ownership-denial diagnostic
+        // before checking the immutable issuance pin. Both gates must pass.
         if !super::native_root_reviewer_session_is_current(store, &team.session_id, worker) {
             return Err("S3 challenge handoff denied: revoked or unlinked native reviewer session or changed task scope.".into());
         }
+        super::reviewer_security::validate_recorded_root_authority(store, team, binding)?;
         let (message_id, report) = bounded_s3_report(store, &worker.session_id, seat)?;
         verified_reports += 1;
         // Verify *every* phase-one report before filtering; a forged own

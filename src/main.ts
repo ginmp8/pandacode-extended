@@ -98,7 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, SharedChannelIdentityError, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
@@ -7023,22 +7023,23 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     syncChannelWorkingLabel();
   } catch (error) {
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
-    if (error instanceof SharedChannelIdentityError) {
-      // Keep the last known ordinary history and the unsent draft, but never
-      // continue to present a stale approval or its controls as current evidence.
-      const previous = state.sharedChannelDetail;
-      if (previous?.id === channelId && (previous.councilEvidenceUnavailable || previous.messages.some(message => message.council))) {
-        state.sharedChannelDetail = withoutSharedChannelCouncilEvidence(previous);
-        renderTranscript(true);
-      }
-      const dialog = document.querySelector<HTMLDialogElement>('#dialog');
-      const inspector = dialog?.querySelector<HTMLElement>('.bc-council-inspector-host');
-      const acceptance = dialog?.querySelector<HTMLFormElement>('.bc-council-accept-form');
-      if (dialog?.open && (inspector?.dataset.channelId === channelId || acceptance?.dataset.channelId === channelId)) {
-        // Detach evidence before closing, fencing any late native inspector read.
-        if (inspector?.dataset.channelId === channelId) inspector.replaceChildren();
-        closeModal();
-      }
+    // Even a transport failure leaves Council evidence uncorroborated. Keep
+    // ordinary history and drafts, but require a successful native refresh
+    // before displaying approval or enabling review controls again.
+    const previous = state.sharedChannelDetail;
+    if (previous?.id === channelId && (previous.councilEvidenceUnavailable || previous.messages.some(message => message.council))) {
+      state.sharedChannelDetail = withoutSharedChannelCouncilEvidence(previous);
+      renderTranscript(true);
+    }
+    const dialog = document.querySelector<HTMLDialogElement>('#dialog');
+    const inspector = dialog?.querySelector<HTMLElement>('.bc-council-inspector-host');
+    const acceptance = dialog?.querySelector<HTMLFormElement>('.bc-council-accept-form');
+    if (dialog?.open && (inspector?.dataset.channelId === channelId || acceptance?.dataset.channelId === channelId)) {
+      // Detach evidence and the old form before closing, fencing late reads
+      // and queued submits even if another dialog opens immediately.
+      if (inspector?.dataset.channelId === channelId) inspector.replaceChildren();
+      if (acceptance?.dataset.channelId === channelId) acceptance.remove();
+      closeModal();
     }
     notify(error instanceof Error ? error.message : String(error));
   }

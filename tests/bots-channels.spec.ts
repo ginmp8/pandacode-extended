@@ -1774,7 +1774,9 @@ test.describe('shared bot channels', () => {
     await expect(prompt).toHaveValue('Keep this Channel draft.');
   });
 
-  test('rejected native Channel identities revoke displayed Council evidence and open review controls', async ({ page }) => {
+  for (const failure of ['identity', 'transport'] as const) test(failure === 'identity'
+    ? 'rejected native Channel identities revoke displayed Council evidence and open review controls'
+    : 'failed native Channel refresh revokes Council evidence and open review controls', async ({ page }) => {
     test.setTimeout(60_000);
     await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');
     await page.route('**/src/preview.ts*', async route => {
@@ -1782,7 +1784,9 @@ test.describe('shared bot channels', () => {
       const source = await response.text();
       const body = source.replace(
         /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
-        match => "if (command === 'bot_shared_channel_detail' && window.__invalidCouncilDetail) return structuredClone(window.__invalidCouncilDetail);\n" + match,
+        match => "if (command === 'bot_shared_channel_detail' && window.__channelDetailTransportFailure) throw new Error('Channel transport failed');\n"
+          + "if (command === 'bot_shared_channel_detail' && window.__invalidCouncilDetail) return structuredClone(window.__invalidCouncilDetail);\n"
+          + "if (command === 'bot_shared_channel_council_accept') { window.__unexpectedCouncilAccept = true; return; }\n" + match,
       );
       if (body === source) throw new Error('Channel detail interceptor was not installed.');
       await route.fulfill({ response, body });
@@ -1798,14 +1802,15 @@ test.describe('shared bot channels', () => {
     await expect(inspect).toBeVisible();
     await expect(accept).toBeVisible();
     const reject = async (id: string) => {
-      await page.evaluate(channelId => {
+      await page.evaluate(({ channelId, failure }) => {
         const w = window as any;
+        if (failure === 'transport') w.__channelDetailTransportFailure = true;
         const message = { id: 'collision', kind: 'user', text: 'Untrusted native payload',
           authorBotId: null, status: 'Completed', createdAt: 1 };
         w.__invalidCouncilDetail = { id: channelId, name: 'untrusted', memberIds: [],
           leadBotId: null, archived: false, updatedAt: 1, activeBotIds: [], messages: [message, message] };
         w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
-      }, id);
+      }, { channelId: id, failure });
       await expect(notice).toBeVisible();
       await expect(inspect).toHaveCount(0);
       await expect(accept).toHaveCount(0);
@@ -1816,6 +1821,7 @@ test.describe('shared bot channels', () => {
     const recover = async () => {
       await page.evaluate(() => {
         delete (window as any).__invalidCouncilDetail;
+        delete (window as any).__channelDetailTransportFailure;
         (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
       });
       await expect(notice).toHaveCount(0);
@@ -1833,9 +1839,19 @@ test.describe('shared bot channels', () => {
     await accept.click();
     const exception = page.getByRole('dialog', { name: 'Accept Council exception' });
     await expect(exception).toBeVisible();
+    await exception.getByRole('textbox', { name: 'Acceptance reason' }).fill('For the previously displayed revision.');
+    const oldForm = await exception.locator('form').elementHandle();
+    expect(oldForm).not.toBeNull();
     await reject('sample-launch');
     await expect(exception).toBeHidden();
     await recover();
+    await accept.click();
+    await expect(exception).toBeVisible();
+    expect(await page.evaluate(form => {
+      form?.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+      return !form?.isConnected && !(window as any).__unexpectedCouncilAccept;
+    }, oldForm)).toBe(true);
+    await exception.getByRole('button', { name: 'Cancel' }).click();
     await expect(prompt).toHaveValue('Keep this unsent message.');
   });
 

@@ -53,7 +53,7 @@ export interface SharedChannelDetail extends SharedChannelSummary {
   activeBotIds: string[];
   /** Older history exists beyond the latest page returned. */
   hasMore?: boolean;
-  /** Local projection only: the latest native detail failed identity validation. */
+  /** Local projection only: the latest native detail could not be confirmed. */
   councilEvidenceUnavailable?: boolean;
 }
 export interface SharedChannelUiOptions {
@@ -66,7 +66,7 @@ export interface SharedChannelUiOptions {
   notify(text: string): void;
 }
 
-/** Identity failures invalidate the displayed Council projection, unlike a transient transport error. */
+/** Distinguishes an invalid native Channel payload from other refresh failures. */
 export class SharedChannelIdentityError extends Error {}
 
 export function withoutSharedChannelCouncilEvidence(detail: SharedChannelDetail): SharedChannelDetail {
@@ -216,7 +216,7 @@ export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[
   return `<section class="bc-channel" data-channel-id="${escape(channel.id)}">
     <header class="bc-header"><span class="bc-title">${channelFaceCluster(channel.memberIds, bots)}<span class="bc-member-names">${escape(members.map(bot => bot.name).join(', ') || 'No members')}</span></span>${channel.archived ? '' : `<button type="button" class="icon-button bc-settings" data-action="shared-channel-settings" aria-label="Channel settings">${icon('settings')}</button>`}</header>
     ${channel.archived ? '<div class="bc-archived" role="status">Deleted channel. Preview only.</div>' : ''}
-    <div class="bc-history" aria-label="Channel messages">${channel.councilEvidenceUnavailable ? '<p class="bc-council-notice" role="status">Council evidence unavailable: native Channel identity validation failed. Refresh to inspect or accept a review.</p>' : ''}${channel.hasMore ? '<button type="button" class="secondary-button bc-earlier" data-shared-action="earlier">Show earlier messages</button>' : ''}${empty ? `<div class="bc-empty">${channelFaceCluster([], bots)}<p>${members.length ? 'No messages yet. @mention a bot or write to the lead.' : 'Add bots in channel settings to start work.'}</p></div>` : messages}${workingHtml(channel, bots)}</div>
+    <div class="bc-history" aria-label="Channel messages">${channel.councilEvidenceUnavailable ? '<p class="bc-council-notice" role="status">Council evidence unavailable: native Channel detail could not be confirmed. Refresh to inspect or accept a review.</p>' : ''}${channel.hasMore ? '<button type="button" class="secondary-button bc-earlier" data-shared-action="earlier">Show earlier messages</button>' : ''}${empty ? `<div class="bc-empty">${channelFaceCluster([], bots)}<p>${members.length ? 'No messages yet. @mention a bot or write to the lead.' : 'Add bots in channel settings to start work.'}</p></div>` : messages}${workingHtml(channel, bots)}</div>
   </section>`;
 }
 

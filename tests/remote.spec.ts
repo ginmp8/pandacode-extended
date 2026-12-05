@@ -234,3 +234,52 @@ test('a task running on another computer lists that computer’s catalog', async
   await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toBeVisible();
   await expect(picker.getByRole('tab', { name: 'Kimi Code', exact: true })).toHaveCount(0);
 });
+
+for (const name of ['Allow remote control of this computer', 'Notify my phone', 'Full access for remote tasks']) {
+  test('Connect notification/hosting settings: ' + name + ' ignores a reply from before pause/resume', async ({ page }) => {
+    const panel = await openRemoteSettings(page);
+    const connection = panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' });
+    await connection.check();
+    await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+    await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    const setting = panel.getByRole('checkbox', { name, exact: true });
+    await expect(setting).not.toBeChecked();
+    await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+    await setting.check();
+    await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+    await connection.uncheck();
+    await expect(panel.getByText('Connection paused. No remote devices are reachable.')).toBeVisible();
+    await connection.check();
+    await expect(setting).toBeChecked();
+    await setting.uncheck();
+    // Flush the immediate new command reply before releasing the captured old snapshot.
+    await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    await expect(setting).not.toBeChecked();
+    await page.evaluate(async () => {
+      (window as any).__remoteSettingReplyRelease();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await expect(connection).toBeChecked();
+    await expect(setting).not.toBeChecked();
+  });
+}
+test('Connect notification/hosting settings: overlapping replies preserve both current values', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+  await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  const hosting = panel.getByRole('checkbox', { name: 'Allow remote control of this computer' });
+  const notify = panel.getByRole('checkbox', { name: 'Notify my phone' });
+  await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+  await hosting.check();
+  await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+  await notify.check();
+  await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await expect(notify).toBeChecked();
+  await page.evaluate(async () => {
+    (window as any).__remoteSettingReplyRelease();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  await expect(hosting).toBeChecked();
+  await expect(notify).toBeChecked();
+});

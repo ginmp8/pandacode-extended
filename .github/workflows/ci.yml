@@ -216,8 +216,8 @@ jobs:
       - name: Connect settings and remote task regressions (${{ matrix.browser }})
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        # The WebKit config has a title allowlist for the full suite. Run every test in this explicit file.
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/remote.spec.ts --grep '.' --trace=off --retries=1
+        # The WebKit title allowlist explicitly includes remote.spec.ts; the CLI grep does not override it.
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/remote.spec.ts --trace=off --retries=1
 
   relay:
     name: Connect relay typecheck and tests

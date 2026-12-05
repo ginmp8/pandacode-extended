@@ -77,7 +77,7 @@ interface UsageCostEstimate {
   source: 'saved' | 'bundled' | 'live'; fetchedAt: number | null;
 }
 interface DemandUsage {
-  orchestrationId: string; ticketId: string; ticketRevision: number;
+  orchestrationId: string; ticketId: string; ticketRevision: number; assignmentId?: string;
   assignmentCount: number; observedAssignmentCount: number;
   usage: {input:number; cacheRead:number; cacheWrite:number; output:number;
     costEstimate?: UsageCostEstimate} | null;
@@ -352,6 +352,7 @@ let demandArchived = false;
   let ticketDetails: TicketDetails | null = null;
   let recoveryInspection: RecoveryInspection | null = null;
   let demandUsage: DemandUsage | null = null;
+  let attemptUsage: DemandUsage | null = null;
   let teamUsage: TeamUsage | null = null;
   let effectReceipts: EffectReceipt[] = [], effectReceiptsLoaded = false;
   let effectPage: EffectReceiptPage | null = null;
@@ -842,6 +843,10 @@ let demandArchived = false;
         '<li>' + (uniqueTimeline ? 'No recorded native Task events or assignments.' :
           'Native Task timeline unavailable or inconsistent; reload Ticket.') + '</li>') + '</ol></section>';
     const attempt = ticketDetails?.assignments.find(item => item.id === inspectedAssignmentId);
+    const selectedUsage = attemptUsage && attempt &&
+      attemptUsage.assignmentId === attempt.id && attemptUsage.ticketId === inspected?.id &&
+      attemptUsage.orchestrationId === selected &&
+      attemptUsage.ticketRevision === ticketDetails?.ticket.revision ? attemptUsage : null;
     const insight = ticketDetails?.attemptInsights?.find(item => item.assignmentId === inspectedAssignmentId);
     const attemptDetails = attempt
       ? '<section class="sa-assignment-inspector" role="region" aria-label="Native assignment inspector" tabindex="-1">' +
@@ -867,7 +872,16 @@ let demandArchived = false;
         (!insight ? 'Unavailable' : insight.runBudgetExpired ? 'Expired' :
           insight.remainingRunBudgetMs === null ? 'Not running' :
           Math.max(0, Math.floor(insight.remainingRunBudgetMs / 1000)) + ' seconds remain') +
-        '</dd></dl><button type="button" data-sa-close-assignment>Close attempt</button></section>'
+        '</dd></dl><section role="region" aria-label="Assignment usage">' +
+        '<p>Observed local log usage for this attempt only. Attempt totals may overlap across resumed logs; do not add them to calculate Demand totals.</p>' +
+        '<button type="button" data-sa-load-attempt-usage>Load attempt usage</button>' +
+        (selectedUsage ? '<p>' + (selectedUsage.usage ?
+          safe(selectedUsage.usage.input) + ' input · ' + safe(selectedUsage.usage.output) + ' output · ' +
+          safe(selectedUsage.usage.cacheRead) + ' cache read · ' + safe(selectedUsage.usage.cacheWrite) + ' cache write'
+          : 'Token usage unknown') + '</p><p>Linked log evidence: ' +
+          safe(selectedUsage.observedAssignmentCount) + ' / 1 assignment · ' +
+          safe(usageCostLabel(selectedUsage)) + '</p>' : '') +
+        '</section><button type="button" data-sa-close-assignment>Close attempt</button></section>'
       : '';
     const usage = demandUsage && demandUsage.ticketId === inspected?.id &&
       demandUsage.orchestrationId === selected &&
@@ -2064,6 +2078,7 @@ let demandArchived = false;
   }
   async function refreshTicketDetails(preloaded?: {snapshot:TicketDetails; links:ThreadLink[]}): Promise<void> {
     demandUsage = null;
+    attemptUsage = null;
     const id = inspectedTicket;
     if (!id || !tickets.some(ticket => ticket.id === id)) {
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
@@ -2842,15 +2857,23 @@ let demandArchived = false;
       });
       return;
     }
-    if (target.hasAttribute('data-sa-load-demand-usage')) {
+    if (target.hasAttribute('data-sa-load-demand-usage') || target.hasAttribute('data-sa-load-attempt-usage')) {
       const ticketId = inspectedTicket, orchestrationId = selected;
-      if (ticketId && ticketDetails) void work(async () => {
-        demandUsage = null;
-        const result = await call<DemandUsage>('superagent_demand_usage', {ticketId, orchestrationId});
-        if (inspectedTicket !== ticketId || selected !== orchestrationId) return;
+      const forAttempt = target.hasAttribute('data-sa-load-attempt-usage');
+      const assignmentId = forAttempt ? inspectedAssignmentId : undefined;
+      if (ticketId && ticketDetails && (!forAttempt ||
+          ticketDetails.assignments.some(item => item.id === assignmentId))) void work(async () => {
+        if (forAttempt) attemptUsage = null; else demandUsage = null;
+        const result = await call<DemandUsage>('superagent_demand_usage', {
+          ticketId, orchestrationId, ...(assignmentId ? {assignmentId} : {}),
+        });
+        if (inspectedTicket !== ticketId || selected !== orchestrationId ||
+            (forAttempt && inspectedAssignmentId !== assignmentId)) return;
         const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
         if (!result || result.ticketId !== ticketId || result.orchestrationId !== orchestrationId ||
             result.ticketRevision !== ticketDetails?.ticket.revision ||
+            (result.assignmentId ?? undefined) !== assignmentId ||
+            (forAttempt && result.assignmentCount !== 1) ||
             !count(result.assignmentCount) || result.assignmentCount > 1000 ||
             !count(result.observedAssignmentCount) || result.observedAssignmentCount > result.assignmentCount ||
             (result.usage === null ? result.observedAssignmentCount !== 0 :
@@ -2858,7 +2881,7 @@ let demandArchived = false;
                 result.usage.cacheWrite, result.usage.output].every(count))) {
           throw new Error('Invalid or stale Demand usage; refresh the Inspector.');
         }
-        demandUsage = result;
+        if (forAttempt) attemptUsage = result; else demandUsage = result;
       });
       return;
     }

@@ -3267,8 +3267,16 @@ test('native Task timeline orders durable audit and assignment records and opens
     (window as unknown as {
       taskTimelineEvidence: () => {commands:string[];routes:unknown[]};
     }).taskTimelineEvidence = () => ({commands, routes});
-    mountSuperagent(host, async command => {
+    mountSuperagent(host, async (command, args) => {
       commands.push(command);
+      if (command === 'superagent_demand_usage') {
+        const scope = args as {orchestrationId:string;ticketId:string;assignmentId:string};
+        if (scope.orchestrationId !== 'team' || scope.ticketId !== 'ticket') throw Error('Invalid scope');
+        return {orchestrationId:'team',ticketId:'ticket',ticketRevision:4,
+          assignmentId:scope.assignmentId,assignmentCount:1,
+          observedAssignmentCount:scope.assignmentId==='attempt-2'?1:0,
+          usage:scope.assignmentId==='attempt-2'?{input:17,output:3,cacheRead:0,cacheWrite:0}:null} as never;
+      }
       if (command === 'bots_list') return [
         {id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false},
       ] as never;
@@ -3333,6 +3341,14 @@ test('native Task timeline orders durable audit and assignment records and opens
   await timeline.getByRole('button',{name:'Inspect timeline attempt 2'}).click();
   const inspector = host.getByRole('region',{name:'Native assignment inspector'});
   await expect(inspector).toContainText('session-two');
+  await inspector.getByRole('button',{name:'Load attempt usage'}).click();
+  await expect(inspector).toContainText('17 input');
+  await expect(inspector).toContainText('Cost unknown');
+  await timeline.getByRole('button',{name:'Inspect timeline attempt 1'}).click();
+  await expect(inspector).not.toContainText('17 input');
+  await inspector.getByRole('button',{name:'Load attempt usage'}).click();
+  await expect(inspector).toContainText('Token usage unknown');
+  await timeline.getByRole('button',{name:'Inspect timeline attempt 2'}).click();
   await inspector.getByRole('button',{name:'Open native chat'}).click();
   const evidence = await page.evaluate(() =>
     (window as unknown as {

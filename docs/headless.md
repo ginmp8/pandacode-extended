@@ -719,6 +719,7 @@ pandacode serve --list-team-member-activity <team-id> <bot-id>
 pandacode serve --list-team-member-activity <team-id> <bot-id> --before <created-at-ms> <assignment-id>
 pandacode serve --inspect-team-usage <team-id>
 pandacode serve --inspect-demand-usage <team-id> <ticket-id>
+pandacode serve --inspect-demand-usage <team-id> <ticket-id> --assignment <assignment-id>
 pandacode serve --list-review-inbox
 pandacode serve --list-review-inbox --before <updated-at-ms> <ticket-id>
 pandacode serve --list-team-review-inbox <team-id>
@@ -731,6 +732,8 @@ pandacode serve --reject-ticket-and-continue <ticket-id> <expected-revision> "Ne
 pandacode serve --stop-ticket <ticket-id>
 pandacode serve --stop-ticket-at-revision <ticket-id> <expected-revision>
 ```
+
+The optional `--assignment` selects exactly one persisted native attempt within the specified Team and Demand. It returns the same price provenance and unknown/partial evidence fields, plus the exact `assignmentId`. Removed or unsupported session logs remain unknown. Attempt totals may overlap when provider logs copy earlier replies; never sum these rows to replace the deduplicated Demand total. No launch or permission is implied.
 
 The usage commands return the same native Team/Demand usage projection as
 the desktop workspace: total Assignment count, observed Assignment count,

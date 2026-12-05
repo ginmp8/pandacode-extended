@@ -331,7 +331,18 @@ struct DemandUsageSnapshot {
 fn demand_usage_snapshot(
     store: &Store, orchestration_id: &str, ticket_id: &str,
 ) -> Result<DemandUsageSnapshot> {
-    // Bind the full set of attempts, not just the paginated inspector or
+    demand_usage_snapshot_scoped(store, orchestration_id, ticket_id, None)
+}
+
+fn demand_usage_snapshot_scoped(
+    store: &Store, orchestration_id: &str, ticket_id: &str, assignment_id: Option<&str>,
+) -> Result<DemandUsageSnapshot> {
+    if assignment_id.is_some_and(|id| id.is_empty() || id.len() > 128
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))) {
+        return Err("Invalid native Assignment ID.".into());
+    }
+    // Bind the full set of attempts, or exactly one selected historical attempt,
+    // not just the paginated inspector or
     // the mutable Team roster. Read one SQLite snapshot across all checks.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let revision = tx.query_row(
@@ -342,13 +353,17 @@ fn demand_usage_snapshot(
     let attempts = {
         let mut stmt = tx.prepare(
             "SELECT id,session_id FROM sa_assignments WHERE ticket_id=?1
+               AND (?3 IS NULL OR id=?3)
              ORDER BY id LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![ticket_id, MAX_USAGE_ASSIGNMENTS as i64 + 1], |r| {
+        let rows = stmt.query_map(params![ticket_id, MAX_USAGE_ASSIGNMENTS as i64 + 1, assignment_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
+    if assignment_id.is_some() && attempts.len() != 1 {
+        return Err("Assignment does not belong to this Demand.".into());
+    }
     if attempts.len() > MAX_USAGE_ASSIGNMENTS {
         return Err("Demand usage exceeds the 1000-assignment scan limit; totals unavailable.".into());
     }
@@ -373,6 +388,8 @@ pub(crate) struct DemandUsage {
     orchestration_id: String,
     ticket_id: String,
     ticket_revision: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignment_id: Option<String>,
     assignment_count: usize,
     observed_assignment_count: usize,
     usage: Option<crate::usage_ledger::TaskUsage>,
@@ -386,12 +403,13 @@ pub(crate) async fn superagent_demand_usage(
     app: tauri::AppHandle,
     orchestration_id: String,
     ticket_id: String,
+    assignment_id: Option<String>,
 ) -> Result<DemandUsage> {
     use tauri::Manager;
     require_main_window(&window)?;
     let snapshot = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        demand_usage_snapshot(&store, &orchestration_id, &ticket_id)?
+        demand_usage_snapshot_scoped(&store, &orchestration_id, &ticket_id, assignment_id.as_deref())?
     };
     let links = snapshot.assignments.iter().filter_map(|(_, _, scope)| {
         match scope {
@@ -403,11 +421,11 @@ pub(crate) async fn superagent_demand_usage(
     let (usage, observed_assignment_count) =
         crate::usage_ledger::demand_task_usage(dir, links).await?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    if demand_usage_snapshot(&store, &orchestration_id, &ticket_id)? != snapshot {
+    if demand_usage_snapshot_scoped(&store, &orchestration_id, &ticket_id, assignment_id.as_deref())? != snapshot {
         return Err("Native Demand usage identity changed during scan; refresh usage.".into());
     }
     Ok(DemandUsage {
-        orchestration_id, ticket_id, ticket_revision: snapshot.revision,
+        orchestration_id, ticket_id, ticket_revision: snapshot.revision, assignment_id,
         assignment_count: snapshot.assignments.len(),
         observed_assignment_count,
         usage: usage.last_used.map(|_| usage),
@@ -531,6 +549,16 @@ pub(crate) async fn superagent_team_usage(
 pub(crate) fn inspect_headless_usage(
     database: &std::path::Path, orchestration_id: &str, ticket_id: Option<&str>,
 ) -> Result<String> {
+    inspect_headless_usage_scoped(database, orchestration_id, ticket_id, None)
+}
+
+pub(crate) fn inspect_headless_usage_scoped(
+    database: &std::path::Path, orchestration_id: &str, ticket_id: Option<&str>,
+    assignment_id: Option<&str>,
+) -> Result<String> {
+    if assignment_id.is_some() && ticket_id.is_none() {
+        return Err("Assignment usage requires a specific Demand.".into());
+    }
     let dir = database.parent().ok_or("Missing native app data directory.")?;
     let store = Store::open_read_only(database)?;
     let links = |assignments: &[(String, String, AssignmentUsageScope)]| {
@@ -540,16 +568,21 @@ pub(crate) fn inspect_headless_usage(
         }).collect::<Vec<_>>()
     };
     if let Some(ticket_id) = ticket_id {
-        let snapshot = demand_usage_snapshot(&store, orchestration_id, ticket_id)?;
+        let read_snapshot = || match assignment_id {
+            Some(id) => demand_usage_snapshot_scoped(&store, orchestration_id, ticket_id, Some(id)),
+            None => demand_usage_snapshot(&store, orchestration_id, ticket_id),
+        };
+        let snapshot = read_snapshot()?;
         let (usage, observed_assignment_count) = crate::usage_ledger::detached_demand_task_usage(
             dir, &links(&snapshot.assignments),
         );
-        if demand_usage_snapshot(&store, orchestration_id, ticket_id)? != snapshot {
+        if read_snapshot()? != snapshot {
             return Err("Native Demand usage identity changed during scan; refresh usage.".into());
         }
         serde_json::to_string(&DemandUsage {
             orchestration_id: orchestration_id.into(), ticket_id: ticket_id.into(),
-            ticket_revision: snapshot.revision, assignment_count: snapshot.assignments.len(),
+            ticket_revision: snapshot.revision, assignment_id: assignment_id.map(str::to_owned),
+            assignment_count: snapshot.assignments.len(),
             observed_assignment_count, usage: usage.last_used.map(|_| usage),
         }).map_err(|e| e.to_string())
     } else {
@@ -982,6 +1015,17 @@ mod tests {
         assert!(team_usage["usage"].is_null());
         assert!(inspect_headless_usage(&path, &foreign.id, Some(&ticket.id)).is_err());
         assert!(inspect_headless_usage(&path, "missing-team", None).is_err());
+        let attempt_usage: serde_json::Value = serde_json::from_str(
+            &inspect_headless_usage_scoped(&path, &team.id, Some(&ticket.id), Some(&assignment_id)).unwrap(),
+        ).unwrap();
+        assert_eq!(attempt_usage["assignmentId"], assignment_id);
+        assert_eq!(attempt_usage["ticketRevision"], before.revision);
+        assert_eq!(attempt_usage["assignmentCount"], 1);
+        assert_eq!(attempt_usage["observedAssignmentCount"], 0);
+        assert!(attempt_usage["usage"].is_null(), "Missing native logs are unknown, not free work");
+        assert!(inspect_headless_usage_scoped(&path, &foreign.id, Some(&ticket.id), Some(&assignment_id)).is_err());
+        assert!(inspect_headless_usage_scoped(&path, &team.id, Some(&ticket.id), Some("wrong-attempt")).is_err());
+        assert!(inspect_headless_usage_scoped(&path, &team.id, None, Some(&assignment_id)).is_err());
         let after = superagent::get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.state, before.state);
@@ -1180,6 +1224,12 @@ mod tests {
             [&ticket.id],
         ).unwrap();
         assert!(demand_usage_snapshot(&reopened, &team.id, &ticket.id).is_err());
+        let scoped = demand_usage_snapshot_scoped(&reopened, &team.id, &ticket.id, Some(&assignment_id)).unwrap();
+        assert_eq!(scoped.assignments.len(), 1, "Large Demand history does not block an exact attempt");
+        assert_eq!(scoped.assignments[0].0, assignment_id);
+        assert_eq!(scoped.assignments[0].2, expected_scope);
+        let removed = demand_usage_snapshot_scoped(&reopened, &team.id, &ticket.id, Some("historical-attempt-2")).unwrap();
+        assert_eq!(removed.assignments[0].2, AssignmentUsageScope::Unknown);
         assert!(team_usage_snapshot(&reopened, &team.id).is_err(),
             "Oversized history must not be presented as complete usage");
         let audit_before: i64 = reopened.db.query_row(

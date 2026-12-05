@@ -76,7 +76,7 @@ enum Command {
     PreflightWorkerDemand { orchestration_id: String, worker_bot_id: String, objective_file: PathBuf, coordinated: bool },
     InspectTeamRoster { orchestration_id: String },
     InspectTeamUsage { orchestration_id: String },
-    InspectDemandUsage { orchestration_id: String, ticket_id: String },
+    InspectDemandUsage { orchestration_id: String, ticket_id: String, assignment_id: Option<String> },
     CreateSource { orchestration_id: String, repository: String, actor_filter: String, event_kind: String },
     ListTeamSources { orchestration_id: String },
     SetSourceMode { source_id: String, expected_revision: i64, mode: String },
@@ -323,17 +323,25 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 }
             }
             let usage_scope = match &command {
-                Command::InspectTeamUsage { orchestration_id } => Some((orchestration_id.as_str(), None)),
-                Command::InspectDemandUsage { orchestration_id, ticket_id } =>
-                    Some((orchestration_id.as_str(), Some(ticket_id.as_str()))),
+                Command::InspectTeamUsage { orchestration_id } => Some((orchestration_id.as_str(), None, None)),
+                Command::InspectDemandUsage { orchestration_id, ticket_id, assignment_id } =>
+                    Some((orchestration_id.as_str(), Some(ticket_id.as_str()), assignment_id.as_deref())),
                 _ => None,
             };
-            if let Some((orchestration_id, ticket_id)) = usage_scope {
+            if let Some((orchestration_id, ticket_id, assignment_id)) = usage_scope {
                 let result = app.path().app_data_dir()
                     .map_err(|e| e.to_string())
-                    .and_then(|dir| crate::superagent::member_activity::inspect_headless_usage(
-                        &dir.join("kingcode.sqlite3"), orchestration_id, ticket_id,
-                    ));
+                    .and_then(|dir| {
+                        let path = dir.join("kingcode.sqlite3");
+                        match assignment_id {
+                            Some(id) => crate::superagent::member_activity::inspect_headless_usage_scoped(
+                                &path, orchestration_id, ticket_id, Some(id),
+                            ),
+                            None => crate::superagent::member_activity::inspect_headless_usage(
+                                &path, orchestration_id, ticket_id,
+                            ),
+                        }
+                    });
                 match result {
                     Ok(usage) => { println!("{usage}"); std::process::exit(0) }
                     Err(error) => {
@@ -1774,8 +1782,14 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 let ticket_id = args.get(index + 2).ok_or("--inspect-demand-usage needs a Team ID and Ticket ID.")?;
                 validate_orchestration_id(team_id)?;
                 validate_ticket_id(ticket_id)?;
+                let assignment_id = if args.get(index + 3).map(String::as_str) == Some("--assignment") {
+                    let id = args.get(index + 4).ok_or("--assignment needs a native Assignment ID.")?;
+                    validate_member_identity(id)?;
+                    index += 2;
+                    Some(id.clone())
+                } else { None };
                 command = Command::InspectDemandUsage {
-                    orchestration_id: team_id.clone(), ticket_id: ticket_id.clone(),
+                    orchestration_id: team_id.clone(), ticket_id: ticket_id.clone(), assignment_id,
                 };
                 ops += 1;
                 index += 2;
@@ -3262,8 +3276,8 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                           Event details remain private; never replay or recover; exit.
   --inspect-team-usage <team-id>
                          Inspect observed Team tokens and estimated costs (JSON); read-only.
-  --inspect-demand-usage <team-id> <ticket-id>
-                         Inspect the same native Demand usage within its Team; read-only.
+  --inspect-demand-usage <team-id> <ticket-id> [--assignment <assignment-id>]
+                         Inspect native Demand or exact Assignment usage within its Team; read-only.
                          Unknown logs or prices are not zero costs.
   --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>]
                           Page native Team-scoped assignments without recovery or provider
@@ -3849,12 +3863,18 @@ mod tests {
             Ok(Command::InspectTeamUsage { orchestration_id: "team_123".into() }));
         assert_eq!(parsed("--inspect-demand-usage team_123 ticket_1"),
             Ok(Command::InspectDemandUsage {
-                orchestration_id: "team_123".into(), ticket_id: "ticket_1".into(),
+                orchestration_id: "team_123".into(), ticket_id: "ticket_1".into(), assignment_id: None,
+            }));
+        assert_eq!(parsed("--inspect-demand-usage team_123 ticket_1 --assignment attempt_2"),
+            Ok(Command::InspectDemandUsage {
+                orchestration_id: "team_123".into(), ticket_id: "ticket_1".into(), assignment_id: Some("attempt_2".into()),
             }));
         for invalid in [
             "--inspect-team-usage", "--inspect-team-usage ../unsafe",
             "--inspect-demand-usage team_123", "--inspect-demand-usage ../unsafe ticket_1",
             "--inspect-demand-usage team_123 ../unsafe",
+            "--inspect-demand-usage team_123 ticket_1 --assignment",
+            "--inspect-demand-usage team_123 ticket_1 --assignment ../unsafe",
             "--inspect-team-usage team_123 --stop-ticket ticket_1",
         ] { assert!(parsed(invalid).is_err(), "{invalid}"); }
 

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Restore remote queue Resume parity
+
+The window-owned queue Resume action is restored for offline remote tasks without exposing Send now offline or Resume for native bot queues. Four isolated renderer regressions passed after reproducing the missing action. Native remote delivery/recovery, full typecheck/browser acceptance and exact-SHA CI remain outstanding. The PandaOS external bundle drift and native Connect generation gaps remain open; no gates or feature-control defaults changed.
+
 ## 2026-12-05 — Preview and Connect acceptance
 
 Parent push CI 47478826365 reports 15 Chromium BTW failures, while all six new Connect switch ordering regressions passed. WebKit tests passed but the external PandaOS drift gate remains failing. The normal preview now compensates for accumulated timer delays; isolated validation passed, but the cause of all browser failures and full-suite recovery remain unproven. Native Connect generation handling and external vendor convergence remain open. See [parity contract](../upstream/parity-contract.md).

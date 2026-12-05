@@ -66,6 +66,25 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// A Team's explicitly selected reviewer identities are immutable Demand
+/// policy. Automatic seats or another selection cannot stand in for them.
+/// Preserve the existing advisory bridge for legacy Tickets without a
+/// configured reviewer roster; it still conveys no finalization authority.
+fn configured_reviewers_match(
+    store: &Store, ticket_id: &str, council: &architect::CouncilConfig,
+) -> Result<bool> {
+    let Some(profile) = super::roster::ticket_profile(store, ticket_id)? else {
+        return Ok(true);
+    };
+    let expected: Vec<_> = profile.members.iter()
+        .filter(|member| member.role == "reviewer")
+        .map(|member| member.bot_id.as_str())
+        .collect();
+    Ok(expected.is_empty() || (expected.len() == council.reviewer_bot_ids.len()
+        && expected.iter().all(|id| council.reviewer_bot_ids.iter()
+            .any(|selected| selected.as_str() == *id))))
+}
+
 /// Atomically freeze a finished worker's exact ticket artifact against the
 /// existing #126 native team/cycle. This is called *inside* the worker-result
 /// transaction, and has no effect when Council is off or not configured.
@@ -94,6 +113,16 @@ pub(super) fn bind_finished(
         params![assignment_id, ticket_id, session_id], |r| r.get(0),
     ).map_err(|e| e.to_string())?;
     if !matched || !super::assignment_thread_current(store, session_id, ticket_id)? {
+        return Ok(());
+    }
+    if !configured_reviewers_match(store, ticket_id, council)? {
+        store.db.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'council_roster_mismatch',?2,?3)",
+            params![ticket_id,
+                "Native Council reviewer selection does not match the admitted Demand; artifact remains awaiting review",
+                storage::now()],
+        ).map_err(|e| e.to_string())?;
         return Ok(());
     }
     let generation = i64::try_from(team.generation)
@@ -188,7 +217,8 @@ pub(super) fn inspect(store: &Store, ticket: &Ticket) -> Result<Option<CouncilOb
         return Ok(None);
     }
     let Some(team) = architect::load(store, &session)? else { return Ok(None) };
-    if team.session_id != session || team.config.council.is_none() {
+    let Some(council) = team.config.council.as_ref() else { return Ok(None) };
+    if team.session_id != session || !configured_reviewers_match(store, &ticket.id, council)? {
         return Ok(None);
     }
     let Some(status) = team.council_status.as_ref() else { return Ok(None) };
@@ -557,6 +587,81 @@ mod tests {
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",
             [&ticket.id], |row| row.get::<_, i64>(0),
         ).unwrap(), 0);
+    }
+
+    #[test]
+    fn configured_reviewers_cannot_be_replaced_by_an_unrelated_native_roster() {
+        for (key, native_reviewers, matching) in [
+            ("automatic", vec![], false),
+            ("substituted", vec!["reviewer-a", "other-reviewer"], false),
+            ("duplicate", vec!["reviewer-a", "reviewer-a"], false),
+            ("matching", vec!["reviewer-b", "reviewer-a"], true),
+        ] {
+            let mut store = fixture();
+            let cfg = superagent::create_configuration(&store, NewOrchestration {
+                name: format!("Reviewer identity {key}"),
+                coordinator_bot_id: "router".into(),
+                worker_bot_id: "worker".into(),
+            }).unwrap();
+            store.db.execute(
+                "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+                [&cfg.id],
+            ).unwrap();
+            let (ticket, launched) = superagent::admit(
+                &mut store, &cfg.id, "Review exact evidence", key, false,
+            ).unwrap();
+            assert!(launched);
+            let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let raw: String = store.db.query_row(
+                "SELECT profiles_json FROM sa_ticket_profiles WHERE ticket_id=?1",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap();
+            let mut members: Vec<superagent::roster::AdmittedMemberProfile> =
+                serde_json::from_str(&raw).unwrap();
+            let worker = members.iter().find(|member| member.role == "worker").unwrap().clone();
+            for (position, id) in ["reviewer-a", "reviewer-b"].into_iter().enumerate() {
+                let mut reviewer = worker.clone();
+                reviewer.role = "reviewer".into();
+                reviewer.position = position;
+                reviewer.bot_id = id.into();
+                reviewer.worker_skill_prompt = None;
+                members.push(reviewer);
+            }
+            store.db.execute(
+                "UPDATE sa_ticket_profiles SET profiles_json=?2 WHERE ticket_id=?1",
+                params![&ticket.id, serde_json::to_string(&members).unwrap()],
+            ).unwrap();
+            attach_native_council(&store, &session);
+            store.db.execute(
+                "UPDATE architect_teams SET content=json_set(content,
+                  '$.config.council.reviewerBotIds',json(?2)) WHERE session_id=?1",
+                params![&session, serde_json::to_string(&native_reviewers).unwrap()],
+            ).unwrap();
+            assert!(superagent::on_run_finished(&store, &session, true, "Exact artifact").unwrap());
+            let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(waiting.state, "waiting_review");
+            assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+            let observed = inspect(&store, &waiting).unwrap();
+            assert_eq!(observed.as_ref().is_some_and(|value| value.ticket_artifact_bound), matching);
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_council_targets WHERE ticket_id=?1",
+                [&ticket.id], |row| row.get::<_, i64>(0),
+            ).unwrap(), if matching { 1 } else { 0 });
+            assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+            if matching {
+                // Changing the native roster after binding must invalidate
+                // even the advisory observation without removing the review gate.
+                store.db.execute(
+                    "UPDATE architect_teams SET content=json_set(content,
+                      '$.config.council.reviewerBotIds',json('[\"reviewer-a\",\"other-reviewer\"]'))
+                      WHERE session_id=?1", [&session],
+                ).unwrap();
+                assert!(inspect(&store, &waiting).unwrap().is_none());
+                assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+            } else {
+                assert!(observed.is_none());
+            }
+        }
     }
 
     #[test]

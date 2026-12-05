@@ -2939,7 +2939,8 @@ test('manual demand preflight shows native read-only scope and never admits work
 });
 
 test('manual Demand cannot dispatch a blocked or revision-stale native preflight', async ({page}) => {
-  await page.goto('/?bots=sample');
+  await page.route('**/__superagent_preflight_fixture__', route => route.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'}));
+  await page.goto('/__superagent_preflight_fixture__');
   await page.evaluate(async () => {
     const {mountSuperagent} = await import('/src/superagent-ui.ts');
     const host=document.createElement('div');
@@ -2996,7 +2997,8 @@ test('manual Demand cannot dispatch a blocked or revision-stale native preflight
 });
 
 test('Desktop Demand attempt ceiling requires a fresh native preflight and exact confirmation', async ({page}) => {
-  await page.goto('/?bots=sample');
+  await page.route('**/__superagent_preflight_fixture__', route => route.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'}));
+  await page.goto('/__superagent_preflight_fixture__');
   await page.evaluate(async () => {
     const {mountSuperagent} = await import('/src/superagent-ui.ts');
     const host=document.createElement('div');
@@ -3057,6 +3059,62 @@ test('Desktop Demand attempt ceiling requires a fresh native preflight and exact
     requestKey:expect.any(String),expectedTeamRevision:3,
     coordinated:true,maxWorkerAttempts:1,
   }}}]);
+});
+
+test('Demand edits during native preflight cannot restore stale dispatch authority', async ({page}) => {
+  await page.route('**/__superagent_preflight_fixture__', route => route.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'}));
+  await page.goto('/__superagent_preflight_fixture__');
+  await page.evaluate(async () => {
+    const {mountSuperagent} = await import('/src/superagent-ui.ts');
+    const host = document.createElement('div');
+    host.id = 'sa-preflight-race-test'; document.body.appendChild(host);
+    const objectives: unknown[] = [];
+    let release: () => void = () => {};
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    mountSuperagent(host, async (command,args) => {
+      if(command==='bots_list') return [
+        {id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false},
+      ] as never;
+      if(command==='superagent_list') return [{
+        id:'team',name:'Race Team',coordinatorBotId:'router',workerBotId:'worker',
+        enabled:true,policyRevision:3,
+      }] as never;
+      if(command==='superagent_tickets') return [] as never;
+      if(command==='superagent_preflight') {
+        objectives.push(args?.objective);
+        if(objectives.length===1) await waiting;
+        return {
+          orchestrationId:'team',policyRevision:3,projectId:'project',
+          selectedBotId:args?.coordinated?'router':'worker',
+          selectedRole:args?.coordinated?'coordinator':'worker',
+          eligible:true,reason:null,allowedTools:[],allowedSideEffects:false,
+          attemptBudgetMs:1800000,teamWorkerAttemptLimit:2,
+        } as never;
+      }
+      throw Error('Unexpected native command '+command);
+    });
+    Object.assign(window,{saRaceRelease:release,saRaceObjectives:()=>objectives});
+  });
+  const host=page.locator('#sa-preflight-race-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  const objective=host.getByRole('textbox',{name:'Task objective'});
+  const review=host.getByRole('button',{name:'Review native preflight'});
+  const submit=host.getByRole('button',{name:'Dispatch manually'});
+  await objective.fill('Original objective');
+  await review.click();
+  await expect(review).toBeDisabled();
+  await objective.fill('Revised objective');
+  await host.getByRole('combobox',{name:'Dispatch'}).selectOption('direct');
+  await expect(review).toBeDisabled();
+  await page.evaluate(()=>(window as unknown as {saRaceRelease:()=>void}).saRaceRelease());
+  await expect(host.getByRole('alert')).toContainText('Demand draft or Team changed during native preflight');
+  await expect(objective).toHaveValue('Revised objective');
+  await expect(submit).toBeDisabled();
+  await review.click();
+  await expect(submit).toBeEnabled();
+  expect(await page.evaluate(()=>(window as unknown as {saRaceObjectives:()=>unknown[]}).saRaceObjectives()))
+    .toEqual(['Original objective','Revised objective']);
 });
 
 test('manual Demand preserves native blocked-Ticket staging without granting write authority', async ({page}) => {

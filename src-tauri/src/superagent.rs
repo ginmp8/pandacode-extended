@@ -2806,6 +2806,22 @@ pub(crate) fn headless_duplicate_orchestration(
     })).map_err(|e| e.to_string())
 }
 
+/// Explicit local deletion of an unused, disabled Team shares the desktop
+/// policy CAS and preserves all Ticket and source history. No startup recovery.
+pub(crate) fn headless_delete_empty_orchestration(
+    database_path: &std::path::Path, orchestration_id: &str,
+    expected_revision: i64,
+) -> Result<String> {
+    let store = open_headless_transition_store(database_path)?;
+    delete_configuration(&store, orchestration_id, expected_revision)?;
+    serde_json::to_string_pretty(&serde_json::json!({
+        "orchestrationId": orchestration_id,
+        "deleted": true,
+        "grantIssued": false,
+        "providerDispatched": false,
+    })).map_err(|e| e.to_string())
+}
+
 /// Explicit local headless Team rename uses the same desktop CAS and guard
 /// without startup recovery. This never changes bot identities, roles, grants
 /// or the historical Ticket snapshot; an active Team is always rejected.
@@ -6627,10 +6643,11 @@ fn delete_configuration(store: &Store, id: &str, expected_revision: i64) -> Resu
     }
     let count = store.db.execute(
         "DELETE FROM sa_orchestrations WHERE id=?1 AND enabled=0 AND policy_revision=?2
-         AND NOT EXISTS(SELECT 1 FROM sa_tickets WHERE orchestration_id=?1)",
+         AND NOT EXISTS(SELECT 1 FROM sa_tickets WHERE orchestration_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM sa_event_sources WHERE orchestration_id=?1)",
         params![id,expected_revision],
     ).map_err(|e| e.to_string())?;
-    if count!=1 { return Err("Orchestration has ticket history or was updated; deletion denied.".into()); }
+    if count!=1 { return Err("Orchestration has ticket or source history or was updated; deletion denied.".into()); }
     Ok(())
 }
 
@@ -17612,6 +17629,61 @@ mod tests {
         assert!(!configuration(&read, clone_id).unwrap().enabled);
         assert_eq!(roster::read(&read, &source.id).unwrap().policy_revision,
             source.policy_revision, "source policy must not change");
+    }
+
+    #[test]
+    fn headless_delete_empty_team_preserves_history_sources_and_other_teams() {
+        let store = fixture();
+        let make_team = |name: &str| create_configuration(&store, NewOrchestration {
+            name: name.into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        let empty = make_team("Empty");
+        let historical = make_team("History");
+        let subscribed = make_team("Subscribed");
+        let active = enabled(&store);
+        let now = storage::now();
+        store.db.execute(
+            "INSERT INTO sa_tickets(
+                id,orchestration_id,request_key,objective,actor,source,project_id,
+                worker_bot_id,policy_revision,state,created_at,updated_at
+             ) VALUES('history',?1,'history-key','Private objective','local-user',
+                'manual','project','worker',?2,'completed',?3,?3)",
+            params![&historical.id, historical.policy_revision, now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_event_sources(id,orchestration_id,repository,actor_filter,event_kind,created_at,updated_at)
+             VALUES('subscription',?1,'owner/repo','owner','issue',?2,?2)",
+            params![&subscribed.id, now],
+        ).unwrap();
+        for (id, revision) in [
+            (&empty.id, empty.policy_revision + 1),
+            (&historical.id, historical.policy_revision),
+            (&subscribed.id, subscribed.policy_revision),
+            (&active.id, active.policy_revision),
+        ] {
+            assert!(headless_delete_empty_orchestration(&store.path, id, revision).is_err());
+            assert!(configuration(&store, id).is_ok());
+        }
+        let output = headless_delete_empty_orchestration(
+            &store.path, &empty.id, empty.policy_revision,
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(receipt["deleted"], true);
+        assert_eq!(receipt["orchestrationId"], empty.id);
+        assert_eq!(receipt["grantIssued"], false);
+        assert!(headless_delete_empty_orchestration(
+            &store.path, &empty.id, empty.policy_revision,
+        ).is_err());
+        let read = Store::open_read_only(&store.path).unwrap();
+        assert!(configuration(&read, &empty.id).is_err());
+        assert!(configuration(&read, &active.id).unwrap().enabled);
+        assert_eq!(read.db.query_row("SELECT COUNT(*) FROM sa_tickets WHERE id='history'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(read.db.query_row("SELECT COUNT(*) FROM sa_event_sources WHERE id='subscription'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(read.db.query_row("SELECT COUNT(*) FROM bots", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 2);
     }
 
     #[test]

@@ -795,6 +795,17 @@ termination or completed external-effect reconciliation. Use the inspection
 commands above to verify the final native state.
 
 
+### Delete an unused Team (local operator)
+
+```sh
+pandacode serve --delete-empty-orchestration <team-id> <expected-policy-revision>
+```
+
+This explicit one-shot command uses the same native revision-guarded deletion
+as Desktop. Only a disabled Team with no Ticket history or source subscriptions
+can be deleted. Stale revisions, existing history and missing Teams fail closed.
+It does not delete bots, revoke unrelated mandates, run recovery or launch providers.
+
 ### Cross-Team headless review inbox (read-only)
 
 `pandacode serve --list-review-inbox` returns pages of up to 200 actual pending

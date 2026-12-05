@@ -304,6 +304,7 @@ let demandArchived = false;
   let preview: Preview | null = null, inspected: unknown = null;
   let confirm: { message: string; action: () => Promise<void>; returnFocus?: () => HTMLElement | null } | null = null;
   let taskKey = crypto.randomUUID();
+  let demandDraftGeneration = 0;
   let demandObjective = '', demandMode: 'coordinated' | 'direct' = 'coordinated';
   let selectedDemandWorkerId = '';
   let demandAttemptLimit: number | null = null, preflightAttemptLimit: number | null = null;
@@ -314,6 +315,7 @@ let demandArchived = false;
   // Every navigation path must honor the same boundary, including native
   // refresh fallback and read-only review/attention/history shortcuts.
   const resetDemandDraft = () => {
+    demandDraftGeneration++;
     demandObjective = ''; demandMode = 'coordinated';
     taskKey = crypto.randomUUID();
     selectedDemandWorkerId = ''; demandPreflight = null;
@@ -2003,6 +2005,8 @@ let demandArchived = false;
         );
         control.disabled = creatingTeam || !localDraft;
       });
+    } else if (busy) {
+      host.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = true; });
     }
     host.setAttribute('aria-busy', String(busy || loading));
   }
@@ -2444,6 +2448,7 @@ let demandArchived = false;
     if (target instanceof HTMLSelectElement && target.name === 'demandWorkerId' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       selectedDemandWorkerId = target.value;
+      demandDraftGeneration++;
       demandPreflight = null;
       render();
       host.querySelector<HTMLSelectElement>('form[data-sa-form="run"] select[name="demandWorkerId"]')
@@ -2453,6 +2458,7 @@ let demandArchived = false;
     if (target instanceof HTMLSelectElement && target.name === 'demandAttemptLimit' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       demandAttemptLimit = target.value === '' ? null : Number(target.value);
+      demandDraftGeneration++;
       demandPreflight = null;
       render();
       host.querySelector<HTMLSelectElement>('form[data-sa-form="run"] select[name="demandAttemptLimit"]')
@@ -2462,6 +2468,7 @@ let demandArchived = false;
     if (target instanceof HTMLSelectElement && target.name === 'mode' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       demandMode = target.value === 'direct' ? 'direct' : 'coordinated';
+      demandDraftGeneration++;
       demandPreflight = null;
       render();
       host.querySelector<HTMLSelectElement>('form[data-sa-form="run"] select[name="mode"]')
@@ -2522,6 +2529,7 @@ let demandArchived = false;
     if (target instanceof HTMLTextAreaElement && target.name === 'objective' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       demandObjective = target.value;
+      demandDraftGeneration++;
       demandPreflight = null;
       host.querySelector('[aria-label="Native demand preflight"]')?.remove();
       const dispatch = host.querySelector<HTMLButtonElement>(
@@ -2748,6 +2756,7 @@ let demandArchived = false;
       return;
     }
     if (target.hasAttribute('data-sa-preflight')) {
+      if (busy || loading) return;
       const form = host.querySelector<HTMLFormElement>('form[data-sa-form="run"]');
       const chosen = current();
       const objective = form?.querySelector<HTMLTextAreaElement>('textarea[name="objective"]')?.value.trim() ?? '';
@@ -2761,6 +2770,7 @@ let demandArchived = false;
       }
       const workerId = isMulti ? selectedDemandWorkerId : chosen.workerBotId;
       const limit = demandAttemptLimit;
+      const reviewedGeneration = demandDraftGeneration;
       demandPreflight = null;
       void work(async () => {
         const snapshot = isMulti
@@ -2778,15 +2788,15 @@ let demandArchived = false;
           demandPreflight = null;
           throw new Error('Native preflight identity, policy or read-only scope changed. Refresh the Team.');
         }
-        if (selected !== chosen.id || demandAttemptLimit !== limit) {
-          throw new Error('Demand attempt ceiling or Team changed. Review native preflight again.');
+        if (demandDraftGeneration !== reviewedGeneration || selected !== chosen.id ||
+            current()?.policyRevision !== chosen.policyRevision || demandAttemptLimit !== limit) {
+          throw new Error('Demand draft or Team changed during native preflight. Review native preflight again.');
         }
         if (!allowsDemandAttemptLimit(snapshot, limit)) {
           throw new Error('Requested attempt limit exceeds the reviewed native Team ceiling or the ceiling is unavailable.');
         }
         demandPreflight = snapshot;
         preflightAttemptLimit = limit;
-        demandObjective = objective;
         preflightObjective = objective;
         preflightMode = coordinated ? 'coordinated' : 'direct';
         preflightWorkerId = workerId;

@@ -126,7 +126,7 @@ export function stepRailHtml(step: number, items: RailItem[], icon: IconFn): str
 
 export interface HeroView {
   target: PandaOsTargetInput; modeChosen: boolean; live: boolean; onlineCount: number; signingIn: boolean;
-  remote?: { configured: boolean; signedIn: boolean; account?: { login?: string } | null };
+  remote?: { configured: boolean; signedIn: boolean; connectionEnabled?: boolean; account?: { login?: string } | null };
   /** The boat host PandaCode is connected to, or null. */
   boatHost: string | null;
   /** A "Discard unsaved changes … and start a new setup?" question, or null. */
@@ -145,8 +145,9 @@ const badgeLead = (on: boolean, text: string) =>
 const badgeItem = (body: string, button = '') =>
   `<li class="pandaos-badge${button ? '' : ' pandaos-badge--plain'}">${body}${button}</li>`;
 function heroConnectBadge(view: HeroView, icon: IconFn): string {
-  const { remote } = view, on = Boolean(remote?.signedIn);
+  const { remote } = view, on = Boolean(remote?.signedIn && remote.connectionEnabled !== false);
   if (!remote) return badgeItem(badgeLead(on, 'Checking PandaCode Connect…'));
+  if (remote.connectionEnabled === false) return badgeItem(badgeLead(false, 'PandaCode Connect is paused'), mini('manage-remote', 'manage-remote', 'Manage Remote access'));
   if (!remote.configured) return badgeItem(badgeLead(on, 'PandaCode Connect isn’t available in this build'));
   if (remote.signedIn) {
     const who = `Signed in as <strong>@${esc(remote.account?.login ?? 'you')}</strong>`;

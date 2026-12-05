@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Preview cancellation and device projection acceptance
+
+The preview sign-in timer is retired on replacement, cancellation or sign-out; all simulated presence publishers keep devices hidden while Connect is Off or signed out, and retain the underlying simulated changes for re-enable. Four isolated Node regressions failed on the exact parent preview and passed after the fix; the committed real-relay test and full CI remain pending. The exact parent PR CI passed 14/16, with only the external PandaOS bundle equality step failing in both browser jobs. Native sign-in/error and credential ordering, MCP On/Off, and the external vendor contract are still open. This is preview fidelity, not proof of native authorization. App 0.3.172 and Extended 0.12.0 DRAFT remain unchanged. See the [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-05 — Native device-refresh context acceptance
 
 A candidate change rejects successful HTTP device refreshes from retired generations/tokens, without changing the normal current-context fallback or newer socket presence. Two source-contract checks passed after failing on the original function; two native Rust unit tests are added but not executed locally. Native auth/error and credential ordering, MCP On/Off and PandaOS external bundle equality remain open. The parent push browser tests passed (Chromium 284, WebKit 263); the external equality guard still failed both jobs. App 0.3.172 and Extended 0.12.0 DRAFT are unchanged. See the [parity contract](../upstream/parity-contract.md).

@@ -30,7 +30,7 @@ test('supports: known from hello, core-only for legacy hosts, unknown before eit
   assert.equal(supports(withMissing(legacy(), 'task.team'), 'task.team'), false);
   assert.equal(supports(withMissing(caps, 'thread.rename'), 'thread.rename'), false);
   assert.ok(!LEGACY_METHODS.has('host.hello'));
-  for (const method of ['slash.list', 'slash.resolve', 'terminal.list', 'usage.get']) {
+  for (const method of ['slash.list', 'slash.resolve', 'terminal.list', 'usage.get', 'orchestration.respond']) {
     assert.equal(supports(legacy(), method), false, method);
     assert.equal(supports(parseHello({ protocol: 2, methods: [method] })!, method), true, method);
   }

@@ -6037,3 +6037,60 @@ test('Desktop selected WorkItem retry is exact, confirmed, and cancellable throu
   expect((await requests())[1]).toEqual({ticketId:'ticket',expectedRevision:5,requestKey:'plan-retry.'+recorded[0].requestKey});
   await expect(action).toBeVisible();
 });
+
+test('Desktop assignment fault recovery uses exact native revision and requires confirmation', async ({page}) => {
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-assignment-recovery-test'; document.body.appendChild(host);
+    let repaired=false;
+    const writes:unknown[]=[];
+    const row=()=>({id:'ticket',orchestrationId:'team',objective:'Recover orphan',
+      state:repaired?'interrupted':'waiting_approval',revision:repaired?8:7,evidence:null});
+    mountSuperagent(host, async(command,args)=>{
+      if(command==='bots_list')return [{id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list')return [{id:'team',name:'Recovery Team',
+        coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:2}] as never;
+      if(command==='superagent_tickets')return [row()] as never;
+      if(command==='superagent_recovery_status') {
+        if(args?.ticketId!=='ticket' || args?.orchestrationId!=='team' ||
+            args?.expectedRevision!==row().revision)throw Error('Wrong recovery scope');
+        return {ticketId:'ticket',orchestrationId:'team',revision:row().revision,
+          state:row().state,action:repaired?null:'inactive_orphan',
+          recovery:{observationalOnly:true,automaticReplayAllowed:false}} as never;
+      }
+      if(command==='superagent_quarantine_assignment_fault') {
+        writes.push(args);
+        if(args?.ticketId!=='ticket' || args?.orchestrationId!=='team' ||
+            args?.expectedRevision!==7 || args?.action!=='inactive_orphan' || repaired)
+          throw Error('Wrong quarantine authority');
+        repaired=true;
+        return {ticketId:'ticket',orchestrationId:'team',revision:8,state:'interrupted',
+          action:'inactive_orphan',providerStoppedByCommand:false,liveProviderState:'unknown',
+          externalEffectReplayAllowed:false,quarantinedAssignments:1,pendingEffectsMarkedUncertain:1} as never;
+      }
+      throw Error('Unexpected native command: '+command);
+    });
+    (window as unknown as {saRecoveryWrites:()=>unknown[]}).saRecoveryWrites=()=>writes;
+  });
+  const host=page.locator('#sa-assignment-recovery-test');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'Inspect assignment recovery'}).click();
+  const region=host.getByRole('region',{name:'Native assignment recovery'});
+  await expect(region).toContainText('Non-running Demand retains an orphaned assignment');
+  await region.getByRole('button',{name:'Quarantine native assignment fault'}).click();
+  await expect(host.getByRole('alertdialog')).toContainText('does not verify provider stop');
+  await host.getByRole('button',{name:'Cancel',exact:true}).click();
+  expect(await page.evaluate(()=>(window as unknown as {saRecoveryWrites:()=>unknown[]}).saRecoveryWrites())).toEqual([]);
+  await region.getByRole('button',{name:'Quarantine native assignment fault'}).click();
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host).toContainText('Native assignment fault quarantined');
+  await expect(host.getByRole('button',{name:'Quarantine native assignment fault'})).toHaveCount(0);
+  await host.getByRole('button',{name:'Inspect assignment recovery'}).click();
+  await expect(region).toContainText('No supported native assignment quarantine');
+  expect(await page.evaluate(()=>(window as unknown as {saRecoveryWrites:()=>unknown[]}).saRecoveryWrites())).toEqual([
+    {ticketId:'ticket',orchestrationId:'team',expectedRevision:7,action:'inactive_orphan'},
+  ]);
+});

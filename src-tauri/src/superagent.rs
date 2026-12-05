@@ -3087,10 +3087,16 @@ fn quarantine_pending_effect(
 pub(crate) fn headless_quarantine_orphan_running_ticket(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
+    let store = open_headless_transition_store(database_path)?;
+    quarantine_orphan_running_ticket(&store, ticket_id, expected_revision)
+}
+
+fn quarantine_orphan_running_ticket(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+) -> Result<String> {
     if expected_revision < 0 {
         return Err("Expected a nonnegative Ticket revision.".into());
     }
-    let store = open_headless_transition_store(database_path)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     // Match the owning watchdog's structural/authority fault predicate.
     // A running Assignment without its native Mandate is not healthy and
@@ -3171,6 +3177,12 @@ pub(crate) fn headless_quarantine_detached_ticket(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
+    quarantine_detached_ticket(&store, ticket_id, expected_revision)
+}
+
+fn quarantine_detached_ticket(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+) -> Result<String> {
     // A detached operator may compete with the owning host restoring a
     // thread. Hold the write transaction before verifying either identity.
     let tx = rusqlite::Transaction::new_unchecked(
@@ -3206,7 +3218,7 @@ pub(crate) fn headless_quarantine_detached_ticket(
     }
     let detachment_reason = if missing_session {
         "missing_native_session"
-    } else if !assignment_thread_current(&store, &session_id, ticket_id)? {
+    } else if !assignment_thread_current(store, &session_id, ticket_id)? {
         "detached_native_thread"
     } else {
         return Err("Native session and task thread are still linked; quarantine denied.".into());
@@ -3263,6 +3275,12 @@ pub(crate) fn headless_quarantine_expired_ticket(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
     let store = open_headless_transition_store(database_path)?;
+    quarantine_expired_ticket(&store, ticket_id, expected_revision)
+}
+
+fn quarantine_expired_ticket(
+    store: &Store, ticket_id: &str, expected_revision: i64,
+) -> Result<String> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let (state, revision, active): (String, i64, Option<String>) = tx.query_row(
         "SELECT state,revision,active_assignment_id FROM sa_tickets WHERE id=?1",
@@ -3291,7 +3309,7 @@ pub(crate) fn headless_quarantine_expired_ticket(
         .ok_or("Active native Assignment does not match the running Ticket.")?;
     let now = storage::now();
     if assignment_within_budget(started_at, now)
-        && !assignment_start_deadline_missed(&store, &session_id, started_at, now)?
+        && !assignment_start_deadline_missed(store, &session_id, started_at, now)?
     {
         return Err("Assignment is within its native run and start budgets; expiry quarantine denied.".into());
     }
@@ -3340,21 +3358,22 @@ pub(crate) fn headless_quarantine_expired_ticket(
 pub(crate) fn headless_quarantine_terminal_orphan(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
-    quarantine_nonrunning_orphan(database_path, ticket_id, expected_revision, true)
+    let store = open_headless_transition_store(database_path)?;
+    quarantine_nonrunning_orphan(&store, ticket_id, expected_revision, true)
 }
 
 /// Interrupt an inconsistent nonterminal Ticket without accepting its result.
 pub(crate) fn headless_quarantine_inactive_orphan(
     database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
 ) -> Result<String> {
-    quarantine_nonrunning_orphan(database_path, ticket_id, expected_revision, false)
+    let store = open_headless_transition_store(database_path)?;
+    quarantine_nonrunning_orphan(&store, ticket_id, expected_revision, false)
 }
 
 fn quarantine_nonrunning_orphan(
-    database_path: &std::path::Path, ticket_id: &str, expected_revision: i64,
+    store: &Store, ticket_id: &str, expected_revision: i64,
     terminal_only: bool,
 ) -> Result<String> {
-    let store = open_headless_transition_store(database_path)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let (state, revision, active): (String, i64, Option<String>) = tx.query_row(
         "SELECT state,revision,active_assignment_id FROM sa_tickets WHERE id=?1",
@@ -6711,6 +6730,131 @@ pub async fn superagent_quarantine_pending_effect(
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     quarantine_pending_effect(&store, &ticket_id, expected_revision, &effect_key, &payload_sha256)
+}
+
+/// Local recovery is a revision-bound containment operation, not a retry,
+/// provider-liveness assertion, or remote effect acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalRecoveryAction {
+    OrphanRunning,
+    Detached,
+    Expired,
+    TerminalOrphan,
+    InactiveOrphan,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRecoveryStatus {
+    ticket_id: String,
+    orchestration_id: String,
+    revision: i64,
+    state: String,
+    action: Option<LocalRecoveryAction>,
+    recovery: serde_json::Value,
+}
+
+/// Independent from the evidence snapshot: an absent/corrupt Mandate must
+/// not hide recovery. The existing native recovery projection is read in a
+/// single SQLite snapshot, with the exact selected Team and Ticket revision.
+fn local_recovery_status(
+    store: &Store, ticket_id: &str, orchestration_id: &str, expected_revision: i64,
+) -> Result<LocalRecoveryStatus> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ticket = get_ticket(store, ticket_id)?;
+    if ticket.orchestration_id != orchestration_id || ticket.revision != expected_revision {
+        return Err("Demand Team or revision changed; refresh before recovery.".into());
+    }
+    let recovery = headless_recovery_summary(store, &ticket, storage::now())?;
+    let action = if ticket.state == "running" {
+        let team_present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_orchestrations WHERE id=?1)",
+            [orchestration_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !team_present || recovery["mandateMissing"] == true
+            || recovery["activeNativeAssignments"] != 1
+            || recovery["activeAssignmentLinked"] != true
+        {
+            Some(LocalRecoveryAction::OrphanRunning)
+        } else if recovery["missingNativeSessions"].as_i64().unwrap_or(0) > 0
+            || recovery["activeNativeThreadDetached"] == true
+        {
+            Some(LocalRecoveryAction::Detached)
+        } else if recovery["expiredNativeAssignments"].as_i64().unwrap_or(0) > 0
+            || recovery["missedNativeTurnStarts"].as_i64().unwrap_or(0) > 0
+        {
+            Some(LocalRecoveryAction::Expired)
+        } else {
+            None
+        }
+    } else if recovery["assignmentStateConsistent"] == false {
+        if recovery["terminal"] == true {
+            Some(LocalRecoveryAction::TerminalOrphan)
+        } else if matches!(ticket.state.as_str(),
+            "queued" | "blocked" | "waiting_approval" | "waiting_review")
+        {
+            Some(LocalRecoveryAction::InactiveOrphan)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(LocalRecoveryStatus {
+        ticket_id: ticket.id, orchestration_id: ticket.orchestration_id,
+        revision: ticket.revision, state: ticket.state, action, recovery,
+    })
+}
+
+fn quarantine_local_assignment_fault(
+    store: &Store, ticket_id: &str, orchestration_id: &str, expected_revision: i64,
+    action: LocalRecoveryAction,
+) -> Result<serde_json::Value> {
+    let status = local_recovery_status(store, ticket_id, orchestration_id, expected_revision)?;
+    if status.action != Some(action) {
+        return Err("Native assignment fault changed; inspect recovery before acting.".into());
+    }
+    // Every shared transition independently rechecks the structural fault and
+    // revision within its own write transaction. A read snapshot is not authority.
+    let raw = match action {
+        LocalRecoveryAction::OrphanRunning =>
+            quarantine_orphan_running_ticket(store, ticket_id, expected_revision)?,
+        LocalRecoveryAction::Detached =>
+            quarantine_detached_ticket(store, ticket_id, expected_revision)?,
+        LocalRecoveryAction::Expired =>
+            quarantine_expired_ticket(store, ticket_id, expected_revision)?,
+        LocalRecoveryAction::TerminalOrphan =>
+            quarantine_nonrunning_orphan(store, ticket_id, expected_revision, true)?,
+        LocalRecoveryAction::InactiveOrphan =>
+            quarantine_nonrunning_orphan(store, ticket_id, expected_revision, false)?,
+    };
+    let mut result: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    result["orchestrationId"] = serde_json::json!(orchestration_id);
+    result["action"] = serde_json::json!(action);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn superagent_recovery_status(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    ticket_id: String, orchestration_id: String, expected_revision: i64,
+) -> Result<LocalRecoveryStatus> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    local_recovery_status(&store, &ticket_id, &orchestration_id, expected_revision)
+}
+
+#[tauri::command]
+pub async fn superagent_quarantine_assignment_fault(
+    window: tauri::WebviewWindow, state: State<'_, AppState>,
+    ticket_id: String, orchestration_id: String, expected_revision: i64,
+    action: LocalRecoveryAction,
+) -> Result<serde_json::Value> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    quarantine_local_assignment_fault(&store, &ticket_id, &orchestration_id, expected_revision, action)
 }
 
 #[tauri::command]
@@ -14910,6 +15054,85 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn local_assignment_fault_recovery_uses_native_quarantine_without_replay() {
+        use LocalRecoveryAction::*;
+        for (fault, action) in [
+            ("orphan", OrphanRunning), ("detached", Detached),
+            ("expired", Expired), ("terminal", TerminalOrphan),
+            ("inactive", InactiveOrphan),
+        ] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, launched) = admit(&mut store, &cfg.id,
+                "Private recovery objective", "local-assignment-recovery", false).unwrap();
+            assert!(launched);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let healthy = local_recovery_status(&store, &ticket.id, &cfg.id, ticket.revision).unwrap();
+            assert_eq!(healthy.action, None);
+            assert!(quarantine_local_assignment_fault(&store, &ticket.id, &cfg.id,
+                ticket.revision, action).is_err());
+            match fault {
+                "orphan" => { store.db.execute(
+                    "UPDATE sa_tickets SET active_assignment_id=NULL WHERE id=?1",
+                    [&ticket.id]).unwrap(); }
+                "detached" => { store.db.execute(
+                    "UPDATE sa_assignments SET session_id='missing-native-session' WHERE ticket_id=?1",
+                    [&ticket.id]).unwrap(); }
+                "expired" => { store.db.execute(
+                    "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+                    params![&ticket.id, storage::now()-MAX_ASSIGNMENT_RUN_MS-1]).unwrap(); }
+                "terminal" => { store.db.execute(
+                    "UPDATE sa_tickets SET state='completed',revision=revision+1,
+                        evidence='Original evidence' WHERE id=?1", [&ticket.id]).unwrap(); }
+                "inactive" => { store.db.execute(
+                    "UPDATE sa_tickets SET state='waiting_approval',revision=revision+1 WHERE id=?1",
+                    [&ticket.id]).unwrap(); }
+                _ => unreachable!(),
+            }
+            let now = storage::now();
+            store.db.execute(
+                "INSERT INTO sa_effect_receipts
+                 (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                 VALUES(?1,'unverified-local-effect',?2,'pending',?3,?3)",
+                params![&ticket.id, "a".repeat(64), now]).unwrap();
+            let before = get_ticket(&store, &ticket.id).unwrap();
+            let inspected = local_recovery_status(&store, &ticket.id, &cfg.id, before.revision).unwrap();
+            assert_eq!(inspected.action, Some(action), "{fault}");
+            assert!(local_recovery_status(&store, &ticket.id, "foreign-team", before.revision).is_err());
+            assert!(quarantine_local_assignment_fault(&store, &ticket.id, &cfg.id,
+                before.revision+1, action).is_err());
+            let wrong = if action == OrphanRunning { TerminalOrphan } else { OrphanRunning };
+            assert!(quarantine_local_assignment_fault(&store, &ticket.id, &cfg.id,
+                before.revision, wrong).is_err());
+            assert!(!mandate(&store, &ticket.id).unwrap().revoked);
+            assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "pending");
+            let result = quarantine_local_assignment_fault(&store, &ticket.id, &cfg.id,
+                before.revision, action).unwrap();
+            assert_eq!(result["orchestrationId"], cfg.id);
+            assert_eq!(result["revision"], before.revision+1);
+            assert_eq!(result["state"], if fault == "terminal" { "completed" } else { "interrupted" });
+            assert_eq!(result["providerStoppedByCommand"], false);
+            assert_eq!(result["externalEffectReplayAllowed"], false);
+            assert_eq!(result["pendingEffectsMarkedUncertain"], 1);
+            assert!(mandate(&store, &ticket.id).unwrap().revoked);
+            assert!(assignments(&store, &ticket.id, 10).unwrap().iter().all(|a| a.state != "running"));
+            assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "uncertain");
+            assert!(!on_run_finished(&store, &session, true, "Late provider result").unwrap());
+            assert!(quarantine_local_assignment_fault(&store, &ticket.id, &cfg.id,
+                before.revision, action).is_err());
+            let after = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(after.revision, before.revision+1);
+            assert!(after.active_assignment_id.is_none());
+            if fault == "terminal" { assert_eq!(after.evidence.as_deref(), Some("Original evidence")); }
+            let path = store.path.clone();
+            drop(store);
+            let reopened = Store::open_read_only(&path).unwrap();
+            assert_eq!(local_recovery_status(&reopened, &ticket.id, &cfg.id, after.revision).unwrap().action, None);
+            assert_eq!(effects::unresolved_count(&reopened, &ticket.id).unwrap(), 1);
+        }
+    }
 
     #[test]
     fn headless_inactive_orphan_quarantine_matches_watchdog_without_provider_replay() {

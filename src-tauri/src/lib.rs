@@ -4594,6 +4594,8 @@ pub fn run() {
                 superagent::superagent_effect_receipts,
                 superagent::superagent_effect_receipts_page,
                 superagent::superagent_quarantine_pending_effect,
+                superagent::superagent_recovery_status,
+                superagent::superagent_quarantine_assignment_fault,
                 superagent::superagent_preflight,
                 superagent::superagent_preflight_worker,
                 superagent::events::superagent_source_preflight_demand,

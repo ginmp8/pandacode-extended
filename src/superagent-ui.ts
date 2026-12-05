@@ -47,6 +47,19 @@ interface Mandate {
 }
 interface Assignment { id: string; botId: string; sessionId: string; state: string;
   attempt: number; createdAt?: number; updatedAt?: number; workItemId?: string }
+type RecoveryAction = 'orphan_running' | 'detached' | 'expired' | 'terminal_orphan' | 'inactive_orphan';
+interface RecoveryInspection {
+  ticketId:string; orchestrationId:string; revision:number; state:string;
+  action:RecoveryAction|null;
+  recovery:{observationalOnly:boolean;automaticReplayAllowed:boolean};
+}
+const recoveryActionLabels: Record<RecoveryAction,string> = {
+  orphan_running:'Running Demand lost its Team, Mandate or unique active assignment',
+  detached:'Running Demand lost its native session or task thread',
+  expired:'Native assignment exceeded its run or start budget',
+  terminal_orphan:'Terminal Demand retains an orphaned assignment',
+  inactive_orphan:'Non-running Demand retains an orphaned assignment',
+};
 interface EffectReceipt {
   effectKey: string; payloadSha256: string; state: 'pending' | 'uncertain' | 'applied';
   createdAt: number; updatedAt: number;
@@ -321,6 +334,7 @@ let demandArchived = false;
   let activityFilter = '';
   let olderActivity: Activity[] = [], olderActivityTicketId = '', olderActivityHasMore = true;
   let ticketDetails: TicketDetails | null = null;
+  let recoveryInspection: RecoveryInspection | null = null;
   let demandUsage: DemandUsage | null = null;
   let teamUsage: TeamUsage | null = null;
   let effectReceipts: EffectReceipt[] = [], effectReceiptsLoaded = false;
@@ -670,6 +684,18 @@ let demandArchived = false;
       (chosen?.enabled ? 'Disable the Team before changing its policy.' :
         tickets.some(ticket => !['completed','failed','stopped','interrupted','inconclusive'].includes(ticket.state))
           ? 'Active or reviewable Demands prevent Team policy edits.' : null);
+    const recoveryControls = (ticket:Ticket):string => {
+      const result = recoveryInspection;
+      const same = result && result.ticketId === ticket.id && result.orchestrationId === selected &&
+        result.revision === ticket.revision && result.state === ticket.state;
+      return '<button type="button" data-sa-inspect-recovery="' + safe(ticket.id) +
+        '">Inspect assignment recovery</button>' + (same
+          ? '<section role="region" aria-label="Native assignment recovery"><p>' +
+            safe(result.action ? recoveryActionLabels[result.action] : 'No supported native assignment quarantine') +
+            '. This inspection does not confirm provider liveness or authorize replay.</p>' +
+            (result.action ? '<button type="button" data-sa-quarantine-assignment="' +
+              safe(ticket.id) + '">Quarantine native assignment fault</button>' : '') + '</section>' : '');
+    };
     const inspected = tickets.find(ticket => ticket.id === inspectedTicket);
     const latestActivity = ticketDetails?.activity ?? [];
     const newestIds = new Set(latestActivity.map(entry => entry.id));
@@ -1437,6 +1463,7 @@ let demandArchived = false;
         ' · Revision ' + ticket.revision + '</small></div>' +
         '<button type="button" data-sa-inspect-ticket="' + safe(ticket.id) +
         '" aria-expanded="' + (ticket.id === inspectedTicket) + '">View evidence</button>' +
+        recoveryControls(ticket) +
         (ticket.state === 'waiting_approval'
           ? '<button type="button" data-sa-accept="' + safe(ticket.id) + '"' +
             (ticketDetails?.ticket.id === ticket.id &&
@@ -1718,6 +1745,7 @@ let demandArchived = false;
           '<li><div><strong>' + safe(ticket.objective) + '</strong><small>Ticket ' +
           safe(ticket.id) + ' · Revision ' + ticket.revision + '</small></div>' +
           '<button type="button" data-sa-inspect-ticket="' + safe(ticket.id) + '">View evidence</button>' +
+          recoveryControls(ticket) +
           '<button type="button" data-sa-accept="' + safe(ticket.id) + '"' +
             (ticketDetails?.ticket.id === ticket.id &&
             (ticketDetails.finalizationGate === 'council_required' ||
@@ -2132,6 +2160,7 @@ let demandArchived = false;
 
   async function loadNativeSnapshot(): Promise<void> {
     nativeSnapshotGeneration++;
+    recoveryInspection = null;
     const reloadRosterFor = roleRoster?.orchestrationId ?? retryRosterFor;
     retryRosterFor = '';
     // Retire the old roster even if a directory or Ticket read fails before
@@ -3656,6 +3685,69 @@ let demandArchived = false;
           await loadVerifiedRoster(team);
         }
       });
+      return;
+    }
+    if (target.dataset.saInspectRecovery) {
+      const ticket = tickets.find(item=>item.id === target.dataset.saInspectRecovery);
+      if (!ticket || ticket.orchestrationId !== selected || busy) return;
+      recoveryInspection = null;
+      void work(async () => {
+        const result = await call<RecoveryInspection>('superagent_recovery_status', {
+          ticketId:ticket.id, orchestrationId:ticket.orchestrationId, expectedRevision:ticket.revision,
+        });
+        if (!result || result.ticketId !== ticket.id || result.orchestrationId !== selected ||
+            result.orchestrationId !== ticket.orchestrationId || result.revision !== ticket.revision ||
+            result.state !== ticket.state ||
+            !tickets.some(item=>item.id === ticket.id && item.revision === ticket.revision) ||
+            (result.action !== null && !Object.prototype.hasOwnProperty.call(recoveryActionLabels,result.action)) ||
+            result.recovery?.observationalOnly !== true || result.recovery.automaticReplayAllowed !== false) {
+          throw new Error('Native assignment recovery identity changed; refresh before acting.');
+        }
+        recoveryInspection = result;
+      });
+      return;
+    }
+    if (target.dataset.saQuarantineAssignment) {
+      const observed = recoveryInspection;
+      const ticket = tickets.find(item=>item.id === target.dataset.saQuarantineAssignment);
+      if (!observed?.action || !ticket || busy || observed.ticketId !== ticket.id ||
+          observed.orchestrationId !== selected || observed.orchestrationId !== ticket.orchestrationId ||
+          observed.revision !== ticket.revision || observed.state !== ticket.state) return;
+      const action = observed.action;
+      ask('Quarantine native assignment fault for Demand ' + ticket.id + ' at revision ' +
+        ticket.revision + '? This revokes durable authority and marks pending effects uncertain; it does not verify provider stop, remote result or authorize replay.', async () => {
+        if (recoveryInspection !== observed || selected !== ticket.orchestrationId ||
+            !tickets.some(item=>item.id === ticket.id && item.revision === ticket.revision)) {
+          throw new Error('Native assignment recovery selection changed; inspect again.');
+        }
+        // If IPC acknowledgement is lost, require fresh native inspection.
+        recoveryInspection = null;
+        const result = await call<{
+          ticketId:string;orchestrationId:string;revision:number;state:string;action:RecoveryAction;
+          providerStoppedByCommand:boolean;liveProviderState:string;externalEffectReplayAllowed:boolean;
+          quarantinedAssignments:number;pendingEffectsMarkedUncertain:number;
+        }>('superagent_quarantine_assignment_fault', {
+          ticketId:ticket.id,orchestrationId:ticket.orchestrationId,expectedRevision:ticket.revision,action,
+        }).catch(cause => {
+          throw new Error('Native recovery outcome not acknowledged; refresh before retrying. ' +
+            (cause instanceof Error ? cause.message : String(cause)));
+        });
+        const expectedState = action === 'terminal_orphan' ? ticket.state : 'interrupted';
+        if (!result || result.ticketId !== ticket.id || result.orchestrationId !== ticket.orchestrationId ||
+            result.revision !== ticket.revision + 1 || result.state !== expectedState || result.action !== action ||
+            result.providerStoppedByCommand !== false || result.liveProviderState !== 'unknown' ||
+            result.externalEffectReplayAllowed !== false ||
+            !Number.isSafeInteger(result.quarantinedAssignments) || result.quarantinedAssignments < 0 ||
+            !Number.isSafeInteger(result.pendingEffectsMarkedUncertain) || result.pendingEffectsMarkedUncertain < 0) {
+          throw new Error('Native recovery acknowledgement is inconsistent; refresh before retrying.');
+        }
+        if (inspectedTicket === ticket.id) {
+          inspectedTicket = ''; ticketDetails = null; inspectedAssignmentId = '';
+        }
+        await reload();
+        feedback = 'Native assignment fault quarantined. Verify live provider state and reconcile any uncertain effects independently; no replay authorized.';
+      }, () => Array.from(host.querySelectorAll<HTMLElement>('[data-sa-quarantine-assignment]'))
+        .find(button => button.dataset.saQuarantineAssignment === ticket.id) ?? null);
       return;
     }
     if (target.hasAttribute('data-sa-refresh')) { void work(reload); return; }

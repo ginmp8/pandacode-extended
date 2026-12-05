@@ -222,6 +222,7 @@ export async function demoCall(host: DemoHost, deviceId: string, method: Method,
     case 'slash.resolve': return DEMO_RECONCILED_CORE['slash.resolve']({ host, deviceId, state: s, reply }, params);
     case 'usage.get': return DEMO_RECONCILED_CORE['usage.get']({ host, deviceId, state: s, reply }, params);
     case 'terminal.list': return DEMO_RECONCILED_CORE['terminal.list']({ host, deviceId, state: s, reply }, params);
+    case 'orchestration.respond': return DEMO_RECONCILED_CORE['orchestration.respond']({ host, deviceId, state: s, reply }, params);
     case 'host.hello': return demoHello();
     // The computer's own app: the demo has a release waiting, so App Review sees Update and restart.
     case 'host.updateStatus':
@@ -250,7 +251,7 @@ export async function demoCall(host: DemoHost, deviceId: string, method: Method,
 const DEMO_CORE: readonly Method[] = ['tasks.list', 'task.messages', 'subscribe', 'providers.list', 'providers.models', 'task.send', 'task.steer', 'task.stop',
   'approval.respond', 'input.respond', 'task.configure', 'task.start', 'task.pull', 'task.pullDetect', 'task.pullDiff', 'task.pullMerge', 'task.changes', 'task.diff',
   'task.teamResume', 'task.team', 'task.workerMessages', 'bots.list', 'bot.thread', 'bot.message', 'bot.pause', 'image.put', 'host.hello',
-  'host.updateStatus', 'host.checkUpdate', 'host.updateAndRestart', 'slash.list', 'slash.resolve', 'usage.get', 'terminal.list'];
+  'host.updateStatus', 'host.checkUpdate', 'host.updateAndRestart', 'slash.list', 'slash.resolve', 'usage.get', 'terminal.list', 'orchestration.respond'];
 
 /** Core methods any approved phone may call, and those only Full may (the rest need Control),
  * as src-tauri/src/remote/grants.rs classifies them. */

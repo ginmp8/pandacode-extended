@@ -111,3 +111,7 @@ changing the native Council gate or the existing report navigation.
 | GitHub issue creation fails | Verify the exact `owner/repository` and the existing GitHub CLI authentication and permissions. Approval and the external write have separate outcomes. |
 
 For implementation details and test coverage, see the [engineering reference](shared-channel-council-engineering.md). For Shared Channel collaboration and routing, see [Extended bot collaboration](extended-bot-collaboration.md).
+
+### Native child reservation identity compatibility
+
+New hierarchical Council reservations pin the native parent worker identity before leaf admission. Existing reservations without this pin cannot acquire it from mutable ownership or resume as authenticated review evidence. Start a fresh Council cycle for those reservations; historical results are not converted into new approvals. Original automatic and selected-direct-bot Council modes are unchanged.

@@ -12678,6 +12678,60 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
         assert_eq!(raw(&sid), root_before);
         assert_eq!(counts(), before);
     }
+    // A same-root ownership substitution must fail before any native grant
+    // is issued. The original session, project and policy are unchanged.
+    {
+        let store = state.store.lock().unwrap();
+        let child_id = child_council::inspect(&store, &root).unwrap()[0].child_session_id.clone();
+        let issued: String = store.db.query_row(
+            "SELECT worker_id FROM architect_workers WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id], |row| row.get(0),
+        ).unwrap();
+        let counts = || -> (i64, i64, i64) {
+            (
+                store.db.query_row("SELECT COUNT(*) FROM architect_requests", [], |row| row.get(0)).unwrap(),
+                store.db.query_row("SELECT COUNT(*) FROM architect_workers", [], |row| row.get(0)).unwrap(),
+                store.db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap(),
+            )
+        };
+        let before = counts();
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id='substituted-parent-seat' WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id],
+        ).unwrap();
+        assert!(child_council::inspect(&store, &root).unwrap_err()
+            .contains("frozen parent worker identity changed"));
+        assert!(child_council::reserve(&store, &root).is_err());
+        assert!(child_council::admit_leaves(&store, &root).is_err());
+        assert_eq!(counts(), before);
+        assert!(load(&store, &child_id).unwrap().unwrap().workers.is_empty());
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id, issued],
+        ).unwrap();
+        // A legacy reservation cannot acquire a new identity from mutable ownership.
+        let original: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, child_id], |row| row.get(0),
+        ).unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(&original).unwrap();
+        assert!(legacy.as_object_mut().unwrap().remove("parentWorkerId").is_some());
+        legacy["schemaVersion"] = json!(6);
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, child_id, legacy.to_string()],
+        ).unwrap();
+        assert!(child_council::inspect(&store, &root).unwrap_err()
+            .contains("frozen parent worker identity changed"));
+        assert!(child_council::reserve(&store, &root).is_err());
+        assert!(child_council::admit_leaves(&store, &root).is_err());
+        assert_eq!(counts(), before);
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, child_id, original],
+        ).unwrap();
+        assert_eq!(child_council::inspect(&store, &root).unwrap().len(), 2);
+    }
     // A copied sibling snapshot must never mint grants or save state under
     // the sibling's ID, even when both reserved configurations are identical.
     let (child_id, sibling_id, original, foreign, sibling_before, root_before, requests_before, workers_before) = {
@@ -12937,6 +12991,26 @@ fn child_council_admits_real_read_only_native_leaves_only_after_root_review_barr
     }
     let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
     assert!(distinct.contains(&launch.sid), "only an admitted child leaf is scheduled");
+    {
+        let store = state.store.lock().unwrap();
+        let child_id = &launch.admission.parent;
+        let issued: String = store.db.query_row(
+            "SELECT worker_id FROM architect_workers WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id], |row| row.get(0),
+        ).unwrap();
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id='substituted-active-seat' WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id],
+        ).unwrap();
+        assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+            .unwrap_err().contains("frozen parent worker identity changed"));
+        assert!(validate_admission(&store, &launch.sid, Some(&launch.admission)).is_err());
+        store.db.execute(
+            "UPDATE architect_workers SET worker_id=?3 WHERE parent_session_id=?1 AND session_id=?2",
+            rusqlite::params![sid, child_id, issued],
+        ).unwrap();
+        child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+    }
     // An authenticated worker identity alone must not authorize a different
     // prompt, an implicit task restart, or an unrelated attachment. Exercise
     // the actual provider preparation boundary before any turn is persisted.
@@ -13447,7 +13521,25 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
             rusqlite::params![sid, parent_key, serde_json::to_string(&forged).unwrap()],
         ).unwrap();
         let error = child_council::verified_parent_seats(&store, &root).unwrap_err();
+        assert!(error.contains("frozen parent worker identity changed"), "{error}");
+        // Independently retain the original identity-collision oracle even if
+        // the reservation pin is tampered with alongside the composite receipt.
+        let reservation: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, parent.child_session_id], |row| row.get(0),
+        ).unwrap();
+        let mut forged_reservation: serde_json::Value = serde_json::from_str(&reservation).unwrap();
+        forged_reservation["parentWorkerId"] = json!(alias);
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, parent.child_session_id, forged_reservation.to_string()],
+        ).unwrap();
+        let error = child_council::verified_parent_seats(&store, &root).unwrap_err();
         assert!(error.contains("native child leaf aliases a root worker identity"), "{error}");
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND kind='council_child' AND worker_id=?2",
+            rusqlite::params![sid, parent.child_session_id, reservation],
+        ).unwrap();
         assert!(authenticated_hierarchical_status(&store, &root).is_none());
         assert!(child_council::inspect(&store, &root).is_err());
         store.db.execute(

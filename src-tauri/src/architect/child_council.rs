@@ -22,6 +22,9 @@ struct FrozenChildReservation {
     // Prevent a deleted and recreated bot ID from inheriting task authority.
     bot_created_at: i64,
     child_session_id: String,
+    /// Native parent seat identity pinned before any leaf is admitted.
+    #[serde(default)]
+    parent_worker_id: String,
     objective_sha256: String,
     policy_sha256: String,
     child_config_sha256: String,
@@ -76,6 +79,18 @@ fn digest(data: &[u8]) -> String { format!("{:x}", Sha256::digest(data)) }
 
 fn key(root: &TeamSnapshot, bot_id: &str) -> String {
     format!("native-council-child:{}:{bot_id}", root.council_since)
+}
+
+/// The native owner must remain the exact worker issued for this reservation,
+/// not simply any worker belonging to the same root session.
+fn native_parent_worker_id(store: &Store, root_id: &str, child_id: &str) -> Result<String> {
+    let (count, worker): (i64, Option<String>) = store.db.query_row(
+        "SELECT COUNT(*), MIN(worker_id) FROM architect_workers
+         WHERE parent_session_id=?1 AND session_id=?2",
+        params![root_id, child_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|error| error.to_string())?;
+    worker.filter(|id| count == 1 && !id.trim().is_empty())
+        .ok_or_else(|| "child_council_stale: missing or invalid native parent worker identity.".into())
 }
 
 fn child_config(root: &CouncilConfig, child: &CouncilNestedReviewer) -> Result<TeamConfig> {
@@ -219,12 +234,13 @@ fn frozen_with_recovery_status(
         &bot.mode, &bot.skills, &bot.mcp, &bot.backup_models, &bot.fallback_mode,
     )).map_err(|e| e.to_string())?;
     Ok(FrozenChildReservation {
-        schema_version: 6,
+        schema_version: 7,
         root_session_id: root.session_id.clone(),
         root_cycle_id: format!("{}:{}", root.session_id, root.council_since),
         bot_id: child.bot_id.clone(),
         bot_created_at: bot.created_at,
         child_session_id: session_id.to_owned(),
+        parent_worker_id: native_parent_worker_id(store, &root.session_id, session_id)?,
         objective_sha256: digest(root.objective.as_bytes()),
         policy_sha256: digest(&serde_json::to_vec(council).map_err(|e| e.to_string())?),
         child_config_sha256: digest(&serde_json::to_vec(child_config).map_err(|e| e.to_string())?),
@@ -265,7 +281,11 @@ fn read(store: &Store, root: &TeamSnapshot, child: &CouncilNestedReviewer) -> Re
         return Err("child_council_stale: child session is claimed by multiple Council seats.".into());
     }
     let config = child_config(root.config.council.as_ref().ok_or("Council is off.")?, child)?;
-    if record != frozen(store, root, child, &child_session_id, &config)? {
+    let expected = frozen(store, root, child, &child_session_id, &config)?;
+    if record.parent_worker_id != expected.parent_worker_id {
+        return Err("child_council_stale: frozen parent worker identity changed or was not pinned; start a fresh Council cycle.".into());
+    }
+    if record != expected {
         return Err("child_council_stale: child policy, objective or parent cycle changed.".into());
     }
     let stored = super::load(store, &child_session_id)?
@@ -2196,19 +2216,15 @@ fn parent_seat(
         "council_parent_seat", &record.child_session_id,
     )?;
     let candidate = if let Some(receipt) = receipt {
-        let (count, worker): (i64, Option<String>) = store.db.query_row(
-            "SELECT COUNT(*), MIN(worker_id) FROM architect_workers
-             WHERE parent_session_id=?1 AND session_id=?2",
-            params![root.session_id, record.child_session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|e| e.to_string())?;
-        if count != 1 {
+        if native_parent_worker_id(store, &root.session_id, &record.child_session_id)?
+            != record.parent_worker_id
+        {
             return Err("child_council_stale: composite root seat has invalid native ownership.".into());
         }
         Some(AuthenticatedParentSeat {
             root_session_id: root.session_id.clone(),
             root_cycle_id: record.root_cycle_id.clone(),
-            parent_worker_id: worker.ok_or("child_council_stale: missing parent worker identity.")?,
+            parent_worker_id: record.parent_worker_id.clone(),
             child_session_id: record.child_session_id.clone(),
             bot_id: record.bot_id.clone(),
             objective_sha256: record.objective_sha256.clone(),
@@ -2489,21 +2505,16 @@ pub(super) fn verified_triggered_s2_parent_seats(
                 ready = false;
                 continue;
             };
-            let (count, worker): (i64, Option<String>) = store.db.query_row(
-                "SELECT COUNT(*), MIN(worker_id) FROM architect_workers
-                 WHERE parent_session_id=?1 AND session_id=?2",
-                params![root.session_id, record.child_session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(|err| err.to_string())?;
-            if count != 1 {
+            if native_parent_worker_id(store, &root.session_id, &record.child_session_id)?
+                != record.parent_worker_id
+            {
                 return Err("child_council_stale: triggered S2 composite has invalid native ownership.".into());
             }
             escalated_count += 1;
             (AuthenticatedParentSeat {
                 root_session_id: root.session_id.clone(),
                 root_cycle_id: record.root_cycle_id.clone(),
-                parent_worker_id: worker
-                    .ok_or("child_council_stale: composite parent worker missing.")?,
+                parent_worker_id: record.parent_worker_id.clone(),
                 child_session_id: record.child_session_id.clone(),
                 bot_id: record.bot_id.clone(),
                 objective_sha256: record.objective_sha256.clone(),

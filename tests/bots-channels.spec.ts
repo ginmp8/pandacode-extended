@@ -1902,6 +1902,57 @@ test.describe('shared bot channels', () => {
     await expect(channel.getByRole('button', { name: 'Inspect Council evidence' })).toBeVisible();
   });
 
+  test('same-revision Channel refresh invalidates a previously verified native pass', async ({ page }) => {
+    test.setTimeout(60_000);
+    const passed = {
+      mode: 'm1', sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
+      status: { state: 'passed', round: 1, lowest: 9.9, target: 9, stale: false },
+      verifiedPass: true, verifiedCompletion: { sessionId: 'channel-root', cycleId: 'channel-root:1000',
+        teamRevision: 7, round: 1, lowest: 9.9 },
+      criteria: [], attempts: [], reservedChildren: [],
+    };
+    await seedCouncilDelivery(page, 'Passed', 9.9);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const body = source.replace(
+        /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
+        match => "if (command === 'bot_shared_channel_detail' && args.channelId === 'sample-launch' && window.__sameRevisionDetail) return structuredClone(window.__sameRevisionDetail);\n"
+          + "if (command === 'bot_shared_channel_council_inspect') return window.__sameRevisionInspection ?? " + JSON.stringify(passed) + ";\n" + match,
+      );
+      if (body === source) throw new Error('Same-revision inspection interceptor was not installed.');
+      await route.fulfill({ response, body });
+    });
+    await showBots(page);
+    const launch = sidebar(page).getByRole('button', { name: '#launch' });
+    await launch.click();
+    const channel = page.locator('.bc-channel');
+    await channel.getByRole('button', { name: 'Inspect Council evidence' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Council inspection' });
+    await expect(dialog.getByText('Verified native pass', { exact: false })).toBeVisible();
+    // A detail refresh without a native notification must also revoke stale
+    // approval, even when delivery, cycle and artifact identity stay the same.
+    await page.evaluate(snapshot => {
+      const w = window as any;
+      w.__sameRevisionDetail = { id: 'sample-launch', name: 'launch', memberIds: [],
+        leadBotId: null, archived: false, updatedAt: 2, activeBotIds: [], messages: [{
+          id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'In progress', createdAt: 1,
+          council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Reviewing', round: 1,
+            target: 9, lowest: null, artifactRevision: 'artifact', reviewers: [] },
+        }] };
+      w.__sameRevisionInspection = { ...snapshot, verifiedPass: false, verifiedCompletion: null,
+        status: { ...snapshot.status, state: 'reviewing', lowest: null } };
+    }, passed);
+    // Programmatic reselection exercises the existing Channel refresh action
+    // while the modal is open; no inspector refresh or native event is emitted.
+    await launch.evaluate(button => (button as HTMLButtonElement).click());
+    await expect(channel.getByLabel('Delivery Council status')).toContainText('Council: Reviewing');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
+    await expect(dialog.getByText('Verified native pass', { exact: false })).toHaveCount(0);
+    await expect(channel.locator('.bc-assigned')).toHaveAttribute('data-council-artifact-revision', 'artifact');
+  });
+
   test('valid Channel refresh revokes a superseded Council exception without accepting it', async ({ page }) => {
     test.setTimeout(60_000);
     await seedCouncilDelivery(page, 'Needs correction', 7, 'revision-one');

@@ -7000,15 +7000,26 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
   try {
     const detail = await readSharedChannelDetail(call, channelId, state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE);
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
+    const previous = state.sharedChannelDetail;
     state.sharedChannelDetail = detail;
     const dialog = document.querySelector<HTMLDialogElement>('#dialog[open]');
     const inspectorHost = dialog?.querySelector<HTMLElement>('.bc-council-inspector-host');
     const inspection = inspectorHost && channelInspectionBindings.get(inspectorHost);
-    if (inspectorHost && inspection?.channelId === channelId && !channelInspectionMatches(detail, inspection)) {
-      // A valid detail can revoke a previous cycle or delivery, too. Detach
-      // its evidence immediately so an older native read cannot restore it.
-      inspectorHost.replaceChildren();
-      closeModal();
+    if (inspectorHost && inspection?.channelId === channelId) {
+      if (!channelInspectionMatches(detail, inspection)) {
+        // A valid detail can revoke a previous cycle or delivery, too. Detach
+        // its evidence immediately so an older native read cannot restore it.
+        inspectorHost.replaceChildren();
+        closeModal();
+      } else {
+        // A successful refresh may revoke approval without changing the frozen
+        // identity. Re-read native evidence, not just the Channel summary.
+        const before = previous?.messages.find(message => message.id === inspection.deliveryId)?.council;
+        const after = detail.messages.find(message => message.id === inspection.deliveryId)?.council;
+        if (!channelInspectionMatches(previous, inspection) || JSON.stringify(before) !== JSON.stringify(after)) {
+          inspectorHost.querySelector('.council-inspection')?.dispatchEvent(new Event('council-evidence-invalidated'));
+        }
+      }
     }
     const acceptance = document.querySelector<HTMLFormElement>('#dialog[open] .bc-council-accept-form');
     if (acceptance?.dataset.channelId === channelId

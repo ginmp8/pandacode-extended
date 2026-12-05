@@ -5390,7 +5390,10 @@ test('native Team creation clears stale directory filters after creation is ackn
 });
 
 test('creating a distinct Team after a delayed native ACK clears the previous Demand draft',async({page})=>{
-  await page.goto('/?bots=sample');
+  await page.route('**/__superagent_create_ack_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_create_ack_fixture__');
   await page.evaluate(async()=>{
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');host.id='sa-create-scope';document.body.appendChild(host);
@@ -5440,7 +5443,17 @@ test('creating a distinct Team after a delayed native ACK clears the previous De
   await expect(host.getByRole('combobox',{name:'Example preset'})).toBeDisabled();
   await expect(host.getByRole('button',{name:'Create disabled preset'})).toBeDisabled();
   // Even a synthetic submit must remain owned by the pending workspace action.
-  await host.locator('form[data-sa-form="create"]').evaluate(form => (form as HTMLFormElement).requestSubmit());
+  const propagated = await host.getByRole('button',{name:'Create disabled preset'}).evaluate(node => {
+    const button = node as HTMLButtonElement;
+    const form = button.form;
+    if (!form || form.dataset.saForm !== 'create') throw Error('Missing native Team create form');
+    // Dispatch the event itself: requestSubmit can skip the submit handler
+    // when browser constraint validation changes while controls are disabled.
+    return form.dispatchEvent(new SubmitEvent('submit',{
+      bubbles:true,cancelable:true,submitter:button,
+    }));
+  });
+  expect(propagated).toBe(false);
   await expect(host.getByRole('button',{name:'Create disabled preset'})).toBeDisabled();
   expect(await page.evaluate(()=>
     (window as unknown as {saCreateScope:{writes:()=>number}}).saCreateScope.writes())).toBe(1);

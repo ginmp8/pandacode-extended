@@ -401,6 +401,20 @@ fn configuration(store: &Store, id: &str) -> Result<Orchestration> {
 }
 
 fn create_configuration(store: &Store, input: NewOrchestration) -> Result<Orchestration> {
+    // Legacy callers have no enclosing policy transaction. Modern roster
+    // creation and duplication already own one; reuse it instead of opening
+    // a nested SQLite transaction.
+    if store.db.is_autocommit() {
+        let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let created = insert_configuration(store, input)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(created)
+    } else {
+        insert_configuration(store, input)
+    }
+}
+
+fn insert_configuration(store: &Store, input: NewOrchestration) -> Result<Orchestration> {
     let name = input.name.trim();
     if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
         return Err("Choose an orchestration name of at most 120 characters.".into());
@@ -431,7 +445,17 @@ fn create_configuration(store: &Store, input: NewOrchestration) -> Result<Orches
          VALUES(?1,?2,?3,?4,?5,?6,?6)",
         params![id,name,coordinator.id,worker.id,worker.project_id,now],
     ).map_err(|e| e.to_string())?;
-    configuration(store, &id)
+    let created = configuration(store, &id)?;
+    // The first persisted read is not an independent expectation. A trigger,
+    // legacy migration or damaged row must not replace the operator's input
+    // before the roster verifier freezes the expected policy.
+    if created.name != name || created.coordinator_bot_id != coordinator.id
+        || created.worker_bot_id != worker.id || created.project_id != worker.project_id
+        || created.enabled || created.policy_revision != 1
+    {
+        return Err("Created Team does not match the requested initial identity; creation rolled back.".into());
+    }
+    Ok(created)
 }
 
 /// Durable, read-only description of an explicitly issued task mandate.
@@ -9316,6 +9340,50 @@ mod tests {
         assert_eq!(saved.max_worker_attempts,3);
         assert_eq!(saved.purpose,"Verified scope");
         assert_eq!(saved.strategy,"performance");
+    }
+
+    #[test]
+    fn creation_rejects_substituted_initial_team_identity_and_rolls_back() {
+        let store = fixture();
+        let original = create_configuration(&store, NewOrchestration {
+            name:"Original".into(),coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        for mutation in ["name='Substituted Team'", "policy_revision=2"] {
+            store.db.execute_batch(&format!(
+                "CREATE TRIGGER sa_test_initial_identity_drift AFTER INSERT ON sa_orchestrations
+                 BEGIN UPDATE sa_orchestrations SET {mutation} WHERE id=NEW.id; END;"
+            )).unwrap();
+            let input = || NewOrchestration {
+                name:"Requested Team".into(),coordinator_bot_id:"router".into(),
+                worker_bot_id:"worker".into(),
+            };
+            // The legacy native command and both policy-aware entrypoints must
+            // compare against the requested identity, not the drifted first read.
+            let legacy = create_configuration(&store,input()).unwrap_err();
+            assert!(legacy.contains("creation rolled back"));
+            let modern = roster::create_with_attempt_policy_and_strategy(
+                &store,input(),None,3,"Authorized purpose","performance",
+            ).unwrap_err();
+            assert!(modern.contains("creation rolled back"));
+            let copy = roster::duplicate_with_roster(
+                &store,&original.id,original.policy_revision,"Requested copy".into(),
+            ).unwrap_err();
+            assert!(copy.contains("creation rolled back"));
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_orchestrations",[],|r|r.get::<_,i64>(0),
+            ).unwrap(),1);
+            assert!(store.db.is_autocommit());
+            assert_eq!(configuration(&store,&original.id).unwrap().name,"Original");
+            store.db.execute_batch("DROP TRIGGER sa_test_initial_identity_drift").unwrap();
+        }
+        let created = create_configuration(&store,NewOrchestration {
+            name:"  Requested Team  ".into(),coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        assert_eq!(created.name,"Requested Team");
+        assert_eq!(created.policy_revision,1);
+        assert!(!created.enabled);
     }
 
     #[test]

@@ -1,5 +1,19 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-05 — Normal preview streaming under delayed callbacks
+
+Source remains `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (0.3.172); parent `fb0eac912a94bea8b9286cd0efd7f442f528a236`. No new source delta. Parent inventory: 2,784 source paths, 2,666 exact, 118 content divergences, 66 Extended-only, zero missing/mode/type mismatches. Candidate: 2,665 exact, 119 divergent, 68 Extended-only; no source paths removed.
+
+| Path | Source blob | Extended candidate blob | Reason |
+| --- | --- | --- | --- |
+| src/preview.ts | ef4069af69260df4dcfcfd2c2d6713bc36d99b70 | 56f86a93ac0d4e07aae767161d0c405c46450bf4 | Normal browser-preview streaming catches up to elapsed time after delayed callbacks; preserves output and tool-completion boundary. Explicit slow/short scenarios and native behavior unchanged. |
+
+New helper `src/preview-stream-clock.ts` (3dd58f2320cede543331fa52e1c673d3ad4e03f1) and unit regression `tests/preview-stream-clock.test.mjs` (f70d98787668bdeecd06c817f20240f5cba71a7e). Deterministic tests reproduce delayed completion with the original algorithm (one failure, two passes) and pass 3/3 with the helper. Standalone TypeScript check passes. Isolated real Chromium experiment with injected 240 ms synchronous callback work: 6,255 ms before, 969 ms after; both preserve the exact output and tool boundary. This demonstrates cumulative scheduling drift, not the definitive cause of every CI failure. Full app Playwright and Rust suites not run locally.
+
+Parent push CI 47478826365: Chromium 265 passed / 15 BTW failures, six new Connect switch regressions passed. WebKit 263 tests passed but external PandaOS bundle drift gate failed. Parent PR CI 47478830624 was incomplete at inspection. Candidate CI pending publication. No assertion, timeout, retry or integrity gate weakened.
+
+Open gates: native Connect sign-in/device refresh generation handling; actual BTW and queue browser-suite validation; external PandaOS vendored bundle convergence (retain the valid hyphen-prefixed request-ID parser); review 68 remaining current-pair divergences. Structural baseline is not proof of functional parity. Next: verify candidate Chromium results and continue native Connect ordering with executable regressions. Planned Extended 0.12.0 remains DRAFT; application manifests unchanged.
+
 ## 2026-12-04 — Current-pair reconciliation evidence and remaining CI gates
 
 Source HEAD, frozen target and registered structural baseline: `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (app 0.3.172, tree `a07be662133fae8358f52e1e8edbffdef0118f68`); destination parent `f44a66d0c379165581c65b528d244171a23a3f7e`. No upstream delta, 2,784 source paths, 2,666 exact, 118 content differences, zero missing or mode/type mismatches, 66 Extended-only paths. All six app identity fields are 0.3.172; planned Extended 0.12.0 remains DRAFT. Source and destination trees were non-truncated. The last observed installer build remains [46297581311](https://github.com/ginmp8/pandacode-extended/actions/runs/46297581311), SHA `a2d1b0a08c56565aad3643457b12708d8ea92fee`, six 0.3.165 platform artifacts and SBOM.

@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-05 — Preview and Connect acceptance
+
+Parent push CI 47478826365 reports 15 Chromium BTW failures, while all six new Connect switch ordering regressions passed. WebKit tests passed but the external PandaOS drift gate remains failing. The normal preview now compensates for accumulated timer delays; isolated validation passed, but the cause of all browser failures and full-suite recovery remain unproven. Native Connect generation handling and external vendor convergence remain open. See [parity contract](../upstream/parity-contract.md).
+
 ## 2026-12-04 — Mobile dependency acceptance
 
 The parent mobile audit reports a new minimatch finding, and the previous cross-spawn test fails on null versus undefined. The candidate updates minimatch and corrects the 7.x regression contract. Fresh mobile install, audit, Expo and runtime acceptance remain open. Chromium and external PandaOS bundle integrity remain unresolved; no security threshold or feature controls are relaxed.

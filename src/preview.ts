@@ -14,6 +14,7 @@ import { namedTeamSetup } from './team-mode';
 import type { TeamSnapshot, TeamWorker } from './architect-types';
 import { createPreviewCloud, createPreviewVm } from './preview-vm';
 import { createPreviewTurnChanges } from './preview-turn-changes';
+import { previewNormalChunkEnd } from './preview-stream-clock';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
@@ -2411,8 +2412,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       agent({ sessionId: s.id, kind: 'tool', text: 'Bash', tool: { ...tool } });
       const output = shortReply ? 'All tests pass in the preview.' : 'This is the browser preview. Your task and conversation are saved in this preview session, but no agent or shell is running here.\n\nOpen the native PandaCode app to work with your files using Claude Code, Codex, or Kimi Code. The desktop app connects to the CLI tools installed on your machine.';
       let cursor = 0;
+      const firstChunkAt = performance.now() + 200;
       const tick = () => {
-        const next = output.slice(cursor, cursor + 13); cursor += 13;
+        const end = shortReply || slowTurn ? cursor + 13 : previewNormalChunkEnd(cursor, output.length, performance.now() - firstChunkAt, tool.status === 'running');
+        const next = output.slice(cursor, end); cursor = end;
         if (next.trim()) s.lastResponseAt = Date.now();
         agent({ sessionId: s.id, kind: 'text', text: next });
         if (tool.status === 'running' && cursor >= (shortReply ? 13 : slowTurn ? 26 : 130)) {

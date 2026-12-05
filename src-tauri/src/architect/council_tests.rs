@@ -169,7 +169,39 @@ fn legacy_automatic_findings_require_a_real_native_reviewer_session_link() {
     assert!(council::reported_findings(&store, &team).is_empty(),
         "a writable worker cannot expose legacy reviewer findings");
     team.workers[0].read_only = true;
+    // A native link alone cannot expose a reviewer that has acquired another
+    // execution owner. Exercise both live and historical report boundaries.
+    let verify_execution_isolation = |historical: bool| {
+        let count = || if historical {
+            council::historical_reported_findings(&store, &team).len()
+        } else {
+            council::reported_findings(&store, &team).len()
+        };
+        assert_eq!(count(), 1);
+        for (column, marker) in [("remote_device", "foreign"), ("remote_session", "foreign"), ("cloud", "{}")] {
+            store.db.execute(&format!("UPDATE sessions SET {column}=?2 WHERE id=?1"),
+                rusqlite::params![&legitimate.id, marker]).unwrap();
+            assert_eq!(count(), 0, "foreign {column} must revoke report access");
+            store.db.execute(&format!("UPDATE sessions SET {column}=NULL WHERE id=?1"),
+                [&legitimate.id]).unwrap();
+            assert_eq!(count(), 1);
+        }
+        for (parent, child) in [(&foreign.id, &legitimate.id), (&legitimate.id, &foreign.id)] {
+            store.db.execute(
+                "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+                rusqlite::params![parent, child],
+            ).unwrap();
+            assert_eq!(count(), 0, "machine thread ownership must revoke report access");
+            assert_eq!(store.db.execute(
+                "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2",
+                rusqlite::params![parent, child],
+            ).unwrap(), 1);
+            assert_eq!(count(), 1);
+        }
+    };
+    verify_execution_isolation(false);
     store.message(&legitimate.id, "coordination", "New turn").unwrap();
+    verify_execution_isolation(true);
     assert_eq!(council::historical_reported_findings(&store, &team).len(), 1,
         "linked legacy findings remain in historical inspection after a new turn");
     team.workers[0].session_id = foreign.id;
@@ -19305,8 +19337,9 @@ fn native_council_local_log_scope_rejects_shared_and_old_harness_links() {
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].worker_id, "local-log-reviewer");
     // A mirrored root cannot authorize local log reads, even with a local-looking reviewer.
-    for column in ["remote_device", "remote_session", "cloud"] {
-        store.db.execute(&format!("UPDATE sessions SET {column}='foreign' WHERE id=?1"), [&sid]).unwrap();
+    for (column, marker) in [("remote_device", "foreign"), ("remote_session", "foreign"), ("cloud", "{}")] {
+        store.db.execute(&format!("UPDATE sessions SET {column}=?2 WHERE id=?1"),
+            rusqlite::params![&sid, marker]).unwrap();
         assert!(council::local_log_scopes(&store, &inspection).unwrap().is_empty());
         store.db.execute(&format!("UPDATE sessions SET {column}=NULL WHERE id=?1"), [&sid]).unwrap();
         assert_eq!(council::local_log_scopes(&store, &inspection).unwrap().len(), 1);

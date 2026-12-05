@@ -1040,6 +1040,10 @@ fn finding_session_is_isolated(
            AND reviewer.project_id=root.project_id
            AND reviewer.worktree_path IS root.worktree_path
            AND reviewer.worktree_branch IS root.worktree_branch
+           AND reviewer.remote_device IS NULL AND reviewer.remote_session IS NULL
+           AND reviewer.cloud IS NULL
+           AND NOT EXISTS (SELECT 1 FROM machine_threads
+               WHERE session_id=w.session_id OR parent_session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE session_id=w.session_id)
            AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=w.session_id)

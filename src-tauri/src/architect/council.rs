@@ -3863,6 +3863,14 @@ pub(super) fn changed_at(store: &storage::Store, team: &TeamSnapshot) -> Result<
     if team.config.council.is_none() {
         return Ok(0);
     }
+    let (reviewers, before) = change_scope(store, team)?;
+    let sql = format!("SELECT COALESCE(MAX(COALESCE(json_extract(summary,'$.lastWriteAt'),created_at)),0) {COUNCIL_CHANGE_FILTER}");
+    store.db.query_row(&sql, params![team.council_since, team.session_id, reviewers, before], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+const COUNCIL_CHANGE_FILTER: &str = "FROM turn_changes WHERE (session_id=?2 OR session_id IN (SELECT session_id FROM architect_workers WHERE parent_session_id=?2)) AND (session_id NOT IN (SELECT value FROM json_each(?3)) OR json_extract(summary,'$.lastWriteAt') IS NOT NULL) AND message_id>?4 AND created_at>=?1 AND json_valid(summary) AND json_extract(summary,'$.attributed')=1 AND COALESCE(json_extract(summary,'$.ownFiles'),CASE WHEN json_type(summary,'$.teamSources') IS NULL THEN json_array_length(summary,'$.files') END,0)>0";
+
+fn change_scope(store: &storage::Store, team: &TeamSnapshot) -> Result<(String, i64)> {
     let reviewer = |id: &str| team.workers.iter().any(|w| w.id == id && w.council.is_some());
     let reviewers: Vec<&str> = team.workers.iter().filter(|w| w.council.is_some() || w.parent_worker.as_deref().is_some_and(reviewer)).map(|w| w.session_id.as_str()).collect();
     let reviewers = serde_json::to_string(&reviewers).map_err(|e| e.to_string())?;
@@ -3870,7 +3878,27 @@ pub(super) fn changed_at(store: &storage::Store, team: &TeamSnapshot) -> Result<
     // above the lead's last message from before it. `messages_session` finds that id by walking back
     // through this cycle's lead messages, and `turn_changes_session` then range-scans each session.
     let before: i64 = store.db.query_row("SELECT COALESCE((SELECT id FROM messages WHERE session_id=?1 AND created_at<?2 ORDER BY id DESC LIMIT 1),0)", params![team.session_id, team.council_since], |r| r.get(0)).map_err(|e| e.to_string())?;
-    store.db.query_row("SELECT COALESCE(MAX(COALESCE(json_extract(summary,'$.lastWriteAt'),created_at)),0) FROM turn_changes WHERE (session_id=?2 OR session_id IN (SELECT session_id FROM architect_workers WHERE parent_session_id=?2)) AND (session_id NOT IN (SELECT value FROM json_each(?3)) OR json_extract(summary,'$.lastWriteAt') IS NOT NULL) AND message_id>?4 AND created_at>=?1 AND json_valid(summary) AND json_extract(summary,'$.attributed')=1 AND COALESCE(json_extract(summary,'$.ownFiles'),CASE WHEN json_type(summary,'$.teamSources') IS NULL THEN json_array_length(summary,'$.files') END,0)>0", params![team.council_since, team.session_id, reviewers, before], |r| r.get(0)).map_err(|e| e.to_string())
+    Ok((reviewers, before))
+}
+
+/// Bind hierarchical review to the observed native change rows, not just the
+/// largest write timestamp. Two writes at the same timestamp must not share a pin.
+/// This is a digest of native change observations, not a filesystem content hash.
+pub(super) fn observed_change_revision(store: &storage::Store, team: &TeamSnapshot) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let (reviewers, before) = change_scope(store, team)?;
+    let sql = format!("SELECT id, session_id, message_id, summary, created_at {COUNCIL_CHANGE_FILTER} ORDER BY id");
+    let mut statement = store.db.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = statement.query_map(params![team.council_since, team.session_id, reviewers, before], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, i64>(4)?))
+    }).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    for row in rows {
+        hash.update(serde_json::to_vec(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?);
+        hash.update(b"\n");
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// The lead's Council rules: config values only, because any change here resends the full rules.

@@ -1459,6 +1459,9 @@ struct RootArtifactRevision {
     root_cycle_id: String,
     changed_at: i64,
     writer_stamps_sha256: String,
+    // Legacy timestamp-only pins cannot certify a current revision.
+    #[serde(default)]
+    observed_changes_sha256: String,
 }
 
 pub(super) fn root_artifact_revision_key(root: &TeamSnapshot) -> String {
@@ -1540,6 +1543,7 @@ fn root_artifact_revision(
     let current = RootArtifactRevision {
         root_cycle_id: format!("{}:{}", root.session_id, root.council_since),
         changed_at: super::council::changed_at(store, root)?,
+        observed_changes_sha256: super::council::observed_change_revision(store, root)?,
         writer_stamps_sha256: digest(
             &serde_json::to_vec(&writers).map_err(|e| e.to_string())?,
         ),

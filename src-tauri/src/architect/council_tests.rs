@@ -10477,6 +10477,26 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
         store.db.execute("UPDATE sessions SET status='idle' WHERE id=?1", [&native.id]).unwrap();
         native.id
     };
+    // Establish one observed change before pinning. A second change can share
+    // its write timestamp; it must still invalidate the original admission.
+    {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        let at = storage::now().max(root.council_since);
+        let message_id: i64 = store.db.query_row(
+            "INSERT INTO messages(session_id,role,content,created_at)
+             VALUES(?1,'changes','initial root change',?2) RETURNING id",
+            rusqlite::params![sid, at], |row| row.get(0),
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes)
+             VALUES('initial-root-change',?1,?2,?3,?4,0)",
+            rusqlite::params![sid, message_id,
+                json!({"attributed":true,"ownFiles":1,
+                    "files":[{"path":"src/initial.rs","status":"modified"}]}).to_string(),
+                at],
+        ).unwrap();
+    }
     dispatch_state(
         &state, &sid, started.generation, "pandacode_finish_team",
         json!({"summary":"Begin child review."}),
@@ -10536,6 +10556,28 @@ fn native_child_launch_and_callback_require_the_original_root_artifact_pin() {
     store.db.execute("UPDATE architect_workers SET worker_id='artifact-pin-writer' WHERE session_id=?1",
         [&writer_session]).unwrap();
     store.db.execute("UPDATE sessions SET status='idle' WHERE id=?1", [&writer_session]).unwrap();
+    child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+
+    let same_time = council::changed_at(&store, &root).unwrap();
+    assert!(same_time >= root.council_since);
+    let same_time_message: i64 = store.db.query_row(
+        "INSERT INTO messages(session_id,role,content,created_at)
+         VALUES(?1,'changes','another root change at the same timestamp',?2) RETURNING id",
+        rusqlite::params![sid, same_time], |row| row.get(0),
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes)
+         VALUES('same-time-root-change',?1,?2,?3,?4,0)",
+        rusqlite::params![sid, same_time_message,
+            json!({"attributed":true,"ownFiles":1,
+                "files":[{"path":"src/other.rs","status":"modified"}]}).to_string(),
+            same_time],
+    ).unwrap();
+    assert_eq!(council::changed_at(&store, &root).unwrap(), same_time,
+        "the old timestamp-only pin cannot distinguish these observations");
+    assert_denied();
+    store.db.execute("DELETE FROM turn_changes WHERE id='same-time-root-change'", []).unwrap();
+    store.db.execute("DELETE FROM messages WHERE id=?1", [same_time_message]).unwrap();
     child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
 
     // A later attributed root write must also revoke dispatch and callbacks,

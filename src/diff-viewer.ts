@@ -3,7 +3,7 @@ import type { FileDiff, FileDiffMetadata, FileDiffOptions, VirtualizedFileDiff, 
 import type { WorkerPoolManager } from '@pierre/diffs/worker';
 // A real module URL, not a blob: the app CSP allows no blob: workers.
 import DiffWorker from '@pierre/diffs/worker/worker.js?worker';
-import { likelyFileNames, patchKey, splitPatch, type PatchChunk } from './diff-prefetch';
+import { likelyFileNames, patchKey, splitPatch, waitForBackgroundDiffs, type PatchChunk } from './diff-prefetch';
 import './diff-viewer.css';
 
 export interface DiffViewerInput {
@@ -158,6 +158,7 @@ async function warmLanguages(lib: Diffs, pool: WorkerPoolManager): Promise<void>
   const queue = likelyFileNames().length ? [{ name: likelyFileNames()[0], copies: 1 }] : [];
   for (let first = queue.length > 0; ; first = false) {
     if (!first) await idle();
+    await waitForBackgroundDiffs();
     if (!first && poolBusy(pool)) continue;
     let next = queue.shift();
     if (!next) {

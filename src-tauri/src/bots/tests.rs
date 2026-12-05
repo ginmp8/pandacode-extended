@@ -143,6 +143,72 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
         [&message_id],|row|row.get(0),
     ).unwrap();
     assert_eq!(cycles,2,"delivery cycles must be distinct and persisted");
+    // Channel admission creates one durable native-only review request for each
+    // isolated task. Replays reuse a request; no cached label is an approval.
+    let session_for = |delivery: &str| -> String {
+        f.store.db.query_row(
+            "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+            [delivery], |row| row.get(0),
+        ).unwrap()
+    };
+    let first_session = session_for(&first_id);
+    let second_session = session_for(&second_id);
+    let first_request = crate::architect::council_requests::admit_channel(&f.store, &first_id).unwrap();
+    let second_request = crate::architect::council_requests::admit_channel(&f.store, &second_id).unwrap();
+    let pending_team = crate::architect::load(&f.store, &second_session).unwrap().unwrap();
+    assert_eq!(pending_team.council_status.as_ref().map(|status| status.state.as_str()), Some("waiting"),
+        "native save computes a waiting status for a valid unstarted Council");
+    assert!(crate::architect::council_requests::channel_request_is_current(&f.store, &second_id, &second_session));
+    assert_ne!(first_request.request_id, second_request.request_id);
+    assert_ne!(first_request.delivery_cycle_id, second_request.delivery_cycle_id);
+    assert_eq!(first_request.session_id, first_session);
+    assert_eq!(second_request.session_id, second_session);
+    assert_eq!(crate::architect::council_requests::admit_channel(&f.store, &first_id).unwrap(), first_request);
+    // A Channel review request is bound to the actual native Council cycle,
+    // not merely to the objective and policy. A forged or stale revision may
+    // neither expose a different generation nor be reported as current.
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET artifact_revision='cycle:999' WHERE delivery_id=?1",
+        [&first_id],
+    ).unwrap();
+    assert!(!crate::architect::council_requests::channel_request_is_current(
+        &f.store, &first_id, &first_session,
+    ));
+    let stale = crate::architect::council_requests::inspect_channel(
+        &f.store, &first_request.request_id, &first_id, &first_session,
+    ).unwrap_err();
+    assert!(stale.contains("council_task_stale"), "{stale}");
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET artifact_revision='0' WHERE delivery_id=?1",
+        [&first_id],
+    ).unwrap();
+    assert!(crate::architect::council_requests::channel_request_is_current(
+        &f.store, &first_id, &first_session,
+    ));
+    let current = crate::architect::council_requests::inspect_channel(
+        &f.store, &first_request.request_id, &first_id, &first_session,
+    ).unwrap();
+    assert!(!current.native.verified_pass, "admission never fabricates native approval");
+    assert!(current.native.verified_completion.is_none());
+    assert!(crate::architect::council_requests::inspect_channel(
+        &f.store, &first_request.request_id, &second_id, &second_session,
+    ).is_err(), "a sibling delivery cannot inspect another request");
+    assert!(crate::architect::council_requests::inspect_channel(
+        &f.store, &first_request.request_id, &first_id, &second_session,
+    ).is_err(), "a foreign task cannot inspect another request");
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET objective='replaced objective' WHERE delivery_id=?1",
+        [&first_id],
+    ).unwrap();
+    assert!(crate::architect::council_requests::inspect_channel(
+        &f.store, &first_request.request_id, &first_id, &first_session,
+    ).unwrap_err().contains("stale"), "a changed objective invalidates task-bound inspection");
+    assert!(crate::architect::council_requests::admit_channel(&f.store, &first_id)
+        .unwrap_err().contains("conflict"), "idempotency never silently replaces a changed request");
+    let unaffected = crate::architect::council_requests::inspect_channel(
+        &f.store, &second_request.request_id, &second_id, &second_session,
+    ).unwrap();
+    assert!(!unaffected.native.verified_pass);
     let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
     let first = detail.messages.iter().find(|item| item.id==first_id).unwrap();
     let second = detail.messages.iter().find(|item| item.id==second_id).unwrap();
@@ -150,8 +216,15 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
     assert_ne!(first.council.as_ref().unwrap().session_id,second.council.as_ref().unwrap().session_id);
     assert!(owned.iter().any(|(_,sid)| sid == &first.council.as_ref().unwrap().session_id));
     assert!(owned.iter().any(|(_,sid)| sid == &second.council.as_ref().unwrap().session_id));
-    assert_eq!(first.council.as_ref().unwrap().state,"Reviewing");
-    assert_eq!(second.council.as_ref().unwrap().state,"Reviewing");
+    let tampered = first.council.as_ref().unwrap();
+    assert_eq!(tampered.state, "Inconclusive",
+        "an altered native request cannot appear to be actively reviewing");
+    assert!(tampered.reviewers.is_empty() && tampered.lowest.is_none());
+    assert!(tampered.notice.as_deref().unwrap_or_default().contains("differ"));
+    let pending = second.council.as_ref().unwrap();
+    assert_eq!(pending.state, "Reviewing",
+        "an authenticated, empty task is pending until its native cycle starts");
+    assert!(pending.reviewers.is_empty() && pending.lowest.is_none());
     // Stopping one delivery cannot mark its sibling stopped or passed.
     f.store.db.execute(
         "UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id=?1",
@@ -196,14 +269,16 @@ fn channel_selected_reviewer_scope_is_revalidated_after_membership_and_reassignm
         "INSERT INTO extended_channel_council_deliveries(delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at) VALUES(?1,?2,?3,?4,?5,'Review','0',?6)",
         params![delivery_id,channel.id,message_id,executor.id,crate::storage::id(),crate::storage::now()],
     ).unwrap();
-    assert!(shared_channels::validate_delivery_reviewers(&f.store,&session_id,&config.reviewer_bot_ids).is_ok());
-    assert!(shared_channels::validate_delivery_reviewers(&f.store,&session_id,&[])
+    assert!(shared_channels::validate_delivery_council(&f.store,&session_id,&config).is_ok());
+    let mut missing_reviewers = config.clone();
+    missing_reviewers.reviewer_bot_ids.clear();
+    assert!(shared_channels::validate_delivery_council(&f.store,&session_id,&missing_reviewers)
         .unwrap_err().contains("roster changed"));
     f.store.db.execute(
         "DELETE FROM bot_shared_channel_members WHERE channel_id=?1 AND bot_id=?2",
         params![channel.id,b.id],
     ).unwrap();
-    assert!(shared_channels::validate_delivery_reviewers(&f.store,&session_id,&config.reviewer_bot_ids)
+    assert!(shared_channels::validate_delivery_council(&f.store,&session_id,&config)
         .unwrap_err().contains("no longer a channel member"));
     f.store.db.execute(
         "INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,2)",
@@ -215,13 +290,131 @@ fn channel_selected_reviewer_scope_is_revalidated_after_membership_and_reassignm
         "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'queued',0,?6,?6)",
         params![reassigned,channel.id,message_id,a.id,other_session,crate::storage::now()],
     ).unwrap();
-    assert!(shared_channels::validate_delivery_reviewers(&f.store,&session_id,&config.reviewer_bot_ids)
+    assert!(shared_channels::validate_delivery_council(&f.store,&session_id,&config)
         .unwrap_err().contains("message executor"));
     f.store.db.execute(
         "UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id=?1",[&delivery_id],
     ).unwrap();
-    assert!(shared_channels::validate_delivery_reviewers(&f.store,&session_id,&config.reviewer_bot_ids)
+    assert!(shared_channels::validate_delivery_council(&f.store,&session_id,&config)
         .unwrap_err().contains("no longer active"));
+}
+
+#[test]
+fn channel_nested_council_rechecks_frozen_policy_membership_and_executor() {
+    let f = fixture();
+    upgrade(&f.store.db).unwrap();
+    let executor = bot(&f);
+    let a = create(&f.store, &input("Nested Security"), &f.root).unwrap();
+    let b = create(&f.store, &input("Nested Architecture"), &f.root).unwrap();
+    let channel = shared_channels::create(
+        &f.store, "nested-scope", &[executor.id.clone(), a.id.clone(), b.id.clone()],
+    ).unwrap();
+    let delivery_id = crate::storage::id();
+    let session_id = thread_session(
+        &f.store, &executor, DESKTOP, &format!("channel-council:{delivery_id}"), "Nested",
+    ).unwrap().0;
+    let message_id = crate::storage::id();
+    let config = crate::architect::CouncilConfig {
+        nested_bot_reviewers: [a.id.clone(), b.id.clone()].into_iter()
+            .map(|bot_id| serde_json::from_value(serde_json::json!({
+                "botId": bot_id, "childReviewers": 2,
+                "childTarget": 9.0, "childMaxRounds": 2,
+            })).unwrap()).collect(),
+        ..Default::default()
+    };
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Review nested','in_progress',?3)",
+        params![message_id, channel.id, crate::storage::now()],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![message_id, serde_json::to_string(&config).unwrap(),
+            serde_json::to_string(&vec![executor.id.clone()]).unwrap(), crate::storage::now()],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries(
+            id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,'queued',0,?6,?6)",
+        params![delivery_id, channel.id, message_id, executor.id, session_id, crate::storage::now()],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO extended_channel_council_deliveries(
+            delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at)
+         VALUES(?1,?2,?3,?4,?5,'Review nested','0',?6)",
+        params![delivery_id, channel.id, message_id, executor.id,
+            crate::storage::id(), crate::storage::now()],
+    ).unwrap();
+    let mut missing_nested = config.clone();
+    missing_nested.nested_bot_reviewers.clear();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &missing_nested)
+        .unwrap_err().contains("roster changed"));
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    // A lost or retagged native thread must not bypass the frozen Channel
+    // roster. The durable opt-in and delivery remain authoritative.
+    for sql in [
+        "UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1",
+        "DELETE FROM bot_threads WHERE session_id=?1",
+    ] {
+        f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+        f.store.db.execute(sql, [&session_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        // Even a partially recovered delivery with only the message opt-in
+        // must remain Channel-bound, rather than fall through to direct review.
+        f.store.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+            [&delivery_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    }
+    f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+    f.store.db.execute("UPDATE bot_threads SET bot_id=?2 WHERE session_id=?1",
+        params![session_id, a.id]).unwrap();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+        .unwrap_err().contains("channel_council_scope_mismatch"));
+    f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+    for sql in [
+        "UPDATE extended_channel_council_deliveries SET channel_id='foreign-channel' WHERE delivery_id=?1",
+        "UPDATE extended_channel_council_deliveries SET source_message_id='foreign-message' WHERE delivery_id=?1",
+    ] {
+        f.store.db.execute_batch("SAVEPOINT channel_scope_tamper").unwrap();
+        f.store.db.execute(sql, [&delivery_id]).unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+            .unwrap_err().contains("channel_council_scope_missing"));
+        f.store.db.execute_batch("ROLLBACK TO channel_scope_tamper; RELEASE channel_scope_tamper").unwrap();
+        assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config).is_ok());
+    }
+    let mut weakened = config.clone();
+    weakened.nested_bot_reviewers[0].child_target = 8.0;
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &weakened)
+        .unwrap_err().contains("roster changed"));
+    f.store.db.execute(
+        "DELETE FROM bot_shared_channel_members WHERE channel_id=?1 AND bot_id=?2",
+        params![channel.id, b.id],
+    ).unwrap();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+        .unwrap_err().contains("no longer a channel member"));
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,2)",
+        params![channel.id, b.id],
+    ).unwrap();
+    f.store.db.execute("UPDATE bots SET paused=1 WHERE id=?1", [&a.id]).unwrap();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+        .unwrap_err().contains("paused"));
+    f.store.db.execute("UPDATE bots SET paused=0 WHERE id=?1", [&a.id]).unwrap();
+    let reassigned = crate::storage::id();
+    let other_session = thread_session(&f.store, &a, DESKTOP, DESKTOP, "Reassigned").unwrap().0;
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries(
+            id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,'queued',0,?6,?6)",
+        params![reassigned, channel.id, message_id, a.id, other_session, crate::storage::now()],
+    ).unwrap();
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &config)
+        .unwrap_err().contains("message executor"));
 }
 
 #[test]
@@ -281,6 +474,8 @@ fn two_channel_council_messages_to_one_bot_use_separate_native_tasks() {
     binding.reviewer_bot_id = Some("selected-reviewer".into());
     binding.snapshot.bot_context = Some(crate::architect::reviewer_security::ReviewerBotContext {
         name: "Selected reviewer".into(),role: "QA".into(),
+        // Historical projection fixture: no live persistent reviewer identity.
+        bot_created_at: None,
         instructions: String::new(),goals: String::new(),soul: String::new(),
         reasoning_effort: String::new(),skill_ids: vec!["required-provenance".into()],
     });
@@ -308,6 +503,13 @@ fn two_channel_council_messages_to_one_bot_use_separate_native_tasks() {
         "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
         params![contexts[0].1,serde_json::to_string(&team).unwrap()],
     ).unwrap();
+    let unbound = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let unbound_view = unbound.messages.iter().find(|m| m.id == contexts[0].0)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(unbound_view.state, "Inconclusive");
+    assert!(unbound_view.reviewers.is_empty() && unbound_view.lowest.is_none(),
+        "unbound native reviewer data must stay private");
+    shared_channels::bind_delivery_cycle(&f.store, &contexts[0].1, team.council_since).unwrap();
     let details = shared_channels::detail(&f.store,&channel.id,100).unwrap();
     let first_skills = &details.messages.iter().find(|m| m.id==contexts[0].0)
         .unwrap().council.as_ref().unwrap().reviewers[0].skills;
@@ -400,6 +602,109 @@ fn missing_native_cycle_cannot_downgrade_opted_in_council_to_ordinary_delivery()
         [&channel.id], |row| row.get(0),
     ).unwrap();
     assert_eq!(replies, 0);
+}
+
+#[test]
+fn council_channel_retry_and_callback_reject_lost_opt_in_records() {
+    let f = fixture();
+    upgrade(&f.store.db).unwrap();
+    let executor = bot(&f);
+    let channel = shared_channels::create(
+        &f.store, "council-recovery", std::slice::from_ref(&executor.id),
+    ).unwrap();
+    let other = shared_channels::create(
+        &f.store, "other-channel", std::slice::from_ref(&executor.id),
+    ).unwrap();
+    let message_id = crate::storage::id();
+    let delivery_id = crate::storage::id();
+    let admission = || shared_channels::ChannelDeliveryAdmission {
+        created_at: crate::storage::now(), depth: 0,
+    };
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Review requested','in_progress',?3)",
+        params![message_id,channel.id,crate::storage::now()],
+    ).unwrap();
+    let council = crate::architect::CouncilConfig::default();
+    f.store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![message_id,serde_json::to_string(&council).unwrap(),
+            serde_json::to_string(&vec![executor.id.clone()]).unwrap(),crate::storage::now()],
+    ).unwrap();
+    assert!(shared_channels::provision_channel_delivery(
+        &f.store,&other.id,&message_id,&executor.id,"Review requested",admission(),
+        &crate::storage::id(),
+    ).is_err(), "foreign Channel must not acquire the Council request");
+    let (_,_,_,thread) = shared_channels::provision_channel_delivery(
+        &f.store,&channel.id,&message_id,&executor.id,"Review requested",admission(),&delivery_id,
+    ).unwrap();
+    assert_eq!(thread, format!("channel-council:{delivery_id}"));
+    let session_id: String = f.store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+        [&delivery_id],
+    ).unwrap();
+    let thread_count = || f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_threads", [], |row| row.get::<_,i64>(0),
+    ).unwrap();
+    let before = thread_count();
+
+    f.store.db.execute("DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [&message_id]).unwrap();
+    for remove_cycle in [false, true] {
+        if remove_cycle {
+            f.store.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+                [&delivery_id]).unwrap();
+        }
+        let retry = shared_channels::provision_channel_delivery(
+            &f.store,&channel.id,&message_id,&executor.id,"Review requested",admission(),
+            &crate::storage::id(),
+        );
+        assert!(retry.is_err(), "lost opt-in cannot authorize an ordinary retry");
+        assert_eq!(thread_count(), before, "a denied retry must not create a bot thread");
+        assert!(matches!(channel_council_outcome(&f.store,&session_id).unwrap(),
+            ChannelCouncilOutcome::Denied(_)));
+        assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    }
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &f.store,&session_id,(&delivery_id,&channel.id,&message_id,&executor.id),
+        true,"This unreviewed result must not be published.",
+    ).unwrap(),Some(false));
+    let replies: i64 = f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id=?1 AND kind='reply'",
+        [&channel.id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(replies, 0);
+    let deliveries: i64 = f.store.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id=?1",
+        [&message_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(deliveries, 1);
+    assert!(!shared_channels::council_callback_allowed(&f.store,&crate::storage::id()).unwrap());
+
+    // The same bot can still receive an ordinary message in the same Channel.
+    let ordinary = crate::storage::id();
+    let ordinary_delivery = crate::storage::id();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Ordinary request','in_progress',?3)",
+        params![ordinary,channel.id,crate::storage::now()],
+    ).unwrap();
+    let (_,_,_,thread) = shared_channels::provision_channel_delivery(
+        &f.store,&channel.id,&ordinary,&executor.id,"Ordinary request",admission(),&ordinary_delivery,
+    ).unwrap();
+    assert_eq!(thread, DESKTOP);
+    assert!(shared_channels::council_callback_allowed(&f.store,&ordinary_delivery).unwrap());
+    let ordinary_session: String = f.store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [&ordinary_delivery], |row| row.get(0),
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store,&ordinary_session).unwrap(),
+        ChannelCouncilOutcome::Ordinary));
 }
 
 #[test]
@@ -590,6 +895,17 @@ fn a_cached_pass_without_native_scores_cannot_approve_a_channel_delivery() {
     ).unwrap();
     shared_channels::bind_delivery_cycle(&f.store, &session_id, team.council_since).unwrap();
 
+    // An old scored snapshot must not advertise an accepted Council in the
+    // Channel list even when the actual callback correctly denies it.
+    let view = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let visible = view.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(visible.state, "Inconclusive");
+    assert_eq!(visible.lowest, None, "unverified scores must not look like a native pass");
+    assert!(visible.notice.as_deref().unwrap_or_default().contains("verified native reviewer evidence"));
+    let inspection = shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id).unwrap();
+    assert_eq!(inspection["verifiedPass"], false);
+
     assert!(matches!(
         channel_council_outcome(&f.store, &session_id).unwrap(),
         ChannelCouncilOutcome::Denied(_),
@@ -682,6 +998,46 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
         params![delivery_id,cycle,crate::storage::now()],
     ).unwrap();
     assert_eq!(channel_council_outcome(&f.store,&session_id).unwrap(),ChannelCouncilOutcome::Approved);
+    // A valid native approval is scoped to the entire durable delivery tuple,
+    // not just the session and delivery IDs supplied by a callback.
+    let foreign_bot = create(&f.store, &input("Foreign"), &f.root).unwrap();
+    let foreign_channel = shared_channels::create(
+        &f.store, "foreign-council-destination", std::slice::from_ref(&foreign_bot.id),
+    ).unwrap();
+    let foreign_message = crate::storage::id();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Foreign objective','in_progress',?3)",
+        params![foreign_message,foreign_channel.id,crate::storage::now()],
+    ).unwrap();
+    for (destination, source, author) in [
+        (foreign_channel.id.as_str(), message_id.as_str(), executor.id.as_str()),
+        (channel.id.as_str(), foreign_message.as_str(), executor.id.as_str()),
+        (channel.id.as_str(), message_id.as_str(), foreign_bot.id.as_str()),
+    ] {
+        assert_eq!(
+            shared_channels::settle_channel_delivery(
+                &f.store, &session_id, (&delivery_id, destination, source, author),
+                true, "Private Council result",
+            ).unwrap(), None,
+            "a mismatched delivery identity must not consume the valid approval",
+        );
+        let status: String = f.store.db.query_row(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id=?1",
+            [&delivery_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "in_progress");
+        let replies: i64 = f.store.db.query_row(
+            "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE kind='reply' AND channel_id IN (?1,?2)",
+            params![channel.id,foreign_channel.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(replies, 0, "foreign callback must not disclose the private result");
+        let receipts: i64 = f.store.db.query_row(
+            "SELECT COUNT(*) FROM extended_council_task_receipts WHERE delivery_id=?1",
+            [&delivery_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(receipts, 0);
+    }
     assert_eq!(
         shared_channels::settle_channel_delivery(
             &f.store, &session_id,
@@ -710,6 +1066,109 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
         [&delivery_id], |row| row.get(0),
     ).unwrap();
     assert_eq!(status,"completed");
+    let request_id: String = f.store.db.query_row(
+        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    let terminal = crate::architect::council_requests::read_terminal_channel(
+        &f.store, &request_id, &delivery_id, &session_id,
+    ).unwrap();
+    assert_eq!(terminal.outcome, "accepted_by_user");
+    assert_eq!(terminal.lowest_verified_score, None,
+        "human acceptance must not invent a passing score");
+    assert_eq!(terminal.evidence_sha256.len(), 64);
+    assert_eq!(terminal.delivery_id, delivery_id);
+    assert!(crate::architect::council_requests::read_terminal_channel(
+        &f.store, &request_id, &message_id, &session_id,
+    ).is_err(), "a sibling or foreign delivery cannot read this receipt");
+    assert!(shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap(),
+        "a task-bound accepted Council remains eligible for its original callback");
+
+    // A previously accepted delivery cannot lend its request or receipt to
+    // a different bot thread or to a foreign execution owner. The original
+    // immutable receipt remains readable when the exact owner is restored.
+    let assert_owner_denied = || {
+        assert!(!crate::architect::council_requests::channel_request_is_current(
+            &f.store, &delivery_id, &session_id));
+        assert!(crate::architect::council_requests::admit_channel(
+            &f.store, &delivery_id).is_err());
+        assert!(crate::architect::council_requests::inspect_channel(
+            &f.store, &request_id, &delivery_id, &session_id).is_err());
+        assert!(shared_channels::inspect_channel_delivery(
+            &f.store, &channel.id, &delivery_id).is_err());
+        assert!(!shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap());
+        assert!(crate::architect::council_requests::read_terminal_channel(
+            &f.store, &request_id, &delivery_id, &session_id).is_err());
+        let detail = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+        let view = detail.messages.iter().find(|message| message.id == delivery_id)
+            .unwrap().council.as_ref();
+        assert!(view.is_none_or(|view| view.lowest.is_none() && view.reviewers.is_empty()),
+            "a foreign owner cannot expose Council scores or reviewer identities");
+    };
+    let assert_owner_restored = || {
+        assert!(crate::architect::council_requests::channel_request_is_current(
+            &f.store, &delivery_id, &session_id));
+        assert!(shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap());
+        assert_eq!(crate::architect::council_requests::read_terminal_channel(
+            &f.store, &request_id, &delivery_id, &session_id,
+        ).unwrap(), terminal);
+    };
+    let thread_id = format!("channel-council:{delivery_id}");
+    for (column, foreign, original) in [
+        ("bot_id", foreign_bot.id.as_str(), executor.id.as_str()),
+        ("channel_id", "foreign-route", DESKTOP),
+        ("external_id", "ordinary-thread", thread_id.as_str()),
+    ] {
+        f.store.db.execute(&format!("UPDATE bot_threads SET {column}=?2 WHERE session_id=?1"),
+            params![session_id, foreign]).unwrap();
+        assert_owner_denied();
+        f.store.db.execute(&format!("UPDATE bot_threads SET {column}=?2 WHERE session_id=?1"),
+            params![session_id, original]).unwrap();
+        assert_owner_restored();
+    }
+    for (column, marker) in [
+        ("remote_device", "foreign"), ("remote_session", "foreign"), ("cloud", "{}"),
+    ] {
+        f.store.db.execute(&format!("UPDATE sessions SET {column}=?2 WHERE id=?1"),
+            params![session_id, marker]).unwrap();
+        assert_owner_denied();
+        f.store.db.execute(&format!("UPDATE sessions SET {column}=NULL WHERE id=?1"),
+            [&session_id]).unwrap();
+        assert_owner_restored();
+    }
+    let project = f.store.session(&session_id).unwrap().project_id;
+    let foreign_session = f.store.create_session(&project, "codex", "", "full").unwrap();
+    for (parent, child) in [(&foreign_session.id, &session_id), (&session_id, &foreign_session.id)] {
+        f.store.db.execute(
+            "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+            params![parent, child]).unwrap();
+        assert_owner_denied();
+        assert_eq!(f.store.db.execute(
+            "DELETE FROM machine_threads WHERE parent_session_id=?1 AND session_id=?2",
+            params![parent, child]).unwrap(), 1);
+        assert_owner_restored();
+    }
+
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries
+         SET objective='Unapproved replacement objective' WHERE delivery_id=?1",
+        [&delivery_id],
+    ).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap(),
+        "a changed frozen objective revokes callback authority even after delivery settled");
+    assert!(crate::architect::council_requests::read_terminal_channel(
+        &f.store, &request_id, &delivery_id, &session_id,
+    ).is_err(), "a changed objective also revokes terminal receipt inspection");
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries
+         SET objective='Please review' WHERE delivery_id=?1",
+        [&delivery_id],
+    ).unwrap();
+    assert!(shared_channels::council_callback_allowed(&f.store, &delivery_id).unwrap(),
+        "restoring the same authorized request does not invent or replay another result");
+    assert_eq!(crate::architect::council_requests::read_terminal_channel(
+        &f.store, &request_id, &delivery_id, &session_id,
+    ).unwrap(), terminal, "recovery must read the same single immutable receipt");
 }
 
 #[test]
@@ -829,6 +1288,40 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         params![delivery_id,cycle,crate::storage::now()],
     ).unwrap();
     assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved);
+    // Revocation of native root authority must invalidate even an attributed
+    // exception. The persisted TeamSnapshot intentionally remains completed.
+    let root_status = f.store.session(&sid).unwrap().status;
+    for status in ["interrupted", "error", "paused", "stopped"] {
+        f.store.db.execute(
+            "UPDATE sessions SET status=?2 WHERE id=?1", params![sid,status],
+        ).unwrap();
+        assert!(matches!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Denied(_)),
+            "revoked root {status} must deny live exceptional completion");
+        f.store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='completed' WHERE id=?1",
+            [&delivery_id],
+        ).unwrap();
+        assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap(),
+            "revoked root {status} must deny replay of a user exception");
+        f.store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+            [&delivery_id],
+        ).unwrap();
+    }
+    f.store.db.execute(
+        "UPDATE sessions SET status=?2,archived=1 WHERE id=?1", params![sid,root_status],
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Denied(_)),
+        "archiving the root revokes live exceptional completion");
+    let detail = shared_channels::detail(&f.store,&channel.id,100).unwrap();
+    let visible = detail.messages.iter().find(|entry| entry.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_ne!(visible.state,"Accepted by user");
+    assert!(visible.acceptance_revision.is_none());
+    assert!(visible.accepted_by.is_none());
+    f.store.db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&sid]).unwrap();
+    assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved,
+        "restored native authority retains the original valid user exception");
     // A new native file-change record can arrive after the team's saved
     // acceptance snapshot. It must revoke both live and replay admission.
     let change_id = crate::storage::id();
@@ -909,6 +1402,16 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         [&delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).unwrap();
     assert_eq!(pending,("owner/repo".into(),"pending".into(),"explicit-user-action".into()));
+    f.store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&sid]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none(),
+        "archived native root cannot authorize an external write from a saved exception");
+    let pending_state: String = f.store.db.query_row(
+        "SELECT state FROM extended_channel_council_followups WHERE delivery_id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(pending_state,"pending", "denial must not consume the one-shot external claim");
+    f.store.db.execute("UPDATE sessions SET archived=0 WHERE id=?1", [&sid]).unwrap();
     // The durable pending flag alone must never authorize an external write.
     f.store.db.execute(
         "UPDATE extended_channel_council_followups SET repository='outside/scope' WHERE delivery_id=?1",
@@ -1212,6 +1715,180 @@ fn fresh_bot_message_keeps_active_desktop_queue_memory_and_schedules() {
     shared_channels::launch_failed(&f.store, &fresh, &running);
     assert_eq!(status("fresh-request"), "queued", "a failed launch must leave the request recoverable");
     assert_eq!(crate::message_queue::list(&f.store, Some(&desktop)).unwrap().len(), 1);
+}
+
+#[test]
+fn channel_council_inspector_requires_owning_delivery_and_frozen_cycle() {
+    let f = fixture();
+    upgrade(&f.store.db).unwrap();
+    let reviewer = bot(&f);
+    let channel = shared_channels::create(&f.store, "review", std::slice::from_ref(&reviewer.id)).unwrap();
+    let unrelated = shared_channels::create(&f.store, "unrelated", std::slice::from_ref(&reviewer.id)).unwrap();
+    let council = crate::architect::CouncilConfig::default();
+    let message_id = crate::storage::id();
+    let delivery_id = crate::storage::id();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Review task','in_progress',?3)",
+        params![message_id,channel.id,crate::storage::now()],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![message_id,serde_json::to_string(&council).unwrap(),
+            serde_json::to_string(&vec![reviewer.id.clone()]).unwrap(),crate::storage::now()],
+    ).unwrap();
+    shared_channels::provision_channel_delivery(
+        &f.store, &channel.id, &message_id, &reviewer.id, "Review task",
+        shared_channels::ChannelDeliveryAdmission { created_at: crate::storage::now(), depth: 0 },
+        &delivery_id,
+    ).unwrap();
+    let session_id: String = f.store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    let mut team = crate::architect::load(&f.store, &session_id).unwrap().unwrap();
+    team.council_since = 1234;
+    f.store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()],
+    ).unwrap();
+    shared_channels::bind_delivery_cycle(&f.store, &session_id, team.council_since).unwrap();
+    let inspection = shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id).unwrap();
+    assert_eq!(inspection["sessionId"], session_id);
+    assert_eq!(inspection["verifiedPass"], false, "a read-only report is not an approval");
+
+    // A drifted policy cannot disclose reviewer details or cached scores
+    // through the compact Channel view while the inspector refuses it.
+    team.council_status = Some(crate::architect::CouncilStatus {
+        state: "reviewing".into(), round: 1, lowest: Some(8.0), target: 9.0,
+        stale: false, notice: None,
+    });
+    f.store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()],
+    ).unwrap();
+    let valid_list = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    assert_eq!(valid_list.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.as_ref().unwrap().lowest, Some(8.0));
+    let projection = valid_list.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    let pin = Some((projection.cycle_id.as_str(), projection.artifact_revision.as_str()));
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id, pin).is_ok());
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id,
+        Some(("foreign-cycle", projection.artifact_revision.as_str())))
+        .err().unwrap().contains("stale"));
+    // A new dispatch revision can precede its asynchronous Channel refresh.
+    // The old projection must not read the new review, even for the same task.
+    let old_dispatch_revision = team.dispatch_revision;
+    team.dispatch_revision += 1;
+    f.store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()]).unwrap();
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id, pin)
+        .err().unwrap().contains("stale"));
+    let fresh = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let fresh = fresh.messages.iter().find(|message| message.id == delivery_id).unwrap().council.as_ref().unwrap();
+    assert_ne!(fresh.artifact_revision, projection.artifact_revision);
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id,
+        Some((fresh.cycle_id.as_str(), fresh.artifact_revision.as_str()))).is_ok());
+    team.dispatch_revision = old_dispatch_revision;
+    f.store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()]).unwrap();
+    // A modified objective is as stale as a modified Council policy.
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET objective='Different task'
+         WHERE delivery_id=?1", [&delivery_id],
+    ).unwrap();
+    let stale_objective = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let objective_view = stale_objective.messages.iter().find(|m| m.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(objective_view.state, "Inconclusive");
+    assert!(objective_view.lowest.is_none() && objective_view.reviewers.is_empty());
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id)
+        .unwrap_err().contains("stale"));
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET objective='Review task'
+         WHERE delivery_id=?1", [&delivery_id],
+    ).unwrap();
+    assert_eq!(shared_channels::detail(&f.store, &channel.id, 100).unwrap()
+        .messages.iter().find(|m| m.id == delivery_id)
+        .unwrap().council.as_ref().unwrap().lowest, Some(8.0));
+
+    // Altering the durable task cycle ID cannot manufacture a new inspection
+    // even if the artifact revision, root config and scores remain unchanged.
+    let original_cycle: String = f.store.db.query_row(
+        "SELECT cycle_id FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [&delivery_id], |row| row.get(0),
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET cycle_id='forged-cycle' WHERE delivery_id=?1",
+        [&delivery_id],
+    ).unwrap();
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id)
+        .unwrap_err().contains("stale"));
+    let forged_cycle = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let forged_view = forged_cycle.messages.iter().find(|m| m.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(forged_view.state, "Inconclusive");
+    assert!(forged_view.lowest.is_none() && forged_view.reviewers.is_empty());
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET cycle_id=?2 WHERE delivery_id=?1",
+        params![delivery_id,original_cycle],
+    ).unwrap();
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id).is_ok());
+
+    let mut changed_council = council.clone();
+    changed_council.target = 8.0;
+    f.store.db.execute(
+        "UPDATE extended_channel_council_requests SET council_json=?2 WHERE message_id=?1",
+        params![message_id,serde_json::to_string(&changed_council).unwrap()],
+    ).unwrap();
+    let stale_list = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let stale_view = stale_list.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    assert_eq!(stale_view.state, "Inconclusive");
+    assert_eq!(stale_view.lowest, None, "stale policy must hide scores");
+    assert!(stale_view.reviewers.is_empty(), "stale policy must hide reviewer identities");
+    assert!(stale_view.notice.as_deref().unwrap_or_default().contains("differ"));
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id)
+        .unwrap_err().contains("stale"));
+    f.store.db.execute(
+        "UPDATE extended_channel_council_requests SET council_json=?2 WHERE message_id=?1",
+        params![message_id,serde_json::to_string(&council).unwrap()],
+    ).unwrap();
+
+    // A link into another Channel's message must never disclose the task.
+    let foreign_message = crate::storage::id();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES(?1,?2,'user','Unrelated task','in_progress',?3)",
+        params![foreign_message,unrelated.id,crate::storage::now()],
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET source_message_id=?2
+         WHERE delivery_id=?1", params![delivery_id,foreign_message],
+    ).unwrap();
+    let foreign_list = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    assert!(foreign_list.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.is_none());
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET source_message_id=?2
+         WHERE delivery_id=?1", params![delivery_id,message_id],
+    ).unwrap();
+    assert!(shared_channels::detail(&f.store, &channel.id, 100).unwrap()
+        .messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.is_some());
+
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &unrelated.id, &delivery_id)
+        .unwrap_err().contains("does not belong"));
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, "foreign-delivery")
+        .unwrap_err().contains("does not belong"));
+    f.store.db.execute(
+        "UPDATE extended_channel_council_deliveries SET artifact_revision='cycle:old'
+         WHERE delivery_id=?1", [&delivery_id],
+    ).unwrap();
+    assert!(shared_channels::inspect_channel_delivery(&f.store, &channel.id, &delivery_id)
+        .unwrap_err().contains("stale"), "an old channel cycle must not inspect a new task review");
 }
 
 #[test]
@@ -1548,6 +2225,36 @@ fn channel_history_returns_the_latest_page() {
     assert_eq!(page.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m3", "m4", "m5"]);
     let all = shared_channels::detail(&f.store, &channel.id, 5).unwrap();
     assert!(!all.has_more && all.messages.len() == 5);
+}
+
+#[test]
+fn channel_detail_rejects_ambiguous_post_and_delivery_identities() {
+    let f = fixture();
+    let scout = bot(&f);
+    let (session, _) = thread_session(&f.store, &scout, DESKTOP, DESKTOP, "Scout").unwrap();
+    let channel = shared_channels::create(&f.store, "launch", std::slice::from_ref(&scout.id)).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('collision',?1,'user','Original task','completed',1)",
+        [&channel.id],
+    ).unwrap();
+    f.store.db.execute(
+        "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+         VALUES('collision',?1,'collision',?2,?3,'completed',2,2)",
+        params![channel.id, scout.id, session],
+    ).unwrap();
+    // Each table has a unique primary key, but their merged history would
+    // associate two different native records with the same renderer identity.
+    for limit in [1, 10] {
+        assert!(shared_channels::detail(&f.store, &channel.id, limit)
+            .unwrap_err().contains("invalid or duplicate message identities"));
+    }
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET id='independent-delivery' WHERE id='collision'", [],
+    ).unwrap();
+    let detail = shared_channels::detail(&f.store, &channel.id, 10).unwrap();
+    assert_eq!(detail.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+        ["collision", "independent-delivery"]);
 }
 
 #[test]

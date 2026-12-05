@@ -66,6 +66,28 @@ pub(crate) struct ReviewerSkills {
 }
 
 impl ReviewerSkills {
+    /// New composed/strategic rounds must not reuse a different reviewer's
+    /// staging directory, even if the package bytes and hashes are identical.
+    pub(crate) fn verify_round_scope(&self, scope: &str, library: Option<&Library>) -> Result<(), String> {
+        for pin in &self.pins {
+            match (pin.delivery_mode.as_str(), pin.staged_path.as_deref()) {
+                ("isolated_files", Some(path)) => {
+                    let name = format!("{}-{}", sha256_hex(format!("{scope}:{}", pin.id).as_bytes()), pin.content_sha256);
+                    let path = Path::new(path);
+                    if path.file_name().and_then(|name| name.to_str()) != Some(name.as_str())
+                        || path.parent().and_then(Path::file_name).and_then(|name| name.to_str()) != Some(STAGE_ROOT)
+                        || library.is_some_and(|library| path != library.dir.join(STAGE_ROOT).join(&name).as_path())
+                    {
+                        return Err("reviewer_skill_drift: staged skill belongs to another reviewer round.".into());
+                    }
+                }
+                ("bounded_prompt", None) => {}
+                _ => return Err("reviewer_skill_drift: inconsistent frozen skill delivery mode.".into()),
+            }
+        }
+        self.verify()
+    }
+
     /// Recheck staged supporting files on every reviewer admission, including restarts.
     pub fn verify(&self) -> Result<(), String> {
         if self.prompt.chars().count() > TOTAL_CHARS {

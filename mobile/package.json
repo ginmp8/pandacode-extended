@@ -78,7 +78,7 @@
     "deepmerge": "file:./vendor/extended/deepmerge",
     "glob": "14.0.6",
     "minimatch": {
-      ".": "11.0.8",
+      ".": "11.0.10",
       "brace-expansion": "5.0.12"
     },
     "node-forge": "1.4.4",

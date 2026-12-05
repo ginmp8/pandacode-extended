@@ -51,7 +51,7 @@ test('minimatch override resolves the existing patched brace-expansion lock entr
   const manifest = require('../package.json') as { overrides: { minimatch: { '.': string; 'brace-expansion': string } } };
   const lock = require('../package-lock.json') as { packages: Record<string, { version?: string; dependencies?: Record<string, string> }> };
   const rule = manifest.overrides.minimatch;
-  assert.equal(rule['.'], '11.0.8');
+  assert.equal(rule['.'], '11.0.10');
   assert.equal(rule['brace-expansion'], '5.0.12');
   assert.equal(lock.packages['node_modules/brace-expansion']?.version, rule['brace-expansion']);
   for (const [path, record] of Object.entries(lock.packages)) {
@@ -69,7 +69,7 @@ test('glob lock resolves the patched ignore-pattern implementation and required 
   assert.equal(manifest.overrides.glob, '14.0.6');
   assert.equal(lock.packages['node_modules/glob']?.version, manifest.overrides.glob);
   assert.equal(lock.packages['node_modules/glob']?.dependencies?.minimatch, '^11.0.5');
-  assert.equal(manifest.overrides.minimatch['.'], '11.0.8');
+  assert.equal(manifest.overrides.minimatch['.'], '11.0.10');
   assert.equal(lock.packages['node_modules/@isaacs/nonrecursive-glob-match']?.version, '1.1.0');
   assert.equal(require('glob/package.json').version, manifest.overrides.glob);
 });
@@ -88,6 +88,8 @@ test('cross-spawn is pinned to the patched Windows command and argument escaping
   const spawn = require('cross-spawn');
   const argument = 'PandaCode argument with spaces';
   const result = spawn.sync(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', argument], { encoding: 'utf8' });
+  // cross-spawn 7.x returns null on successful synchronous execution.
+  assert.equal(result.error, null);
   assert.ifError(result.error);
   assert.equal(result.status, 0);
   assert.equal(result.stdout, argument);
@@ -99,7 +101,7 @@ test('mobile lockfile retains the patched spawn and glob dependency chain', () =
   const fixed = {
     "cross-spawn": "7.1.2",
     "glob": "14.0.6",
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.10",
     "@isaacs/nonrecursive-glob-match": "1.1.0"
   };
   assert.equal(manifest.overrides['cross-spawn'], fixed['cross-spawn']);

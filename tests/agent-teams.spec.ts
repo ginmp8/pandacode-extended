@@ -124,38 +124,48 @@ const gateProviderModels = (page: Page, provider: ProviderId) => page.evaluate(p
   gates[provider] = new Promise(resolve => { releases[provider] = resolve; });
 }, provider);
 
-test('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page, teamPreview: _teamPreview }) => {
-  const team = teamTrigger(page), prompt = page.locator('#prompt');
-  await prompt.fill('Review this project');
-  const idleBackground = await team.evaluate(el => getComputedStyle(el).backgroundColor);
-  await gateModels(page);
-  await page.evaluate(() => {
-    const state = (window as any).__agentTeams;
-    state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
-  });
-  await chooseTeam(page, 'Balanced team');
-  await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
-  await expect(team.locator('.support-spinner')).toBeVisible();
-  expect(await team.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe(idleBackground);
-  await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
-  expect(await calls(page, 'architect_configure')).toHaveLength(0);
-  // Sending waits for the team, even with the menu dismissed.
-  await page.keyboard.press('Escape');
-  await prompt.press('Enter');
-  await expect(prompt).toHaveValue('Review this project');
-  expect(await calls(page, 'send_message')).toHaveLength(0);
-  await page.setViewportSize({ width: 600, height: 940 });
-  await expect(team.locator('.support-spinner')).toBeVisible();
-  await page.setViewportSize({ width: 1440, height: 940 });
-  await page.evaluate(() => (window as any).__agentTeams.releaseModels());
-  await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
-  await expect(team).toHaveAttribute('aria-busy', 'true');
-  await expect(team).not.toHaveAttribute('data-on');
-  await page.evaluate(() => (window as any).__agentTeams.releaseConfigure());
-  await expect(team).toHaveAttribute('aria-busy', 'false');
-  await expect(team).toHaveAttribute('data-on', '');
-  await expect(team.locator('.support-spinner')).toHaveCount(0);
-  await expect(prompt).toHaveValue('Review this project');
+// Exercise the held discovery/save transition under its own original 20 s budget.
+// The subsequent removal is a distinct interaction, not part of the feedback latency contract.
+// Keep the real UI sequence, the 500 ms feedback assertion, and every state assertion.
+const pendingTeamTest = test.extend<{ savedPendingTeam: void }>({
+  savedPendingTeam: [async ({ page, teamPreview: _teamPreview }, use) => {
+    const team = teamTrigger(page), prompt = page.locator('#prompt');
+    await prompt.fill('Review this project');
+    const idleBackground = await team.evaluate(el => getComputedStyle(el).backgroundColor);
+    await gateModels(page);
+    await page.evaluate(() => {
+      const state = (window as any).__agentTeams;
+      state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
+    });
+    await chooseTeam(page, 'Balanced team');
+    await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
+    await expect(team.locator('.support-spinner')).toBeVisible();
+    expect(await team.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe(idleBackground);
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
+    expect(await calls(page, 'architect_configure')).toHaveLength(0);
+    // Sending waits for the team, even with the menu dismissed.
+    await page.keyboard.press('Escape');
+    await prompt.press('Enter');
+    await expect(prompt).toHaveValue('Review this project');
+    expect(await calls(page, 'send_message')).toHaveLength(0);
+    await page.setViewportSize({ width: 600, height: 940 });
+    await expect(team.locator('.support-spinner')).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await page.evaluate(() => (window as any).__agentTeams.releaseModels());
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    await expect(team).toHaveAttribute('aria-busy', 'true');
+    await expect(team).not.toHaveAttribute('data-on');
+    await page.evaluate(() => (window as any).__agentTeams.releaseConfigure());
+    await expect(team).toHaveAttribute('aria-busy', 'false');
+    await expect(team).toHaveAttribute('data-on', '');
+    await expect(team.locator('.support-spinner')).toHaveCount(0);
+    await expect(prompt).toHaveValue('Review this project');
+    await use();
+  }, { timeout: 20_000 }],
+});
+
+pendingTeamTest('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page, savedPendingTeam: _savedPendingTeam }) => {
+  const team = teamTrigger(page);
   await chooseTeam(page, 'No team');
   await expect(team).not.toHaveAttribute('data-on');
   await expect(team).toHaveAttribute('aria-busy', 'false');

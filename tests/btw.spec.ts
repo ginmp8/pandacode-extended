@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
 import { withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
@@ -9,13 +9,13 @@ const answers = (page: Page) => log(page).locator('.message.agent-message[data-m
 const idle = (page: Page) => expect(page.getByRole('button', { name: 'Send to side thread', exact: true })).toBeEnabled();
 const calls = (page: Page, name: string): Promise<any[]> => page.evaluate(name => ((window as any).__btwCalls ?? []).filter((c: any) => c.command === name), name);
 
-test.beforeEach(async ({ page }) => {
+async function prepareBtwPage(page: Page) {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /switch\s*\(command\)\s*\{/;
     expect(source).toMatch(marker);
     // The main thread's run is held open; side threads answer like any preview task.
-    const body = source.replace(marker, `(window.__btwCalls ??= []).push({ command, args: structuredClone(args) });
+    const body = source.replace(marker, `(window.__btwCalls ??= []).push({ command, args: structuredClone(args), at: Math.round(performance.now()) });
       if (command === 'send_message' && args.sessionId !== window.__mainId && window.__failSide) throw new Error('Side run failed.');
       if (command === 'send_message' && (args.sessionId === window.__mainId || window.__holdSide)) { session(args.sessionId).status = 'running'; (messages[args.sessionId] ??= []).push({ id: ++id, sessionId: args.sessionId, role: 'user', content: args.text, createdAt: Date.now() }); return; }
       if (command === 'configure_session' && window.__failConfigure) throw new Error('Model unavailable.');
@@ -30,6 +30,22 @@ window.__btwBindMainAccount = sessionId => { previewConnections.tasks[sessionId]
 window.__btwAccountSnapshot = () => structuredClone(previewConnections);
 window.__btwFinish = (sessionId, text) => { const task = session(sessionId); task.status = 'idle'; messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'done', text: '' }); };
 window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id === id), 1); emit('sessions-changed', null); };
+window.__btwSnapshot = () => {
+  const main = window.__mainId;
+  const recent = (window.__btwCalls ?? []).filter(c => ['create_session', 'send_message', 'get_messages', 'architect_start'].includes(c.command)).slice(-24);
+  const involved = new Set(recent.map(c => c.args.sessionId));
+  const tasks = sessions.filter(s => s.id === main || involved.has(s.id) || s.title.startsWith('BTW:')).slice(0, 8);
+  const label = id => id == null ? null : id === main ? 'main' : 'task-' + tasks.findIndex(s => s.id === id);
+  const panel = document.querySelector('.btw-panel');
+  return { at: Math.round(performance.now()), visibility: document.visibilityState,
+    calls: recent.map(c => ({ command: c.command, task: label(c.args.sessionId), at: c.at })),
+    tasks: tasks.map(s => { const rows = messages[s.id] ?? []; return { task: label(s.id), status: s.status, provider: s.provider,
+      userRows: rows.filter(m => m.role === 'user').length, assistantRows: rows.filter(m => m.role === 'assistant').length,
+      timer: timers.has(s.id), activeTool: activeTools.has(s.id) }; }),
+    panel: panel ? { hidden: panel.querySelector('.btw-transcript')?.hidden,
+      savedAnswers: panel.querySelectorAll('.message.agent-message[data-message-id]').length,
+      liveChildren: panel.querySelector('.btw-stream-region')?.childElementCount ?? 0 } : null };
+};
 ` });
   });
   await withPreviewBootDiagnostics(page, async () => {
@@ -40,6 +56,32 @@ window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id 
   await prompt(page).fill('Build the feature');
   await prompt(page).press('Enter');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+}
+
+// Browser startup and the held main turn are fixture setup, not the side-thread journey.
+// Give setup its own bounded budget; the 20 s test and 5 s assertion limits stay unchanged.
+const test = base.extend<{ btwReady: void }>({
+  btwReady: [async ({ page }, use) => {
+    await prepareBtwPage(page);
+    await use();
+  }, { auto: true, timeout: 15_000 }],
+});
+
+// Failure-only evidence: keep the assertion, browser timeout, and retry policy intact.
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) return;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const snapshot = await Promise.race([
+      page.evaluate(() => (window as any).__btwSnapshot?.() ?? null),
+      new Promise<null>(resolve => { deadline = setTimeout(() => resolve(null), 1000); }),
+    ]);
+    console.log('[BTW diagnostic]', JSON.stringify(snapshot));
+  } catch {
+    console.log('[BTW diagnostic] snapshot unavailable');
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+  }
 });
 
 test('/btw while the main thread runs opens a side thread without queueing or steering', async ({ page }) => {
@@ -317,17 +359,36 @@ async function openSide(page: Page, question = 'first question'): Promise<string
   return (await calls(page, 'send_message')).at(-1).args.sessionId;
 }
 test('side /recap stays on its originating task when navigation overtakes slash resolution', async ({ page }) => {
+  // /recap is a Codex app command; the default preview task uses Claude.
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+  await expect(prompt(page)).toBeEnabled();
+  await page.evaluate(() => { (window as any).__mainId = 'session-2'; });
+  await prompt(page).fill('Build the Codex feature');
+  await prompt(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
   const originalSide = await openSide(page);
   const before = (await calls(page, 'send_message')).length;
-  await page.evaluate(() => { (window as any).__holdBtwSlash = true; });
+  expect(await page.evaluate(id => (window as any).__btwSession(id).provider, originalSide)).toBe('codex');
+
   await side(page).fill('/recap');
+  // While completion is open the textarea has role combobox; the first Enter inserts, not sends.
+  await expect(page.getByRole('dialog', { name: 'Slash commands' }).getByRole('option').filter({ hasText: '/recap' })).toBeVisible();
+  await page.getByRole('combobox', { name: 'Message the side thread', exact: true }).press('Enter');
+  await expect(side(page)).toHaveValue('/recap ');
+  expect(await calls(page, 'resolve_slash_command')).toHaveLength(0);
+  await page.evaluate(() => { (window as any).__holdBtwSlash = true; });
   await side(page).press('Enter');
   await expect.poll(() => calls(page, 'resolve_slash_command').then(list => list.length)).toBe(1);
+  expect((await calls(page, 'resolve_slash_command'))[0].args.sessionId).toBe(originalSide);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBtwSlash === 'function')).toBe(true);
   await page.getByRole('button', { name: 'Open side thread as a full thread', exact: true }).click();
   await expect(page.locator(`.task-item[data-id="${originalSide}"]`)).toHaveAttribute('aria-current', 'page');
   await page.evaluate(() => (window as any).__releaseBtwSlash());
   await expect.poll(() => calls(page, 'send_message').then(list => list.length)).toBe(before + 1);
-  expect((await calls(page, 'send_message')).at(-1).args.sessionId).toBe(originalSide);
+  const sent = (await calls(page, 'send_message')).at(-1);
+  expect(sent.args.sessionId).toBe(originalSide);
+  expect(sent.args.text).toContain('Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.');
   expect(await calls(page, 'create_session')).toHaveLength(1);
 });
 

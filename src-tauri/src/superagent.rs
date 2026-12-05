@@ -5456,6 +5456,25 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let now = storage::now();
     let detail = reason.chars().take(500).collect::<String>();
+    // Only an unclaimed, still-authorized native reservation can advance a
+    // reviewed plan after gateway failure. A durable turn claim means that
+    // execution may have started; keep that failure on explicit recovery.
+    // The exact revision and original opt-in are checked before settlement.
+    let unclaimed_session: Option<String> = tx.query_row(
+        "SELECT a.session_id FROM sa_assignments a
+         JOIN sa_tickets t ON t.id=a.ticket_id AND t.active_assignment_id=a.id
+         JOIN sa_headless_dispatch_requests r ON r.ticket_id=t.id
+           AND r.assignment_id=a.id AND r.state='admitted'
+         JOIN sa_headless_plan_dispatch p ON p.request_id=r.id
+         WHERE a.id=?1 AND t.id=?2 AND t.revision=?3 AND t.state='running'
+           AND a.state='running' AND p.continue_on_failure=1
+           AND r.expected_revision=t.revision-1
+           AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=a.session_id)",
+        params![assignment_id,ticket_id,ticket.revision],
+        |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let continue_reviewed_plan = unclaimed_session.as_deref()
+        .is_some_and(|session| matches!(read_only_policy(store, session), Ok(Some(_))));
     let assignment = tx.execute(
         "UPDATE sa_assignments SET state='failed',updated_at=?2,result=?3
          WHERE id=?4 AND ticket_id=?1
@@ -5503,6 +5522,7 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
         ).map_err(|e| e.to_string())?;
     }
     let recovery_required = unresolved_effects || other_running || worker_budget_invalid;
+    let running_revision = ticket.revision;
     let ticket = tx.execute(
         "UPDATE sa_tickets SET state=CASE WHEN ?4 THEN 'blocked' WHEN ?5 OR EXISTS(
              SELECT 1 FROM sa_audit retry WHERE retry.ticket_id=?1
@@ -5531,6 +5551,29 @@ fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
          VALUES(?1,'launch_failed',?2,?3)",
         params![ticket_id, &detail, now],
     ).map_err(|e| e.to_string())?;
+    if continue_reviewed_plan && !recovery_required && !worker_budget_exhausted {
+        // Reuse the reviewed failure continuation: the next request must
+        // preserve the original plan digest, dependency gates, attempt limit,
+        // host authority and exact prior Assignment. Never retry the failed
+        // WorkItem automatically. A failed enqueue cannot undo settlement.
+        tx.execute_batch("SAVEPOINT sa_launch_failure_continuation")
+            .map_err(|e| e.to_string())?;
+        if headless_dispatch::advance_after_provider_failure(
+            store, &tx, ticket_id, assignment_id, running_revision, now,
+        ).is_err() {
+            tx.execute_batch("ROLLBACK TO sa_launch_failure_continuation; RELEASE sa_launch_failure_continuation")
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                 VALUES(?1,'headless_plan_progression_paused',
+                 'Unclaimed gateway failure continuation unavailable; explicit recovery required',?2)",
+                params![ticket_id,now],
+            ).map_err(|e| e.to_string())?;
+        } else {
+            tx.execute_batch("RELEASE sa_launch_failure_continuation")
+                .map_err(|e| e.to_string())?;
+        }
+    }
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -22603,6 +22646,92 @@ mod tests {
             assert_eq!(items.iter().find(|w| w.id == rejected_item.id).unwrap().state, "planned");
             assert_eq!(items.iter().find(|w| w.id == independent.id).unwrap().state, "accepted");
             assert!(items.iter().find(|w| w.id == child.id).unwrap().assignment_id.is_none());
+            assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        }
+    }
+
+    #[test]
+    fn reviewed_launch_failure_continues_only_unclaimed_independent_work() {
+        for (desktop, consent, claimed, revoked, unresolved, fail_binding) in [
+            (true, true, false, false, false, false),
+            (false, true, false, false, false, false),
+            (true, false, false, false, false, false),
+            (true, true, true, false, false, false),
+            (true, true, false, true, false, false),
+            (false, true, false, false, true, false),
+            (true, true, false, false, false, true),
+        ] {
+            let mut store = fixture();
+            let initial = enabled(&store);
+            let disabled = change_enabled(&store, &initial.id, initial.policy_revision, false).unwrap();
+            let configured = roster::set_worker_attempt_limit(
+                &store, &disabled.id, disabled.policy_revision, 4,
+            ).unwrap();
+            let cfg = change_enabled(&store, &disabled.id, configured.policy_revision, true).unwrap();
+            let (ticket, launched) = admit_role_with_staging(
+                &mut store, &cfg.id, "Inspect independent components", "reviewed-launch-failure",
+                false, false, true,
+            ).unwrap();
+            assert!(!launched);
+            let id = &ticket.id;
+            let plan = work_items::decode_plan(
+                r#"[{"requestKey":"root","summary":"Inspect root"},{"requestKey":"peer","summary":"Inspect peer"},{"requestKey":"join","summary":"Inspect join","parentRequestKey":"root","dependencyRequestKeys":["peer"]}]"#,
+            ).unwrap();
+            let (items, request) = work_items::plan_and_dispatch(
+                &store, id, ticket.revision, "first", &plan, desktop, consent,
+            ).unwrap();
+            let (running, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, request.expected_revision, false, Some(&request),
+            ).unwrap();
+            let join = items.iter().find(|w| w.request_key == "join").unwrap();
+            let failed = items.iter().find(|w| packet.contains(w.id.as_str())).unwrap();
+            let peer = items.iter().find(|w| w.id != failed.id && w.id != join.id).unwrap();
+            assert_ne!(failed.id, join.id);
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            if claimed {
+                store.begin_task_turn(&session, "Native scoped turn").unwrap();
+            }
+            if revoked {
+                store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [id]).unwrap();
+            }
+            if unresolved {
+                store.db.execute(
+                    "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                     VALUES(?1,'launch-effect',?2,'pending',?3,?3)",
+                    params![id, "a".repeat(64), storage::now()],
+                ).unwrap();
+            }
+            if fail_binding {
+                store.db.execute_batch(
+                    "CREATE TRIGGER deny_launch_continuation BEFORE INSERT ON sa_headless_plan_dispatch
+                     WHEN NEW.previous_request_id IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT,'test continuation storage failure'); END;"
+                ).unwrap();
+            }
+            fail_launch(&store, &running, "Native gateway refused launch").unwrap();
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert_eq!(blocked.revision, running.revision + 1);
+            assert!(!on_run_finished(&store, &session, true, "Late success").unwrap());
+            assert!(fail_launch(&store, &running, "Duplicate failure").is_err());
+            assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            let next = headless_dispatch::next_pending(&reopened).unwrap();
+            drop(reopened);
+            if !consent || claimed || revoked || unresolved || fail_binding {
+                assert!(next.is_none());
+                continue;
+            }
+            let next = next.expect("A confirmed unclaimed failure must advance the reviewed independent plan");
+            assert_eq!(next.expected_revision, blocked.revision);
+            assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(),
+                if desktop { 1 } else { 0 });
+            let (_, _, _, packet) = retry_blocked_with_request(
+                &mut store, id, blocked.revision, false, Some(&next),
+            ).unwrap();
+            assert!(packet.contains(peer.id.as_str()));
+            assert!(!packet.contains(failed.id.as_str()));
+            assert!(!packet.contains(join.id.as_str()));
             assert!(!mandate(&store, id).unwrap().allowed_side_effects);
         }
     }

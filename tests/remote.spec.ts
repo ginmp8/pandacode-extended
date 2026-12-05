@@ -283,3 +283,35 @@ test('Connect notification/hosting settings: overlapping replies preserve both c
   await expect(hosting).toBeChecked();
   await expect(notify).toBeChecked();
 });
+
+test('Connect pairing-code cancellation discards a delayed replacement reply', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+  await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  await panel.getByRole('checkbox', { name: 'Allow remote control of this computer' }).check();
+  const show = panel.getByRole('button', { name: 'Show pairing code' });
+  const code = panel.getByLabel('Pairing code', { exact: true });
+  await show.click();
+  await expect(code).toHaveText('428 917');
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__pairCode = '123456';
+    w.__pairCodeReplyGate = new Promise<void>(resolve => { w.__releasePairCodeReply = resolve; });
+  });
+  await show.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pairCodeCalls?.length)).toBe(2);
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pairCodeCancelled)).toBe(1);
+  await page.evaluate(async () => {
+    const w = window as any;
+    w.__releasePairCodeReply();
+    delete w.__releasePairCodeReply;
+    // Let the resolved preview IPC promise and its microtasks complete before asserting.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  });
+  await expect(code).toHaveCount(0);
+  await page.evaluate(() => { (window as any).__pairCode = '654321'; });
+  await show.click();
+  await expect(code).toHaveText('654 321');
+});

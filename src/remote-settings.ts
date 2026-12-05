@@ -226,7 +226,11 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     else if (target.dataset.approve) setGrant(target.dataset.approve, row?.querySelector<HTMLSelectElement>('select[data-pick]')?.value ?? 'control');
     else if (target.dataset.block) setGrant(target.dataset.block, 'blocked');
     else if (target.hasAttribute('data-code-new')) requestPairCode();
-    else if (target.hasAttribute('data-code-cancel')) { showCode(undefined); void host.call('remote_pair_code_cancel').catch(e => fail(e, '[data-code-new]')); }
+    else if (target.hasAttribute('data-code-cancel')) {
+      const mine = ++pairCodeRevision;
+      showCode(undefined);
+      void host.call('remote_pair_code_cancel').catch(e => { if (mine === pairCodeRevision && canShowCode()) fail(e, '[data-code-new]'); });
+    }
     else if (target.hasAttribute('data-pair') && !pairing) {
       const name = devices.find(device => device.id === pairTarget)?.name ?? 'that computer';
       error = ''; pairing = true; render();

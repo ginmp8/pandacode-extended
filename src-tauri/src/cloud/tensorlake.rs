@@ -188,15 +188,17 @@ impl Sandbox for Tensorlake {
 pub fn connect(key: &str, _options: &Value) -> Result<()> {
     block(Tensorlake::new(DEFAULT_API, key.trim()).api(reqwest::Method::GET, "/sandboxes?limit=1", None))?;
     super::set_secret("tensorlake_key", key.trim())?;
-    let mut settings = super::settings();
-    settings.providers.insert("tensorlake".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("tensorlake".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("tensorlake_key");
-    let mut settings = super::settings();
-    settings.providers.remove("tensorlake");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("tensorlake");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Tensorlake::connected()?))

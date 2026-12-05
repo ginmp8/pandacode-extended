@@ -9,13 +9,41 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
-pub(crate) const METHODS: [&str; 33] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 38] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "slash.list", "slash.resolve", "terminal.list", "usage.get", "orchestration.respond", "batch", "pair.redeem"];
+/// Only methods registered in the active native dispatcher are exposed.
+pub(crate) fn is_method(method: &str) -> bool {
+    method == "host.hello" || METHODS.contains(&method)
+}
+
+fn merges_running() -> &'static StdMutex<HashSet<String>> {
+    static RUNNING: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+const MERGE_RUNNING: &str = "This pull request is already being merged.";
+
+/// Holds a task's place in [`merges_running`] until dropped (also when the call is dropped halfway).
+struct MergeClaim(String);
+
+impl Drop for MergeClaim {
+    fn drop(&mut self) {
+        merges_running().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn claim_merge(session_id: &str) -> Result<MergeClaim> {
+    let mut running = merges_running().lock().unwrap_or_else(|e| e.into_inner());
+    if !running.insert(session_id.to_owned()) {
+        return Err(MERGE_RUNNING.into());
+    }
+    Ok(MergeClaim(session_id.to_owned()))
+}
+
 pub(crate) const OFF: &str = "Remote control is off on this computer";
 pub(crate) const MAX_TEXT: usize = 100 * 1024;
 const SUBSCRIPTION: Duration = Duration::from_secs(10 * 60);
@@ -31,6 +59,7 @@ const JOURNAL_EVENTS: usize = 2000;
 const JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 const JOURNAL_TOTAL: usize = 8 * 1024 * 1024;
 const JOURNAL_TASKS: usize = 2048;
+const JOURNAL_RETIRED: usize = 4096;
 /// A finished task's events are dropped once no viewer has followed it for this long.
 const JOURNAL_IDLE: Duration = Duration::from_secs(10 * 60);
 /// The part of a subscribe reply that replayed events may fill; the rest comes in later
@@ -130,6 +159,7 @@ pub(crate) fn valid_id(id: &str) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Call {
+    Hello,
     /// `replay`: the JSON the replayed events may fill ([`REPLAY_BUDGET`], more for a packing viewer).
     Subscribe { session_ids: Vec<String>, after: HashMap<String, u64>, epoch: Option<String>, replay: usize },
     TasksList { limit: usize },
@@ -149,6 +179,10 @@ pub(crate) enum Call {
     WorkspaceImage { session_id: String, path: String, variant: crate::attachments::Variant, offset: u64 },
     Send { session_id: String, text: String, image_ids: Vec<String> },
     PutImage(images::Chunk),
+    SlashList { session_id: String, force: bool },
+    SlashResolve { session_id: String, text: String },
+    UsageGet { session_id: Option<String>, refresh: bool },
+    TerminalList,
     Stop { session_id: String },
     Steer { session_id: String, text: String },
     Configure { session_id: String, model: Option<(String, String)>, effort: Option<Option<String>>, mode: Option<String> },
@@ -164,12 +198,14 @@ pub(crate) enum Call {
     BotThread { bot_id: String },
     BotMessage { bot_id: String, text: String },
     BotPause { bot_id: String, paused: bool },
+    OrchestrationRespond(super::orchestrate::links::RemoteResponse),
     Batch(Vec<std::result::Result<Call, String>>),
 }
 
 impl Call {
     fn method_name(&self) -> &'static str {
         match self {
+            Self::Hello => "host.hello",
             Self::Subscribe { .. } => "subscribe",
             Self::TasksList { .. } => "tasks.list",
             Self::ProjectIcons { .. } => "projects.icons",
@@ -186,6 +222,10 @@ impl Call {
             Self::WorkspaceImage { .. } => "task.workspaceImage",
             Self::Send { .. } => "task.send",
             Self::PutImage(_) => "image.put",
+            Self::SlashList { .. } => "slash.list",
+            Self::SlashResolve { .. } => "slash.resolve",
+            Self::UsageGet { .. } => "usage.get",
+            Self::TerminalList => "terminal.list",
             Self::Stop { .. } => "task.stop",
             Self::Steer { .. } => "task.steer",
             Self::Configure { .. } => "task.configure",
@@ -201,17 +241,19 @@ impl Call {
             Self::BotThread { .. } => "bot.thread",
             Self::BotMessage { .. } => "bot.message",
             Self::BotPause { .. } => "bot.pause",
+            Self::OrchestrationRespond(_) => "orchestration.respond",
             Self::Batch(_) => "batch",
         }
     }
 }
 
 /// These methods may be run concurrently because they do not change task state.
-/// `task.pullMerge` intentionally stays ordered because it changes the linked PR.
+/// `task.pullMerge` is state-changing and uses the bounded background lane with a per-task claim.
 pub(crate) fn is_read_only_method(method: &str) -> bool {
     matches!(
         method,
-        "subscribe"
+        "host.hello"
+            | "subscribe"
             | "tasks.list"
             | "projects.icons"
             | "providers.list"
@@ -228,6 +270,9 @@ pub(crate) fn is_read_only_method(method: &str) -> bool {
             | "task.changes"
             | "task.diff"
             | "bots.list"
+            | "terminal.list"
+            | "slash.list"
+            | "usage.get"
     )
 }
 
@@ -361,7 +406,7 @@ fn path_param(params: &Value, key: &str) -> Result<Option<String>> {
         Some(value) => {
             let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= MAX_PATH && !path.contains('\0')).ok_or_else(|| format!("Invalid {key}."))?;
             if !Path::new(path).components().all(|part| match part {
-                Component::Normal(name) => name != ".git",
+                Component::Normal(name) => !names_git_dir(&name.to_string_lossy()),
                 Component::CurDir => true,
                 _ => false,
             }) {
@@ -370,6 +415,12 @@ fn path_param(params: &Value, key: &str) -> Result<Option<String>> {
             Ok(Some(path.to_owned()))
         }
     }
+}
+
+/// Recognize Git metadata aliases on case-insensitive and Windows filesystems.
+pub(super) fn names_git_dir(name: &str) -> bool {
+    let name = name.split(':').next().unwrap_or_default().trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
 fn staged_param(params: &Value) -> Result<bool> {
@@ -424,6 +475,7 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         return Err(OFF.into());
     }
     Ok(match method {
+        "host.hello" => Call::Hello,
         "subscribe" => {
             let ids = params["sessionIds"].as_array().ok_or("Missing sessionIds.")?;
             if ids.len() > MAX_IDS {
@@ -481,6 +533,19 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         }
         "task.send" => Call::Send { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")?, image_ids: images::ids_param(params)? },
         "image.put" => Call::PutImage(images::parse_chunk(params)?),
+        "slash.list" => Call::SlashList { session_id: id_param(params, "sessionId")?, force: force_param(params)? },
+        "usage.get" => Call::UsageGet {
+            session_id: match params.get("sessionId").filter(|v| !v.is_null()) { None => None, Some(_) => Some(id_param(params, "sessionId")?) },
+            refresh: match params.get("refresh").filter(|v| !v.is_null()) { None => false, Some(v) => v.as_bool().ok_or("Invalid refresh.")? },
+        },
+        "slash.resolve" => {
+            let text = text_param(params, "text")?;
+            if crate::slash_commands::split_command(&text).is_none() {
+                return Err("Type a slash command, such as /review.".into());
+            }
+            Call::SlashResolve { session_id: id_param(params, "sessionId")?, text }
+        }
+        "terminal.list" => Call::TerminalList,
         "task.stop" => Call::Stop { session_id: id_param(params, "sessionId")? },
         "task.steer" => Call::Steer { session_id: id_param(params, "sessionId")?, text: text_param(params, "text")? },
         "task.configure" => configure(params)?,
@@ -500,6 +565,7 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         "bot.thread" => Call::BotThread { bot_id: id_param(params, "botId")? },
         "bot.message" => Call::BotMessage { bot_id: id_param(params, "botId")?, text: text_param(params, "text")? },
         "bot.pause" => Call::BotPause { bot_id: id_param(params, "botId")?, paused: params.get("paused").and_then(Value::as_bool).ok_or("Missing paused.")? },
+        "orchestration.respond" => Call::OrchestrationRespond(super::orchestrate::links::RemoteResponse::parse(params)?),
         "batch" => Call::Batch(batch_calls(params)?),
         _ => return Err("Unknown method.".into()),
     })
@@ -543,7 +609,7 @@ pub(crate) fn fresh_request(inner: &mut super::Inner, message: &Value, now_ms: i
 /// Checked when a queued request is about to run, not when it arrived: remote control is
 /// still on and the sender is still in presence. Returns whether remote tasks may use
 /// Full access.
-fn admit(inner: &super::Inner, from: &str) -> Result<bool> {
+pub(super) fn admit(inner: &super::Inner, from: &str) -> Result<bool> {
     gate(inner.settings.host_enabled)?;
     inner.callable(from)?;
     Ok(inner.settings.remote_full_access)
@@ -561,18 +627,21 @@ fn batch_methods<'a>(method: &str, params: &'a Value) -> impl Iterator<Item = &'
 fn cap_mode(call: Call, full_access: bool) -> Result<Call> {
     const SAFE: &str = "ask";
     if full_access {
-        return Ok(call);
+        return Ok(match call {
+            Call::Start(start) => Call::Start(start::Start { team: true, full_access: true, ..start }),
+            other => other,
+        });
     }
     let refuse = || Err(full_access_off());
     Ok(match call {
         Call::Start(start) if start.mode.as_deref() == Some("full") => return refuse(),
-        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), ..start }),
+        Call::Start(start) => Call::Start(start::Start { mode: Some(start.mode.unwrap_or_else(|| SAFE.into())), team: false, full_access: false, ..start }),
         Call::Configure { mode: Some(mode), .. } if mode == "full" => return refuse(),
         other => other,
     })
 }
 
-fn full_access_off() -> String {
+pub(super) fn full_access_off() -> String {
     format!("Full access is off for remote tasks on {}.", super::config::device_name())
 }
 
@@ -584,6 +653,102 @@ fn allow_task_mode(stored: &str, requested: Option<&str>, full_access: bool) -> 
         return Err(full_access_off());
     }
     Ok(())
+}
+
+/// Told to a remote device that would drive a team without "Full access for remote tasks".
+pub(crate) const TEAM_NEEDS_FULL_ACCESS: &str = "Team workers run with full access; allow full access for remote tasks to drive a team remotely.";
+
+/// Without "Full access for remote tasks", a task that leads a team (configured, active or
+/// not) is not prompted, steered or resumed remotely: its lead would dispatch workers, which
+/// always run in full access, whatever the lead's own mode.
+pub(crate) fn allow_remote_team(store: &crate::storage::Store, session_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let leads_team = crate::architect::leads_team(store, session_id)?;
+    if leads_team { Err(TEAM_NEEDS_FULL_ACCESS.into()) } else { Ok(()) }
+}
+
+/// [`allow_remote_team`] for a bot's thread on `channel` (its desktop thread for `bot.message`,
+/// `"schedule"` for `bot.runSchedule`), which the bot prompts; a thread not made yet leads no team.
+pub(crate) fn allow_remote_bot_team(store: &crate::storage::Store, bot_id: &str, channel: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let session: Option<String> = store
+        .db
+        .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?2", [bot_id, channel], |row| row.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    session.map_or(Ok(()), |session| allow_remote_team(store, &session, full_access))
+}
+
+/// `allow_remote_team` off the async runtime.
+pub(crate) async fn allow_remote_team_for(state: &AppState, session_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let (store, id) = (state.store.clone(), session_id.to_owned());
+    crate::blocking(move || allow_remote_team(&*store.lock().map_err(|e| e.to_string())?, &id, full_access)).await
+}
+
+/// Told to a remote device that would approve a request offering only a lasting permission.
+pub(crate) const LASTING_NEEDS_FULL_ACCESS: &str = "This approval would grant a lasting permission; allow full access for remote tasks to approve it remotely, or decline it.";
+
+/// Without "Full access for remote tasks", a request whose only allow choice is lasting
+/// (`providers::LASTING_ONLY`, e.g. ACP `allow_always`) is not approved remotely: the grant
+/// outlives this request. Declining stays allowed.
+fn allow_lasting(requests: &HashMap<String, AgentEvent>, request_id: &str, full_access: bool) -> Result<()> {
+    let lasting = requests.get(request_id).and_then(|event| event.data.as_ref()).is_some_and(|data| data[crate::providers::LASTING_ONLY] == true);
+    if lasting && !full_access { Err(LASTING_NEEDS_FULL_ACCESS.into()) } else { Ok(()) }
+}
+
+/// [`allow_lasting`] against the task's live pending requests (none when it is not running).
+fn allow_remote_lasting(state: &AppState, session_id: &str, request_id: &str, full_access: bool) -> Result<()> {
+    if full_access {
+        return Ok(());
+    }
+    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    // Not running: no pending request to approve, so the approval itself finds nothing to grant.
+    let Some(agent) = agents.get(session_id) else { return Ok(()) };
+    let requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
+    allow_lasting(&requests, request_id, full_access)
+}
+
+/// The gates an `approval.respond` passes before it is sent: only approving checks them.
+async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &str, approve: bool, full_access: bool) -> Result<()> {
+    if !approve {
+        return Ok(());
+    }
+    allow_remote_team_for(state, session_id, full_access).await?;
+    allow_remote_lasting(state, session_id, request_id, full_access)
+}
+
+/// Whether an `input.respond` response only cancels or declines the question
+/// (`{action: "cancel" | "decline"}`, or a questions form sent back with no answers).
+fn declines_input(response: &Value) -> bool {
+    matches!(response["action"].as_str(), Some("cancel" | "decline"))
+        || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
+}
+
+/// Advertise only the active typed dispatcher, never the dormant feature registry.
+fn hello_reply(app_version: &str, full_access: bool, access: &str) -> Value {
+    let methods: Vec<&str> = METHODS.into_iter().chain(["host.hello"]).collect();
+    let method_access: serde_json::Map<String, Value> = methods.iter().map(|name| (name.to_string(), json!(super::grants::method_access(name)))).collect();
+    let mut features = vec!["packedFrames", "replayAfterSeq", "pagedMessages", "imageUpload", "teams", "startId"];
+    if full_access {
+        features.push("remoteFullAccess");
+    }
+    json!({
+        "protocol": 2,
+        "appVersion": app_version,
+        "methods": methods,
+        "limits": { "maxText": MAX_TEXT, "pageBudget": PAGE_BUDGET, "packedPageMax": PACKED_PAGE_MAX, "maxBatch": MAX_BATCH_CALLS, "maxIds": MAX_IDS },
+        "features": features,
+        "access": access,
+        "methodAccess": method_access,
+        "fullAccessSwitch": ["terminal.list"]
+    })
 }
 
 /// The response to one request frame, or None when it has no usable id.
@@ -636,41 +801,185 @@ fn local_session_from(store: &crate::storage::Store, session_id: &str) -> Result
     Ok(task)
 }
 
+/// Why a phone may not reach a bot task's workspace (`~/PandaCode Bots/<slug>`) by `sessionId`;
+/// its conversation (`bot.thread`, `task.messages`) stays readable through [`local_task`].
+pub(crate) const BOT_WORKSPACE_REFUSED: &str = "That task belongs to a bot.";
+
+/// A local task whose checkout may be used for slash-command discovery: not a mirror or bot.
+pub(crate) fn workspace_session_from(store: &crate::storage::Store, session_id: &str) -> Result<crate::storage::Session> {
+    let task = local_session_from(store, session_id)?;
+    if crate::bots::project_ids(store)?.contains(&task.project_id) {
+        return Err(BOT_WORKSPACE_REFUSED.into());
+    }
+    Ok(task)
+}
+
+/// Read command metadata only from a local, non-bot workspace.
+async fn slash_context(state: &AppState, session_id: &str) -> Result<(String, PathBuf, String)> {
+    let store = state.store.clone();
+    let session_id = session_id.to_owned();
+    crate::blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let task = workspace_session_from(&store, &session_id)?;
+        if crate::architect::parent_of(&store, &session_id)?.is_some() {
+            return Err("That task is managed by a team.".into());
+        }
+        let cwd = store.workspace_root(&task.project_id, Some(&session_id))?;
+        Ok((task.provider, cwd, task.mode))
+    }).await
+}
+
+/// One command as the phone's menu shows it: `action` names an app control, `available`
+/// is false for commands only the harness's terminal can run.
+fn command_row(command: &crate::slash_commands::SlashCommand) -> Value {
+    let (action, available) = match &command.invocation {
+        crate::slash_commands::Invocation::Action(action) => (Some(action.as_str()), true),
+        crate::slash_commands::Invocation::Unsupported => (None, false),
+        _ => (None, true),
+    };
+    json!({
+        "name": command.name,
+        "description": bounded_text(&command.description, 300),
+        "argumentHint": command.argument_hint,
+        "kind": command.kind,
+        "source": command.source,
+        "reason": command.reason,
+        "action": action,
+        "available": available,
+    })
+}
+
+fn catalog_reply(catalog: &crate::slash_commands::Catalog) -> Value {
+    let mut commands: Vec<Value> = catalog.commands.iter().map(command_row).collect();
+    let budget = PAGE_BUDGET.saturating_sub(serde_json::to_string(&catalog.warnings).map_or(0, |w| w.len()) + 64);
+    let total = commands.len();
+    fit_list(&mut commands, budget);
+    json!({ "commands": commands, "warnings": catalog.warnings, "truncated": commands.len() < total })
+}
+
+/// Token and cost totals per provider over the last `hours` from the ledger's hourly rows
+/// (`[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`).
+fn ledger_totals(ledger: &Value, now_hour: i64, hours: i64) -> Value {
+    let models = ledger["models"].as_array().cloned().unwrap_or_default();
+    let mut totals = serde_json::Map::new();
+    for row in ledger["rows"].as_array().into_iter().flatten() {
+        let Some(row) = row.as_array().filter(|row| row.len() >= 7) else { continue };
+        if row[0].as_i64().is_none_or(|hour| hour <= now_hour - hours) {
+            continue;
+        }
+        let Some(provider) = row[1].as_u64().and_then(|index| models.get(index as usize)).and_then(|model| model["provider"].as_str()) else { continue };
+        let entry = totals.entry(provider.to_owned()).or_insert_with(|| json!({ "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 }));
+        for (key, index) in [("input", 2), ("cacheRead", 3), ("cacheWrite", 4), ("output", 5)] {
+            entry[key] = json!(entry[key].as_u64().unwrap_or(0) + row[index].as_u64().unwrap_or(0));
+        }
+        entry["cost"] = json!(entry["cost"].as_f64().unwrap_or(0.0) + row[6].as_f64().unwrap_or(0.0));
+    }
+    Value::Object(totals)
+}
+
+/// Day and week totals from the desktop's usage ledger; null when it can't be read here
+/// (no main window, as on a headless host).
+async fn ledger_summary(app: &tauri::AppHandle, refresh: bool) -> Value {
+    let Some(window) = app.get_webview_window("main") else { return Value::Null };
+    let Ok(ledger) = crate::usage_ledger::usage_ledger(app.clone(), window.as_ref().clone(), Some(refresh)).await else { return Value::Null };
+    let Ok(ledger) = serde_json::to_value(ledger) else { return Value::Null };
+    let now_hour = crate::storage::now().div_euclid(3_600_000);
+    json!({ "scannedAt": ledger["scannedAt"], "day": ledger_totals(&ledger, now_hour, 24), "week": ledger_totals(&ledger, now_hour, 24 * 7) })
+}
+
+/// `SLASH_INSTRUCTIONS` in src/main.ts: app commands that become a prompt.
+fn slash_instruction(action: &str, arguments: &str) -> Option<String> {
+    let base = match action {
+        "init" => "Inspect this repository and create or update AGENTS.md with concise, accurate project instructions: setup, development commands, tests, architecture, and conventions. Preserve existing useful guidance.",
+        "recap" => "Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.",
+        _ => return None,
+    };
+    Some(if arguments.is_empty() { base.to_owned() } else { format!("{base}\n{arguments}") })
+}
+
+/// What the phone does with a resolved command: send `send` with `task.send`, or act on `action`.
+fn resolution_reply(text: &str, resolution: &crate::slash_commands::Resolution) -> Value {
+    let send = match resolution.action.as_deref() {
+        None => Some(text.to_owned()),
+        Some(action) => slash_instruction(action, &resolution.arguments),
+    };
+    json!({
+        "action": resolution.action,
+        "arguments": resolution.arguments,
+        "acceptsAttachments": resolution.accepts_attachments,
+        "send": send,
+    })
+}
+
+/// What a phone may never see: terminals of mirrored tasks (they run elsewhere) and of
+/// bot workspaces (bot tasks, or a shell started in a bot project's folder).
+#[derive(Debug, Default)]
+struct Refused {
+    /// Task ids that are mirrored, in a bot project, or unknown.
+    sessions: Vec<String>,
+    /// Bot projects' workspace folders.
+    roots: Vec<PathBuf>,
+}
+
+impl Refused {
+    fn hides(&self, session_id: Option<&str>, cwd: &str) -> bool {
+        if session_id.is_some_and(|id| self.sessions.iter().any(|refused| refused == id)) {
+            return true;
+        }
+        let cwd = Path::new(cwd);
+        self.roots.iter().any(|root| cwd.starts_with(root))
+    }
+}
+
+/// The refusals for `infos`: each tagged task is checked, and every bot workspace listed.
+async fn refused(state: &AppState, infos: &[crate::terminal::TerminalInfo]) -> Result<Refused> {
+    let store = state.store.clone();
+    let tagged: Vec<String> = infos.iter().filter_map(|info| info.session_id.clone()).collect();
+    crate::blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let bots = crate::bots::project_ids(&store)?;
+        let roots = bots.iter().filter_map(|project| store.workspace_root(project, None).ok()).collect();
+        let sessions = tagged.into_iter().filter(|id| local_session_from(&store, id).map_or(true, |task| bots.contains(&task.project_id))).collect();
+        Ok(Refused { sessions, roots })
+    })
+    .await
+}
+
+/// The terminals a phone may list, read or touch.
+async fn visible(state: &AppState, infos: Vec<crate::terminal::TerminalInfo>) -> Result<Vec<crate::terminal::TerminalInfo>> {
+    let refused = refused(state, &infos).await?;
+    Ok(infos.into_iter().filter(|info| !refused.hides(info.session_id.as_deref(), &info.cwd)).collect())
+}
+
 async fn task_root(state: &AppState, session_id: &str) -> Result<PathBuf> {
     let store = state.store.clone();
     let session_id = session_id.to_owned();
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
+        let task = workspace_session_from(&store, &session_id)?;
         store.workspace_root(&task.project_id, Some(&session_id))
     })
     .await
 }
 
-async fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, i64)> {
-    let store = state.store.clone();
-    let session_id = session_id.to_owned();
-    crate::blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
-        let number = task.pull_request.as_ref().map(|link| link.number).ok_or("This task has no linked pull request.")?;
-        let root = store.workspace_root(&task.project_id, Some(&session_id))?;
-        Ok((root, number))
-    })
-    .await
+async fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, String, i64)> {
+    optional_pull(state, session_id).await?.ok_or_else(|| "This task has no linked pull request.".into())
 }
 
-async fn optional_pull(state: &AppState, session_id: &str) -> Result<Option<(PathBuf, i64)>> {
+async fn optional_pull(state: &AppState, session_id: &str) -> Result<Option<(PathBuf, String, i64)>> {
     let store = state.store.clone();
     let session_id = session_id.to_owned();
     crate::blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id)?;
-        let Some(number) = task.pull_request.map(|link| link.number) else { return Ok(None) };
-        let root = store.workspace_root(&task.project_id, Some(&session_id))?;
-        Ok(Some((root, number)))
-    })
-    .await
+        let (root, link) = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let task = workspace_session_from(&store, &session_id)?;
+            let Some(link) = task.pull_request else { return Ok(None) };
+            let root = store.workspace_root(&task.project_id, Some(&session_id))?;
+            (root, link)
+        };
+        let repo = crate::github_pull::pinned_repo(&root, Some(&link.url))?;
+        Ok(Some((root, repo, link.number)))
+    }).await
 }
 
 async fn run(app: &tauri::AppHandle, from: &str, call: Call, full_access: bool) -> Result<Value> {
@@ -714,6 +1023,15 @@ fn bounded_text(text: &str, max: usize) -> String {
     }
 }
 
+fn remote_seat(seat: &crate::architect::CouncilSeat) -> Value {
+    json!({
+        "round": seat.round,
+        "lens": bounded_text(&seat.lens, 256),
+        "score": seat.score,
+        "startedAt": seat.started_at,
+    })
+}
+
 fn remote_worker(worker: &crate::architect::Worker) -> Value {
     let checkpoint = worker.checkpoint.as_ref().map(|checkpoint| {
         json!({
@@ -723,6 +1041,7 @@ fn remote_worker(worker: &crate::architect::Worker) -> Value {
             "updatedAt": checkpoint.updated_at,
         })
     });
+    let council = worker.council.as_ref().map(remote_seat);
     json!({
         "id": worker.id,
         "name": worker.name,
@@ -746,7 +1065,37 @@ fn remote_worker(worker: &crate::architect::Worker) -> Value {
         "abandoned": worker.abandoned,
         "filesTruncated": false,
         "parentWorker": worker.parent_worker,
+        "council": council,
     })
+}
+
+/// Council as a phone shows it: the setting (null when it is off), native's state, and whether this
+/// cycle's scores were accepted. `councilStatus` is authoritative when Council is on (the desktop
+/// derives no state of its own), so a phone prints it as it is.
+fn remote_council_config(team: &crate::architect::TeamSnapshot) -> Value {
+    match &team.config.council {
+        Some(council) => json!({
+            "target": council.target,
+            "maxRounds": council.max_rounds,
+            "reviewers": council.reviewers,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn remote_council_status(team: &crate::architect::TeamSnapshot) -> Value {
+    let Some(status) = &team.council_status else { return Value::Null };
+    let mut value = json!({
+        "state": status.state,
+        "round": status.round,
+        "lowest": status.lowest,
+        "target": status.target,
+        "stale": status.stale,
+    });
+    if let Some(notice) = &status.notice {
+        value["notice"] = json!(bounded_text(notice, 1024));
+    }
+    value
 }
 
 fn remote_team(team: &crate::architect::TeamSnapshot, workers: Vec<Value>) -> Value {
@@ -762,7 +1111,15 @@ fn remote_team(team: &crate::architect::TeamSnapshot, workers: Vec<Value>) -> Va
         // Rounds have no maximum; 0 keeps an older phone from showing "round 25 of 8".
         "rounds": {"used": team.round, "max": 0},
         "workers": workers,
+        "council": remote_council_config(team),
+        "councilStatus": remote_council_status(team),
+        "councilAccepted": team.council_accepted == Some(team.council_since),
     })
+}
+
+/// A whole `task.team` reply (`{ team }`) fitted to one page.
+fn remote_team_reply(team: &crate::architect::TeamSnapshot) -> Value {
+    fit_team_reply(json!({"team": remote_team(team, team.workers.iter().map(remote_worker).collect())}))
 }
 
 /// A phone's Resume may be late or repeated: it never restarts a team that is working or finished.
@@ -1199,7 +1556,7 @@ async fn queue_team_settled(app: tauri::AppHandle, session_id: String, team: Tea
     let id = session_id.clone();
     let data = crate::blocking(move || {
         let state = handle.state::<AppState>();
-        if state.agents.lock().map_err(|e| e.to_string())?.contains_key(&id) {
+        if crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&id) {
             return Ok(None);
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1277,6 +1634,10 @@ fn watch_team_events(app: &tauri::AppHandle) {
 async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bool) -> Result<Value> {
     let state = app.state::<AppState>();
     match call {
+        Call::Hello => {
+            let access = super::grants::scope_name(app, from).ok_or("This device is not approved.")?;
+            Ok(hello_reply(&app.package_info().version.to_string(), full_access, access))
+        }
         Call::Subscribe { session_ids, after, epoch, replay: budget } => {
             watch_team_events(app);
             let handle = app.clone();
@@ -1349,6 +1710,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Providers { force } => {
             let mut providers = serde_json::to_value(crate::local_providers(force).await).map_err(|e| e.to_string())?;
+            phone_provider_paths(&mut providers, crate::agent_usage_providers::home().as_deref());
             fit_providers(&mut providers);
             Ok(providers)
         }
@@ -1358,6 +1720,76 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 fit_list(list, PAGE_BUDGET);
             }
             Ok(models)
+        }
+        Call::SlashList { session_id, force } => {
+            let (provider, cwd, mode) = slash_context(&state, &session_id).await?;
+            let may_discover = full_access && super::grants::check(app, from, "task.start").is_ok();
+            if force && !may_discover {
+                return Err("Full access is required to refresh commands remotely.".into());
+            }
+            let catalog = if may_discover {
+                allow_task_mode(&mode, None, full_access)?;
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+                crate::list_slash_commands(app.clone(), state.clone(), session_id, Some(force), Some(false)).await?
+            } else {
+                crate::slash_commands::snapshot(&provider, &cwd).await?
+            };
+            Ok(catalog_reply(&catalog))
+        }
+        Call::UsageGet { session_id, refresh } => {
+            // The ledger can rescan the host's files; only Control may request a refresh.
+            if refresh {
+                super::grants::check(app, from, "slash.resolve")?;
+            }
+            let task = match session_id {
+                None => Value::Null,
+                Some(session_id) => {
+                    let task = local_task(&state, &session_id).await?;
+                    let links = state.store.lock().map_err(|e| e.to_string())?.usage_links(&session_id)?;
+                    let tokens = if links.is_empty() {
+                        Value::Null
+                    } else {
+                        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                        let usage = crate::usage_ledger::task_usage(dir, links, None).await?;
+                        if usage.last_used.is_some() { serde_json::to_value(usage).map_err(|e| e.to_string())? } else { Value::Null }
+                    };
+                    json!({
+                        "sessionId": task.id,
+                        "provider": task.provider,
+                        "limitedAt": task.limited_at,
+                        "limitedUntil": task.limited_until,
+                        "resumeAtReset": task.resume_at_reset,
+                        "contextUsage": task.context_usage,
+                        "tokens": tokens,
+                    })
+                }
+            };
+            let providers: Vec<Value> = tauri::async_runtime::spawn_blocking(crate::providers::discover_installed).await.map_err(|e| e.to_string())?
+                .into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
+            let ledger = ledger_summary(app, refresh).await;
+            Ok(json!({ "providers": providers, "ledger": ledger, "task": task }))
+        }
+        Call::SlashResolve { session_id, text } => {
+            let (provider, cwd, mode) = slash_context(&state, &session_id).await?;
+            // Do not launch discovery in a workspace until the caller can drive its mode and team.
+            let resolution = if full_access && super::grants::check(app, from, "task.start").is_ok() {
+                allow_task_mode(&mode, None, full_access)?;
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+                crate::slash_commands::resolve_with_library(app, &provider, &cwd, &text).await?
+            } else {
+                crate::slash_commands::resolve_known(&provider, &cwd, &text).await?
+            };
+            Ok(resolution_reply(&text, &resolution))
+        }
+        Call::TerminalList => {
+            // Terminal metadata can disclose local paths; require Full device grant and host switch.
+            if !full_access {
+                return Err("Turn on Full access for remote tasks on this computer to use the terminal.".into());
+            }
+            let mut terminals: Vec<Value> = visible(&state, crate::terminal::output_list()).await?.into_iter().take(100)
+                .map(serde_json::to_value).collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())?;
+            fit_list(&mut terminals, PAGE_BUDGET.saturating_sub(64));
+            Ok(json!({ "terminals": terminals }))
         }
         Call::Start(request) => start_once(app, from, request).await,
         Call::StartStatus { start_id } => Ok(start_status_of(from, &start_id)),
@@ -1384,7 +1816,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let Some(team) = crate::architect::load(&store, &session_id)? else {
                     return Ok(json!({"team": null}));
                 };
-                Ok(fit_team_reply(json!({"team": remote_team(&team, team.workers.iter().map(remote_worker).collect())})))
+                Ok(remote_team_reply(&team))
             })
             .await
         }
@@ -1410,8 +1842,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::WorkspaceImage { session_id, path, variant, offset } => {
             let root = task_root(&state, &session_id).await?;
+            let full = match super::grants::scope_name(app, from) {
+                Some("full") => true,
+                Some("view" | "control") => false,
+                _ => return Err("This device is not approved.".into()),
+            };
             crate::blocking(move || {
-                let data_url = crate::workspace::image_data_url(&root, &path)?;
+                let data_url = super::workspace_image::checked_image_data_url(&root, &path, full)?;
                 let (header, encoded) = data_url.split_once(',').ok_or("Invalid workspace image.")?;
                 let mime = header.strip_prefix("data:").and_then(|value| value.strip_suffix(";base64")).ok_or("Invalid workspace image.")?;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|error| error.to_string())?;
@@ -1422,6 +1859,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::PutImage(chunk) => images::put(app, from, chunk).await,
         Call::Send { session_id, text, image_ids } => {
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             // Only images this caller just sent; they are now this task's.
             images::claim(app, from, &image_ids)?;
             // Like Enter in the composer: a running task queues the message.
@@ -1431,7 +1869,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
                 // If the run ended between the check and the add, nothing would deliver the
                 // entry: take it back (unless a run end already did) and send it now.
-                if busy()? || message_queue::take(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
+                if busy()? || message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
                     let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
                     return Ok(json!({"queued": true}));
                 }
@@ -1461,6 +1899,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::TeamResume { session_id } => {
             // Resuming starts agents again, so it follows the rule for prompts, not for Stop.
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             let store = state.store.clone();
             let id = session_id.clone();
             crate::blocking(move || {
@@ -1473,6 +1912,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Steer { session_id, text } => {
             allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            allow_remote_team_for(&state, &session_id, full_access).await?;
             message_queue::steer_task(app.clone(), state, session_id, text).await
         }
         Call::Configure { session_id, model, effort, mode } => {
@@ -1494,37 +1934,50 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::Approve { session_id, request_id, approve } => {
             local_task(&state, &session_id).await?;
+            allow_remote_approval(&state, &session_id, &request_id, approve, full_access).await?;
             crate::respond_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
             answered(app, session_id, "approval_cancelled", request_id);
             Ok(json!({}))
         }
         Call::Answer { session_id, request_id, response } => {
             local_task(&state, &session_id).await?;
+            if !declines_input(&response) {
+                allow_remote_team_for(&state, &session_id, full_access).await?;
+            }
             crate::respond_user_input(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
             answered(app, session_id, "input_cancelled", request_id);
             Ok(json!({}))
         }
         Call::Pull { session_id } => {
-            let Some((root, number)) = optional_pull(&state, &session_id).await? else { return Ok(json!({"pull": null })) };
-            let pull = pull_detail_cached(&session_id, root, number).await?;
+            let Some((root, repo, number)) = optional_pull(&state, &session_id).await? else { return Ok(json!({"pull": null })) };
+            let pull = pull_detail_cached(&session_id, root, repo, number, crate::workspace::Trust::phone(full_access)).await?;
             Ok(json!({"pull": pull}))
         }
         Call::PullDiff { session_id, path } => {
-            let (root, number) = linked_pull(&state, &session_id).await?;
+            let (root, repo, number) = linked_pull(&state, &session_id).await?;
             if let Some(path) = path {
-                pull_diff_cached(&session_id, root, number, path).await
+                let full = super::grants::scope_name(app, from) == Some("full");
+                let (check_root, check_path) = (root.clone(), path.clone());
+                let (secret, linked) = crate::blocking(move || Ok((secret_path(&check_root, &check_path), crate::workspace::hard_linked(&check_root.join(&check_path))))).await?;
+                if !full && secret { return Err(SECRET_DIFF_REFUSED.into()); }
+                if linked { return Ok(hard_linked_pull_patch()); }
+                let reply = pull_diff_cached(&session_id, root.clone(), repo, number, path, crate::workspace::Trust::phone(full_access)).await?;
+                if full { Ok(reply) } else { crate::blocking(move || Ok(without_secret_pull_patch(&root, reply))).await }
             } else {
-                let pull = pull_detail_cached(&session_id, root, number).await?;
+                let pull = pull_detail_cached(&session_id, root, repo, number, crate::workspace::Trust::phone(full_access)).await?;
                 Ok(fit_pull_files(pull["files"].clone()))
             }
         }
         Call::PullMerge { session_id, method } => {
-            let (root, number) = linked_pull(&state, &session_id).await?;
+            let merging = claim_merge(&session_id)?;
+            let (root, repo, number) = linked_pull(&state, &session_id).await?;
             crate::github_pull::merge_flag(&method)?;
             let store = state.store.clone();
             let cache_session_id = session_id.clone();
             crate::blocking(move || {
-                let link = crate::github_pull::merge(&root, number, &method)?;
+                // Hold the claim until the blocking GitHub call actually returns, even if the async caller drops.
+                let _merging = merging;
+                let link = crate::github_pull::merge_as(&root, Some(&repo), number, &method, crate::workspace::Trust::phone(full_access))?;
                 store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link)).map(|_| ())
             })
             .await?;
@@ -1532,23 +1985,30 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let _ = app.emit("sessions-changed", ());
             Ok(json!({}))
         }
-        Call::PullDetect { session_id } => detect_pull(app, &state, &session_id).await,
+        Call::PullDetect { session_id } => detect_pull(app, &state, &session_id, full_access).await,
         Call::Changes { session_id } => {
             let root = task_root(&state, &session_id).await?;
             crate::blocking(move || {
-                let status = crate::workspace::git_status(&root)?;
-                let (ahead, behind) = if status.is_repo { ahead_behind(&root)? } else { (0, 0) };
+                let status = crate::workspace::git_status_for_phone(&root, full_access)?;
+                let (ahead, behind) = if status.is_repo { ahead_behind(&root, full_access)? } else { (0, 0) };
                 Ok(changes_reply(status, ahead, behind))
             })
             .await
         }
         Call::Diff { session_id, path, staged } => {
             let root = task_root(&state, &session_id).await?;
+            let full = super::grants::scope_name(app, from) == Some("full");
             crate::blocking(move || {
-                let diff = crate::workspace::git_diff(&root, path, staged)?;
+                super::workspace_image::allow_root(&root, full)?;
+                if !full && path.as_deref().is_some_and(|path| secret_path(&root, path)) { return Err(SECRET_DIFF_REFUSED.into()); }
+                let (diff, linked) = crate::workspace::git_diff_for_phone(&root, path, staged, full_access)?;
+                let (diff, hidden) = if full { (diff, 0) } else { without_secret_patches(&root, &diff) };
+                let hidden = hidden + linked;
                 let underlying_truncated = diff.contains("[Preview truncated at 256 KiB]");
                 let (diff, truncated) = bounded_diff(diff, underlying_truncated);
-                Ok(json!({"diff": diff, "truncated": truncated}))
+                let mut reply = json!({"diff": diff, "truncated": truncated});
+                if hidden > 0 { reply["hiddenSecrets"] = json!(hidden); }
+                Ok(reply)
             })
             .await
         }
@@ -1577,6 +2037,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             Ok(json!({"sessionId": session_id}))
         }
         Call::BotMessage { bot_id, text } => {
+            let store = state.store.clone();
+            let id = bot_id.clone();
+            crate::blocking(move || {
+                let store = store.lock().map_err(|e| e.to_string())?;
+                allow_task_mode(&crate::bots::get(&store, &id)?.mode, None, full_access)?;
+                allow_remote_bot_team(&store, &id, crate::bots::DESKTOP, full_access)
+            }).await?;
             let session_id = crate::bots::bot_message(app.clone(), bot_id, text, None, None, None).await?;
             Ok(json!({"sessionId": session_id}))
         }
@@ -1593,6 +2060,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let _ = app.emit("bots-changed", ());
             Ok(json!({}))
         }
+        Call::OrchestrationRespond(response) => response.run(app, full_access).await,
         Call::Batch(_) => Err("Nested batch calls are not supported.".into()),
     }
 }
@@ -1747,7 +2215,8 @@ fn cancel_start(start: &HostStart) -> Value {
     answer
 }
 
-/// Recent agent events of subscribed tasks, numbered by one process-wide `seq`, so a
+/// Recent agent events of subscribed tasks, numbered by one process-wide `seq` (each agent
+/// event also names its task's previous one as `prev`, so a viewer sees a gap), so a
 /// viewer that comes back gets exactly what it missed (docs/remote-access.md). `epoch`
 /// is new with every launch, when `seq` starts over.
 pub(crate) struct Journal {
@@ -1755,13 +2224,18 @@ pub(crate) struct Journal {
     seq: u64,
     bytes: usize,
     rings: HashMap<String, Ring>,
+    /// For tasks whose ring was dropped (swept or evicted) and that have had no event since:
+    /// (newest entry `seq`, newest agent event `seq`). A ring made again for one starts there,
+    /// so its first event's `prev` and a viewer's replay follow on with no false gap on a
+    /// long-open thread. An event nobody numbered forgets the task ([`Journal::unseen`]).
+    retired: HashMap<String, (u64, u64)>,
     /// A delayed sweep ([`sweep_later`]) is scheduled.
     sweeping: bool,
 }
 
 impl Default for Journal {
     fn default() -> Self {
-        Self { epoch: uuid::Uuid::new_v4().simple().to_string(), seq: 0, bytes: 0, rings: HashMap::new(), sweeping: false }
+        Self { epoch: uuid::Uuid::new_v4().simple().to_string(), seq: 0, bytes: 0, rings: HashMap::new(), retired: HashMap::new(), sweeping: false }
     }
 }
 
@@ -1770,6 +2244,9 @@ struct Ring {
     since: u64,
     /// The newest `seq` dropped to stay in bounds.
     dropped: u64,
+    /// The `seq` of the task's newest agent event (run ends aside), or `since`: the next
+    /// event's `prev`, so a viewer that never saw it knows it missed something.
+    last_event: u64,
     bytes: usize,
     /// When a viewer last followed the task or its run last ended.
     touched: Instant,
@@ -1805,11 +2282,31 @@ impl Journal {
         self.sweep(now);
         if self.rings.len() >= JOURNAL_TASKS {
             let quiet = self.rings.iter().min_by_key(|(_, ring)| ring.events.back().map_or(ring.since, |(seq, ..)| *seq)).map(|(id, _)| id.clone());
-            if let Some(ring) = quiet.and_then(|id| self.rings.remove(&id)) {
+            if let Some((id, ring)) = quiet.and_then(|id| self.rings.remove_entry(&id)) {
                 self.bytes -= ring.bytes;
+                self.retire(id, &ring);
             }
         }
-        self.rings.insert(session.to_owned(), Ring { since: self.seq, dropped: 0, bytes: 0, touched: now, finished: false, events: Default::default() });
+        let (since, last_event) = self.retired.remove(session).unwrap_or((self.seq, self.seq));
+        self.rings.insert(session.to_owned(), Ring { since, dropped: 0, last_event, bytes: 0, touched: now, finished: false, events: Default::default() });
+    }
+
+    /// Remembers where a dropped ring ended, within [`JOURNAL_RETIRED`] (the oldest go first).
+    fn retire(&mut self, session: String, ring: &Ring) {
+        let newest = ring.events.back().map_or(0, |(seq, _)| *seq).max(ring.since).max(ring.dropped).max(ring.last_event);
+        self.retired.insert(session, (newest, ring.last_event));
+        while self.retired.len() > JOURNAL_RETIRED {
+            let Some(oldest) = self.retired.iter().min_by_key(|(_, (seq, _))| *seq).map(|(id, _)| id.clone()) else { break };
+            self.retired.remove(&oldest);
+        }
+    }
+
+    /// A task had an event nobody numbered: a ring made for it later can't vouch for what
+    /// came before, so it starts at the current `seq` again.
+    fn unseen(&mut self, session: &str) {
+        if !self.retired.is_empty() {
+            self.retired.remove(session);
+        }
     }
 
     /// How long until the first finished ring goes idle, when no sweep is scheduled yet;
@@ -1834,14 +2331,13 @@ impl Journal {
     /// Drops the rings of finished tasks nobody has followed for [`JOURNAL_IDLE`]. Run on
     /// a new ring, a subscribe and a run end, and by [`sweep_later`] once a run end idles.
     fn sweep(&mut self, now: Instant) {
-        let bytes = &mut self.bytes;
-        self.rings.retain(|_, ring| {
-            let keep = !ring.finished || now.saturating_duration_since(ring.touched) < JOURNAL_IDLE;
-            if !keep {
-                *bytes -= ring.bytes;
+        let idle: Vec<String> = self.rings.iter().filter(|(_, ring)| ring.finished && now.saturating_duration_since(ring.touched) >= JOURNAL_IDLE).map(|(id, _)| id.clone()).collect();
+        for id in idle {
+            if let Some(ring) = self.rings.remove(&id) {
+                self.bytes -= ring.bytes;
+                self.retire(id, &ring);
             }
-            keep
-        });
+        }
     }
 
     /// Numbers and keeps an event of a recorded (or, with `subscribed`, newly recorded)
@@ -1854,15 +2350,22 @@ impl Journal {
         }
         if !self.rings.contains_key(session) {
             if !subscribed {
+                self.unseen(session);
                 return None;
             }
             self.watch(session);
         }
         self.seq += 1;
+        let ring = self.rings.get_mut(session)?;
         event["seq"] = json!(self.seq);
+        // Run ends go out in their own frames, after the events flushed with them, so only
+        // agent events chain: a viewer's cursor covers `prev` unless it missed an event.
+        if !finished {
+            event["prev"] = json!(ring.last_event);
+            ring.last_event = self.seq;
+        }
         let text = event.to_string();
         let size = text.len();
-        let ring = self.rings.get_mut(session)?;
         if subscribed || finished {
             ring.touched = now;
         }
@@ -1965,17 +2468,42 @@ struct PullCacheEntry {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PullFlightKey {
-    Detail(String, i64),
-    Diff(String, i64, String),
-    Detect(String, i64, Option<i64>),
+    Detail(PullIdentity),
+    Diff(PullIdentity, String),
+    Detect(DetectIdentity),
 }
+type PullIdentity = (String, String, i64, crate::workspace::Trust);
+type DetectIdentity = (String, i64, Option<String>, Vec<String>, crate::workspace::Trust);
 
 #[derive(Default)]
 struct PullCache {
-    details: HashMap<(String, i64), PullCacheEntry>,
-    diffs: HashMap<(String, i64, String), PullCacheEntry>,
-    detects: HashMap<(String, i64, Option<i64>), PullCacheEntry>,
+    details: HashMap<PullIdentity, PullCacheEntry>,
+    diffs: HashMap<(PullIdentity, String), PullCacheEntry>,
+    detects: HashMap<DetectIdentity, PullCacheEntry>,
     flights: HashMap<PullFlightKey, Arc<tokio::sync::Mutex<()>>>,
+    /// Per task, bumped by every [`invalidate_pull_cache`]: a fetch stores its result only if
+    /// the generation it read before fetching is still current, so one that started before an
+    /// invalidation never caches a stale value after it. Never trimmed (a removed entry would
+    /// read as 0 again); one small entry per task whose cache was ever cleared.
+    generations: HashMap<String, u64>,
+}
+
+impl PullCache {
+    fn generation(&self, session_id: &str) -> u64 {
+        self.generations.get(session_id).copied().unwrap_or(0)
+    }
+
+    fn invalidate(&mut self, session_id: &str) {
+        *self.generations.entry(session_id.to_owned()).or_insert(0) += 1;
+        self.details.retain(|(id, _, _, _), _| id != session_id);
+        self.diffs.retain(|((id, _, _, _), _), _| id != session_id);
+        self.detects.retain(|(id, _, _, _, _), _| id != session_id);
+    }
+
+    /// Whether a fetch for `session_id` that read generation `started` may store its result.
+    fn may_store(&self, session_id: &str, started: u64) -> bool {
+        self.generation(session_id) == started
+    }
 }
 
 static PULL_CACHE: OnceLock<StdMutex<PullCache>> = OnceLock::new();
@@ -2015,68 +2543,77 @@ fn pull_flight(key: PullFlightKey) -> Arc<tokio::sync::Mutex<()>> {
     })
 }
 
-async fn pull_detail_cached(session_id: &str, root: PathBuf, number: i64) -> Result<Value> {
-    let key = (session_id.to_owned(), number);
+async fn pull_detail_cached(session_id: &str, root: PathBuf, repo: String, number: i64, trust: crate::workspace::Trust) -> Result<Value> {
+    let key = (session_id.to_owned(), repo.to_ascii_lowercase(), number, trust);
     if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key)) {
         return Ok(value);
     }
-    let flight = pull_flight(PullFlightKey::Detail(key.0.clone(), key.1));
+    let flight = pull_flight(PullFlightKey::Detail(key.clone()));
     let _flight = flight.lock().await;
-    if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key)) {
-        return Ok(value);
-    }
-    let mut value = serde_json::to_value(crate::blocking(move || crate::github_pull::detail(&root, number)).await?)
+    // The generation is read with the cache check, before fetching.
+    let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.details, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(started) => started,
+    };
+    let mut value = serde_json::to_value(crate::blocking(move || crate::github_pull::detail_as(&root, Some(&repo), number, trust)).await?)
         .map_err(|error| error.to_string())?;
     fit_pull_detail(&mut value);
-    with_pull_cache(|cache| store_pull_entry(&mut cache.details, key, value.clone()));
+    with_pull_cache(|cache| {
+        if cache.may_store(session_id, started) {
+            store_pull_entry(&mut cache.details, key, value.clone());
+        }
+    });
     Ok(value)
 }
 
-async fn pull_diff_cached(session_id: &str, root: PathBuf, number: i64, path: String) -> Result<Value> {
-    let key = (session_id.to_owned(), number, path.clone());
+async fn pull_diff_cached(session_id: &str, root: PathBuf, repo: String, number: i64, path: String, trust: crate::workspace::Trust) -> Result<Value> {
+    let key = ((session_id.to_owned(), repo.to_ascii_lowercase(), number, trust), path.clone());
     if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key)) {
         return Ok(value);
     }
-    let flight = pull_flight(PullFlightKey::Diff(key.0.clone(), key.1, key.2.clone()));
+    let flight = pull_flight(PullFlightKey::Diff(key.0.clone(), key.1.clone()));
     let _flight = flight.lock().await;
-    if let Some(value) = with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key)) {
-        return Ok(value);
-    }
+    let started = match with_pull_cache(|cache| cached_pull_entry(&mut cache.diffs, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(started) => started,
+    };
     let value = crate::blocking(move || {
-        let diff = crate::github_pull::diff(&root, number)?;
+        let diff = crate::github_pull::diff_as(&root, Some(&repo), number, trust)?;
         let (patch, truncated) = pull_file_patch(&diff.patch, &path, diff.truncated);
         let (patch, truncated) = bounded_diff(patch, truncated);
         Ok(json!({"patch": patch, "truncated": truncated}))
     })
     .await?;
-    with_pull_cache(|cache| store_pull_entry(&mut cache.diffs, key, value.clone()));
+    with_pull_cache(|cache| {
+        if cache.may_store(session_id, started) {
+            store_pull_entry(&mut cache.diffs, key, value.clone());
+        }
+    });
     Ok(value)
 }
 
-fn cached_pull_detect(session_id: &str, latest_message_id: i64, existing_number: Option<i64>) -> Option<Value> {
-    let key = (session_id.to_owned(), latest_message_id, existing_number);
-    with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, &key))
+fn cached_pull_detect(key: &DetectIdentity) -> Option<Value> {
+    with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, key))
 }
 
-fn store_pull_detect(session_id: &str, latest_message_id: i64, existing_number: Option<i64>, value: Value) {
-    let key = (session_id.to_owned(), latest_message_id, existing_number);
-    with_pull_cache(|cache| store_pull_entry(&mut cache.detects, key, value));
-}
-
-fn invalidate_pull_cache(session_id: &str) {
+fn store_pull_detect(key: DetectIdentity, started: u64, value: Value) {
     with_pull_cache(|cache| {
-        cache.details.retain(|(id, _), _| id != session_id);
-        cache.diffs.retain(|(id, _, _), _| id != session_id);
-        cache.detects.retain(|(id, _, _), _| id != session_id);
+        if cache.may_store(&key.0, started) {
+            store_pull_entry(&mut cache.detects, key, value);
+        }
     });
 }
 
-async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str) -> Result<Value> {
+fn invalidate_pull_cache(session_id: &str) {
+    with_pull_cache(|cache| cache.invalidate(session_id));
+}
+
+async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str, full_access: bool) -> Result<Value> {
     let store = state.store.clone();
     let session_id_owned = session_id.to_owned();
     let context = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        let task = local_session_from(&store, &session_id_owned)?;
+        let task = workspace_session_from(&store, &session_id_owned)?;
         if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
             return Ok(None);
         }
@@ -2095,46 +2632,55 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str)
             return Ok(None);
         }
         let root = store.workspace_root(&task.project_id, Some(&session_id_owned))?;
-        Ok(Some((root, turn, started, task.pull_request.map(|link| link.number), latest_message_id)))
+        Ok(Some((root, turn, started, task.pull_request.map(|link| link.url), latest_message_id)))
     })
     .await?;
-    let Some((root, turn, started, existing_number, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
-    if let Some(value) = cached_pull_detect(session_id, latest_message_id, existing_number) {
-        return Ok(value);
-    }
-    let flight = pull_flight(PullFlightKey::Detect(session_id.to_owned(), latest_message_id, existing_number));
+    let Some((root, turn, started, existing_url, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
+    let trust = crate::workspace::Trust::phone(full_access);
+    let (repo_root, prior_url) = (root.clone(), existing_url.clone());
+    let repos = crate::blocking(move || {
+        let mut repos = crate::github_hub::github_remotes(&repo_root);
+        if let Ok(linked) = crate::github_pull::pinned_repo(&repo_root, prior_url.as_deref()) {
+            if !repos.contains(&linked) { repos.push(linked); }
+        }
+        Ok(repos)
+    }).await?;
+    if repos.is_empty() { return Ok(json!({"pull": null})); }
+    let key = (session_id.to_owned(), latest_message_id, existing_url.clone(), repos.clone(), trust);
+    if let Some(value) = cached_pull_detect(&key) { return Ok(value); }
+    let flight = pull_flight(PullFlightKey::Detect(key.clone()));
     let _flight = flight.lock().await;
-    if let Some(value) = cached_pull_detect(session_id, latest_message_id, existing_number) {
-        return Ok(value);
-    }
+    let started_generation = match with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, &key).ok_or_else(|| cache.generation(session_id))) {
+        Ok(value) => return Ok(value),
+        Err(generation) => generation,
+    };
     let detect_root = root.clone();
     let detection = crate::blocking(move || {
-        let repo = match crate::github::repository(&detect_root) {
-            Ok(repo) => repo,
-            Err(error) if error.is_empty() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let branch = crate::workspace::git_status(&detect_root).map(|status| status.branch).unwrap_or_default();
-        crate::github_pull::detect(&detect_root, &repo, &turn, &branch, started)
-    })
-    .await?;
+        // Only the branch is needed; do not refresh the entire working tree.
+        let branch = crate::workspace::git_inspect_for_phone(&detect_root, &["symbolic-ref", "--quiet", "--short", "HEAD"], 8192, Duration::from_secs(10), full_access)
+            .ok().filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout.bytes).trim().to_owned())
+            .unwrap_or_default();
+        crate::github_pull::detect_in_as(&detect_root, &repos, &turn, &branch, started, trust)
+    }).await?;
     let Some(link) = detection else {
         let value = json!({"pull": null});
-        store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+        store_pull_detect(key, started_generation, value.clone());
         return Ok(value);
     };
-    if existing_number == Some(link.number) {
+    if existing_url.as_deref() == Some(link.url.as_str()) {
         let value = json!({"pull": null});
-        store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+        store_pull_detect(key, started_generation, value.clone());
         return Ok(value);
     }
-    let pull = pull_detail_cached(session_id, root, link.number).await?;
+    let repo = crate::github_pull::pinned_repo(&root, Some(&link.url))?;
+    let pull = pull_detail_cached(session_id, root, repo, link.number, trust).await?;
     let store = state.store.clone();
     let session_id_owned = session_id.to_owned();
     let saved_link = link.clone();
     let saved = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id_owned)?.pull_request.is_some_and(|current| current.number == saved_link.number) {
+        if workspace_session_from(&store, &session_id_owned)?.pull_request.map(|current| current.url) != existing_url {
             return Ok(false);
         }
         store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
@@ -2145,12 +2691,12 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str)
         let _ = app.emit("sessions-changed", ());
     }
     let value = if saved { json!({"pull": pull}) } else { json!({"pull": null}) };
-    store_pull_detect(session_id, latest_message_id, existing_number, value.clone());
+    store_pull_detect(key, started_generation, value.clone());
     Ok(value)
 }
 
 fn bots_list(state: &AppState) -> Result<Value> {
-    let active: HashSet<String> = state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect();
+    let active: HashSet<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let active_projects: HashSet<String> = store
         .sessions()?
@@ -2181,10 +2727,8 @@ fn bots_list(state: &AppState) -> Result<Value> {
     Ok(json!({"bots": items}))
 }
 
-fn ahead_behind(root: &Path) -> Result<(usize, usize)> {
-    let mut command = Command::new("git");
-    command.args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).current_dir(root);
-    let output = crate::workspace::run_process(command, "Git", 8192, Duration::from_secs(10))?;
+fn ahead_behind(root: &Path, full_access: bool) -> Result<(usize, usize)> {
+    let output = crate::workspace::git_inspect_for_phone(root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], 8192, Duration::from_secs(10), full_access)?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr.bytes).to_ascii_lowercase();
         if error.contains("upstream") || error.contains("unknown revision") || error.contains("ambiguous argument") {
@@ -2221,6 +2765,73 @@ fn changes_reply(status: crate::workspace::GitStatus, ahead: usize, behind: usiz
     shrink(&mut reply, PAGE_BUDGET);
     reply
 }
+
+const SECRET_DIFF_REFUSED: &str = "This file may hold secrets. Give this phone Full access on the computer to see its changes.";
+
+
+fn secret_path(root: &Path, path: &str) -> bool {
+    use super::workspace_image::is_secret_path;
+    is_secret_path(Path::new(path)) || root.join(path).canonicalize().is_ok_and(|resolved| is_secret_path(&resolved))
+}
+
+
+fn without_secret_patches(root: &Path, diff: &str) -> (String, usize) {
+    let mut out = String::with_capacity(diff.len());
+    let (mut section, mut hidden, mut in_header, mut count) = (String::new(), false, false, 0);
+    let mut flush = |section: &mut String, hidden: bool, out: &mut String| {
+        if hidden {
+            count += 1;
+        } else {
+            out.push_str(section);
+        }
+        section.clear();
+    };
+    for line in diff.split_inclusive('\n') {
+        if let Some(paths) = line.strip_prefix("diff --git ") {
+            flush(&mut section, hidden, &mut out);
+            hidden = paths.split_whitespace().map(|part| part.trim_matches('"')).map(|part| part.strip_prefix("a/").or_else(|| part.strip_prefix("b/")).unwrap_or(part)).any(|part| secret_path(root, part));
+            in_header = true;
+        } else if in_header {
+            if line.starts_with("@@") {
+                in_header = false;
+            } else if let Some(path) = header_path(line) {
+                hidden |= header_path_is_secret(root, &path);
+            }
+        }
+        section.push_str(line);
+    }
+    flush(&mut section, hidden, &mut out);
+    (out, count)
+}
+
+
+fn header_path(line: &str) -> Option<String> {
+    let rest = ["--- ", "+++ ", "rename from ", "rename to ", "copy from ", "copy to "].iter().find_map(|prefix| line.strip_prefix(prefix))?;
+    let rest = rest.trim_end_matches(['\n', '\r']).trim_end_matches('\t');
+    (rest != "/dev/null" && !rest.is_empty()).then(|| unquote_git_path(rest).unwrap_or_else(|| rest.to_owned()))
+}
+
+
+fn header_path_is_secret(root: &Path, path: &str) -> bool {
+    secret_path(root, path) || path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).is_some_and(|path| secret_path(root, path))
+}
+
+
+fn without_secret_pull_patch(root: &Path, mut reply: Value) -> Value {
+    let Some(patch) = reply["patch"].as_str() else { return reply };
+    let (patch, hidden) = without_secret_patches(root, patch);
+    if hidden > 0 {
+        reply["patch"] = json!(patch);
+        reply["hiddenSecrets"] = json!(hidden);
+    }
+    reply
+}
+
+
+fn hard_linked_pull_patch() -> Value {
+    json!({"patch": "", "truncated": false, "hiddenSecrets": 1})
+}
+
 
 fn bounded_diff(mut diff: String, truncated: bool) -> (String, bool) {
     const MARKER: &str = "\n…[cut on the host to fit a remote diff]";
@@ -2518,7 +3129,7 @@ fn live_run(agent: &crate::RunningAgent) -> Result<LiveRun> {
 /// already omits drafts and architect workers; mirrors are filtered and bot workspaces tagged here.
 fn tasks_list(state: &AppState, limit: usize) -> Result<Value> {
     let (last_event_by_session, pending_by_session) = {
-        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         let mut last_event = HashMap::new();
         let mut pending = HashMap::new();
         for (session_id, agent) in agents.iter() {
@@ -2662,7 +3273,7 @@ fn fit_project_icons(icons: impl IntoIterator<Item = (String, Option<String>)>) 
 /// not tasks here (deleted, or never were), so the viewer stops waiting on them.
 fn subscribed_tasks(state: &AppState, ids: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let (active_runs, pending_by_session) = {
-        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         let mut active_runs = HashMap::new();
         let mut pending = HashMap::new();
         for id in ids {
@@ -3003,6 +3614,25 @@ pub(crate) fn fit_list(list: &mut Vec<Value>, budget: usize) {
     list.truncate(keep);
 }
 
+/// A harness's install path as a phone may see it (Round 19): `~/…` under the home folder,
+/// else only the file name, so `providers.list` (View) names no absolute local path.
+pub(crate) fn phone_provider_path(path: &str, home: Option<&Path>) -> String {
+    let path = Path::new(path);
+    if let Some(rest) = home.filter(|home| home.as_os_str().len() > 1).and_then(|home| path.strip_prefix(home).ok()) {
+        return format!("~/{}", rest.to_string_lossy());
+    }
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Rewrites every provider row's `path` with [`phone_provider_path`].
+pub(crate) fn phone_provider_paths(providers: &mut Value, home: Option<&Path>) {
+    for row in providers.as_array_mut().into_iter().flatten() {
+        if let Some(path) = row.get("path").and_then(Value::as_str).map(|path| phone_provider_path(path, home)) {
+            row["path"] = json!(path);
+        }
+    }
+}
+
 /// Trims the longest model lists until the provider list fits one reply.
 pub(crate) fn fit_providers(providers: &mut Value) {
     while providers.to_string().len() > PAGE_BUDGET {
@@ -3072,6 +3702,33 @@ pub(crate) fn follow(app: &tauri::AppHandle, device: &str, session_id: &str) {
     }
     subscriber.sessions.insert(session_id.to_owned());
     inner.journal.watch(session_id);
+}
+
+/// Drops the subscriptions of `devices`, whose grant no longer lets them view tasks here:
+/// their buffered events go, and team rows nobody else follows are forgotten. True if any went.
+pub(crate) fn drop_subscriptions(inner: &mut super::Inner, devices: &[String]) -> bool {
+    let before = inner.subscribers.len();
+    inner.subscribers.retain(|id, _| !devices.contains(id));
+    let dropped = inner.subscribers.len() < before;
+    if dropped {
+        forget_unfollowed_teams(inner);
+    }
+    dropped
+}
+
+/// A device's grant here changed to one that may not view tasks (ungranted, blocked): it stops
+/// getting the events of the tasks it subscribed to at once, not when the subscription expires.
+pub(crate) fn unsubscribe(app: &tauri::AppHandle, device: &str) {
+    let state = remote(app);
+    let mut inner = state.lock();
+    drop_subscriptions(&mut inner, &[device.to_owned()]);
+}
+
+/// Splits a flush's batches into those whose device may still view tasks here and the ids of
+/// those that may not. Check the current local grants again at every flush.
+fn split_permitted<A, B>(batches: Vec<(String, A, B)>, mut allowed: impl FnMut(&str) -> bool) -> (Vec<(String, A, B)>, Vec<String>) {
+    let (kept, refused): (Vec<_>, Vec<_>) = batches.into_iter().partition(|(device, _, _)| allowed(device));
+    (kept, refused.into_iter().map(|(device, _, _)| device).collect())
 }
 
 /// Drops expired subscribers and devices no longer in presence; true if any remain.
@@ -3175,7 +3832,10 @@ async fn sweep_later(app: tauri::AppHandle, mut delay: Duration) {
 /// Run ends are journaled as `kind: "run.finished"` entries carrying the frame's fields; the
 /// live `run.finished` frame carries the same object, `seq` included.
 fn journal_and_enqueue(inner: &mut super::Inner, session_id: &str, mut value: Value, queue: Queue) -> Option<Duration> {
-    let subscribed = followed(inner, session_id)?;
+    let Some(subscribed) = followed(inner, session_id) else {
+        inner.journal.unseen(session_id);
+        return None;
+    };
     if queue == Queue::Settled && inner.subscribers.values().any(|s| s.finished.iter().any(|item| item["sessionId"] == session_id)) {
         return None;
     }
@@ -3252,6 +3912,13 @@ async fn flush(app: tauri::AppHandle, delay: Duration) {
         inner.flushed_at = Some(paid_until(now, inner.flush_frames, counted));
         (inner.journal.epoch.clone(), batches, now, counted)
     };
+    // Outside the Inner lock: the grant check takes it itself.
+    let (batches, refused) = split_permitted(batches, |device| super::grants::scope_name(&app, device).is_some());
+    if !refused.is_empty() {
+        let state = remote(&app);
+        drop_subscriptions(&mut state.lock(), &refused);
+        super::diagnostics::record("subscriber.ungranted", format!("{} subscription(s) dropped: the device may no longer view tasks here", refused.len()));
+    }
     let mut sent = 0u32;
     // Read after the run end has settled its team (architect::completed follows it), so a
     // team whose workers carry on reports the run's task as still running.
@@ -3270,6 +3937,11 @@ async fn flush(app: tauri::AppHandle, delay: Duration) {
     };
     let mut amended = HashMap::new();
     for (device, mut events, mut finished) in batches {
+        // Team-state lookup above may await: recheck a grant changed during that wait.
+        if super::grants::scope_name(&app, &device).is_none() {
+            unsubscribe(&app, &device);
+            continue;
+        }
         for data in finished.iter_mut().filter(|data| data.get("team").is_none()) {
             let team = data["sessionId"].as_str().and_then(|id| teams.get(id));
             shape_finished(data, team);
@@ -3362,6 +4034,67 @@ fn cut_to(message: &mut Value, max: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_refuse_windows_spellings_of_the_git_folder() {
+        for bad in [".git", ".GIT/config", ".git./config", ".git ", ".git. . /HEAD", "GIT~1/config", "a/git~1", ".git::$INDEX_ALLOCATION/config", "Git~1."] {
+            assert!(path_param(&json!({"path": bad}), "path").is_err(), "{bad}");
+        }
+        for good in ["src/.gitignore", "git~10", ".github/x.yml", "a.git/b", "git/x", "notes/git~1x"] {
+            assert_eq!(path_param(&json!({"path": good}), "path").unwrap().as_deref(), Some(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn paths_never_reach_into_git_in_any_case() {
+        for path in [".git/config", "a/.GIT/hooks/pre-commit", ".Git", "x/.gIt/HEAD", "../x", "/etc/passwd"] {
+            assert!(path_param(&json!({"path": path}), "path").is_err(), "{path}");
+        }
+        assert_eq!(path_param(&json!({"path": "src/.gitignore"}), "path").unwrap().as_deref(), Some("src/.gitignore"));
+    }
+
+    #[test]
+    fn remote_workspace_paths_use_the_non_bot_guard() {
+        let source = include_str!("host.rs");
+        for name in ["task_root", "optional_pull", "detect_pull"] {
+            let start = source.find(&format!("async fn {name}(")).unwrap();
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("workspace_session_from(&store"), "{name}");
+            assert!(!body.contains("local_session_from("), "{name}");
+        }
+        let start = source.find("async fn linked_pull(").unwrap();
+        let body = &source[start..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("optional_pull(state, session_id)"));
+    }
+
+    #[test]
+    fn bot_conversations_remain_available_but_their_workspaces_are_refused() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-workspace-{}", crate::storage::id()));
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let (desktop, _) = crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, "Scout").unwrap();
+        assert!(local_session_from(&store, &desktop).is_ok());
+        assert_eq!(workspace_session_from(&store, &desktop).err().as_deref(), Some(BOT_WORKSPACE_REFUSED));
+        let project = store.add_project(&plain).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        assert!(workspace_session_from(&store, &session.id).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+
+    #[test]
+    fn remote_diff_filter_hides_secret_names_and_rename_sources() {
+        let root = std::path::Path::new(".");
+        let diff = "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-OLD\n+SECRET\ndiff --git a/config/.env.local b/notes.txt\nrename from config/.env.local\nrename to notes.txt\ndiff --git a/plain.txt b/plain.txt\n--- a/plain.txt\n+++ b/plain.txt\n@@ -1 +1 @@\n-before\n+after\n";
+        let (filtered, hidden) = without_secret_patches(root, diff);
+        assert_eq!(hidden, 2);
+        assert!(!filtered.contains("SECRET") && !filtered.contains("notes.txt"));
+        assert!(filtered.contains("+after"));
+        assert_eq!(hard_linked_pull_patch()["hiddenSecrets"], 1);
+    }
     use super::*;
 
     fn worker_fixture(id: &str, status: &str) -> crate::architect::Worker {
@@ -3468,6 +4201,51 @@ mod tests {
             started_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_500,
         }
+    }
+
+    #[test]
+    fn a_team_snapshot_carries_council_and_a_reviewer_carries_its_seat() {
+        let mut team = team_fixture(vec![worker_fixture("w1", "running"), worker_fixture("w2", "completed")]);
+        // Off: explicit nulls and a false, so a phone can tell "off" from "an old host that omits it".
+        let reply = remote_team_reply(&team);
+        assert_eq!(reply["team"]["council"], Value::Null);
+        assert_eq!(reply["team"]["councilStatus"], Value::Null);
+        assert_eq!(reply["team"]["councilAccepted"], json!(false));
+        assert_eq!(reply["team"]["workers"][0]["council"], Value::Null, "an ordinary worker has no seat");
+
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.5, max_rounds: 10, reviewers: 3, reviewer_bot_ids: vec!["private-bot-id".into()], ..Default::default() });
+        team.council_status = Some(crate::architect::CouncilStatus {
+            state: "asking".into(), round: 2, lowest: Some(8.25), target: 9.5, stale: false,
+            notice: Some("The lead is asking how to continue.".into()),
+        });
+        team.council_since = 100;
+        team.council_accepted = None;
+        team.workers[1].council = Some(crate::architect::CouncilSeat { round: 2, lens: "security".into(), score: Some(8.25), started_at: 1_700_000_000_000, ..Default::default() });
+        let reply = remote_team_reply(&team);
+        assert_eq!(reply["team"]["council"], json!({"target": 9.5, "maxRounds": 10, "reviewers": 3}));
+        assert_eq!(reply["team"]["councilStatus"], json!({"state": "asking", "round": 2, "lowest": 8.25, "target": 9.5, "stale": false, "notice": "The lead is asking how to continue."}));
+        assert_eq!(reply["team"]["councilAccepted"], json!(false));
+        assert_eq!(reply["team"]["workers"][1]["council"], json!({"round": 2, "lens": "security", "score": 8.25, "startedAt": 1_700_000_000_000i64}));
+        assert_eq!(reply["team"]["workers"][0]["council"], Value::Null);
+
+        // Once the user accepts this cycle, the phone stops offering Accept.
+        team.council_accepted = Some(team.council_since);
+        assert_eq!(remote_team_reply(&team)["team"]["councilAccepted"], json!(true));
+    }
+
+    #[test]
+    fn a_council_notice_is_cut_to_fit_the_snapshot() {
+        let mut team = team_fixture(vec![worker_fixture("w1", "running")]);
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 0, ..Default::default() });
+        team.council_status = Some(crate::architect::CouncilStatus {
+            state: "asking".into(), round: 1, lowest: None, target: 9.0, stale: true, notice: Some("notice ".repeat(2048)),
+        });
+        let reply = remote_team_reply(&team);
+        assert!(reply.to_string().len() <= PAGE_BUDGET);
+        let notice = reply["team"]["councilStatus"]["notice"].as_str().unwrap();
+        // `bounded_text` cuts at the limit and then appends its marker, so the tail is the marker.
+        assert!(notice.ends_with("[Truncated]"), "{}", &notice[notice.len().saturating_sub(40)..]);
+        assert!(notice.len() < 2048, "cut from a much longer notice: {}", notice.len());
     }
 
     #[test]
@@ -3867,6 +4645,31 @@ mod tests {
     }
 
     #[test]
+    fn hello_advertises_only_active_methods_and_their_real_grants() {
+        let reply = hello_reply("9.9.9", false, "view");
+        assert_eq!(reply["protocol"], 2);
+        assert_eq!(reply["access"], "view");
+        assert_eq!(reply["limits"]["maxBatch"], MAX_BATCH_CALLS);
+        let methods: Vec<&str> = reply["methods"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+        assert_eq!(methods.len(), METHODS.len() + 1);
+        assert_eq!(methods.iter().collect::<std::collections::HashSet<_>>().len(), methods.len());
+        for method in METHODS.into_iter().chain(["host.hello"]) {
+            assert!(methods.contains(&method), "{method}");
+            assert_eq!(reply["methodAccess"][method], crate::remote::grants::method_access(method));
+        }
+        assert_eq!(reply["methodAccess"]["host.hello"], "view");
+        assert_eq!(reply["methodAccess"]["slash.resolve"], "control");
+        assert_eq!(reply["methodAccess"]["terminal.list"], "full");
+        assert_eq!(reply["fullAccessSwitch"], json!(["terminal.list"]));
+        assert!(!methods.contains(&"terminal.open"));
+        assert!(!reply["features"].as_array().unwrap().contains(&json!("remoteFullAccess")));
+        assert!(hello_reply("9.9.9", true, "full")["features"].as_array().unwrap().contains(&json!("remoteFullAccess")));
+        assert!(is_method("host.hello") && is_read_only_method("host.hello"));
+        assert_eq!(parse(true, "host.hello", &json!({})), Ok(Call::Hello));
+        assert_eq!(parse(false, "host.hello", &json!({})), Err(OFF.into()));
+    }
+
+    #[test]
     fn everything_is_refused_while_hosting_is_off() {
         for method in METHODS {
             assert_eq!(parse(false, method, &json!({"sessionId": "s", "text": "hi", "requestId": "r", "approve": true})), Err(OFF.to_string()));
@@ -3922,6 +4725,70 @@ mod tests {
             assert!(parse(true, gone, &json!({})).is_err(), "{gone}");
         }
         assert!(valid_id(&"a".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn a_remote_start_without_full_access_never_gets_the_default_team() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        // A saved default team that new tasks inherit.
+        let library = json!({"enabled": true, "lastSetup": {"architect": {"provider": "codex", "model": "default", "reasoningEffort": null}, "config": {"auto": true, "workers": [], "catalog": [{"id": "a", "name": "A", "provider": "codex", "model": "default", "reasoningEffort": null}], "maxParallel": 0, "maxRounds": 8, "maxAssignments": 24, "workspace": "shared", "summaryLimit": 3072}}, "activeProfileId": null, "profiles": []});
+        store.db.execute("INSERT OR REPLACE INTO architect_library(id,content) VALUES(1,?1)", [library.to_string()]).unwrap();
+        let params = json!({"projectId": project.id, "prompt": "Fix the parser.", "provider": "codex", "model": "default"});
+        let leads_team = |sid: &str| crate::architect::leads_team(&store, sid).unwrap();
+        for (full_access, team) in [(false, false), (true, true)] {
+            let Call::Start(start) = cap_mode(parse(true, "task.start", &params).unwrap(), full_access).unwrap() else { panic!("not a start") };
+            assert_eq!(start.team, team);
+            let task = start::create_task(&store, &project.id, &start).unwrap();
+            assert_eq!(leads_team(&task.id), team, "full access for remote tasks: {full_access}");
+            if !team {
+                // A plain task: nothing it runs can dispatch a worker.
+                assert!(allow_remote_team(&store, &task.id, false).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_team_lead_takes_no_remote_prompt_or_resume_without_full_access() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        // An Ask lead: its own mode passes the task-mode rule, but its workers run in full access.
+        let lead = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let plain = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        assert!(allow_task_mode(&lead.mode, None, false).is_ok());
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&lead.id]).unwrap();
+        // task.send, task.steer and task.teamResume all pass this gate.
+        assert_eq!(allow_remote_team(&store, &lead.id, false), Err(TEAM_NEEDS_FULL_ACCESS.into()));
+        assert!(allow_remote_team(&store, &lead.id, true).is_ok(), "allowed with full access for remote tasks");
+        assert!(allow_remote_team(&store, &plain.id, false).is_ok(), "a task without a team is unaffected");
+    }
+
+    #[test]
+    fn a_bot_thread_that_leads_a_team_takes_no_remote_prompt_without_full_access() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-team-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        assert!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, false).is_ok(), "no thread yet, no team");
+        let (desktop, _) = crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, "Scout · You").unwrap();
+        crate::bots::thread_session(&store, &bot, "schedule", "schedule", "Scout · Scheduled work").unwrap();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&desktop]).unwrap();
+        assert_eq!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, false), Err(TEAM_NEEDS_FULL_ACCESS.into()));
+        assert!(allow_remote_bot_team(&store, &bot.id, crate::bots::DESKTOP, true).is_ok(), "allowed with the switch");
+        assert!(allow_remote_bot_team(&store, &bot.id, "schedule", false).is_ok(), "the schedule thread leads no team");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A phone without the switch may still cancel or decline a lead's question, but not answer it.
+    #[test]
+    fn only_cancelling_or_declining_a_question_skips_the_team_gate() {
+        for stop in [json!({"action": "cancel", "content": null}), json!({"action": "decline", "content": null}), json!({"answers": {}})] {
+            assert!(declines_input(&stop), "{stop}");
+        }
+        for answer in [json!({"action": "accept", "content": {"a": 1}}), json!({"action": "accept"}), json!({"answers": {"q": {"answers": ["Ship it"]}}}), json!("free text"), json!(null), json!({"action": "accept", "answers": {}})] {
+            assert!(!declines_input(&answer), "{answer}");
+        }
     }
 
     #[test]
@@ -4123,6 +4990,69 @@ mod tests {
     }
 
     #[test]
+    fn ledger_totals_sum_recent_hours_by_provider() {
+        let ledger = json!({
+            "models": [{"provider": "claude"}, {"provider": "codex"}],
+            "rows": [[100, 0, 10, 1, 2, 5, 0.5, 0.0], [99, 0, 10, 0, 0, 5, 0.5, 0.0], [70, 1, 1, 0, 0, 1, 0.1, 0.0], [76, 1, 5, 0, 0, 5, 0.1, 0.0], [100, 9, 1, 1, 1, 1, 1.0, 0.0]],
+        });
+        let day = ledger_totals(&ledger, 100, 24);
+        assert_eq!(day["claude"]["input"], 20);
+        assert_eq!(day["claude"]["output"], 10);
+        assert!((day["claude"]["cost"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(day.get("codex").is_none());
+        // Hour 76 is exactly 24 hours old: in the week, out of the day.
+        assert_eq!(ledger_totals(&ledger, 100, 168)["codex"]["input"], 6);
+    }
+
+    #[test]
+    fn restored_remote_methods_are_bounded_and_classified() {
+        assert_eq!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"/review"})), Ok(Call::SlashResolve { session_id: "s".into(), text: "/review".into() }));
+        assert!(parse(true, "slash.resolve", &json!({"sessionId":"s","text":"plain text"})).is_err());
+        assert!(parse(true, "slash.resolve", &json!({"text":"/review"})).is_err());
+        assert_eq!(parse(true, "terminal.list", &json!({})), Ok(Call::TerminalList));
+        assert!(!is_read_only_method("slash.resolve"));
+        assert!(is_read_only_method("slash.list"));
+        assert_eq!(parse(true, "slash.list", &json!({"sessionId":"s","force":true})), Ok(Call::SlashList { session_id: "s".into(), force: true }));
+        assert!(parse(true, "slash.list", &json!({"sessionId":"s","force":"yes"})).is_err());
+        assert_eq!(parse(true, "usage.get", &json!({})), Ok(Call::UsageGet { session_id: None, refresh: false }));
+        assert!(parse(true, "usage.get", &json!({"sessionId":"invalid id"})).is_err());
+        assert!(parse(true, "usage.get", &json!({"refresh":1})).is_err());
+        assert!(is_read_only_method("usage.get"));
+        assert!(is_read_only_method("terminal.list"));
+        assert!(parse(false, "terminal.list", &json!({})).is_err());
+        let excluded = Refused { sessions: vec!["mirror".into()], roots: vec![PathBuf::from("bots/private")] };
+        assert!(excluded.hides(Some("mirror"), "ordinary"));
+        assert!(excluded.hides(None, "bots/private/child"));
+        assert!(!excluded.hides(Some("local"), "ordinary"));
+        let source = include_str!("host.rs");
+        let listing = source.split("Call::TerminalList => {").nth(1).unwrap();
+        assert!(listing.find("if !full_access").unwrap() < listing.find("crate::terminal::output_list()").unwrap());
+    }
+
+    #[test]
+    fn orchestration_respond_is_validated_and_requires_a_full_device_grant() {
+        let method = "orchestration.respond";
+        assert!(is_method(method));
+        assert!(!is_read_only_method(method));
+        assert_eq!(super::super::grants::method_access(method), "full");
+        assert_eq!(hello_reply("9.9.9", false, "full")["methodAccess"][method], "full");
+        let decline = json!({"requestId":"r1","accept":false});
+        assert_eq!(parse(true, method, &decline).unwrap().method_name(), method);
+        assert!(parse(false, method, &decline).is_err());
+        let accept = json!({"requestId":"r1","accept":true,"deviceId":"d1","access":"ask"});
+        assert_eq!(parse(true, method, &accept).unwrap().method_name(), method);
+        for invalid in [
+            json!({"requestId":"r1"}),
+            json!({"requestId":"r1","accept":true,"access":"ask"}),
+            json!({"requestId":"r1","accept":true,"deviceId":"d1","access":"owner"}),
+            json!({"requestId":"bad id","accept":false}),
+        ] {
+            assert!(parse(true, method, &invalid).is_err(), "{invalid}");
+        }
+        assert!(parse(true, "batch", &json!({"calls":[{"method":method,"params":accept}]})).is_err());
+    }
+
+    #[test]
     fn read_only_request_classification_is_explicit() {
         for method in [
             "tasks.list", "task.messages", "task.changes", "task.diff", "task.pull", "task.pullDiff",
@@ -4194,7 +5124,7 @@ mod tests {
 
     #[test]
     fn concurrent_pull_misses_for_the_same_key_share_a_flight() {
-        let key = PullFlightKey::Detail("flight-test-task".into(), 101);
+        let key = PullFlightKey::Detail(("flight-test-task".into(), "owner/repo".into(), 101, crate::workspace::Trust::phone(false)));
         let first = pull_flight(key.clone());
         let second = pull_flight(key);
         assert!(Arc::ptr_eq(&first, &second));
@@ -4310,6 +5240,31 @@ mod tests {
     }
 
     #[test]
+    fn a_device_whose_grant_no_longer_allows_viewing_loses_its_subscription() {
+        let now = Instant::now();
+        let subscribed = |session: &str| Subscriber {
+            until: Some(now + SUBSCRIPTION),
+            sessions: [session.to_owned()].into_iter().collect(),
+            events: vec![json!({"sessionId": session, "kind": "text"})],
+            ..Default::default()
+        };
+        let mut inner = super::super::Inner::default();
+        inner.subscribers.insert("ungranted".into(), subscribed("s1"));
+        inner.subscribers.insert("granted".into(), subscribed("s2"));
+        // At flush: the ungranted device's events are not sent, and its subscription is dropped.
+        let batches = vec![("ungranted".to_owned(), vec![1], ()), ("granted".to_owned(), vec![2], ())];
+        let (kept, refused) = split_permitted(batches, |device| device == "granted");
+        assert_eq!(kept, vec![("granted".to_owned(), vec![2], ())]);
+        assert_eq!(refused, vec!["ungranted".to_owned()]);
+        assert!(drop_subscriptions(&mut inner, &refused));
+        assert!(!inner.subscribers.contains_key("ungranted"));
+        assert!(inner.subscribers.contains_key("granted"));
+        // Nothing left to drop is a no-op.
+        assert!(!drop_subscriptions(&mut inner, &refused));
+        assert!(inner.subscribers.values().all(|s| !s.sessions.contains("s1")));
+    }
+
+    #[test]
     fn access_is_checked_when_a_request_runs() {
         let mut inner = super::super::Inner {
             devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }],
@@ -4332,6 +5287,18 @@ mod tests {
         assert_eq!(fresh_request(&mut inner, &request("nonce-0000000000000003"), now), Ok(()));
         assert!(fresh_request(&mut inner, &request("nonce-0000000000000003"), now + 90_000).is_err(), "replayed or stale");
         assert!(fresh_request(&mut inner, &request("nonce-0000000000000004"), now + 90_000).is_err(), "stale on arrival");
+    }
+
+    #[test]
+    fn remote_start_trust_is_host_authorized_not_wire_authorized() {
+        let params = json!({"projectId":"p1","prompt":"test","provider":"codex","model":"default","fullAccess":true,"full_access":true,"team":true});
+        let Call::Start(parsed) = parse(true, "task.start", &params).unwrap() else { panic!("not a start") };
+        assert!(!parsed.full_access && !parsed.team);
+        for full_access in [false, true] {
+            let Call::Start(start) = cap_mode(parse(true, "task.start", &params).unwrap(), full_access).unwrap() else { panic!("not a start") };
+            assert_eq!(start.full_access, full_access);
+            assert_eq!(start.team, full_access);
+        }
     }
 
     #[test]
@@ -4437,6 +5404,62 @@ mod tests {
         journal.record("c", event("c", "tool", "x"), false).unwrap();
         assert_eq!(journal.missed("c", 2, REPLAY_BUDGET, true), Missed::Gap);
         assert!(matches!(journal.missed("c", 4, REPLAY_BUDGET, true), Missed::Events { events, .. } if events.len() == 1));
+    }
+
+    #[test]
+    fn each_agent_event_names_its_tasks_previous_event_so_a_viewer_sees_a_gap() {
+        let mut journal = Journal::default();
+        let mut tasks = vec![json!({"sessionId": "a"}), json!({"sessionId": "b"})];
+        journal.resume(&mut tasks, &HashMap::new(), None, REPLAY_BUDGET);
+        assert_eq!(tasks[0]["seq"], 0, "the subscribe's position");
+        let first = journal.record("a", event("a", "text", "x"), true).unwrap();
+        assert_eq!((first["seq"].as_u64(), first["prev"].as_u64()), (Some(1), Some(0)), "the first follows the subscribe's position");
+        journal.record("b", event("b", "tool", "ls"), true).unwrap();
+        let second = journal.record("a", event("a", "tool", "pwd"), true).unwrap();
+        assert_eq!((second["seq"].as_u64(), second["prev"].as_u64()), (Some(3), Some(1)), "another task's events don't count");
+        // A run end goes in its own frame after the events flushed with it: it is not chained,
+        // so the event after it still names the last agent event.
+        let end = journal.record("a", json!({"sessionId": "a", "kind": "run.finished", "text": ""}), true).unwrap();
+        assert!(end.get("prev").is_none());
+        let after = journal.record("a", event("a", "status", "idle"), true).unwrap();
+        assert_eq!(after["prev"], 3);
+        // A ring recorded again from a later point says so: its first event follows that point.
+        let mut fresh = Journal { seq: 41, ..Default::default() };
+        let late = fresh.record("c", event("c", "text", "x"), true).unwrap();
+        assert_eq!((late["seq"].as_u64(), late["prev"].as_u64()), (Some(42), Some(41)));
+        // A replay keeps each event's `prev`, a joined delta the first one's.
+        journal.record("a", event("a", "text", "1"), true).unwrap();
+        journal.record("a", event("a", "text", "2"), true).unwrap();
+        let Missed::Events { events, .. } = journal.missed("a", 5, REPLAY_BUDGET, true) else { panic!("no gap") };
+        assert_eq!((events.len(), events[0]["seq"].as_u64(), events[0]["prev"].as_u64()), (1, Some(7), Some(5)));
+    }
+
+    #[test]
+    fn a_ring_made_again_after_a_sweep_follows_on_from_where_the_task_left_off() {
+        let mut journal = Journal::default();
+        let first = journal.record("a", event("a", "text", "x"), true).unwrap();
+        journal.record("a", json!({"sessionId": "a", "kind": "run.finished", "text": ""}), true).unwrap();
+        for _ in 0..5 {
+            journal.record("b", event("b", "tool", "ls"), true).unwrap();
+        }
+        journal.sweep(Instant::now() + JOURNAL_IDLE + Duration::from_secs(1));
+        assert!(!journal.rings.contains_key("a"), "a's ring was swept");
+        // The thread stayed open: its next event names a's last one, not the current seq.
+        let next = journal.record("a", event("a", "text", "again"), true).unwrap();
+        assert_eq!(next["prev"], first["seq"]);
+        // A viewer that saw the run end replays with no gap.
+        assert!(matches!(journal.missed("a", 2, REPLAY_BUDGET, true), Missed::Events { events, .. } if events.len() == 1));
+
+        // An event nobody numbered while the ring was gone: the next one can't vouch for it.
+        let mut journal = Journal::default();
+        journal.record("c", event("c", "text", "x"), true).unwrap();
+        journal.record("c", json!({"sessionId": "c", "kind": "run.finished", "text": ""}), true).unwrap();
+        journal.record("d", event("d", "text", "y"), true).unwrap();
+        journal.sweep(Instant::now() + JOURNAL_IDLE + Duration::from_secs(1));
+        assert!(journal.record("c", event("c", "text", "unseen"), false).is_none());
+        let later = journal.record("c", event("c", "text", "z"), true).unwrap();
+        assert_eq!(later["prev"], 3, "starts at the seq it was made at");
+        assert_eq!(journal.missed("c", 2, REPLAY_BUDGET, true), Missed::Gap);
     }
 
     #[test]
@@ -4946,4 +5969,75 @@ mod tests {
         assert_eq!(before["hasOlder"], true);
         assert_eq!(before["hasMore"], true);
     }
+    /// Round 19: `providers.list` names no absolute local path.
+    #[test]
+    fn provider_paths_are_home_relative_or_file_names() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(phone_provider_path("/Users/someone/.local/bin/claude", Some(home)), "~/.local/bin/claude");
+        assert_eq!(phone_provider_path("/opt/homebrew/bin/codex", Some(home)), "codex");
+        assert_eq!(phone_provider_path("/Users/someone2/bin/gemini", Some(home)), "gemini", "a component match, not a prefix");
+        assert_eq!(phone_provider_path("/usr/bin/kimi", None), "kimi");
+        let mut rows = json!([{"id": "claude", "path": "/Users/someone/bin/claude"}, {"id": "codex", "path": null}, {"id": "x"}]);
+        phone_provider_paths(&mut rows, Some(home));
+        assert_eq!(rows, json!([{"id": "claude", "path": "~/bin/claude"}, {"id": "codex", "path": null}, {"id": "x"}]));
+        let source = include_str!("host.rs");
+        let call = &source[source.find("Call::Providers { force } => {").unwrap()..];
+        assert!(call[..call.find("Ok(providers)").unwrap()].contains("phone_provider_paths(&mut providers"));
+    }
+
+
+    /// Round 23: `task.pullMerge` runs in the background lane, so a retry arriving while the
+    /// first merge runs is refused instead of merging twice; the claim ends with the call.
+    #[test]
+    fn one_pull_merge_per_task_runs_at_a_time() {
+        let first = claim_merge("merge-s1").unwrap();
+        assert_eq!(claim_merge("merge-s1").err().as_deref(), Some(MERGE_RUNNING));
+        let other = claim_merge("merge-s2").expect("another task's merge runs beside it");
+        drop(first);
+        drop(claim_merge("merge-s1").expect("free again once the first ends"));
+        drop(other);
+        let source = include_str!("host.rs");
+        let call = &source[source.find("Call::PullMerge { session_id, method } => {").unwrap()..];
+        let call = &call[..call.find("Ok(json!({}))").unwrap()];
+        assert!(call.find("claim_merge(&session_id)?").unwrap() < call.find("crate::github_pull::merge_as(").unwrap());
+    }
+
+    #[test]
+    fn a_pull_fetch_started_before_an_invalidation_is_not_cached() {
+        let mut cache = PullCache::default();
+        let before = cache.generation("task");
+        assert!(cache.may_store("task", before), "nothing invalidated: store");
+        store_pull_entry(&mut cache.details, ("task".to_owned(), "owner/repo".into(), 7, crate::workspace::Trust::phone(false)), json!({"number": 7}));
+        let other = cache.generation("other");
+        cache.invalidate("task");
+        assert!(cache.details.is_empty(), "invalidate clears the task's entries");
+        assert!(!cache.may_store("task", before), "a fetch from before the invalidation is dropped");
+        assert!(cache.may_store("other", other), "another task is unaffected");
+        let after = cache.generation("task");
+        assert!(cache.may_store("task", after), "a fetch started afterwards stores");
+        cache.invalidate("task");
+        assert!(!cache.may_store("task", after), "each invalidation bumps it again");
+        let source = include_str!("host.rs");
+        for name in ["async fn pull_detail_cached(", "async fn pull_diff_cached("] {
+            let body = &source[source.find(name).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let read = body.find("cache.generation(session_id)").expect(name);
+            assert!(read < body.find("crate::blocking(").unwrap(), "{name}: read before fetching");
+            assert!(body.contains("if cache.may_store(session_id, started)"), "{name}: store only if unchanged");
+        }
+    }
+
+
+    #[test]
+    fn remote_pull_cache_separates_repository_and_trust() {
+        let mut cache = PullCache::default();
+        let key = ("task".to_owned(), "up/stream".to_owned(), 7, crate::workspace::Trust::phone(false));
+        store_pull_entry(&mut cache.details, key.clone(), json!({"number": 7}));
+        assert!(cached_pull_entry(&mut cache.details, &key).is_some());
+        assert!(cached_pull_entry(&mut cache.details, &("task".into(), "me/fork".into(), 7, crate::workspace::Trust::phone(false))).is_none());
+        assert!(cached_pull_entry(&mut cache.details, &("task".into(), "up/stream".into(), 7, crate::workspace::Trust::phone(true))).is_none());
+        cache.invalidate("task");
+        assert!(cached_pull_entry(&mut cache.details, &key).is_none());
+    }
+
 }

@@ -1,6 +1,37 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('bot collaboration', () => {
+
+  test('parallel preview lists wait for the same populated sample channel', async ({ page }) => {
+    await page.goto('/tests/fixtures/bot-manifests.html?bots=sample');
+    const result = await page.evaluate(async () => {
+      // Import the isolated mock without mounting the main app or its reload handlers.
+      const { invokeBots } = await import('/src/preview-bots.ts');
+      let projects = 0;
+      const host = {
+        addProject: (name: string) => ({ id: `project-${++projects}`, name, path: `/preview/${name}` }),
+        emit: () => {},
+        invoke: async <T,>(command: string, args: Record<string, any>): Promise<T> => {
+          if (command === 'create_session') return { id: args.projectId } as T;
+          if (command === 'get_messages') return { messages: [] } as T;
+          return undefined as T;
+        },
+      };
+      const [bots, channels, concurrent] = await Promise.all([
+        invokeBots<any[]>('bots_list', {}, host),
+        invokeBots<any[]>('bot_shared_channels', {}, host),
+        invokeBots<any[]>('bot_shared_channels', {}, host),
+      ]);
+      return { ids: bots.map(bot => bot.id), channels, concurrent, projects };
+    });
+    expect(result.ids).toHaveLength(4);
+    expect(result.projects).toBe(4);
+    expect(result.channels).toHaveLength(1);
+    expect(result.channels[0].name).toBe('launch');
+    expect(result.channels[0].memberIds).toEqual(expect.arrayContaining(result.ids));
+    expect(result.concurrent).toEqual(result.channels);
+  });
+
   test('channel Council stays in a footer popover and fits desktop and narrow layouts', async ({ page }) => {
     await page.setViewportSize({ width: 1060, height: 780 });
     await page.goto('/tests/fixtures/bot-manifests.html');

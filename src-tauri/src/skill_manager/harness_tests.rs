@@ -116,14 +116,14 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
     );
     assert!(!items[0].switchable);
     let mut config = crate::providers::RunConfig {
-            reviewer_boundary: false,
-            reviewer_policy: None,
-            native_reviewer_host: None,
         session_id: "s".into(),
         provider: "codex".into(),
         model: "default".into(),
         reasoning_effort: None,
         mode: "ask".into(),
+        reviewer_boundary: false,
+        reviewer_policy: None,
+        native_reviewer_host: None,
         cwd: f.0.clone(),
         resume_id: None,
         prompt: "hello".into(),
@@ -132,6 +132,7 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
         goal: None,
         codex_settings: None,
         images: vec![],
+        no_fresh_resume_fallback: false,
     };
     apply_instructions(&mut config, &BTreeSet::from(["off".into()]));
     assert!(config.skill.is_none());
@@ -309,7 +310,7 @@ fn skill_manager_harness_payload_drops_deprecated_twins_and_notes_claude_console
         assert!(h.get("enforce").is_none(), "{id}");
         assert_eq!(
             h.get("consoleNote").and_then(|n| n.as_str()),
-            matches!(id, "claude" | "glm" | "mimo")
+            matches!(id, "claude" | "glm" | "mimo" | "alibaba")
                 .then_some("Typed /commands still run in the console"),
             "{id}"
         );

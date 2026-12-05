@@ -49,6 +49,7 @@ export class BtwPanel {
   private root?: HTMLElement;
   private messages: Message[] = [];
   private loadedFor = '';
+  private reloadGeneration = 0;
   private rowsKey = '';
   private frame = 0;
   private retry = 0;
@@ -91,9 +92,12 @@ export class BtwPanel {
   async reload(): Promise<void> {
     const sideId = this.loadedFor;
     if (!sideId) return;
+    // A later history request owns this panel, even when both reads target the same side thread.
+    const request = ++this.reloadGeneration;
+    const current = () => request === this.reloadGeneration && sideId === this.loadedFor;
     try {
       const page = await this.host.call<MessagePage>('get_messages', { sessionId: sideId });
-      if (sideId !== this.loadedFor) return;
+      if (!current()) return;
       // A sent message stays on screen until its saved copy arrives; once the run is over (or the
       // send failed) only saved messages remain.
       const running = this.host.running(sideId);
@@ -101,7 +105,7 @@ export class BtwPanel {
       this.messages = [...page.messages, ...pending];
       this.awaiting = false;
       this.update();
-    } catch (error) { this.awaiting = false; this.update(); this.host.report(error); }
+    } catch (error) { if (!current()) return; this.awaiting = false; this.update(); this.host.report(error); }
   }
   focus(): void { this.root?.querySelector<HTMLTextAreaElement>('.btw-input')?.focus(); }
   /** Shows a sent message until the saved one arrives. */

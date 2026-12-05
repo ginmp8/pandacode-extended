@@ -644,7 +644,9 @@ pub(crate) fn reconcile(app: &tauri::AppHandle) {
     if !links::on() {
         return;
     }
-    let running = app.state::<AppState>().agents.lock().map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
+    #[cfg(debug_assertions)]
+    debug_assert!(!crate::registry_locks::registry_held(), "startup recovery called with the agents registry locked");
+    let running = crate::registry_locks::lock_agents(&app.state::<AppState>().agents).map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
     match store(app).and_then(|db| Ok((recover_wakes(&db, &running)?, threads::unreported_parents(&db)?))) {
         Ok((links, parents)) => {
             links.into_iter().for_each(|session| wake_link(app, session));
@@ -790,8 +792,15 @@ pub(super) fn recover_wakes(store: &Store, running: &std::collections::HashSet<S
         }
     }
     // An answer already unread here (its wake was refused while the task was busy, say).
+    let mut local = store.db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NULL)"
+    ).map_err(|e| e.to_string())?;
     for session in links::answered_sessions() {
-        if !running.contains(&session) && !woken.contains(&session) {
+        // Only local tasks in this store can be woken. An answer for a deleted or
+        // mirrored task (or another store) cannot launch a local harness.
+        if !running.contains(&session) && !woken.contains(&session)
+            && local.query_row([&session], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?
+        {
             woken.push(session);
         }
     }

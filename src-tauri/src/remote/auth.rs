@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 pub(crate) const SIGNED_OUT: &str = "This computer was signed out of PandaCode Connect.";
 /// Sign-in refused because this device id is registered with another key (HTTP 409).
 pub(crate) const KEY_CHANGED: &str = "The relay has another key for this device.";
+/// Cloudflare challenged the request (`cf-mitigated`): the edge blocked it, the token is fine.
+/// Also the relay summary's last error for a challenged live connection (no `/`: diagnostics
+/// would scrub it as a path).
+pub(crate) const BLOCKED: &str = "The relay was blocked by a Cloudflare challenge. Try another network or turn off your VPN; details are in Settings → Remote access → Diagnostics.";
 const GITHUB: &str = "https://github.com";
 const LIMIT: usize = 1024 * 1024;
 
@@ -92,6 +96,7 @@ async fn request(build: &Build, token: Option<&str>, method: reqwest::Method, pa
     }
     let response = request.send().await.map_err(|e| if e.is_timeout() { "The relay did not answer in time.".to_string() } else { "Could not reach the relay. Check your connection.".to_string() })?;
     let status = response.status().as_u16();
+    let challenged = response.headers().contains_key("cf-mitigated");
     let bytes = response.bytes().await.map_err(|_| "The relay's response was cut off.")?;
     if bytes.len() > LIMIT {
         return Err("The relay sent a response that is too large.".into());
@@ -99,8 +104,51 @@ async fn request(build: &Build, token: Option<&str>, method: reqwest::Method, pa
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     match status {
         200..=299 => Ok(value),
+        _ if challenged => {
+            super::diagnostics::record("relay.blocked", format!("Cloudflare challenged {path} (HTTP {status})"));
+            Err(BLOCKED.into())
+        }
         401 if token.is_some() => Err(SIGNED_OUT.into()),
         409 if token.is_none() => Err(KEY_CHANGED.into()),
         _ => Err(value["error"].as_str().map(|error| format!("Relay: {}", error.chars().take(300).collect::<String>())).unwrap_or_else(|| format!("The relay returned HTTP {status}."))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loopback relay answering every request with `head` and a JSON error body.
+    async fn relay_answering(head: &'static str) -> Build {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let body = r#"{"error":"edge said no"}"#;
+                let _ = stream.write_all(format!("{head}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        Build { relay: format!("http://127.0.0.1:{port}"), client_id: "test".into() }
+    }
+
+    #[tokio::test]
+    async fn a_challenged_response_never_signs_out() {
+        let get = |build: Build| async move { relay(&build, "token", reqwest::Method::GET, "/v1/devices").await.unwrap_err().to_string() };
+        assert_eq!(get(relay_answering("HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge").await).await, BLOCKED);
+        assert_eq!(get(relay_answering("HTTP/1.1 401 Unauthorized\r\ncf-mitigated: challenge").await).await, BLOCKED);
+        assert_eq!(get(relay_answering("HTTP/1.1 401 Unauthorized").await).await, SIGNED_OUT);
+        assert_eq!(get(relay_answering("HTTP/1.1 403 Forbidden").await).await, "Relay: edge said no");
+        let register = relay_answering("HTTP/1.1 409 Conflict\r\ncf-mitigated: challenge").await;
+        let refused = request(&register, None, reqwest::Method::POST, "/v1/auth/github", Some(json!({}))).await.unwrap_err().to_string();
+        assert_eq!(refused, BLOCKED, "a challenged sign-in is not a key change");
     }
 }

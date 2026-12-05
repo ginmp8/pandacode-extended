@@ -1,3 +1,4 @@
+import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning } from './launch-restore';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { bindThreadReordering, syncRovingFocus, threadGroupRows } from './thread-order';
@@ -25,6 +26,7 @@ import './usage-limit.css';
 import './document-viewer.css';
 import './tool-trace.css';
 import './tool-cards.css';
+import './tool-images.css';
 import './trace-motion.css';
 import './action-dock.css';
 import './inset-shell.css';
@@ -38,7 +40,7 @@ import './voice-dictation.css';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
-import { initWakeups, openWakeComposer, scheduledMark, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
+import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
@@ -48,14 +50,18 @@ import { installedCatalog, setTeamRecency } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
-import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, replyHtml, timeHtml, watchReplies } from './turn-card';
+import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, replyHtml, replyOpen, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
+import { mountTileWindows } from './transcript-view';
+import { markupCache, turnIds, windowShort } from './transcript-rows';
+import { dispatchHeld, lastHandoff, markupShared, turnMessages, type HeldQueueHost } from './transcript-host';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
+import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
-import { call, chooseFolder, chooseSkillZip, preview, subscribe } from './bridge';
+import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
+import { call, chooseFolder, chooseSkillZip, preview, subscribe, webMode } from './bridge';
 import { jjChip, showJjPanel, type JjStatus } from './jj';
 import { $, button, escape, fileIcon, fileIconsReady, icon, isImeKey, markdown, markdownCache, markdownHtml, morph, showsHtml } from './dom';
 import { botAvatarHtml } from './bot-avatars';
@@ -67,10 +73,12 @@ import { starPanda } from './star-panda';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
-import { describeTool, kindIcon, summarizeTools, traceRowHtml } from './tool-trace';
+import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
+import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
 import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
@@ -87,6 +95,8 @@ import { Subagents } from './subagents';
 import { JevActivity } from './jev-activity';
 import { initializeSidebarResizing } from './sidebar-resize';
 import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
+// Apply the saved reading width before the lazy Settings import.
+import './reading-width';
 import { approvalBarHtml } from './approval-bar';
 import { decorateTranscript, initOrchestration, lineageSource, syncOrchestration } from './machine-orchestration';
 import { createThreadFind } from './thread-find';
@@ -104,9 +114,11 @@ import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
 import { createFileTabs } from './file-tabs';
+import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, decorateFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
+import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
 import { mountUpdatePill, startAppUpdates } from './app-updates';
 import { mountTextUndo } from './text-undo';
 import { projectIconHtml } from './project-icons';
@@ -115,10 +127,14 @@ import { createSearchPanel } from './search-panel';
 import { createTokenSaver } from './token-saver-panel';
 import { createCouncil } from './council-panel';
 import { acceptsCouncilSnapshot, councilNotice } from './council';
+import { cancelRequest, cancelSession, notifyEvent } from './notifications';
+import { workerActive } from './architect-worker-list';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
 import { attachmentChips, parseAttachments } from './message-attachments';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
-import { isMac, isWindows, shortcut } from './platform';
+import { isMac, shortcut } from './platform';
+import { isNetworkPath, MAX_RETRIES, NETWORK_PATH_ERROR, retryLater, toolImageCache, type ToolImageLoader } from './tool-images';
+import { attachToolImages, REVEAL_LABEL } from './tool-image-viewer';
 import { createGoalBanner, showGoalDialog, showCommandCenter, type GoalState, type GoalAction, type CommandPanel } from './command-center';
 import { LEAD_RETRY, teamActive, teamHeldUntil, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamConfig, type WorkerProfile } from './architect-types';
 import type { ArchitectView } from './architect';
@@ -147,8 +163,8 @@ type LiveEarlier = { turn: TranscriptTurn; tools: ToolActivity[] };
 /** Views this platform can show; the inspector's open tabs and selection persist across launches. */
 const INSPECTOR_AVAILABLE = INSPECTOR_VIEWS.filter(view => view !== 'vm' || isMac);
 let inspectorTabs = loadTabs(localStorage, INSPECTOR_AVAILABLE);
-/** Open files is the inspector's per-task editor view: shown only while the task has file tabs, never saved in the strip's order. */
-type PanelView = InspectorView | 'file';
+/** Open files live in their own floating editor, separate from inspector tabs. */
+type PanelView = InspectorView;
 const INSPECTOR_TITLES: Record<InspectorView, string> = { files: 'Files', search: 'Search', changes: 'Changes', browser: 'Browser', pull: 'Pull request', simulator: 'Simulators', vm: 'Virtual machines', design: 'Design', btw: 'By the way' };
 const INSPECTOR_TIPS: Partial<Record<InspectorView, string>> = { simulator: 'iOS & Android simulators', design: 'Design canvas', btw: 'By the way: a side thread' };
 const INSPECTOR_ICONS: Record<InspectorView, string> = { files: 'file', search: 'search', changes: 'branch', browser: 'globe', pull: 'pull', simulator: 'phone', vm: 'monitor', design: 'sketch', btw: 'chat' };
@@ -166,12 +182,12 @@ const state = {
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
-  attachments: [] as string[], drafts: new Map<string, string>(), defaultProvider: (localStorage.getItem('pandacode.defaultProvider') ?? localStorage.getItem('pandacode.provider') ?? 'claude') as ProviderId,
+  attachments: [] as string[], drafts: new PersistedDrafts(localStorage, Date.now, browserDraftTimer), defaultProvider: (localStorage.getItem('pandacode.defaultProvider') ?? localStorage.getItem('pandacode.provider') ?? 'claude') as ProviderId,
   browserAttachments: new Map<string, BrowserAttachment[]>(),
   moodboardAttachments: new Map<string, { id: string; projectId: string; name: string }[]>(),
   generation: 0, hasOlder: false,
   sharedChannelId: '', sharedChannelDetail: null as SharedChannelDetail | null, sharedChannelRequest: 0,
-  sharedChannelDrafts: new Map<string, string>(), sharedChannelLimits: new Map<string, number>(), sharedChannelFromBottom: null as number | null, sharedChannelScrollTop: 0, sharedChannelAtBottom: true, sharedChannelPosting: new Set<string>(), sharedChannelPostErrors: new Map<string, string>(),
+  sharedChannelLimits: new Map<string, number>(), sharedChannelFromBottom: null as number | null, sharedChannelScrollTop: 0, sharedChannelAtBottom: true, sharedChannelPosting: new Set<string>(), sharedChannelPostErrors: new Map<string, string>(),
 };
 let renderFrame = 0;
 /** Shows the open thread's scene behind the conversation (set once the sky mounts; `renderTranscript` calls it). */
@@ -214,6 +230,7 @@ let simulatorPanel: ReturnType<typeof import('./simulator').mountSimulator> | un
 let vmPanel: ReturnType<typeof import('./vm-panel').mountVmPanel> | undefined, vmLoading: Promise<void> | undefined;
 let designPanel: ReturnType<typeof import('./design-canvas').mountDesignCanvas> | undefined, designLoading: Promise<void> | undefined;
 let progressPip: import('./progress-pip').ProgressPip | undefined, progressPipLoading: Promise<void> | undefined;
+let colabPip: import('./colab-pip').ColabPip | undefined, colabPipLoading: Promise<void> | undefined, colabInUse = false;
 let browserLifecycle = Promise.resolve();
 let browserOwner = '', browserRevision = 0, inspectorSuppressed = false;
 /** The user's last explicit inspector toggle; a task without saved panel state follows it. */
@@ -221,6 +238,7 @@ let inspectorChosen = true;
 type ThreadPanel = { workspace: string; open: boolean; tab: typeof state.inspectorTab; folders: string[]; file: string; kind: typeof state.selectedKind; staged: boolean; context?: FileLinkContext; browserUrl: string };
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
+const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
 let architectSetupCleanup: (() => void) | undefined;
@@ -237,7 +255,7 @@ void call<import('./jev').JevConfiguration>('jev_configuration').then(config => 
 window.addEventListener('pandacode:jev-settings', event => setJevAvailability(Boolean((event as CustomEvent<import('./jev').JevConfiguration>).detail.decisionsEnabled)));
 async function ensureArchitectView(): Promise<ArchitectView> {
   return architectLoading ??= import('./architect').then(({ ArchitectView }) => {
-    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(state.sessions.find(task => task.id === sessionId)?.remoteDevice) });
+    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(state.sessions.find(task => task.id === sessionId)?.remoteDevice), leadMode: sessionId => state.sessions.find(task => task.id === sessionId)?.mode ?? null });
     architectView.setAssistEnabled(jevDecisionsEnabled);
     $('#subagents-host').before(architectView.host);
     architectView.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);
@@ -246,7 +264,7 @@ async function ensureArchitectView(): Promise<ArchitectView> {
 }
 function onArchitect(team: TeamEvent): void {
   if (deletedSessions.has(team.sessionId)) return;
-  if ('removed' in team) { teams.set(team.sessionId, null); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); } return; }
+  if ('removed' in team) { teams.set(team.sessionId, null); pendingTeamEnds.delete(team.sessionId); cancelRequest('input', team.sessionId); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); } return; }
   const current = teams.get(team.sessionId) ?? null;
   if (!acceptsCouncilSnapshot(team, current, team.sessionId)) return;
   // Pauses and failures the user did not ask for would otherwise only show inside the panel.
@@ -257,6 +275,14 @@ function onArchitect(team: TeamEvent): void {
   teams.set(team.sessionId, team);
   if (team.sessionId === state.sessionId) syncTeamButton();
   const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
+  const heldEnd = pendingTeamEnds.get(team.sessionId);
+  if (heldEnd && (team.status === 'paused' || team.status === 'interrupted' || team.councilStatus?.state === 'asking')) pendingTeamEnds.delete(team.sessionId);
+  else if (heldEnd && (team.status === 'ready' || team.status === 'completed' || team.status === 'failed') && !state.streams.has(team.sessionId) && !team.workers.some(worker => workerActive(worker))) {
+    pendingTeamEnds.delete(team.sessionId);
+    notifyEvent(team.status === 'failed' ? 'failed' : heldEnd.kind, team.sessionId, heldEnd.title);
+  }
+  if (team.councilStatus?.state === 'asking' && current?.councilStatus?.state !== 'asking') notifyEvent('input', team.sessionId, (task?.title ?? 'Task').replace(/ · You$/, ''));
+  if (current?.councilStatus?.state === 'asking' && team.councilStatus?.state !== 'asking') cancelRequest('input', team.sessionId);
   if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
   if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
   void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); });
@@ -510,6 +536,14 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
 const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
+restoreSolidSurfaces();
+// The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
+// choice, which follows its own Settings.
+if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
+  .catch(error => console.warn('Could not listen for the Solid Surfaces menu:', error));
+/** A CPU-rasterized WebGL (#522): solid glass from the first paint and no sky. The browser preview checks only with
+ * `?gpu=probe`, since headless Chromium on Linux renders with SwiftShader. */
+const softwareRenderer = (!preview || new URLSearchParams(location.search).get('gpu') === 'probe') && markSoftwareRenderer();
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
@@ -523,13 +557,13 @@ $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
     <div class="sidebar-bottom">${button('support', 'Help & support', 'help', 'support-button', 'id="support-button"')}${button('agent-usage', 'Agent usage', 'activity', '', 'id="agent-usage-button"')}<button data-action="settings" title="Settings (${shortcut(',')})" aria-label="Settings">${icon('settings')}</button>${starPanda()}<button data-action="toggle-theme" id="theme-toggle" aria-label="Dark mode" aria-pressed="false"></button></div>
   </aside>
   <main class="main-pane">
-    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
-    <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
+    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
+    <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><aside id="colab-pip" class="colab-pip" aria-label="Google Colab runtimes" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
     <div id="terminal-drawer" class="terminal-drawer" hidden><div class="drawer-heading"><span>${icon('terminal')}<span id="terminal-project" class="muted"></span></span><div class="terminal-tabs" role="tablist" aria-label="Terminal tabs"></div><div class="terminal-heading-actions"><button class="icon-button" data-terminal-action="new" aria-label="New terminal" title="New terminal">${icon('plus')}</button><button class="icon-button" data-terminal-action="minimize" aria-label="Minimize terminal" title="Minimize terminal">${icon('minimize')}</button><button class="icon-button" data-terminal-action="close" aria-label="Close terminal" title="Close terminal" aria-haspopup="dialog">${icon('close')}</button></div></div><div id="terminal-host"></div></div>
     <section id="customize-hub" aria-label="Customize skills" hidden></section>
   </main>
   <section id="settings-page" aria-label="Settings" hidden></section>
-  <aside id="inspector" class="inspector" aria-label="Project inspector"><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views"><div class="inspector-tab file-panel-tab" data-view="file" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="tab-open-files" aria-label="Open files" title="Open files">${icon('file')}<span class="inspector-tab-label">Open files</span></button>${button('close-inspector-tab', 'Close open files', 'close', 'inspector-tab-close', 'data-view="file" tabindex="-1"')}</div>${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
+  <aside id="inspector" class="inspector" aria-label="Project inspector"><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views">${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
 </div><div id="toast" class="toast" role="status" hidden></div><dialog id="dialog"></dialog>`;
 mountDesktopBrand($('.brand-name'));
 // Design-system gallery (src/redesign/gallery.ts): browser preview only, with `?ds`.
@@ -594,10 +628,16 @@ const github = createGithub({
   upsert: saved => { upsertSession(saved); pullView.forget(saved.id); },
   changed: () => { renderNavigation(); renderHeader(); },
   showPull: task => openPullRequest(task.id),
+  pullMerged: (task, link, prevState) => { run(maybeAutoSettle(task.id, link, prevState, link.state)); },
 });
 /* Per-thread token saving: packs ride along with messages as folded guidance. */
 const tokenSaver = createTokenSaver({
-  call, notify,
+  call, notify, notifyError,
+  // pxpipe's eligibility (the saved switch plus the model's support) is decided in the saver.
+  sessionModel: sessionId => {
+    const s = state.sessions.find(item => item.id === sessionId);
+    return s ? { provider: s.provider, model: s.model } : null;
+  },
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;
@@ -639,8 +679,73 @@ const fileTabs = createFileTabs({
   preview: (path, context) => previewFile(path, context),
   notify: text => notify(text),
   report: error => report(error),
+  selection: async request => {
+    const task = session();
+    if (!task || task.projectId !== request.context.projectId || request.context.sessionId && request.context.sessionId !== task.id) throw new Error('Open this file in its project task before asking the model.');
+    if (task.archived || taskStage(task) === 'completed') throw new Error('Reopen this task before asking the model.');
+    const fence = '`'.repeat([...request.text.matchAll(/`+/g)].reduce((length, match) => Math.max(length, match[0].length + 1), 3));
+    const instruction = request.action === 'fix' ? 'Fix the selected code in this file. Keep the change focused and verify the fix.' : 'Answer the question about this selected code. Do not change files.';
+    const question = request.question || (request.action === 'fix' ? 'Fix any problems in this selection.' : 'Explain what this code does.');
+    const text = `${question}\n\nFile context: ${request.path}\nSelected lines: ${request.startLine}–${request.endLine}\n${instruction}${request.unsaved ? '\nSource: unsaved editor buffer; use the selected text below.' : ''}\n${fence}\n${request.text}\n${fence}`;
+    const entry = await call<QueuedMessage>('queue_add', { sessionId: task.id, text, attachments: [] });
+    setQueue(task.id, [...queueOf(task.id).filter(item => item.id !== entry.id), entry]);
+    renderComposer(); void run(dispatchQueue(task.id)); notify('Selection request added to this task');
+  },
   focusConversation: () => document.querySelector<HTMLElement>('#prompt')?.focus(),
-  emptied: () => { if (state.inspectorTab === 'file') { state.inspectorTab = threadDefault(inspectorTabs); renderInspector(); } },
+  changed: () => {
+    syncFilePoll(); noteFilePollChange();
+    if (fileTabs.count) preloadDiffsAfterPaint();
+    const toggle = $('#file-editor-toggle');
+    toggle.hidden = !fileTabs.count || Boolean(state.sharedChannelId) || (state.view !== 'conversation' && !state.boardPanel);
+    toggle.classList.toggle('active', fileTabs.visible);
+    toggle.setAttribute('aria-expanded', String(fileTabs.visible));
+  },
+});
+const fileExplorer = createFileExplorer({
+  call,
+  menu: ({ anchor, ...options }) => run(showChoices(anchor, options)),
+  modal, closeModal,
+  open: async (path, context) => {
+    if (context.projectId !== state.projectId || (context.sessionId ?? '') !== state.sessionId || state.sharedChannelId || session()?.remoteDevice) return;
+    await openFile(path, 'file', false, context, /\.(html?|svg)$/i.test(path));
+  },
+  changed: (context, path, next) => {
+    fileTabs.remap(context, path, next);
+    if (context.projectId !== state.projectId || (context.sessionId ?? '') !== state.sessionId) return;
+    for (const folder of [...state.openFolders]) if (folder === path || folder.startsWith(path + '/')) {
+      state.openFolders.delete(folder); if (next) state.openFolders.add(next + folder.slice(path.length));
+    }
+    state.folderFiles.clear();
+  },
+  created: (context, parent) => { if (parent && context.projectId === state.projectId && (context.sessionId ?? '') === state.sessionId) state.openFolders.add(parent); },
+  hasChanges: (context, path) => fileTabs.hasChanges(context, path),
+  refresh: async () => { fileTabs.reload(); return refreshExplorerFiles(); },
+  busy: () => Boolean(state.sessionId) && isRunning(state.sessionId),
+  notify, report,
+});
+document.querySelector<HTMLElement>('#inspector-content')!.addEventListener('contextmenu', event => {
+  const anchor = (event.target as Element).closest('.file-row')?.querySelector<HTMLElement>('button[data-path]');
+  if (!anchor) return;
+  event.preventDefault();
+  fileExplorer.menu(anchor, workspaceContext(), anchor.dataset.path!, anchor.hasAttribute('aria-expanded'), { x: event.clientX, y: event.clientY });
+});
+document.querySelector<HTMLElement>('#inspector-content')!.addEventListener('keydown', event => {
+  const anchor = (event.target as Element).closest<HTMLElement>('.file-row>button:first-child[data-path]');
+  if (!anchor || isImeKey(event)) return;
+  const path = anchor.dataset.path!, directory = anchor.hasAttribute('aria-expanded');
+  if (event.key === 'F10' && event.shiftKey || event.key === 'ContextMenu') {
+    event.preventDefault(); fileExplorer.menu(anchor, workspaceContext(), path, directory); return;
+  }
+  if (event.key === 'F2' || event.key === 'Delete') {
+    event.preventDefault(); fileExplorer.edit(workspaceContext(), event.key === 'F2' ? 'rename' : 'delete', path, directory); return;
+  }
+  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault(); event.stopPropagation();
+  const rows = [...document.querySelectorAll<HTMLButtonElement>('#inspector-content .file-row>button:first-child')], index = rows.indexOf(anchor as HTMLButtonElement);
+  if (directory && (event.key === 'ArrowRight' && anchor.getAttribute('aria-expanded') === 'false' || event.key === 'ArrowLeft' && anchor.getAttribute('aria-expanded') === 'true')) { anchor.click(); return; }
+  const parent = path.split('/').slice(0, -1).join('/');
+  const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1) : event.key === 'ArrowLeft' ? rows.find(row => row.dataset.path === parent) : rows[index + (event.key === 'ArrowUp' ? -1 : 1)];
+  next?.focus();
 });
 const pullView = createPullView({
   call,
@@ -652,10 +757,14 @@ const pullView = createPullView({
     renderNavigation(); renderHeader(); renderInspector();
     notify(`Pull request #${task.pullRequest?.number ?? ''} unlinked`);
   },
-  merged: saved => { upsertSession(saved); renderNavigation(); renderHeader(); },
+  merged: saved => {
+    const prevState = state.sessions.find(s => s.id === saved.id)?.pullRequest?.state ?? null;
+    upsertSession(saved); renderNavigation(); renderHeader();
+    if (saved.pullRequest) run(maybeAutoSettle(saved.id, saved.pullRequest, prevState, saved.pullRequest.state));
+  },
   notify,
 });
-function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; }
+function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; state.drafts.reclaim(saved.id); }
 /** Show a task's linked pull request in the inspector. */
 async function openPullRequest(sessionId: string): Promise<void> {
   if (sessionId !== state.sessionId) await selectSession(sessionId);
@@ -761,6 +870,7 @@ const attachments = mountPromptAttachments({
     return true;
   },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
+  changed: taskId => { if (!deletedSessions.has(taskId)) state.drafts.setAttachments(taskId, attachments.list(taskId)); },
   menu: (anchor, items, onSelect) => showChoices(anchor, { title: 'Attach', width: 340, actions: true, items: [...items, { id: 'recipes', label: 'Workflow recipes…', description: 'Queue saved steps', icon: 'play' }, { id: 'wake', label: 'Schedule a wake-up…', description: 'Wake this thread later', icon: 'clock' }], onSelect: id => { closeChoiceMenu(); if (id === 'wake') openWakeComposer(anchor); else run(id === 'recipes' ? openRecipes() : onSelect(id)); } }),
   projectFiles: () => { state.inspector = true; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); },
   sketch: (taskId, existing) => run(openSketch(taskId, existing)),
@@ -877,6 +987,16 @@ const disposeMessageActions = bindMessageActions($('#transcript'), {
 });
 installPointerDrag();
 const transcriptScroller = $('#transcript');
+// Images agents viewed (tool rows, cards, the live header) all come from `tool_image`: only paths the thread's tool
+// records name, absolute (/tmp screenshots included) or relative to the task's checkout. Network paths never load.
+// Rows and cards ask for a downscaled copy (`maxEdge`); only the viewer asks for the whole image.
+const toolImageLoader: ToolImageLoader = (sessionId, path, maxEdge) => isNetworkPath(path)
+  ? Promise.reject(new Error(NETWORK_PATH_ERROR))
+  : call<string>('tool_image', maxEdge ? { sessionId, path, maxEdge } : { sessionId, path });
+// Thumbnails load once near the viewport, whichever render inserted them, with the thread that rendered them (a
+// held transcript keeps showing the previous thread's rows after a switch); a click opens the viewer and never
+// toggles the row around it.
+attachToolImages(transcriptScroller, () => state.sessionId ?? '', toolImageLoader);
 transcriptScroller.tabIndex = 0;
 /* Following the latest output is an intent, not a measurement. Growing content and a resizing
  * composer never clear it: only the reader scrolling up or opening a fold does, and reaching
@@ -1062,8 +1182,9 @@ $('#transcript').before(jevActivity.host);
 mountAgents($('#agents-toggle') as HTMLButtonElement, $('#agents-flyout'), () => architectView ? [architectView, subagents, lineageSource] : [subagents, lineageSource]);
 // The thread is a window: the wallpaper (when the Wallpapers switch is on) or the sky shows inside the main pane.
 const wallpapers = mountWallpapers($('.workspace'), $('.main-pane'));
+const showSky = () => !softwareRenderer && !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
 const sky = mountSky($('.main-pane'), $('.workspace'), {
-  wanted: () => !wallpapers.preferences.enabled,
+  wanted: showSky,
   fixedMinutes: preview ? parseSkyTime(new URLSearchParams(location.search).get('sky')) : null,
   expose: preview,
   pinnedScene: preview ? new URLSearchParams(location.search).get('scene') : null,
@@ -1075,16 +1196,47 @@ const tilePages = new Map<string, MessagePage>();
 const WAKE_LOAD_HOLD_MS = 300;
 /** Open threads whose new run is holding its live card back, by the timer that ends the hold. */
 const wakeHolds = new Map<string, number>();
+function fillTileToolBody(tool: HTMLDetailsElement): void {
+  const body = tool.querySelector<HTMLElement>(':scope > [data-tool-body]');
+  const tile = tool.closest<HTMLElement>('.thread-tile[data-tile]');
+  const page = tile?.dataset.tile ? tilePages.get(tile.dataset.tile) ?? threadPages.get(tile.dataset.tile) : undefined;
+  const message = body && page?.messages.find(item => String(item.id) === body.dataset.toolBody && item.role === 'tool');
+  if (!body || !message) return;
+  const template = document.createElement('template');
+  template.innerHTML = renderToolActivity(message.content, savedToolKey(message));
+  const filled = template.content.querySelector<HTMLElement>('.tool-activity-body');
+  if (filled) body.replaceWith(filled);
+}
+const tileWindows = mountTileWindows<TranscriptTurn>({
+  redraw: (id, rows, scroller) => drawTile(id, rows, scroller),
+  turnIds,
+  messagesOf: turns => turns.flatMap(turn => [turn.handoff, turn.user, turn.coordination, ...turn.activity, turn.final, ...turn.errors, ...turn.notes]),
+  fillToolBody: fillTileToolBody,
+  report,
+});
 const tiles = mountThreadTiles({
   area: $('.work-area'), pane: $('.conversation-pane'), workspace: $('.workspace'),
   title: id => state.sessions.find(s => s.id === id)?.title || 'New task',
   signal: id => { const s = state.sessions.find(item => item.id === id); if (!s) return { status: '', label: '', word: '' }; const { status, statusLabel, word } = taskSignal(s, Date.now()); return { status, label: statusLabel, word }; },
   exists: id => state.sessions.some(s => s.id === id) && !deletedSessions.has(id),
   running: id => isRunning(id),
-  open: async (id, scrollTop) => { await selectSession(id); if (scrollTop !== undefined) { transcriptScroller.scrollTop = scrollTop; releaseTranscript(); } },
+  open: async (id, scrollTop) => {
+    const mirror = document.querySelector<HTMLElement>(`.thread-tile[data-tile="${CSS.escape(id)}"] .thread-mirror-rows`);
+    const top = mirror?.getBoundingClientRect().top;
+    const anchor = scrollTop === undefined || !mirror || top === undefined ? undefined : Array.from(mirror.querySelectorAll<HTMLElement>('[data-message-id], [data-turn-card]')).find(node => node.getBoundingClientRect().bottom > top);
+    const offset = anchor && top !== undefined ? anchor.getBoundingClientRect().top - top : undefined;
+    const selector = anchor?.dataset.messageId ? `[data-message-id="${CSS.escape(anchor.dataset.messageId)}"]` : anchor?.dataset.turnCard ? `[data-turn-card="${CSS.escape(anchor.dataset.turnCard)}"]` : undefined;
+    await selectSession(id);
+    if (scrollTop !== undefined && state.sessionId === id) {
+      const target = selector ? transcriptScroller.querySelector<HTMLElement>(selector) : undefined;
+      transcriptScroller.scrollTop = target && offset !== undefined ? transcriptScroller.scrollTop + target.getBoundingClientRect().top - transcriptScroller.getBoundingClientRect().top - offset : scrollTop;
+      releaseTranscript();
+    }
+  },
   focusPrompt: () => document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(),
   draw: (id, rows, scroller) => drawTile(id, rows, scroller),
-  scene: (tile, id) => { const scene = mountSky(tile, $('.workspace'), { wanted: () => !wallpapers.preferences.enabled, fixedMinutes: skyTime, tileRoot: $('.work-area') }); scene.setThread(id); return scene; },
+  more: (id, rows, scroller) => tileWindows.showMore(id, rows, scroller),
+  scene: (tile, id) => { const scene = mountSky(tile, $('.workspace'), { wanted: showSky, fixedMinutes: skyTime, tileRoot: $('.work-area') }); scene.setThread(id); return scene; },
   notify,
 });
 wallpapers.subscribe(() => tiles.refreshScenes());
@@ -1127,7 +1279,7 @@ function restoreThreadPanel(task?: Session): void {
   const sameWorkspace = saved?.workspace === workspaceKey();
   // Without saved state the conversation opens the panel on the selected tab, unless the user closed it or it would cover the chat.
   state.inspector = saved?.open ?? (state.view === 'conversation' && inspectorChosen && !matchMedia('(max-width: 920px)').matches);
-  state.inspectorTab = saved?.tab && (saved.tab === 'file' || inspectorTabs.open.includes(saved.tab)) ? saved.tab : threadDefault(inspectorTabs); state.openFolders = new Set(sameWorkspace ? saved?.folders : []);
+  state.inspectorTab = saved?.tab && inspectorTabs.open.includes(saved.tab) ? saved.tab : threadDefault(inspectorTabs); state.openFolders = new Set(sameWorkspace ? saved?.folders : []);
   state.selectedFile = sameWorkspace ? saved?.file ?? '' : ''; state.selectedKind = sameWorkspace ? saved?.kind ?? '' : ''; state.selectedStaged = saved?.staged ?? false;
   state.browserUrl = sameWorkspace ? saved?.browserUrl ?? '' : ''; selectedFileContext = sameWorkspace && saved?.context ? { ...saved.context } : undefined;
   fileTabs.show(state.sessionId, workspaceKey());
@@ -1239,7 +1391,7 @@ function finishLiveMessage(current: Stream, sessionId: string): void {
   current.tools.push({ key: current.retainedMessageKey, content: current.text.length > 16384 ? current.text.slice(0, 16384) + '\n[Activity preview truncated]' : current.text, commentary: true });
   trimLiveActivity(current, sessionId); current.revision++;
 }
- function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes' })[id]; }
+ function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' })[id]; }
 function selectedModel(s: Session): ProviderModel { return provider(s.provider)?.models.find(model => model.id === (s.model || 'default')) ?? fallbackModel(s.provider, s.model); }
 function modelLabel(s?: Session, withEffort = true): string {
   if (!s) return 'Default model';
@@ -1250,10 +1402,13 @@ function modelLabel(s?: Session, withEffort = true): string {
   const effort = withEffort && effortLabel(s);
   return effort ? `${name} · ${effort}` : name;
 }
-/** The trigger's effort word; none for a named team, whose workers set their own. */
+/** The trigger's effort word and a faster speed's name; none for a named team, whose workers set their own. */
 function effortLabel(s: Session): string {
-  if (!s.reasoningEffort || teams.get(s.id)?.config.rosterOnly) return '';
-  return selectedModel(s).reasoningEfforts?.find(effort => effort.id === s.reasoningEffort)?.name ?? s.reasoningEffort;
+  if (teams.get(s.id)?.config.rosterOnly) return '';
+  const model = selectedModel(s), tier = s.codexSettings?.serviceTier;
+  const effort = s.reasoningEffort ? model.reasoningEfforts?.find(effort => effort.id === s.reasoningEffort)?.name ?? s.reasoningEffort : '';
+  const speed = tier ? model.speedTiers?.find(speed => speed.id === tier)?.name ?? '' : '';
+  return [effort, speed].filter(Boolean).join(' · ');
 }
 /** The trigger's logo, or a named team's stacked roster. */
 function triggerLogo(s: Session): string {
@@ -1308,10 +1463,12 @@ function formatTime(timestamp: number): string { return new Date(timestamp < 1e1
 /** The toast's Undo, while it shows; ⌘Z runs it too. */
 let toastUndo: (() => void) | undefined, toastGeneration = 0;
 /** A short notice; a function adds Undo, `{ label, run }` one other button that stays a little longer. */
-function notify(text: string, undo?: (() => void) | { label: string; run: () => void }): void {
+function notify(text: string, undo?: (() => void) | { label: string; run: () => void }, danger = false): void {
   const toast = $('#toast'), generation = ++toastGeneration;
   const action = typeof undo === 'function' ? undefined : undo;
   toast.textContent = text; toastUndo = typeof undo === 'function' ? undo : undefined;
+  toast.toggleAttribute('data-danger', danger);
+  if (danger) { const mark = document.createElement('span'); mark.className = 'toast-icon'; mark.dataset.stateTone = 'danger'; mark.setAttribute('aria-hidden', 'true'); mark.innerHTML = icon('alert'); toast.prepend(mark); }
   if (typeof undo === 'function') {
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'toast-undo'; button.textContent = 'Undo'; button.setAttribute('aria-keyshortcuts', 'Meta+Z Control+Z');
@@ -1339,7 +1496,8 @@ function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   try { return JSON.stringify(error) ?? String(error); } catch { return String(error); }
 }
-function report(error: unknown): void { console.error(error); notify(typeof error === 'string' ? error : error instanceof Error ? error.message : 'Something went wrong. Please try again.'); }
+function notifyError(text: string): void { notify(text, undefined, true); }
+function report(error: unknown): void { console.error(error); notifyError(typeof error === 'string' ? error : error instanceof Error ? error.message : 'Something went wrong. Please try again.'); }
 function run(work: Promise<unknown>): void { void work.catch(report); }
 async function openSupport(): Promise<void> {
   if (openingSupport) return;
@@ -1689,6 +1847,7 @@ function responseAge(timestamp: number, now: number): string {
 function renderHeader(): void {
   renderBoardView();
   syncProgressPip();
+  syncColabPip();
   const p = project();
   terminalPanel.select(p ? workspaceContext() : undefined, p?.name ?? '');
   projectRunner.paint();
@@ -1740,8 +1899,11 @@ function botCrumb(bot: import('./bots').Bot): string {
   return botThread.crumbHtml(bot, { where, status: bot.paused ? 'Paused' : working ? 'Working' : 'Ready', nextModel: s && next ? { running: modelLabel(s), next: next.label } : undefined });
 }
 /** Where a turn's spawned workers appear: right after what the architect said in that turn. */
+function turnWorkerStart(turn: { user?: Message; coordination?: Message; workerStart?: number }): number | undefined {
+  return turn.workerStart ?? turn.user?.createdAt ?? turn.coordination?.createdAt;
+}
 function workerSlot(turn: { user?: Message; coordination?: Message; workerStart?: number }, sessionId = state.sessionId): string {
-  const start = turn.workerStart ?? turn.user?.createdAt ?? turn.coordination?.createdAt;
+  const start = turnWorkerStart(turn);
   return teams.has(sessionId) && start !== undefined ? `<div class="team-progress-slot" data-turn-start="${start}" hidden></div>` : '';
 }
 /** Each spawned worker shows in the turn it was spawned in; while that turn is still running,
@@ -1799,12 +1961,13 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     const thread = { messages: page.messages, provider: state.sessions.find(task => task.id === id)?.provider ?? state.defaultProvider };
     const turns = mergeLeadTurns(groupTurns(messages));
     const { saved, earlier } = live ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
-    rows.innerHTML = `${saved.map(turn => turnHtml(turn, id, false, thread)).join('')}${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`;
-    restoreAccountSwitches(rows, switches);
+    const env = markupEnv(id, false, thread);
+    const { from, added } = tileWindows.draw(rows, saved, turn => savedTurnHtml(turn, id, false, env, thread), `${earlier ? turnLeadHtml(earlier, thread) : ''}<div class="thread-mirror-live" data-earlier-ms="${earlier?.durationMs ?? 0}">${live ? tileLiveCard(earlier, id, thread) : ''}</div>`, () => restoreAccountSwitches(rows, switches));
     rows.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
     const byId = new Map(messages.map(message => [String(message.id), message]));
-    rows.querySelectorAll<HTMLElement>('[data-markdown]').forEach(node => { const message = byId.get(node.dataset.markdown!); if (message) void markdown(node, message.content, scroller).catch(report); });
-    watchReplies(rows);
+    for (const node of added) if (node instanceof Element) node.querySelectorAll<HTMLElement>('[data-markdown]').forEach(target => { const message = byId.get(target.dataset.markdown!); if (message) void markdown(target, message.content, scroller).catch(report); });
+    watchReplies(added);
+    if (from > 0 && windowShort(scroller.scrollHeight, scroller.clientHeight)) tileWindows.showMore(id, rows, scroller);
   }
   const slot = rows.querySelector<HTMLElement>('.thread-mirror-live');
   if (!slot) return;
@@ -1839,11 +2002,37 @@ function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
   const shown = changes.filter(set => set.attributed && set.files.length);
   return shown.length > 1 ? changesFoot(sessionId, combineChanges(shown)) : shown[0] ? changesFoot(sessionId, shown[0]) : '';
 }
+const turnInputs = markupShared();
+const turnMarkup = markupCache<Message>();
+function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread()): string {
+  const task = state.sessions.find(task => task.id === sessionId);
+  return JSON.stringify([
+    sessionId, sessionId === state.sessionId, chatRows, thread.provider,
+    Boolean(task?.remoteDevice), teams.has(sessionId), activityExpanded(),
+    state.view === 'board', projectRunner.available(), lastHandoff(thread.messages),
+    thread.messages.filter(message => message.role === 'handoff').map(message => [message.id, message.sessionId, message.content]),
+    state.providers.map(provider => [provider.id, provider.name]), schedulesVersion(),
+    new Intl.DateTimeFormat().resolvedOptions().timeZone, ...turnInputs.inputs(),
+  ]);
+}
+function savedTurnHtml(turn: TranscriptTurn, sessionId: string, chatRows: boolean, env: string, thread = shownThread()): string {
+  const messages = turnMessages(turn);
+  const head = messages.find((message): message is Message => Boolean(message));
+  if (!head || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
+  const parts = [turn.key, turn.durationMs, turn.estimated, turnWorkerStart(turn), replyOpen(turn.key),
+    ...messages.flatMap(message => message ? [message, message.id, message.sessionId, message.role, message.content, message.createdAt, message.authorProvider] : [undefined]),
+    turn.changes, ...(turn.earlierChanges ?? []),
+  ];
+  return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
+}
+function cardless(turn: TranscriptTurn): boolean {
+  return !turn.activity.length && !turn.final && !turn.errors.length;
+}
 function turnHtml(turn: TranscriptTurn, sessionId: string, chatRows: boolean, thread = shownThread()): string {
   const lead = turnLeadHtml(turn, thread);
   const notes = notesHtml(turn, thread);
   if (chatRows) return lead + (turn.activity.length ? savedTurnActivity(turn.key, turnLabel(turn.durationMs, turn.estimated), turn.activity, thread) : '') + turn.errors.map(message => messageHtml(message, false, true, thread)).join('') + (turn.final ? messageHtml(turn.final, turn.activity.some(message => message.role === 'tool'), true, thread) : '') + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
-  if (!turn.activity.length && !turn.final && !turn.errors.length) return lead + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
+  if (cardless(turn)) return lead + notes + workerSlot(turn, sessionId) + changesRow(sessionId, turn.changes);
   return lead + turnCardHtml(turn, sessionId, thread) + notes;
 }
 function turnCardHtml(turn: TranscriptTurn, sessionId: string, thread: Thread): string {
@@ -1972,7 +2161,8 @@ function renderTranscript(preservePosition = false): void {
   const traceReopened = Boolean(liveTrace?.open && liveTrace.dataset.folded !== undefined && liveTrace.dataset.closing === undefined);
   const previousMarkdown = new Map([...transcript.querySelectorAll<HTMLElement>('[data-markdown]')]
     .map(node => [node.dataset.markdown!, node]));
-  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => turnHtml(turn, s.id, Boolean(bot))).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div>`;
+  const env = markupEnv(s.id, Boolean(bot));
+  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div>`;
   paintSavedMarkdown(transcript, state.messages, previousMarkdown, workspaceContext(), followTranscript);
   watchReplies(transcript);
   reusableMarkdown = previousMarkdown;
@@ -2154,8 +2344,11 @@ function savedTurnActivity(key: string, label: string, activity: Message[], thre
   return activityHtml(key, foldedLabelHtml(tools as ToolActivity[]), savedActivityHtml(activity, true, thread), { steps: true, title: label });
 }
 function foldedLabelHtml(tools: ToolActivity[]): string {
-  const [sentence, failures] = summarizeTools(tools).split(' · ');
-  return `<span class="trace-summary-text">${escape(sentence)}${failures ? `<span class="tool-group-status has-failure"> · ${escape(failures)}</span>` : ''}</span>${toolStackHtml(tools)}`;
+  // Tallies after the sentence (`2 running`, `1 failed`, `1 blocked`, `1 interrupted`): only failures read as a failure.
+  const [sentence, ...tallies] = summarizeTools(tools).split(' · ');
+  const status = tallies.map(tally => `<span class="tool-group-status${/\bfailed$/.test(tally) ? ' has-failure' : /\b(blocked|denied|interrupted)$/.test(tally) ? ' is-blocked' : /\brunning$/.test(tally) ? ' is-running' : ''}"><span class="tool-group-sep"> · </span>${escape(tally)}</span>`).join('');
+  // The sentence ellipsizes; the tallies after it never shrink, so a narrow header still says what failed.
+  return `<span class="trace-summary-text"><span class="trace-summary-sentence">${escape(sentence)}</span>${status}</span>${toolStackHtml(tools)}`;
 }
 function savedToolKey(message: Message): string {
   const tool = decodeToolActivity(message.content);
@@ -2261,6 +2454,7 @@ function loadSentImage(id: string): void {
   call<string | null>('prompt_image', { id }).then(url => {
     if (!url?.startsWith('data:image/')) return;
     sentImages.set(id, url);
+    turnInputs.bump();
     for (const img of document.querySelectorAll<HTMLImageElement>(`img[data-prompt-image="${id}"]`)) {
       img.src = url; img.hidden = false;
       if (img.nextElementSibling?.matches('svg.icon')) img.nextElementSibling.remove();
@@ -2329,15 +2523,18 @@ function takeAccountSwitch(views: AccountSwitchView[], key: string, sessionId: s
   }
   return index < 0 ? undefined : views.splice(index, 1)[0];
 }
-function restoreAccountSwitches(root: ParentNode, views: AccountSwitchView[], departing?: Element): void {
+function restoreAccountSwitches(root: ParentNode, views: AccountSwitchView[], departing?: Element): Map<ChildNode, ChildNode> {
+  const swaps = new Map<ChildNode, ChildNode>();
   const notes = [...root.querySelectorAll<HTMLDetailsElement>('details[data-account-switch]')].filter(note => !departing?.contains(note)), keys = new Set(notes.map(note => note.dataset.accountSwitch!));
   for (const fresh of notes.reverse()) {
     const view = takeAccountSwitch(views, fresh.dataset.accountSwitch!, fresh.dataset.accountSwitchSession!, fresh.querySelector('p')!.textContent!, keys);
     if (!view || view.node === fresh) continue;
     view.node.dataset.accountSwitch = fresh.dataset.accountSwitch;
     fresh.replaceWith(view.node);
+    swaps.set(fresh, view.node);
     if (view.focused) view.node.querySelector('summary')!.focus({ preventScroll: true });
   }
+  return swaps;
 }
 function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]): void {
   const views = captureAccountSwitches(host), keys = new Set(messages.map(message => `${message.sessionId}:${message.id}`));
@@ -2703,13 +2900,25 @@ function stepImage(tool: ToolActivity): string {
   const match = /"(?:file_path|path|image_path)"\s*:\s*"([^"]+\.(?:png|jpe?g|gif|webp))"/i.exec(tool.input) ?? /^\s*(\S+\.(?:png|jpe?g|gif|webp))\s*$/i.exec(tool.input);
   return match?.[1] ?? '';
 }
-const stepImages = new Map<string, Promise<string | null>>();
-function loadStepImage(label: HTMLElement): void {
-  const image = label.querySelector<HTMLImageElement>('img[data-thumb]'), sessionId = state.sessionId;
-  if (!image) return;
-  const path = image.dataset.thumb!, key = sessionId + '\0' + path;
-  if (!stepImages.has(key)) stepImages.set(key, call<string>('workspace_image', { sessionId, path }).then(url => url.startsWith('data:image/') ? url : null, () => null));
-  void stepImages.get(key)!.then(url => { if (url && image.isConnected) { image.src = url; image.hidden = false; } });
+const stepImageForced = new Map<string, number>();
+const STEP_IMAGE_FORCED_LIMIT = 64;
+function forceStepImage(sessionId: string, path: string): boolean {
+  const key = sessionId + '\0' + path, tries = stepImageForced.get(key) ?? 0;
+  if (tries >= MAX_RETRIES) return false;
+  stepImageForced.delete(key);
+  stepImageForced.set(key, tries + 1);
+  while (stepImageForced.size > STEP_IMAGE_FORCED_LIMIT) stepImageForced.delete(stepImageForced.keys().next().value!);
+  return true;
+}
+function loadStepImage(label: HTMLElement, retry = true, sessionId = state.sessionId): void {
+  const image = label.querySelector<HTMLImageElement>('img[data-thumb]');
+  if (!image || !sessionId) return;
+  const path = image.dataset.thumb!;
+  void toolImageCache(toolImageLoader).get(sessionId, path, { retry: retry && forceStepImage(sessionId, path) }).then(url => {
+    if (!image.isConnected) return;
+    if (url) { image.src = url; image.hidden = false; return; }
+    retryLater(image, () => loadStepImage(label, false, sessionId));
+  });
 }
 function workingLabel(current: Stream): string {
   let label = current.inputs.size ? 'Waiting for your answer' : current.approvals.size ? 'Waiting for approval' : current.status;
@@ -2780,6 +2989,7 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   pendingApprovals.add(approvalKey); renderApprovalBar(); btwPanel.event(sessionId, 'approval');
   try {
     await call('respond_approval', { sessionId, requestId: id, approved });
+    cancelRequest('approval', sessionId, id);
     current.approvals.delete(id); approvalDetails.delete(approvalKey); current.revision++;
     if (!current.approvals.size && current.status === 'Waiting for approval') current.status = 'Continuing task';
   } finally { pendingApprovals.delete(approvalKey); current.revision++; renderStream(); renderNavigation(); renderApprovalBar(); btwPanel.event(sessionId, 'approval'); }
@@ -2792,6 +3002,7 @@ const GAUGE_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="cu
 function renderComposer(): void {
   refreshTeamProgress();
   syncProgressPip();
+  syncColabPip();
   retryRouting(session());
   architectView?.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);
   goalBanner.update(session()?.goalState ?? null);
@@ -2834,7 +3045,7 @@ function renderComposer(): void {
       postStatus.setAttribute('aria-live', failed ? 'assertive' : 'polite');
       postStatus.textContent = posting ? 'Sending message to channel…' : failed ? `Message not sent. ${postError}` : '';
     }
-    if (prompt) { prompt.value = state.sharedChannelDrafts.get(state.sharedChannelId) ?? ''; prompt.disabled = Boolean(channel?.archived) || !channel?.memberIds.length || posting; }
+    if (prompt) { prompt.value = state.drafts.get(channelDraftKey(state.sharedChannelId)) ?? ''; prompt.disabled = Boolean(channel?.archived) || !channel?.memberIds.length || posting; }
     const send = document.querySelector<HTMLButtonElement>('#shared-channel-composer button[type="submit"]');
     if (send) send.disabled = posting;
     return;
@@ -2843,6 +3054,7 @@ function renderComposer(): void {
   if (!s) { voiceDictation.bind(null); $('#composer-area').innerHTML = ''; browserPanel?.refresh(); return; }
   syncOverlayContext({ projectId: s.projectId, provider: s.provider, model: s.model || 'default', mode: s.mode, reasoningEffort: s.reasoningEffort ?? null });
   if (taskStage(s) === 'completed') { voiceDictation.bind(null); $('#composer-area').innerHTML = `<div class="board-completed-note">This task is settled.${state.view === 'conversation' ? '<button type="button" class="secondary-button" data-action="board-reopen">Reopen task</button>' : ' Reopen it above to continue.'}</div>`; browserPanel?.refresh(); return; }
+  hydrateDraftAttachments(s);
   const previous = state.drafts.get(s.id) ?? '';
   const running = isRunning();
   // A bot's next model can be picked mid-turn; it applies from the next turn.
@@ -2855,7 +3067,7 @@ function renderComposer(): void {
     : `<button type="submit" class="send-button" title="Send message (${shortcut('Enter')})" aria-label="Send message" ${togglingTeam ? 'disabled' : ''}>${icon('arrow')}</button>`;
   // The composer redraws on every session change; the orchestration slot's nodes outlive it.
   const orchestrationSlot = document.querySelector('#machine-orchestration');
-  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}</div>${contextBarHtml(s, newTaskView())}</div></form>`;
+  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, resumable: !botProjects.has(s.projectId), editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}</div>${contextBarHtml(s, newTaskView())}</div></form>`;
   // A refresh replaces the textarea and its native undo history with it (#277); the same thread's node goes back in carrying the refresh's attributes.
   if (oldPrompt && oldPrompt.dataset.sessionId === s.id) {
     const fresh = document.querySelector<HTMLTextAreaElement>('#prompt');
@@ -3182,7 +3394,7 @@ async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
 }
 /** Settle or reopen any task. Settling a worktree task first offers to remove its clean checkout
  * (unless `offer` is false: the caller already dealt with it). */
-async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Promise<void> {
+async function changeTaskStage(s: Session, stage: TaskStage, offer = true, automatic = false): Promise<void> {
   if (isRunning(s.id) || configuringSessions.has(s.id)) return;
   if (stage === 'completed' && offer && s.worktreePath) {
     const selected = s.id === state.sessionId;
@@ -3195,10 +3407,42 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
   try {
     // There is no archive any more: an archived task left over (old data, a mirror) is settled, and reopening clears the flag.
     if (stage !== 'completed' && s.archived) await call('update_session', { sessionId: s.id, archived: false });
-    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage });
+    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage, ...(automatic ? { automatic: true } : {}) });
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (s.id === state.sessionId) renderComposer();
   } finally { configuringSessions.delete(s.id); renderNavigation(); renderBoardView(); }
+}
+/** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
+ *  when auto-settle asks for it. Everything here is reactive and silent — no dialog, no error toast,
+ *  no retry; a refusal (running agent, active architect team) just leaves the task as it was. */
+async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
+  try {
+    const task = state.sessions.find(s => s.id === id);
+    // A background desktop refresh must not settle a remote or cloud-owned task.
+    if (!task || webMode || task.remoteDevice || task.cloud || task.pullRequest?.url !== link.url || task.pullRequest.state !== 'merged') return;
+    if (!mergedTransition(prevState, nextState)) return;
+    if (!shouldAutoSettle({ enabled: autoSettleEnabled(), stage: taskStage(task), prevPullState: prevState, nextPullState: nextState })) return;
+    const before = taskStage(task);
+    // Settle first: the offer is suppressed, so no dialog can come from this automatic path, and the
+    // Rust guards (running agent, active team) may still refuse. A refused settle keeps the worktree.
+    await changeTaskStage(task, 'completed', false, true);
+    const settled = state.sessions.find(s => s.id === id);
+    if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
+    // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.
+    let removed = false;
+    if (autoSettleRemoveEnabled() && settled.worktreePath) {
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      const current = state.sessions.find(s => s.id === id);
+      if (status && current && current.worktreePath === settled.worktreePath && current.pullRequest?.url === link.url && current.pullRequest.state === 'merged' && !isRunning(id) && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task is still settled. */ }
+      }
+    }
+    notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
+      // Undo restores the stage only.
+      const again = state.sessions.find(s => s.id === id); if (!again) return;
+      run(changeTaskStage(again, before).catch(() => undefined));
+    });
+  } catch { /* An automatic settle never nags. */ }
 }
 let fullTaskDescription: { id: string; value: string } | undefined;
 let sessionsReload = 0;
@@ -3392,8 +3636,25 @@ const pageSignature = (messages: Message[]): string => messages.filter(message =
 // The menu bar item lists finished tasks until they are viewed.
 function markTraySeen(sessionId: string): void { void call('tray_seen', { sessionId }).catch(() => undefined); }
 function selectSession(id: string, focusComposer = false): Promise<void> {
+  state.drafts.flush();
   if (id !== state.sessionId) voiceDictation.detach();
   return id === state.sessionId ? openThread(id, focusComposer) : snapDockDuring(() => openThread(id, focusComposer));
+}
+// A queue cannot choose the plain or team delivery path until its latest thread load has settled.
+const queueThreadLoads = new Map<string, number>();
+const heldQueue: HeldQueueHost = {
+  queued: id => !deletedSessions.has(id) && queueOf(id).length > 0,
+  hasTeam: id => teams.has(id),
+  loadTeam,
+  dispatch: id => dispatchQueue(id),
+  run,
+};
+function finishQueueThreadLoad(id: string, generation: number, taskLoad: Promise<unknown>): void {
+  run(taskLoad.catch(() => undefined).then(() => {
+    if (queueThreadLoads.get(id) !== generation) return;
+    queueThreadLoads.delete(id);
+    dispatchHeld(heldQueue, id);
+  }));
 }
 async function openThread(id: string, focusComposer: boolean): Promise<void> {
   if (deletedSessions.has(id)) return;
@@ -3421,6 +3682,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   const remembered = changingTask ? threadPages.get(id) : undefined;
   state.messages = withMirrorPrompt(id, remembered ? [...remembered.messages] : []); state.messagesLoading = !remembered; state.messagesError = ''; state.hasOlder = remembered?.hasOlder ?? false;
   const generation = ++state.generation;
+  queueThreadLoads.set(id, generation);
   renderInspector();
   if (changingTask) run(restoreSelectedFile());
   const requestedMessages = state.messages;
@@ -3432,9 +3694,11 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   const settle = changingTask && Boolean(previousTask);
   if (settle && remembered) settleIn($('#transcript'));
   if (focusComposer) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+  const taskLoad = Promise.all([call<Session>('get_task', { sessionId: id }), loadTeam(id)]);
   let page: MessagePage, details: Session;
-  try { [page, details] = await Promise.all([latestMessagePage(id), call<Session>('get_task', { sessionId: id }), loadTeam(id)]); }
+  try { [page, [details]] = await Promise.all([latestMessagePage(id), taskLoad]); }
   catch (error) {
+    finishQueueThreadLoad(id, generation, taskLoad);
     if (generation !== state.generation) return;
     // A failed thread load still owns the inspector cleared during the switch.
     run(refreshInspector());
@@ -3442,7 +3706,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
     if (state.messages !== requestedMessages) return;
     state.messagesError = errorText(error); renderTranscript(); renderComposer(); throw error;
   }
-  if (generation !== state.generation) return;
+  if (generation !== state.generation) { finishQueueThreadLoad(id, generation, taskLoad); return; }
   fullTaskDescription = { id, value: details.taskDescription ?? '' };
   const loaded = state.sessions.find(task => task.id === id);
   // A send or completed turn can replace the transcript while this earlier
@@ -3455,6 +3719,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
     setMessagePage(page);
   }
   state.messagesLoading = false;
+  finishQueueThreadLoad(id, generation, taskLoad);
   if (!state.streams.has(id) && finishingStreams.get(id) === requestedFinishing) finishingStreams.delete(id);
   // A remembered page that is still current is already on screen; leave it untouched.
   const changed = !remembered || pageSignature(state.messages) !== shown;
@@ -3495,6 +3760,7 @@ async function loadSessions(): Promise<void> {
   const listedIds = new Set(sessions.map(task => task.id));
   const drafts = state.sessions.filter(task => task.draft && !listedIds.has(task.id)).map(task => task.id === selectedId && details ? details : task);
   state.sessions = [...sessions, ...drafts].filter(task => !deletedSessions.has(task.id));
+  state.drafts.reclaimAll();
   scheduleLimitResumes();
   if (details && state.sessionId === selectedId && state.generation === generation && fullTaskDescription === previousDetails) fullTaskDescription = { id: selectedId, value: details.taskDescription ?? '' };
   const selected = session();
@@ -3518,7 +3784,8 @@ function removeDeletedSessions(ids: string[]): void {
   terminalPanel.forget(ids);
   const removed = new Set(ids);
   for (const id of removed) {
-    deletedSessions.add(id); writeLink(localStorage, id, null);
+    deletedSessions.add(id); queueThreadLoads.delete(id); writeLink(localStorage, id, null);
+    cancelSession(id); pendingTeamEnds.delete(id);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); finishingStreams.delete(id); teams.delete(id);
     state.drafts.delete(id); state.browserAttachments.delete(id); state.moodboardAttachments.delete(id);
@@ -3540,6 +3807,7 @@ function removeDeletedSessions(ids: string[]): void {
 }
 async function removeProject(id: string): Promise<void> {
   await call('remove_project', { projectId: id });
+  state.drafts.delete(NEW_TASK_DRAFT + id);
   removeDeletedSessions(state.sessions.filter(s => s.projectId === id).map(s => s.id));
   state.projects = await call<Project[]>('list_projects');
   if (state.projectFilter === id) setProjectFilter('');
@@ -3635,7 +3903,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'plan': case 'fast': {
       if (action === 'fast' && argumentsText && !['on', 'off'].includes(argumentsText)) throw new Error('Use /fast, /fast on, or /fast off.');
       const settings = task.codexSettings;
-      const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : settings?.serviceTier === 'fast';
+      const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : Boolean(settings?.serviceTier);
       const enabled = argumentsText === 'off' ? false : argumentsText === 'on' || (action === 'plan' && Boolean(argumentsText)) ? true : !current;
       const updated = await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } }); Object.assign(task, updated);
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
@@ -3680,6 +3948,9 @@ const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
 const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
+// Ignore out-of-order native queue snapshots for the same session.
+const queueListVersion = new Map<string, number>();
+let queueClock = 0;
 function queueOf(id: string): QueuedMessage[] { return state.queues.get(id) ?? []; }
 function setQueue(id: string, entries: QueuedMessage[]): void { if (entries.length) state.queues.set(id, entries); else state.queues.delete(id); btwPanel.event(id, 'queue'); }
 function composerPayload(s: Session): { text: string; items: QueuedMessage['attachments'] } {
@@ -3759,7 +4030,32 @@ function clearComposerDraft(s: Session): void {
   if (shown) prompt.value = '';
   state.drafts.delete(s.id);
 }
-/** Rejected sends come back before newer draft text, in written order (composer-restore.ts). */
+/** Restore the shown thread’s persisted attachments; mark captures that were pruned. */
+function hydrateDraftAttachments(s: Session): void {
+  if (attachments.list(s.id).length) return;
+  const restored = state.drafts.attachments(s.id);
+  if (!restored.length) return;
+  attachments.hydrate(s.id, restored);
+  const images = restored.filter((item): item is PromptImage => item.kind === 'image');
+  if (!images.length) return;
+  void Promise.all(images.map(item => call<string | null>('prompt_image', { id: item.id })
+    .then(url => ({ id: item.id, present: Boolean(url?.startsWith('data:image/')) }))
+    .catch(() => ({ id: item.id, present: true }))))
+    .then(results => {
+      if (state.sessionId !== s.id) return;
+      attachments.markMissing(s.id, results.filter(item => !item.present).map(item => item.id));
+    });
+}
+
+function clearSavedDrafts(): void {
+  const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+  const shown = new Set<string>();
+  if (prompt?.dataset.sessionId && (prompt.value || attachments.list(prompt.dataset.sessionId).length)) shown.add(prompt.dataset.sessionId);
+  if (state.sharedChannelId && document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')?.value) shown.add(channelDraftKey(state.sharedChannelId));
+  state.drafts.clearStored(id => shown.has(id));
+  notify('Saved drafts cleared.');
+}
+
 const committedDrafts = createCommittedDrafts();
 function noteCommittedDraft(s: Session, text: string): void { committedDrafts.note(s.id, text); }
 /** Restores a rejected message before newer draft text (after earlier rejected ones) without losing its selection. */
@@ -3893,7 +4189,7 @@ async function steerQueued(s: Session, id: string): Promise<void> {
   steeringQueued.add(id); refreshComposer(s);
   try {
     await steer(s, entry.text);
-    await call('queue_remove', { id }); setQueue(s.id, queueOf(s.id).filter(item => item.id !== id));
+    await call('queue_take_steered', { id }); setQueue(s.id, queueOf(s.id).filter(item => item.id !== id));
   } finally { steeringQueued.delete(id); refreshComposer(s); }
 }
 async function saveQueueEdit(s = session()): Promise<void> {
@@ -3955,8 +4251,10 @@ async function maybeTurnChecks(id: string): Promise<void> {
 }
 /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
 async function dispatchQueue(id: string): Promise<void> {
-  if (!queueOf(id).length) return;
+  if (deletedSessions.has(id) || queueThreadLoads.has(id) || !queueOf(id).length) return;
   await ensureBotProjects();
+  // A thread load can begin while bot projects are being resolved.
+  if (deletedSessions.has(id) || queueThreadLoads.has(id)) return;
   const task = state.sessions.find(item => item.id === id);
   const first = sendFirst.get(id), next = queueOf(id).find(item => item.id === first?.id) ?? queueOf(id)[0];
   if (first && next?.id !== first.id) sendFirst.delete(id);
@@ -3964,14 +4262,31 @@ async function dispatchQueue(id: string): Promise<void> {
   if (limitActive(task)) { state.queueHolds.set(id, 'limited'); if (id === state.sessionId) renderComposer(); return; }
   state.queueBusy.add(id);
   if (id === state.sessionId) renderComposer();
+  let claimed = false;
   try {
     if (next.id === first?.id) sendFirst.delete(id);
     const entry = await call<QueuedMessage>('queue_take', { id: next.id });
+    claimed = true;
     setQueue(id, queueOf(id).filter(item => item.id !== entry.id));
     await deliverQueued(task, entry);
   } catch (error) {
+    // A different client may have taken this entry. A failure after our own take still uses the normal restore/hold path.
+    if (!claimed && await queueEntryClaimed(id, next.id, error)) return;
     state.queueHolds.set(id, 'failed'); if (!remoteRefusal(task, error)) notify(error instanceof Error ? error.message : String(error));
   } finally { state.queueBusy.delete(id); if (id === state.sessionId) renderComposer(); renderNavigation(); }
+}
+/** Whether a failed `queue_take` lost the entry to another client; refreshes the queue when it did. */
+async function queueEntryClaimed(id: string, entryId: string, error: unknown): Promise<boolean> {
+  if (!/not found|already|missing/i.test(errorText(error))) return false;
+  try {
+    const fresh = await call<QueuedMessage[]>('queue_list', { sessionId: id });
+    if (fresh.some(item => item.id === entryId)) return false;
+    setQueue(id, fresh);
+    return true;
+  } catch (cause) {
+    console.warn('Could not refresh the queue after a claimed entry:', cause);
+    return false;
+  }
 }
 /** Starts a turn with a queued message, for the open task or one in the background. */
 async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void> {
@@ -3984,7 +4299,7 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     const btw = btwMainOf(task.id), context = btw ? await btwContext(btw.main, btw.link) : undefined;
     const content = entry.text + files.join('') + attachments.contextFor(promptItems) + (context?.text ?? '');
     const sentAt = Date.now();
-    task.lastPromptAt = sentAt; task.draft = false; pendingPromptActivity.set(task.id, sentAt);
+    task.lastPromptAt = sentAt; task.draft = false; state.drafts.reclaim(task.id); pendingPromptActivity.set(task.id, sentAt);
     stream(task.id).lastPromptAt = sentAt; stream(task.id).startedAt = Math.min(stream(task.id).startedAt, sentAt); stream(task.id).status = 'Starting agent'; task.status = 'running'; task.taskStage = 'in_progress'; task.completedAt = null;
     sent = sentPrompt(task, content, sentAt);
     if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; render(); } else renderNavigation();
@@ -4216,7 +4531,7 @@ async function sendDraft(): Promise<void> {
   const listed = state.sessions.find(task => task.id === s.id) ?? s;
   // The first prompt publishes a New task draft; native storage confirms it when the prompt is saved.
   const wasDraft = Boolean(listed.draft);
-  listed.lastPromptAt = sentAt; listed.draft = false;
+  listed.lastPromptAt = sentAt; listed.draft = false; state.drafts.reclaim(listed.id);
   // Sending by hand is an explicit continue: release a held queue, which then follows this run.
   state.queueHolds.delete(s.id);
   pendingPromptActivity.set(s.id, sentAt); navigationAfterPaint();
@@ -4253,7 +4568,7 @@ async function sendDraft(): Promise<void> {
     pendingPromptActivity.delete(s.id); if (sent) dropMirrorPrompt(s.id, sent);
     state.streams.delete(s.id); s.status = 'idle';
     // A rejected first prompt may not have been saved; follow native storage on whether the task is listed.
-    if (wasDraft) void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; renderNavigation(); }).catch(() => undefined);
+    if (wasDraft) void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; state.drafts.reclaim(listed.id); renderNavigation(); }).catch(() => undefined);
     restoreComposerDraft(s, draft);
     if (promptItemsConsumed) attachments.restore(s.id, promptItems);
     if (moodboardItemsConsumed && moodboardItems.length) {
@@ -4303,7 +4618,7 @@ const btwPanel = new BtwPanel({
   paintStream: (region, sideId, log) => paintStream(region, sideId, log),
   aboveHtml: side => {
     const running = isRunning(side.id);
-    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
+    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, resumable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
   },
   toolsHtml: shown => {
     // Before the side thread exists, the choices apply to the one /btw creates (btwDraftTask).
@@ -4440,7 +4755,8 @@ async function createBtw(main: Session, prompt: string): Promise<BtwLink> {
     side = await call<Session>('fork_session_at_message', { sessionId: main.id, messageId: last.id });
     link = { sideId: side.id, seenId: last.id, hiddenThrough: 0 };
   } else {
-    side = await call<Session>('create_session', { projectId: main.projectId, provider: main.provider, model: main.model, mode: main.mode });
+    // A side thread never inherits the saved default team.
+    side = await call<Session>('create_session', { projectId: main.projectId, provider: main.provider, model: main.model, mode: main.mode, team: false, mainSessionId: main.id });
     link = { sideId: side.id, seenId: 0 };
   }
   const title = sideTitle(prompt);
@@ -4529,7 +4845,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   try {
     await reloadSessions(); const generation = state.generation;
     if (!current()) return;
-    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); return; }
+    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); btwPanel.refresh(); return; }
     const saved = await latestMessagePage(sessionId);
     if (!current()) return;
     // The saved reply draws from the cache in the swap's own task, so the card is measured as it will stay.
@@ -4537,7 +4853,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
     if (reply && !markdownCache.get(reply)) await (markdownCache.settle(reply) ?? markdownHtml(reply)).catch(() => undefined);
     if (!current()) return;
     finishingStreams.delete(sessionId);
-    if (sessionId !== state.sessionId || generation !== state.generation) return;
+    if (sessionId !== state.sessionId || generation !== state.generation) { btwPanel.refresh(); return; }
     setMessagePage(saved); state.messagesLoading = false; state.messagesError = ''; mirrorPrompts.delete(sessionId);
     // The composer lets go of the steer row's space (held since the run ended) in the task the saved card arrives,
     // whose bridge absorbs it (handOffCard), so a pinned thread does not move at the swap.
@@ -4624,6 +4940,7 @@ function loadWakeExchange(sessionId: string, current: Stream): void {
 }
 /** `MESSAGE_LIMIT` in lib.rs. */
 const MESSAGE_LIMIT = 16 * 1024 * 1024;
+const RUN_STATE_EVENTS = new Set<AgentEvent['kind']>(['turn_start', 'status', 'done']);
 function onAgent(event: AgentEvent): void {
   remoteStartAttached(event.sessionId);
   queueMicrotask(() => btwPanel.event(event.sessionId, event.kind));
@@ -4632,19 +4949,36 @@ function onAgent(event: AgentEvent): void {
   if (event.kind === 'done') tilePages.delete(event.sessionId);
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
+  if (event.kind === 'done') cancelSession(event.sessionId);
+  if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
+  if (event.kind === 'input_cancelled' && event.requestId) cancelRequest('input', event.sessionId, event.requestId);
   // Managed workers are deliberately absent from sidebar/board task summaries.
   // Route their live output and approval forms to the team's worker inspector.
   if (!state.sessions.some(s => s.id === event.sessionId)) {
+    // Queue before loading the inspector so a cancellation cannot overtake a request.
+    if ((event.kind === 'approval' || event.kind === 'input_request') && event.requestId) {
+      const owner = [...teams.values()].flatMap(team => team?.workers ?? []).find(worker => worker.sessionId === event.sessionId);
+      if (workerActive(owner)) notifyEvent(event.kind === 'approval' ? 'approval' : 'input', event.sessionId, 'A worker', event.requestId);
+    }
     void ensureArchitectView().then(view => {
       if (deletedSessions.has(event.sessionId)) return;
       view.receive(event);
       // A worker's approval or question must reach the user even with the panel closed.
-      if (event.kind === 'approval' || event.kind === 'input_request') notify('A worker needs your input. Open Architect & workers.');
+      if ((event.kind === 'approval' || event.kind === 'input_request') && view.needsInput(event.sessionId)) notify(event.kind === 'approval' ? 'A worker needs your approval. Open Architect & workers.' : 'A worker needs your input. Open Architect & workers.');
       if (['approval', 'approval_cancelled', 'input_request', 'input_cancelled', 'done'].includes(event.kind)) refreshTeamProgress();
     });
     return;
   }
   onAccountPoolSwitch(event);
+  // The open thread's agent at work: the Files tree and open file follow its edits within a poll tick, input or not.
+  // After this event is handled, so a run it starts already counts as working (isRunning) when the poll picks its rate.
+  if (event.sessionId === state.sessionId && !state.sharedChannelId && !session()?.remoteDevice) {
+    const tool = event.kind === 'tool' ? event.tool : undefined;
+    const previous = tool && state.streams.get(event.sessionId)?.tools.find(item => item.key === 'tool:' + tool.id)?.content;
+    const stdoutOnly = tool && toolKind(tool.name) === 'shell' && tool.status === 'running' && previous && typeof previous !== 'string' && previous.status === 'running' && previous.name === tool.name && previous.input === tool.input;
+    if (event.kind === 'turn_changes' || event.kind === 'tool' && !stdoutOnly && !['read', 'search', 'web', 'fetch'].includes(toolKind(event.tool?.name ?? event.text))) queueMicrotask(noteFilePollActivity);
+    else if (RUN_STATE_EVENTS.has(event.kind)) queueMicrotask(noteFilePollChange);
+  }
   if (event.kind === 'task_settings') { const task = state.sessions.find(s => s.id === event.sessionId); if (task) task.codexSettings = event.data as Session['codexSettings']; return; }
   if (event.kind === 'goal_ready') return;
   if (event.kind === 'goal_input') { const current = state.streams.get(event.sessionId); if (current) { finishLiveMessage(current, event.sessionId); current.tools.push({ key: 'goal:' + transientId--, content: 'Goal updated: ' + event.text, commentary: true }); current.revision++; if (event.sessionId === state.sessionId) renderStream(); } return; }
@@ -4656,7 +4990,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (event.kind === 'turn_complete') return;
   if (event.kind === 'turn_changes') { if (event.sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (event.kind === 'turn_start') return;
+  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); return; }
   if (event.kind === 'commands_changed') { if (event.sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (event.kind === 'subagent') { subagents.receive(event.sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -4689,6 +5023,14 @@ function onAgent(event: AgentEvent): void {
     updateWorkTimer();
     // A failed or stopped run holds the queue; a clean finish sends the next queued message.
     const ending = runEndings.get(event.sessionId); runEndings.delete(event.sessionId);
+    // Native outcomes take priority over legacy local inference; limits and stops stay silent.
+    const outcome = (event.data as { outcome?: string } | null)?.outcome;
+    const kind: 'done' | 'failed' | null = ending === 'limited' || ending === 'stopped' ? null : outcome ? (outcome === 'failed' ? 'failed' : outcome === 'successful' ? 'done' : null)
+      : ending === 'failed' ? 'failed' : !ending ? 'done' : null;
+    const team = teams.get(event.sessionId);
+    if (!kind || team?.status === 'paused' || team?.status === 'interrupted' || team?.councilStatus?.state === 'asking') pendingTeamEnds.delete(event.sessionId);
+    else if (s && (teamActive(team) || team?.workers.some(worker => workerActive(worker)))) pendingTeamEnds.set(event.sessionId, { kind, title: (s.title ?? 'Task').replace(/ · You$/, '') });
+    else if (s) notifyEvent(kind, event.sessionId, (s.title ?? 'Task').replace(/ · You$/, ''));
     // Hold even an empty queue: a message saved a moment later must not slip past a failure or limit.
     const first = sendFirst.get(event.sessionId);
     if (first?.stopping) sendFirst.set(event.sessionId, { id: first.id });
@@ -4764,7 +5106,7 @@ function onAgent(event: AgentEvent): void {
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
   if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); current.tools.push({ key: 'error:' + transientId--, content: 'Error: ' + event.text.slice(0, 8192), statusOnly: true }); trimLiveActivity(current, event.sessionId); current.revision++; notify(event.text); }
-  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`); }
+  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
   }
@@ -4772,6 +5114,7 @@ function onAgent(event: AgentEvent): void {
     const requestId = event.requestId;
     current.inputs.set(requestId, createAgentInput(event.sessionId, requestId, event.data, () => {
       current.inputs.get(requestId)?.dispose(); current.inputs.delete(requestId); current.revision++;
+      cancelRequest('input', event.sessionId, requestId);
       if (!current.inputs.size && current.status === 'Waiting for your answer') updateStreamStatus(current, 'Continuing task');
       if (event.sessionId === state.sessionId) renderStream();
       btwPanel.event(event.sessionId, 'input');
@@ -4779,6 +5122,7 @@ function onAgent(event: AgentEvent): void {
     }, Boolean(s?.remoteDevice)));
     current.revision++; updateStreamStatus(current, 'Waiting for your answer');
     if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs your answer`);
+    notifyEvent('input', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), requestId);
   }
   if (event.kind === 'input_cancelled' && event.requestId) {
     current.inputs.get(event.requestId)?.dispose(); current.inputs.delete(event.requestId); current.revision++;
@@ -4792,6 +5136,37 @@ function onAgent(event: AgentEvent): void {
   }
   if (firstEvent && event.sessionId === state.sessionId && !wakeHolds.has(event.sessionId)) renderTranscript();
   if (!renderFrame && event.sessionId === state.sessionId && transcriptVisible()) renderFrame = requestAnimationFrame(() => { renderFrame = 0; renderStream(); });
+}
+
+/** Whether two listings hold the same entries in the same order: the fields `list_files` returns, compared in place, so a
+ *  poll of an unchanged tree builds no strings (it used to JSON.stringify both sides every 2 s). */
+function sameListing(current: FileEntry[] | undefined, next: FileEntry[]): boolean {
+  const before = current ?? [];
+  if (before.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) {
+    const a = before[i], b = next[i];
+    if (a.name !== b.name || a.path !== b.path || a.isDir !== b.isDir) return false;
+  }
+  return true;
+}
+/** Re-reads the open tree; true when it changed and was redrawn. */
+async function refreshExplorerFiles(): Promise<boolean> {
+  if (!project() || state.sharedChannelId || session()?.remoteDevice || state.inspectorTab !== 'files' || !state.inspector || inspectorSuppressed || state.selectedKind || state.inspectorLoading) return false;
+  const key = workspaceKey(), context = workspaceContext(), folders = ['', ...state.openFolders];
+  const request = inspectorRequest, generation = state.generation;
+  const results = await Promise.allSettled(folders.map(path => call<FileEntry[]>('list_files', { ...context, path })));
+  if (key !== workspaceKey() || request !== inspectorRequest || generation !== state.generation || state.sharedChannelId || session()?.remoteDevice || state.inspectorTab !== 'files' || !state.inspector || inspectorSuppressed || state.selectedKind) return false;
+  let changed = false;
+  results.forEach((result, i) => {
+    if (result.status !== 'fulfilled') return;
+    if (!folders[i]) {
+      if (!sameListing(state.files, result.value) || state.filesError) { state.files = result.value; state.filesError = ''; changed = true; }
+    } else if (state.openFolders.has(folders[i]) && !sameListing(state.folderFiles.get(folders[i]), result.value)) {
+      state.folderFiles.set(folders[i], result.value); changed = true;
+    }
+  });
+  if (changed) renderInspector();
+  return changed;
 }
 
 async function refreshInspector(): Promise<void> {
@@ -4817,7 +5192,7 @@ async function refreshInspector(): Promise<void> {
   state.files = results[1].status === 'fulfilled' ? results[1].value : [];
   state.jj = results[2].status === 'fulfilled' ? results[2].value : null;
   state.filesError = results[1].status === 'rejected' ? errorText(results[1].reason) || 'The folder could not be read.' : '';
-  renderInspector(); renderHeader(); if (state.inspector && state.inspectorTab === 'file') fileTabs.reload();
+  renderInspector(); renderHeader(); fileTabs.reload();
 }
 /** The simulator panel stays mounted once opened; hiding it stops its frames. */
 function syncSimulatorPanel(): void {
@@ -4996,26 +5371,22 @@ $('.inspector-tabs').addEventListener('focusout', event => {
   if (!nav.contains(event.relatedTarget as Node | null)) rovingTabs(nav);
 });
 function renderInspectorTabs(pullLinked: boolean): void {
-  const tabs = state.inspectorTab === 'file' ? inspectorTabs : openTab(inspectorTabs, state.inspectorTab);
+  const tabs = openTab(inspectorTabs, state.inspectorTab);
   if (!sameTabs(tabs, inspectorTabs)) { inspectorTabs = tabs; saveTabs(localStorage, tabs); }
   const nav = $('.inspector-tabs'), add = nav.querySelector<HTMLElement>('.inspector-tab-add')!;
   const shown = tabs.open.filter(view => view !== 'pull' || pullLinked);
-  const files = nav.querySelector<HTMLElement>(':scope>.file-panel-tab')!;
-  files.hidden = !fileTabs.count;
-  const items = [files, ...nav.querySelectorAll<HTMLElement>(':scope>.inspector-tab:not(.file-panel-tab)')];
+  const items = [...nav.querySelectorAll<HTMLElement>(':scope>.inspector-tab')];
   for (const item of items) {
     const view = item.dataset.view as PanelView, selected = view === state.inspectorTab;
-    if (item !== files) {
-      item.hidden = !shown.includes(view as InspectorView);
-      item.querySelector<HTMLElement>('.inspector-tab-close')!.hidden = shown.length < 2;
-    }
+    item.hidden = !shown.includes(view);
+    item.querySelector<HTMLElement>('.inspector-tab-close')!.hidden = shown.length < 2;
     const tab = item.querySelector<HTMLElement>('.inspector-tab-button')!;
     tab.classList.toggle('selected', selected);
     tab.setAttribute('aria-selected', String(selected));
   }
   rovingTabs(nav);
   // Move nodes only when the order changed, so a focused tab keeps focus.
-  if (items.filter(item => !item.hidden && item !== files).map(item => item.dataset.view).join() !== shown.join()) for (const view of shown) nav.insertBefore(items.find(item => item.dataset.view === view)!, add);
+  if (items.filter(item => !item.hidden).map(item => item.dataset.view).join() !== shown.join()) for (const view of shown) nav.insertBefore(items.find(item => item.dataset.view === view)!, add);
   add.hidden = !closedViews(tabs, INSPECTOR_AVAILABLE.filter(view => view !== 'pull' || pullLinked)).length;
   revealSelectedTab();
 }
@@ -5024,13 +5395,6 @@ function openInspectorView(view: InspectorView): void {
   if (tab) run(action(tab.dataset.action!, tab));
 }
 function closeInspectorTab(view: PanelView): void {
-  if (view === 'file') {
-    fileTabs.forget(state.sessionId);
-    if (state.inspectorTab === 'file') state.inspectorTab = threadDefault(inspectorTabs);
-    renderInspector();
-    document.querySelector<HTMLElement>(`.inspector-tab[data-view="${state.inspectorTab}"] .inspector-tab-button`)?.focus();
-    return;
-  }
   const next = closeTab(inspectorTabs, view);
   if (next === inspectorTabs) return;
   const wasSelected = state.inspectorTab === view;
@@ -5047,6 +5411,13 @@ async function showInspectorViews(anchor: HTMLElement): Promise<void> {
 /** One Changes view lives while the Changes tab shows the same checkout, so folds, scroll and loaded diffs survive refreshes. */
 let changesView: ChangesView | undefined, changesViewKey = '';
 function disposeChangesView(): void { changesView?.dispose(); changesView = undefined; changesViewKey = ''; }
+function commitMessageChoice(): { provider: ProviderId; model: string } {
+  const saved = readChoice();
+  if (saved) return { provider: saved.provider, model: saved.model || rememberedModel(saved.provider) };
+  if (supportsCommitMessages(state.defaultProvider)) return { provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) };
+  const installed = COMMIT_PROVIDERS.find(id => provider(id)?.installed);
+  return { provider: installed ?? COMMIT_PROVIDERS[0], model: rememberedModel(installed ?? COMMIT_PROVIDERS[0]) };
+}
 function showChangesView(target: HTMLElement, key: string): void {
   if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view')) {
     disposeChangesView();
@@ -5057,10 +5428,20 @@ function showChangesView(target: HTMLElement, key: string): void {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
       stage: (paths, staged) => stage(paths, staged),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message }); await refreshInspector(); notify(result || 'Changes committed'); },
+      generate: webMode || !context.sessionId || session()?.remoteDevice || session()?.cloud ? undefined : () => {
+        const choice = commitMessageChoice();
+        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
+      },
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify,
-      choose: (anchor, title, items, onSelect) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, onSelect: id => { closeChoiceMenu(); onSelect(id); } }),
+      choose: (anchor, title, items, onSelect, live) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, searchPlaceholder: live ? "Search scopes, branches and commits…" : undefined, keepOpen: live?.keepOpen, onOpen: live?.onOpen, afterClose: live?.onClose, onSelect: id => { if (!live?.keepOpen?.(id)) closeChoiceMenu(); onSelect(id); } }),
+      // Historical Git comparison is desktop/preview only until the web command boundary is reviewed.
+      compare: webMode ? undefined : {
+        branches: () => call<BranchList>('git_branches', context),
+        files: (base, commit) => call<GitCompare>('git_compare', { ...context, base, commit }),
+        diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path }),
+      },
       worktree: () => worktrees.openDialog(newTaskView() ? 'attach' : 'new'),
     });
     changesViewKey = key;
@@ -5071,7 +5452,7 @@ function showChangesView(target: HTMLElement, key: string): void {
 function fileTree(files: FileEntry[], depth: number): string {
   return files.map(file => {
     const open = file.isDir && state.openFolders.has(file.path), path = escape(file.path);
-    const row = `<div class="file-row" style="--depth:${depth}"><button data-action="${file.isDir ? 'toggle-file-folder' : isPreviewableFile(file.path) && !OPENS_IN_TAB.test(file.path) ? 'preview-file' : 'open-file'}" data-path="${path}"${file.isDir ? ` aria-expanded="${open}"` : ''}>${file.isDir ? icon('chevron', 'file-twisty') : '<span class="file-twisty"></span>'}${fileIcon(file.name, file.isDir)}<span>${escape(file.name)}</span></button>${!file.isDir && /\.(html?|svg)$/i.test(file.path) ? button('view-source', 'View source of ' + file.name, 'file', 'file-attach', `data-path="${path}"`) : ''}${!file.isDir ? button('attach-file', 'Attach ' + file.name, 'plus', 'file-attach', `data-path="${path}"`) : ''}</div>`;
+    const row = `<div class="file-row" data-id="file:${path}" style="--depth:${depth}"><button data-action="${file.isDir ? 'toggle-file-folder' : isPreviewableFile(file.path) && !OPENS_IN_TAB.test(file.path) ? 'preview-file' : 'open-file'}" data-path="${path}"${file.isDir ? ` aria-expanded="${open}"` : ''}>${file.isDir ? icon('chevron', 'file-twisty') : '<span class="file-twisty"></span>'}${fileIcon(file.name, file.isDir)}<span>${escape(file.name)}</span></button>${!file.isDir && /\.(html?|svg)$/i.test(file.path) ? button('view-source', 'View source of ' + file.name, 'file', 'file-attach', `data-path="${path}"`) : ''}${!file.isDir ? button('attach-file', 'Attach ' + file.name, 'plus', 'file-attach', `data-path="${path}"`) : ''}${button('file-menu', 'Actions for ' + file.name, 'more', 'file-attach', `data-path="${path}" data-directory="${file.isDir}" aria-haspopup="menu"`)}</div>`;
     return row + (open ? fileTree(state.folderFiles.get(file.path) ?? [], depth + 1) : '');
   }).join('');
 }
@@ -5100,7 +5481,16 @@ let inspectorDrawn = false, inspectorView: WorkspaceView | undefined;
 let inspectorArmed = false;
 const armInspector = () => { inspectorArmed = true; removeEventListener('pointerdown', armInspector, true); removeEventListener('keydown', armInspector, true); };
 addEventListener('pointerdown', armInspector, true); addEventListener('keydown', armInspector, true);
+/** Poll only the local, mounted checkout and preserve the Extended shared-channel and view boundaries. */
+function syncFilePoll(): void {
+  const filesOpen = Boolean(project()) && !session()?.remoteDevice && state.inspector && !inspectorSuppressed && !state.sharedChannelId && state.inspectorTab === 'files' && !state.selectedKind;
+  setFilePollMounted(filesOpen || fileTabs.visible);
+}
 function renderInspector(): void {
+  drawInspector();
+  syncFilePoll();
+}
+function drawInspector(): void {
   const diffEpoch = ++inspectorDiffEpoch;
   inspectorDiff?.dispose(); inspectorDiff = undefined;
   // A shared channel has no checkout of its own, so the inspector steps aside.
@@ -5117,15 +5507,23 @@ function renderInspector(): void {
   else hidePanel(inspector, animate, () => { if (inspector.hidden) workspace.classList.add('inspector-closed'); }, $('#inspector-toggle'));
   inspectorDrawn = true; inspectorView = state.view;
   $('#inspector-toggle').classList.toggle('active', visible);
+  const filesVisible = visible && state.inspectorTab === 'files';
+  $('#files-toggle').classList.toggle('active', filesVisible);
+  $('#files-toggle').setAttribute('aria-pressed', String(filesVisible));
+  fileTabs.setSuppressed(Boolean(state.sharedChannelId) || (state.view !== 'conversation' && !state.boardPanel));
+  const editorToggle = $('#file-editor-toggle');
+  editorToggle.hidden = !fileTabs.count || Boolean(state.sharedChannelId) || (state.view !== 'conversation' && !state.boardPanel);
+  const contentRegion = $('#inspector-content');
+  if (filesVisible) { contentRegion.setAttribute('role', 'region'); contentRegion.setAttribute('aria-label', 'File explorer'); }
+  else { contentRegion.removeAttribute('role'); contentRegion.removeAttribute('aria-label'); }
   const pullTask = githubEnabled() && session()?.pullRequest ? session() : undefined;
   if (state.inspectorTab === 'pull' && !pullTask) { const shown = inspectorTabs.open.filter(view => view !== 'pull'); state.inspectorTab = shown.includes('changes') || !shown.length ? 'changes' : shown[0]; }
-  if (state.inspectorTab === 'file' && !fileTabs.count) state.inspectorTab = threadDefault(inspectorTabs);
   renderInspectorTabs(Boolean(pullTask));
   const pullTab = $('.inspector-tabs').querySelector<HTMLButtonElement>('[data-action="tab-pull"]')!;
   if (pullTask) { pullTab.title = `Pull request #${pullTask.pullRequest!.number}`; pullTab.setAttribute('aria-label', `Pull request #${pullTask.pullRequest!.number}`); }
   const changeCount = state.git?.files.length ?? 0;
   $('.inspector-tabs [data-action="tab-changes"]').setAttribute('aria-label', changeCount ? `Changes, ${changeCount} changed ${changeCount === 1 ? 'file' : 'files'}` : 'Changes');
-  $('#inspector-title').textContent = state.inspectorTab === 'file' ? 'Open files' : INSPECTOR_TITLES[state.inspectorTab];
+  $('#inspector-title').textContent = INSPECTOR_TITLES[state.inspectorTab];
   $('#changes-count').textContent = state.git?.files.length ? String(state.git.files.length) : '';
   const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}`;
   const keepChanges = state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
@@ -5134,10 +5532,7 @@ function renderInspector(): void {
   syncSimulatorPanel();
   syncVmPanel();
   syncDesignPanel();
-  const showFiles = state.inspectorTab === 'file';
-  $('#file-panel').hidden = !showFiles;
-  if (showFiles) { $('#inspector-content').hidden = true; $('#inspector-refresh').hidden = true; }
-  if (showFiles || state.inspectorTab === 'browser' || state.inspectorTab === 'simulator' || state.inspectorTab === 'vm' || state.inspectorTab === 'design') { pullView.dispose(); return; }
+  if (state.inspectorTab === 'browser' || state.inspectorTab === 'simulator' || state.inspectorTab === 'vm' || state.inspectorTab === 'design') { pullView.dispose(); return; }
   const target = $('#inspector-content');
   if (state.inspectorTab === 'pull' && pullTask && visible) { pullView.show(target, pullTask); return; }
   pullView.dispose();
@@ -5174,8 +5569,8 @@ function renderInspector(): void {
   }
   if (state.inspectorTab === 'files') {
     // Morphed once the tree is up, so a folder's chevron survives to turn.
-    const tree = `<div class="file-folder-path"><span>${escape(project()?.name)}</span>${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div>`;
-    if (target.querySelector(':scope>.file-list')) morph(target, tree); else target.innerHTML = tree;
+    const tree = `<div class="file-explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(project()?.name)}</span><div class="file-explorer-tools">${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div></div>`;
+    if (target.querySelector(':scope>.file-explorer')) morph(target, tree); else target.innerHTML = tree;
     return;
   }
   if (state.jj?.isRepo && !state.jj.colocated) {
@@ -5212,13 +5607,13 @@ async function previewFile(path: string, context = workspaceContext(), active?: 
 }
 async function openFile(path: string, kind: 'file' | 'diff', staged = false, context = workspaceContext(), source = false): Promise<void> {
   const p = project(); if (!p) return;
-  // Files open as tabs in the inspector's Open files view beside their task's conversation.
+  // Files open in the task's floating editor without replacing the project inspector.
   if (kind === 'file') {
     if (context.sessionId && context.sessionId !== state.sessionId) await selectSession(context.sessionId);
     if (context.sessionId && context.sessionId !== state.sessionId) return;
     if (state.view !== 'conversation' && !state.boardPanel) setWorkspaceView('conversation');
     fileTabs.open(path, context, source);
-    ++fileRequest; inspectorSuppressed = false; state.inspector = true; state.inspectorTab = 'file'; state.selectedKind = ''; renderInspector(); return;
+    ++fileRequest; state.selectedKind = ''; renderInspector(); return;
   }
   const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
   selectedFileContext = { ...context };
@@ -5400,7 +5795,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
   const { epoch, release } = beginMenuOpen(anchor);
   const generation = state.generation;
   const [{ openModelPicker }, library] = await Promise.all([import('./model-picker'), call<TeamLibrary>('architect_profiles').catch(() => null), call<import('./connections').ConnectionSnapshot>('connections_list').then(snapshot => { namedConnections = snapshot; }).catch(() => undefined)]).finally(release);
-  if (epoch !== menuEpoch || modelPickerCleanup || !anchor.isConnected || !current() || generation !== state.generation || (isRunning(selected.id) && !botNext)) return;
+  if (epoch !== menuEpoch || modelPickerCleanup || !anchor.isConnected || !current() || generation !== state.generation || configuringSessions.has(selected.id) || (isRunning(selected.id) && !botNext)) return;
   const device = inPanel ? undefined : composerDevice();
   // A side thread not created yet has no team to configure.
   const named = library && !device && !isBtwDraft(selected) ? namedTeams(library) : [];
@@ -5409,7 +5804,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
     onTeamSelect: async id => {
       const profile = named.find(team => team.id === id);
       if (!profile) throw new Error('This agent team no longer exists.');
-      if (!current() || generation !== state.generation || isRunning(selected.id)) throw new Error('Select the task again to change its model.');
+      if (!current() || generation !== state.generation || isRunning(selected.id) || configuringSessions.has(selected.id)) throw new Error('Select the task again to change its model.');
       configuringSessions.add(selected.id);
       try {
         const saved = await call<TeamSnapshot | null>('architect_configure', { sessionId: selected.id, config: profile.setup.config, architect: profile.setup.architect, profileId: profile.id });
@@ -5418,12 +5813,12 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
         if (inPanel) btwPanel.refresh(); else if (selected.id === state.sessionId) { renderComposer(); renderHeader(); }
       } finally { configuringSessions.delete(selected.id); }
     },
-    anchor, providers: device ? [] : state.providers, current: { provider: selected.provider, model: selected.model || 'default', reasoningEffort: selected.reasoningEffort ?? null, contextUsage: selected.contextUsage },
+    anchor, providers: device ? [] : state.providers, current: { provider: selected.provider, model: selected.model || 'default', reasoningEffort: selected.reasoningEffort ?? null, serviceTier: selected.codexSettings?.serviceTier ?? null, contextUsage: selected.contextUsage },
     canSwitchProvider: true,
     loadModels: device ? id => remoteModels(device, id) : loadModels, loadProviders: device ? () => remoteProviders(device) : undefined,
     recent: device ? undefined : recentModels, onClose: () => { modelPickerCleanup = undefined; },
     onEffortSelect: async reasoningEffort => {
-      if (!current() || generation !== state.generation || isRunning(selected.id)) throw new Error('Select the task again to change its reasoning effort.');
+      if (!current() || generation !== state.generation || isRunning(selected.id) || configuringSessions.has(selected.id)) throw new Error('Select the task again to change its reasoning effort.');
       if (isBtwDraft(selected)) { saveBtwDraft(selected, { reasoningEffort }); return; }
       configuringSessions.add(selected.id);
       try {
@@ -5436,13 +5831,26 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
         }
       } finally { configuringSessions.delete(selected.id); }
     },
+    // Remote devices and unsaved side-thread drafts do not expose native local speed changes.
+    onSpeedSelect: device || isBtwDraft(selected) || !['codex', 'claude'].includes(selected.provider) ? undefined : async tier => {
+      if (!current() || generation !== state.generation || isRunning(selected.id) || configuringSessions.has(selected.id)) throw new Error('Select the task again to change its speed.');
+      const saved = state.sessions.find(s => s.id === selected.id);
+      if (!saved || saved.provider !== selected.provider || saved.model !== selected.model) throw new Error('The task model changed. Open its settings again.');
+      configuringSessions.add(selected.id);
+      try {
+        const updated = await call<Session>('set_task_preference', { sessionId: selected.id, request: { action: 'speed', tier } });
+        const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
+        if (inPanel) btwPanel.refresh();
+        else if (selected.id === state.sessionId) refreshModelLabels();
+      } finally { configuringSessions.delete(selected.id); }
+    },
     onSelect: async (providerId, model) => {
       if (botNext && isRunning(selected.id) && current()) {
         const changed = providerId !== selected.provider || (model || 'default') !== (selected.model || 'default');
         botThread.setNextModel(selected.id, changed ? { provider: providerId, model, label: model && model !== 'default' ? model : provider(providerId)?.name ?? providerId } : undefined);
         renderHeader(); return;
       }
-      if (!current() || generation !== state.generation || isRunning(selected.id)) throw new Error('Select the task again to change its model.');
+      if (!current() || generation !== state.generation || isRunning(selected.id) || configuringSessions.has(selected.id)) throw new Error('Select the task again to change its model.');
       if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
       configuringSessions.add(selected.id);
       try {
@@ -5630,6 +6038,7 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
         await call('update_session', { sessionId: s.id, mode: id as Mode });
       }
       const saved = state.sessions.find(item => item.id === s.id); if (saved) saved.mode = id as Mode;
+      architectView?.modeChanged();
       if (inPanel) btwPanel.refresh();
       else if (s.id === state.sessionId) {
         if (saved) syncOverlayContext({ projectId: saved.projectId, provider: saved.provider, model: saved.model || 'default', mode: saved.mode, reasoningEffort: saved.reasoningEffort ?? null });
@@ -5773,7 +6182,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
   await showChoices(anchor, { title: 'Project actions', point, actions: true, width: 280, items: [
     { id: 'new', label: 'New task', icon: 'plus' },
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
-    { id: 'reveal', label: isMac ? 'Reveal in Finder' : isWindows ? 'Show in Explorer' : 'Open folder', icon: 'folder', separator: true },
+    { id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true },
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     closeChoiceMenu();
@@ -5923,19 +6332,78 @@ function showDeleteTask(task = session()): void {
   });
 }
 function showRename(task?: Session): void { const s = task ?? session(); if (!s) return; modal('Rename task', `<form id="rename-form" data-session-id="${escape(s.id)}"><label for="task-title" class="field-label">Task name</label><input id="task-title" name="title" value="${escape(s.title)}" maxlength="200" required><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">Save</button></div></form>`); document.querySelector<HTMLInputElement>('#task-title')?.select(); }
-let settingsDiscoveryGeneration = 0;
+/** The last real version seen per harness this launch. */
+const realVersions = new Map<ProviderId, string>();
+/** Versions `provider-versions` reported since the last list request, for a list answer that arrives after them. */
+let reportedVersions = new Map<ProviderId, string>();
+/** When the current probe round stops counting as pending: `done` from `provider-versions`, or the patience running out. */
+let versionsPendingUntil = 0;
+let providerVersionsTimer = 0;
+const PROVIDER_VERSIONS_PATIENCE_MS = 60_000;
+/** Whether a harness's version is still being probed: a round is out and has not reported this harness yet (a failed or
+ *  timed-out probe reports ''). Settings says "Checking…" for an installed harness with no version only then. */
+function providerVersionPending(id: ProviderId): boolean { return Date.now() < versionsPendingUntil && !reportedVersions.has(id); }
+/** Records a version; true when it replaces a different real one (a '' on either side never counts). */
+function versionReplaced(id: ProviderId, version: string): boolean {
+  if (!version) return false;
+  const before = realVersions.get(id);
+  realVersions.set(id, version);
+  return Boolean(before && before !== version);
+}
+let providerListGeneration = 0;
+/** A list request is going out: its probe reports again, so earlier reports no longer apply. */
+function askingProviderList(): number {
+  reportedVersions = new Map();
+  versionsPendingUntil = Date.now() + PROVIDER_VERSIONS_PATIENCE_MS;
+  window.clearTimeout(providerVersionsTimer);
+  providerVersionsTimer = window.setTimeout(() => settingsView?.providersChanged(state.providers), PROVIDER_VERSIONS_PATIENCE_MS + 50);
+  return ++providerListGeneration;
+}
+/** A landed list, merged: versions reported meanwhile fill its blanks, and a harness at the same path keeps the version
+ *  shown until its probe reports (a refresh never blanks it); models found this launch stay unless `keep` says otherwise
+ *  or the harness's version really changed. New objects throughout. */
+function mergeProviderList(found: Provider[], keep: (entry: Provider, previous: Provider) => boolean): Provider[] {
+  return found.map(entry => {
+    const previous = provider(entry.id);
+    const samePath = Boolean(entry.path && previous?.path === entry.path);
+    const version = entry.version || reportedVersions.get(entry.id) || (samePath ? previous!.version : '') || '';
+    if (versionReplaced(entry.id, version)) { modelCatalogs.delete(entry.id); return { ...entry, version, models: [] }; }
+    return { ...entry, version, models: previous && keep(entry, previous) ? previous.models : entry.models };
+  });
+}
+/** `provider-versions`: fills versions in place (Settings rows, no redraw, so open menus stay open) and drops the cached
+ *  models of a harness whose real version changed. */
+function providerVersionsReported(event: unknown): void {
+  const payload = event && typeof event === 'object' ? event as { versions?: unknown; done?: unknown } : undefined;
+  const versions = payload?.versions;
+  if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return;
+  const reported = Object.entries(versions as Record<string, unknown>).filter((pair): pair is [ProviderId, string] => typeof pair[1] === 'string');
+  reportedVersions = new Map([...reportedVersions, ...reported]);
+  // Each reported harness (a failed probe as '') stops pending on its own; `done` ends the round for the rest.
+  if (payload?.done === true) versionsPendingUntil = 0;
+  const byId = new Map(reported), dropped: ProviderId[] = [];
+  state.providers = state.providers.map(entry => {
+    // A probe that found nothing keeps the version already shown.
+    const version = byId.get(entry.id) || entry.version;
+    const replaced = versionReplaced(entry.id, version);
+    if (replaced) { modelCatalogs.delete(entry.id); dropped.push(entry.id); return { ...entry, version, models: [] }; }
+    return version === entry.version ? entry : { ...entry, version };
+  });
+  settingsView?.providersChanged(state.providers);
+  if (!dropped.length) return;
+  const s = session();
+  if (s && !s.remoteDevice && dropped.includes(s.provider)) void loadModels(s.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
+  refreshModelLabels(); refreshTeamProgress();
+}
 async function discoverSettingsProviders(): Promise<Provider[]> {
-  const generation = ++settingsDiscoveryGeneration;
+  const generation = askingProviderList();
   // Refresh also retries unchanged harnesses and invalidates their older in-flight metadata.
   modelCatalogs.clear();
   const providers = await call<Provider[]>('list_providers', { force: true });
-  if (generation !== settingsDiscoveryGeneration) return state.providers;
-  for (const found of providers) {
-    const previous = provider(found.id);
-    if (previous?.path === found.path && previous?.version === found.version) found.models = previous.models;
-  }
-  state.providers = providers;
-  return providers;
+  if (generation !== providerListGeneration) return state.providers;
+  state.providers = mergeProviderList(providers, (entry, previous) => Boolean(entry.path && previous.path === entry.path));
+  settingsView?.providersChanged(state.providers);
+  return state.providers;
 }
 /* Customize remains mounted when hidden so an in-flight import keeps its operation state.
  * It never re-initializes chats, bots or native harnesses. */
@@ -6028,7 +6496,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
     settingsView = mountSettings(host, {
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
-      theme: currentTheme(), preview, section, discover: discoverSettingsProviders,
+      theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending,
       projects: { list: userProjects, remove: removeProject },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
@@ -6037,6 +6505,8 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: p.name })), activeProject: () => project()?.id ?? '' },
       remote: remoteHost,
       schedules: { intent, openThread: id => { closeSettings(); run(selectSession(id, true)); } },
+      clearDrafts: clearSavedDrafts,
+      keepDrafts: { get: () => state.drafts.keepsDrafts, set: keep => state.drafts.setKeeping(keep) },
       embed: {
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
         wallpapers: async target => {
@@ -6052,6 +6522,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
         providerConnections: async target => (await import('./provider-settings')).mountProviderSettings(target, async () => { modelCatalogs.clear(); await discoverSettingsProviders(); renderComposer(); }, { harnesses: state.providers.map(p => ({ id: p.id, name: p.name, installed: p.installed })), saved: onNamedConnections }),
         openCodeModels: async target => (await import('./opencode-model-settings')).mountOpenCodeModels(target, () => invalidateModels('opencode')),
         harnessPrivacy: async target => (await import('./harness-privacy')).mountHarnessPrivacy(target),
+        commitMessage: webMode ? undefined : async target => (await import('./commit-message-settings')).mountCommitMessageSettings(target, {
+          providers: () => state.providers,
+          fallback: () => ({ provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) }),
+          defaultModel: id => rememberedModel(id),
+          loadModels,
+        }),
       },
       close: closeSettings,
     });
@@ -6338,10 +6814,14 @@ const botFailoverErrors = new Map<string, string>();
 const botThreadMetaLoaded = new Set<string>();
 const botThreadMetaRequests = new Map<string, number>();
 function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadBotProjects(false); }
+let channelDraftsChecked = false;
 async function reloadBotProjects(withProjects = true): Promise<void> {
   const [nextBots, nextChannels] = await Promise.all([
     call<import('./bots').Bot[]>('bots_list').catch(() => sidebarBots),
-    call<SharedChannelSummary[]>('bot_shared_channels').catch(() => sidebarChannels),
+    call<SharedChannelSummary[]>('bot_shared_channels').then(channels => {
+      if (!channelDraftsChecked && Array.isArray(channels)) { dropRemovedChannelDrafts(state.drafts, channels.map(c => c.id)); channelDraftsChecked = true; }
+      return channels;
+    }).catch(() => sidebarChannels),
   ]);
   sidebarBots = nextBots;
   sidebarChannels = nextChannels;
@@ -6522,8 +7002,32 @@ async function stopTask(s: Session): Promise<void> {
 /* Cloud agents (docs/cloud-agents.md): connected cloud providers are "Run on" targets too,
  * whether or not Connect is signed in. A cloud task is an ordinary session with `cloud`. */
 let cloudTargets: CloudTarget[] = [];
+function syncColabPip(): void {
+  const id = state.sessionId, allowed = Boolean(id) && state.view === 'conversation' && !newTaskView();
+  if (colabPip) { colabPip.update(id, allowed); return; }
+  if (!id || !(colabInUse || session()?.cloud?.provider === 'colab')) return;
+  colabPipLoading ??= import('./colab-pip').then(({ mountColabPip }) => {
+    colabPip = mountColabPip($('#colab-pip'), { call, notifyError, announce });
+    syncColabPip();
+  }).catch(error => { colabPipLoading = undefined; report(error); });
+}
+function onColabRuntime(event: { sessionId?: string; runtimes?: unknown } | null): void {
+  if (!event?.sessionId) return;
+  const fresh = !colabInUse;
+  colabInUse = true;
+  if (colabPip) { colabPip.set(event.sessionId, event.runtimes); return; }
+  // Not mounted yet: mounting loads the open thread's list without reading it out, so the change that mounted it
+  // is handed over once the pip is up. The first event since launch is a handoff, announced whole: until now
+  // Colab was not in use, so its runtimes are all news. A later one waits on the first list like any other.
+  const { sessionId, runtimes } = event;
+  syncColabPip();
+  void colabPipLoading?.then(() => colabPip?.set(sessionId, runtimes, fresh));
+}
+
 async function refreshCloudTargets(): Promise<void> {
   cloudTargets = await call<CloudTarget[]>('cloud_agent_targets').catch(() => cloudTargets);
+  colabInUse = colabInUse || cloudTargets.some(target => target.provider === 'colab' && target.ready);
+  syncColabPip();
   const chosen = cloudProvider(remoteChoice);
   if (chosen && !cloudTargets.some(target => target.ready && target.provider === chosen)) remoteChoice = LOCAL;
   renderHeader();
@@ -6863,7 +7367,7 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     state.sharedChannelAtBottom = history.scrollHeight - history.clientHeight - history.scrollTop < 32;
   }
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  if (prompt && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
   try {
     const detail = await call<SharedChannelDetail>('bot_shared_channel_detail', { channelId, limit: state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE });
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
@@ -6886,7 +7390,8 @@ function activateSharedChannel(channelId: string): void {
 function leaveSharedChannel(): void {
   if (!state.sharedChannelId) return;
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  if (prompt) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
+  state.drafts.flush();
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelRequest++;
   syncChannelWorkingLabel();
@@ -7094,7 +7599,7 @@ async function toggleTerminal(): Promise<void> {
 
 async function action(name: string, element: HTMLElement): Promise<void> {
   if (element.dataset.command) closeModal();
-  if (['tab-files', 'tab-changes', 'browser', 'back-inspector'].includes(name) || name === 'toggle-inspector' && !state.filePreviewLoading) ++fileRequest;
+  if (['tab-files', 'toggle-files', 'tab-changes', 'browser', 'back-inspector'].includes(name) || name === 'toggle-inspector' && !state.filePreviewLoading) ++fileRequest;
   if (name.startsWith('queue-')) { await queueAction(name, element); return; }
   if (name.startsWith('limit-')) { await limitAction(name, element); return; }
   // Close Customize only for explicit user navigation, never for asynchronous
@@ -7256,7 +7761,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'tab-btw': openBtw(); btwPanel.focus(); break;
     case 'inspector-add-tab': await showInspectorViews(element); break;
     case 'close-inspector-tab': closeInspectorTab(element.dataset.view as PanelView); break;
-    case 'tab-open-files': state.inspectorTab = 'file'; state.selectedKind = ''; renderInspector(); break;
+    case 'toggle-file-editor': fileTabs.toggle(); break;
+    case 'toggle-files': state.inspector = inspectorChosen = inspectorSuppressed || !state.inspector || state.inspectorTab !== 'files'; inspectorSuppressed = false; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); break;
     case 'tab-design': inspectorSuppressed = false; state.inspector = true; state.inspectorTab = 'design'; state.selectedKind = ''; renderInspector(); break;
     case 'deploy': await showDeploy(element); break;
     case 'tab-simulator': case 'simulator': if (name === 'simulator' && state.inspector && state.inspectorTab === 'simulator' && !inspectorSuppressed) { state.inspectorTab = 'changes'; renderInspector(); } else openSimulator(); break;
@@ -7272,6 +7778,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'browser': inspectorSuppressed = false; state.inspector = true; state.inspectorTab = 'browser'; state.selectedKind = ''; renderInspector(); break;
     case 'refresh-inspector': if (state.inspectorTab === 'btw') { await btwPanel.reload(); break; } if (state.inspectorTab === 'pull') { pullView.forget(state.sessionId); renderInspector(); break; } if (state.inspectorTab === 'search') searchPanel.refresh(); refreshFileLinks(workspaceContext()); await refreshInspector(); break;
     case 'locate-project-folder': await locateProjectFolder(); break;
+    case 'file-menu': fileExplorer.menu(element, workspaceContext(), element.dataset.path!, element.dataset.directory === 'true'); break;
+    case 'new-workspace-file': case 'new-workspace-folder': fileExplorer.edit(workspaceContext(), name === 'new-workspace-file' ? 'new-file' : 'new-folder', '', true); break;
     case 'toggle-file-folder': await toggleFolder(element.dataset.path!); break;
     case 'collapse-folders': state.openFolders = new Set(); state.folderFiles = new Map(); renderInspector(); document.querySelector<HTMLElement>('#inspector-content .file-row button')?.focus(); break;
     case 'run-project': if (!element.dataset.sessionId || element.dataset.sessionId === state.sessionId) await projectRunner.run(); break;
@@ -7423,13 +7931,13 @@ document.addEventListener('submit', event => {
       notify('A message executor cannot also be one of its Council reviewers.');
       return;
     }
-    state.sharedChannelDrafts.delete(channelId);
+    state.drafts.delete(channelDraftKey(channelId));
     state.sharedChannelPostErrors.delete(channelId);
     state.sharedChannelPosting.add(channelId); renderComposer();
     // A failed post goes back to its own channel's draft, unless something new was typed there.
     run(call('bot_shared_channel_post', { channelId, text, ...(recipients.length ? { recipients } : {}), ...(council ? { council } : {}) }).then(() => { state.sharedChannelPosting.delete(channelId); return refreshSharedChannel(channelId); }).catch(error => {
       state.sharedChannelPosting.delete(channelId);
-      if (!state.sharedChannelDrafts.get(channelId)?.trim()) state.sharedChannelDrafts.set(channelId, text);
+      if (!state.drafts.get(channelDraftKey(channelId))?.trim()) state.drafts.set(channelDraftKey(channelId), text);
       const message = errorText(error);
       state.sharedChannelPostErrors.set(channelId, message);
       notify(message);
@@ -7463,7 +7971,7 @@ function resizePrompt(): void {
   if (prompt.style.overflowY !== overflow) prompt.style.overflowY = overflow;
 }
 window.addEventListener('pandacode-ui-scale-change', resizePrompt);
-document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') resizePrompt(); if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, input.value); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
+document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') { resizePrompt(); if (input.dataset.sessionId && !deletedSessions.has(input.dataset.sessionId)) state.drafts.set(input.dataset.sessionId, input.value); } if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), input.value); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
 document.addEventListener('scroll', event => {
   if (!state.sharedChannelId) return;
   const history = (event.target as Element | null)?.closest?.('.bc-history') as HTMLElement | null;
@@ -7558,9 +8066,11 @@ function refreshFileIcons(): void { if (state.inspector && state.inspectorTab ==
 async function boot(): Promise<void> {
   await subscribe('agent-event', onAgent);
   await subscribe('provider-models-changed', event => invalidateModels(event.provider));
+  await subscribe('provider-versions', providerVersionsReported);
   await subscribe('architect-event', onArchitect);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
+  await subscribe('open-task', event => { if (event?.sessionId) run(selectSession(event.sessionId, true)); });
   await subscribe('sessions-changed', () => run(reloadSessions()));
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
   // An agent booted or asked to show a simulator: bring the panel forward.
@@ -7581,6 +8091,7 @@ async function boot(): Promise<void> {
     await selectSession(sessionId, true);
   })())).then(() => undefined));
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
+  run((subscribe as (name: string, callback: typeof onColabRuntime) => Promise<() => void>)('colab-runtime', onColabRuntime).then(() => undefined));
   run(subscribe('simulator-changed', event => { if (event?.show) openSimulator(); void simulatorPanel?.refresh(); }).then(() => undefined));
   run(subscribe('bots-changed', () => run((async () => { botProjectsLoad = reloadBotProjects(); await botProjectsLoad; botsView?.refresh(); })())).then(() => undefined));
   run(subscribe('bot-shared-channel-changed', event => { run(reloadBotProjects(false)); if (state.sharedChannelId && (!event?.channelId || event.channelId === state.sharedChannelId)) void refreshSharedChannel(); }).then(() => undefined));
@@ -7624,15 +8135,19 @@ async function boot(): Promise<void> {
   }));
   // Agents can queue or remove follow-ups through their tools; an idle, unheld task sends right away.
   await subscribe('queue-changed', payload => run((async () => {
-    const id = payload?.sessionId; if (!id) return;
+    const id = payload?.sessionId; if (!id || deletedSessions.has(id)) return;
     // Bot conversations drain in Rust, not dispatchQueue. A native take
     // or restore must reconcile the UI with SQLite, including launch errors.
+    if (payload.delivery === 'failed') {
+      state.queueHolds.set(id, 'failed');
+      notify(payload.error ?? 'The bot could not send the next queued message.');
+    } else if (payload.delivery === 'started') state.queueHolds.delete(id);
+    const seq = ++queueClock;
+    queueListVersion.set(id, seq);
     const entries = await call<QueuedMessage[]>('queue_list', { sessionId: id });
-    if (payload.delivery === 'failed') state.queueHolds.set(id, 'failed');
-    else if (payload.delivery === 'started') state.queueHolds.delete(id);
+    if (queueListVersion.get(id) !== seq || deletedSessions.has(id)) return;
     setQueue(id, entries);
     if (id === state.sessionId) renderComposer();
-    if (payload.delivery === 'failed') notify(payload.error ?? 'The bot could not send the next queued message.');
     await dispatchQueue(id);
   })()));
   await subscribe('overlay-open-task', event => run((async () => {
@@ -7653,8 +8168,17 @@ async function boot(): Promise<void> {
     }
   })()));
   await connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction);
-  [state.projects, state.sessions, state.providers] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions'), call<Provider[]>('list_providers')]);
+  await Promise.all([
+    (async () => { [state.projects, state.sessions] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions')]); })(),
+    (async () => {
+      const generation = askingProviderList();
+      const found = await call<Provider[]>('list_providers');
+      if (generation === providerListGeneration) state.providers = mergeProviderList(found, () => false);
+    })(),
+  ]);
   projectsListed = true;
+  void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
+  if (Array.isArray(state.projects)) dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id));
   run(call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   // Queues from an earlier launch wait for an explicit Resume.
   for (const entry of await call<QueuedMessage[]>('queue_list').catch(() => [])) {
@@ -7676,12 +8200,19 @@ async function boot(): Promise<void> {
   if (!preview && !state.providers.some(p => p.installed)) notify('Open Settings to check your installed agent CLIs.');
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
-mountUpdatePill($('#update-status') as HTMLButtonElement, startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify }));
+const updates = startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
+mountUpdatePill($('#update-status') as HTMLButtonElement, updates);
 const agentUpdates = initializeAgentUpdates({
   modal, closeModal, report, providers: () => state.providers,
   providersChanged: async () => { await discoverSettingsProviders(); refreshModelLabels(); slashPicker?.refresh(true); },
 });
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
+state.drafts.newTaskKey = id => { const task = state.sessions.find(s => s.id === id); return task?.draft ? NEW_TASK_DRAFT + task.projectId : undefined; };
+expireDraftsWhileRunning(state.drafts);
+flushDraftsOnLeave(state.drafts);
+const leave = () => { state.drafts.flush(); };
+window.addEventListener('pagehide', leave);
+void subscribe('app-quitting', leave).catch(() => undefined);
 renderThemeToggle(); render(); renderInspector();
 // A failed boot still ends in a usable empty state (its error is reported by run()).
 bootPending = boot().finally(() => { bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });

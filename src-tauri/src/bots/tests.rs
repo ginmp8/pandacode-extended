@@ -1010,6 +1010,26 @@ fn memories_dedupe_and_bump_the_brief_version() {
 }
 
 #[test]
+fn memory_changes_roll_back_when_activity_cannot_be_saved() {
+    let f = fixture();
+    let bot = bot(&f);
+    let db = &f.store.db;
+    let block = "CREATE TEMP TRIGGER block_memory_activity BEFORE INSERT ON main.bot_activity BEGIN SELECT RAISE(ABORT,'activity blocked'); END;";
+    db.execute_batch(block).unwrap();
+    assert!(remember(&f.store, &bot.id, "Uncommitted memory", "user").is_err());
+    assert!(memories(&f.store, &bot.id).unwrap().is_empty());
+    assert_eq!(get(&f.store, &bot.id).unwrap().memory_version, bot.memory_version);
+    db.execute_batch("DROP TRIGGER block_memory_activity;").unwrap();
+    let memory = remember(&f.store, &bot.id, "Committed memory", "user").unwrap();
+    let version = get(&f.store, &bot.id).unwrap().memory_version;
+    db.execute_batch(block).unwrap();
+    assert!(forget(&f.store, &bot.id, &memory.id).is_err());
+    assert_eq!(memories(&f.store, &bot.id).unwrap()[0].id, memory.id);
+    assert_eq!(get(&f.store, &bot.id).unwrap().memory_version, version);
+    assert!(db.is_autocommit());
+}
+
+#[test]
 fn editing_instructions_rebriefs_threads() {
     let f = fixture();
     let bot = bot(&f);
@@ -1581,6 +1601,25 @@ fn delete_removes_the_bot_and_its_channels() {
 }
 
 #[test]
+fn rejected_bot_delete_preserves_its_conversation_and_channel() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout").unwrap();
+    let channel = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+    let token = channels::web_token(&f.store, &channel.id).unwrap();
+    f.store.db.execute_batch("CREATE TEMP TRIGGER reject_bot_delete BEFORE DELETE ON main.bots BEGIN SELECT RAISE(ABORT,'delete blocked'); END;").unwrap();
+    assert!(delete(&f.store, &bot.id).is_err());
+    assert!(get(&f.store, &bot.id).is_ok());
+    assert!(f.store.session(&session).is_ok());
+    assert!(channels::get(&f.store, &channel.id).is_ok());
+    assert_eq!(channels::web_token(&f.store, &channel.id), Some(token));
+    assert!(f.store.db.is_autocommit());
+    f.store.db.execute_batch("DROP TRIGGER reject_bot_delete;").unwrap();
+    delete(&f.store, &bot.id).unwrap();
+    assert!(get(&f.store, &bot.id).is_err());
+}
+
+#[test]
 fn glob_rules_match_whole_text_and_substrings() {
     assert!(guard::matches("npm test*", "npm test -- --watch"));
     assert!(!guard::matches("npm test*", "run npm test"));
@@ -1957,6 +1996,32 @@ fn shared_channel_persists_members_and_archive_state() {
     let detail = shared_channels::detail(&f.store, &channel.id, shared_channels::HISTORY_PAGE).unwrap();
     assert!(detail.channel.archived);
     assert_eq!(detail.channel.member_ids, [writer.id]);
+}
+
+#[test]
+fn channel_creation_is_atomic_and_listing_preserves_member_order() {
+    let f = fixture();
+    let scout = bot(&f);
+    let writer = create(&f.store, &input("Writer"), &f.root).unwrap();
+    let members = vec![writer.id.clone(), scout.id.clone()];
+    f.store.db.execute_batch("CREATE TEMP TRIGGER reject_second_member BEFORE INSERT ON main.bot_shared_channel_members WHEN NEW.position=1 BEGIN SELECT RAISE(ABORT,'member blocked'); END;").unwrap();
+    assert!(shared_channels::create(&f.store, "rejected", &members).is_err());
+    assert!(shared_channels::list(&f.store).unwrap().is_empty());
+    let remaining: i64 = f.store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_members", [], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 0);
+    f.store.db.execute_batch("DROP TRIGGER reject_second_member;").unwrap();
+    let first = shared_channels::create(&f.store, "Zulu", &members).unwrap();
+    let second = shared_channels::create(&f.store, "alpha", std::slice::from_ref(&scout.id)).unwrap();
+    let listed = shared_channels::list(&f.store).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, second.id);
+    assert_eq!(listed[1].id, first.id);
+    assert_eq!(listed[1].member_ids, members);
+    assert_eq!(listed[1].lead_bot_id.as_deref(), Some(writer.id.as_str()));
+    shared_channels::set_archived(&f.store, &second.id, true).unwrap();
+    let listed = shared_channels::list(&f.store).unwrap();
+    assert_eq!(listed[0].id, first.id);
+    assert!(listed[1].archived);
 }
 
 #[test]

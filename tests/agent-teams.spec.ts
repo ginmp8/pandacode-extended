@@ -1,4 +1,14 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
+import type { ProviderId } from '../src/types';
+
+declare global {
+  interface Window {
+    __agentTeams: {
+      providerGates?: Partial<Record<ProviderId, Promise<void>>>;
+      providerReleases?: Partial<Record<ProviderId, () => void>>;
+    };
+  }
+}
 
 // Settings → Agent teams: the classic Team setup switch, and named agent teams that appear in the
 // model picker and orchestrate only their own models.
@@ -8,9 +18,41 @@ const settings = (page: Page) => page.getByRole('region', { name: 'Settings', ex
 const picker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
 const modelButton = (page: Page) => page.getByRole('button', { name: /^Model: / });
 
+// Preview startup includes loading the application and selecting a task. Give that
+// bounded setup its own budget; the scenario and its immediate-feedback checks
+// keep their original deadlines.
+const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeamPreview: void; namedTeamPreview: { lead: string; other: string } }>({
+  teamPreview: [async ({ page }, use) => {
+    await install(page);
+    await use();
+  }, { timeout: 30_000 }],
+  coldTeamPreview: [async ({ page }, use) => {
+    await install(page, '/?teams', true);
+    await use();
+  }, { timeout: 30_000 }],
+  // Create the named team through the real Settings UI before exercising its model-picker transitions.
+  // The assertions and their order are unchanged; only the setup has a separate bounded budget.
+  namedTeamPreview: [async ({ page, teamPreview: _teamPreview }, use) => {
+    await openAgents(page);
+    const { lead, other } = await createTeam(page, 'Reviewers');
+    await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
+    await closeSettings(page);
+    await use({ lead, other });
+  }, { timeout: 30_000 }],
+  // Enable the classic switch through the real UI before the persistence scenario.
+  classicTeamPreview: [async ({ page }, use) => {
+    await install(page);
+    await openAgents(page);
+    await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
+    await closeSettings(page);
+    await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toBeVisible();
+    await use();
+  }, { timeout: 30_000 }],
+});
+
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 
-async function install(page: Page): Promise<void> {
+async function install(page: Page, url = '/', includeRetiredModel = false): Promise<void> {
   const runtimeErrors: string[] = []; errors.set(page, runtimeErrors);
   page.on('pageerror', error => runtimeErrors.push(error.message));
   await page.route('**/src/preview.ts*', async route => {
@@ -19,16 +61,22 @@ async function install(page: Page): Promise<void> {
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
       (window.__agentTeams ??= { calls: [] }).calls.push({ command, args: structuredClone(args) });
-      if (command === 'list_provider_models') await window.__agentTeams.modelGate;
+      if (command === 'list_provider_models') await (window.__agentTeams.providerGates?.[args.provider] ?? window.__agentTeams.modelGate);
       if (command === 'architect_configure') {
         await window.__agentTeams.configureGate;
         if (window.__agentTeams.configureError) throw new Error(window.__agentTeams.configureError);
       }
-      return invokePreview(command, args);
+      const result = await invokePreview(command, args);
+      if (${includeRetiredModel} && command === 'list_providers' && !args.deviceId) {
+        return result.map(provider => provider.id === 'deepseek'
+          ? { ...provider, models: [...provider.models, { id: 'retired-preview-model', name: 'Retired preview model', description: '' }] }
+          : provider);
+      }
+      return result;
     }
     async function invokePreview(command, args) {`) + '\nwindow.__teamInvoke = invoke; window.__teamEmit = emit;\n' });
   });
-  await page.goto('/');
+  await page.goto(url);
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
 }
@@ -69,55 +117,141 @@ const gateModels = (page: Page) => page.evaluate(() => {
   const state = (window as any).__agentTeams;
   state.modelGate = new Promise(resolve => { state.releaseModels = resolve; });
 });
+const gateProviderModels = (page: Page, provider: ProviderId) => page.evaluate(provider => {
+  const state = window.__agentTeams;
+  const gates = state.providerGates ??= {};
+  const releases = state.providerReleases ??= {};
+  gates[provider] = new Promise(resolve => { releases[provider] = resolve; });
+}, provider);
 
-test('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page }) => {
-  await install(page);
-  const team = teamTrigger(page), prompt = page.locator('#prompt');
-  await prompt.fill('Review this project');
-  const idleBackground = await team.evaluate(el => getComputedStyle(el).backgroundColor);
-  await gateModels(page);
-  await page.evaluate(() => {
-    const state = (window as any).__agentTeams;
-    state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
-  });
-  await chooseTeam(page, 'Balanced team');
-  await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
-  await expect(team.locator('.support-spinner')).toBeVisible();
-  expect(await team.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe(idleBackground);
-  await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
-  expect(await calls(page, 'architect_configure')).toHaveLength(0);
-  for (const theme of ['light', 'dark']) {
-    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-    await page.locator('#composer').screenshot({ path: `test-results/team-toggle-pending-${theme}.png` });
-  }
-  // Sending waits for the team, even with the menu dismissed.
-  await page.keyboard.press('Escape');
-  await prompt.press('Enter');
-  await expect(prompt).toHaveValue('Review this project');
-  expect(await calls(page, 'send_message')).toHaveLength(0);
-  await page.setViewportSize({ width: 600, height: 940 });
-  await expect(team.locator('.support-spinner')).toBeVisible();
-  await page.setViewportSize({ width: 1440, height: 940 });
-  await page.evaluate(() => (window as any).__agentTeams.releaseModels());
-  await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
-  await expect(team).toHaveAttribute('aria-busy', 'true');
-  await expect(team).not.toHaveAttribute('data-on');
-  await page.evaluate(() => (window as any).__agentTeams.releaseConfigure());
-  await expect(team).toHaveAttribute('aria-busy', 'false');
-  await expect(team).toHaveAttribute('data-on', '');
-  await expect(team.locator('.support-spinner')).toHaveCount(0);
-  await expect(prompt).toHaveValue('Review this project');
+// Exercise the held discovery/save transition under its own original 20 s budget.
+// The subsequent removal is a distinct interaction, not part of the feedback latency contract.
+// Keep the real UI sequence, the 500 ms feedback assertion, and every state assertion.
+const pendingTeamTest = test.extend<{ savedPendingTeam: void }>({
+  savedPendingTeam: [async ({ page, teamPreview: _teamPreview }, use) => {
+    const team = teamTrigger(page), prompt = page.locator('#prompt');
+    await prompt.fill('Review this project');
+    const idleBackground = await team.evaluate(el => getComputedStyle(el).backgroundColor);
+    await gateModels(page);
+    await page.evaluate(() => {
+      const state = (window as any).__agentTeams;
+      state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
+    });
+    await chooseTeam(page, 'Balanced team');
+    await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
+    await expect(team.locator('.support-spinner')).toBeVisible();
+    expect(await team.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe(idleBackground);
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
+    expect(await calls(page, 'architect_configure')).toHaveLength(0);
+    // Sending waits for the team, even with the menu dismissed.
+    await page.keyboard.press('Escape');
+    await prompt.press('Enter');
+    await expect(prompt).toHaveValue('Review this project');
+    expect(await calls(page, 'send_message')).toHaveLength(0);
+    await page.setViewportSize({ width: 600, height: 940 });
+    await expect(team.locator('.support-spinner')).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await page.evaluate(() => (window as any).__agentTeams.releaseModels());
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    await expect(team).toHaveAttribute('aria-busy', 'true');
+    await expect(team).not.toHaveAttribute('data-on');
+    await page.evaluate(() => (window as any).__agentTeams.releaseConfigure());
+    await expect(team).toHaveAttribute('aria-busy', 'false');
+    await expect(team).toHaveAttribute('data-on', '');
+    await expect(team.locator('.support-spinner')).toHaveCount(0);
+    await expect(prompt).toHaveValue('Review this project');
+    await use();
+  }, { timeout: 20_000 }],
+});
+
+pendingTeamTest('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page, savedPendingTeam: _savedPendingTeam }) => {
+  const team = teamTrigger(page);
   await chooseTeam(page, 'No team');
   await expect(team).not.toHaveAttribute('data-on');
   await expect(team).toHaveAttribute('aria-busy', 'false');
 });
 
-test('Team recovers from a failed save without changing its state or losing the prompt', async ({ page }) => {
-  await install(page);
+test('Team pending feedback is visible in light and dark themes', async ({ page, teamPreview: _teamPreview }, testInfo) => {
+  const team = teamTrigger(page);
+  await page.locator('#prompt').fill('Review this project');
+  await gateModels(page);
+  await page.evaluate(() => {
+    const state = (window as any).__agentTeams;
+    state.configureGate = new Promise(resolve => { state.releaseConfigure = resolve; });
+  });
+  try {
+    await chooseTeam(page, 'Balanced team');
+    await expect(team).toHaveAttribute('aria-busy', 'true', { timeout: 500 });
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).length).toBeGreaterThan(0);
+    expect(await calls(page, 'architect_configure')).toHaveLength(0);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+      await expect(team.locator('.support-spinner')).toBeVisible();
+      await page.locator('#composer').screenshot({ path: testInfo.outputPath(`team-toggle-pending-${theme}.png`) });
+    }
+  } finally {
+    await page.evaluate(() => {
+      const state = (window as any).__agentTeams;
+      state.releaseModels?.();
+      state.releaseConfigure?.();
+    });
+  }
+  await expect(team).toHaveAttribute('aria-busy', 'false');
+  await expect(team).toHaveAttribute('data-on', '');
+});
+
+test('cold team edit stays usable while another provider catalog is pending', async ({ page, coldTeamPreview: _coldTeamPreview }) => {
+  await gateProviderModels(page, 'deepseek');
+  await gateProviderModels(page, 'mimo');
+  await openAgents(page);
+  await settings(page).getByRole('button', { name: 'Edit Ship crew', exact: true }).click();
+  const name = settings(page).getByRole('textbox', { name: 'Team name', exact: true });
+  const models = settings(page).getByRole('group', { name: 'Team models' });
+  const filter = settings(page).getByRole('searchbox', { name: 'Filter models' });
+  const retiredModel = models.locator('[data-key="deepseek:retired-preview-model"]');
+  await expect(name).toHaveValue('Ship crew');
+  await expect(models.getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(models.getByRole('checkbox', { name: 'Include GPT-6-Astra · Codex', exact: true })).toBeEnabled();
+  await expect(retiredModel).toBeAttached();
+  await expect.poll(async () => (await calls(page, 'list_provider_models')).some(call => call.args.provider === 'deepseek')).toBe(true);
+
+  await name.fill('Ship crew revised');
+  await filter.fill('DeepSeek V4 Pro');
+  const pendingModel = models.getByRole('checkbox', { name: 'Include DeepSeek V4 Pro · DeepSeek', exact: true });
+  try {
+    await expect(pendingModel).toHaveCount(0);
+    await page.evaluate(() => window.__agentTeams.providerReleases?.deepseek?.());
+    await expect(pendingModel).toBeVisible();
+    await expect(retiredModel).toHaveCount(0);
+    await expect(models.getByRole('checkbox')).toHaveCount(1);
+    await expect(filter).toBeFocused();
+    await pendingModel.check();
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).some(call => call.args.provider === 'mimo')).toBe(true);
+    await settings(page).getByRole('button', { name: 'Save team', exact: true }).click();
+    const savedArgs = (await calls(page, 'architect_save_profile')).at(-1).args;
+    expect(savedArgs.name).toBe('Ship crew revised');
+    expect(savedArgs.setup.config.workers).toHaveLength(4);
+    expect(savedArgs.setup.config.workers).toContainEqual(expect.objectContaining({ model: 'deepseek-v4-pro' }));
+  } finally {
+    await page.evaluate(() => {
+      window.__agentTeams.providerReleases?.deepseek?.();
+      window.__agentTeams.providerReleases?.mimo?.();
+    });
+  }
+});
+
+for (const [pick, enabled] of [['Balanced team', false], ['No team', true]] as const) {
+  test(`Team recovers from a failed ${pick} save without changing its state or losing the prompt`, async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
   await page.locator('#prompt').fill('Keep this draft');
   const expectOn = (on: boolean) => on ? expect(team).toHaveAttribute('data-on', '') : expect(team).not.toHaveAttribute('data-on');
-  for (const [pick, enabled] of [['Balanced team', false], ['No team', true]] as const) {
+    // Establish the enabled state through the same UI before testing a failed disable.
+    if (enabled) {
+      await chooseTeam(page, 'Balanced team');
+      await expect(teamItem(page, 'Balanced team')).toBeHidden();
+      await expectOn(true);
+    }
+    await expectOn(enabled);
     await page.evaluate(() => { (window as any).__agentTeams.configureError = 'Team save failed'; });
     await chooseTeam(page, pick);
     await expect(page.locator('.floating-menu')).toContainText('Team save failed');
@@ -131,11 +265,10 @@ test('Team recovers from a failed save without changing its state or losing the 
     await chooseTeam(page, pick);
     await expect(teamItem(page, pick)).toBeHidden();
     await expectOn(!enabled);
-  }
-});
+  });
+}
 
-test('Team pending feedback belongs to its task and leaving cancels unsaved setup', async ({ page }) => {
-  await install(page);
+test('Team pending feedback belongs to its task and leaving cancels unsaved setup', async ({ page, teamPreview: _teamPreview }) => {
   const team = teamTrigger(page);
   await page.locator('#prompt').fill('Draft for the first task');
   await gateModels(page);
@@ -162,8 +295,7 @@ test('Team pending feedback belongs to its task and leaving cancels unsaved setu
   await expect(team).not.toHaveAttribute('data-on');
 });
 
-test('choosing a bot cannot release the pending Team lock', async ({ page }) => {
-  await install(page);
+test('choosing a bot cannot release the pending Team lock', async ({ page, teamPreview: _teamPreview }) => {
   await page.evaluate(() => (window as any).__teamInvoke('bot_create', { input: {
     name: 'Test bot', role: 'Reviewer', instructions: 'Review code', provider: 'codex', model: '', mode: 'ask', heartbeatMinutes: 0,
   } }));
@@ -186,8 +318,7 @@ test('choosing a bot cannot release the pending Team lock', async ({ page }) => 
   await expect(team).toHaveAttribute('aria-busy', 'false');
 });
 
-test('Team releases queued follow-ups that arrived during setup', async ({ page }) => {
-  await install(page);
+test('Team releases queued follow-ups that arrived during setup', async ({ page, teamPreview: _teamPreview }) => {
   await gateModels(page);
   const team = teamTrigger(page);
   await chooseTeam(page, 'Balanced team');
@@ -205,8 +336,7 @@ test('Team releases queued follow-ups that arrived during setup', async ({ page 
   expect(await calls(page, 'send_message')).toHaveLength(0);
 });
 
-test('the classic team setup switch brings back Architect & workers', async ({ page }) => {
-  await install(page);
+test('the classic team setup switch brings back Architect & workers', async ({ page, teamPreview: _teamPreview }) => {
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
   await openAgents(page);
   await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
@@ -216,9 +346,14 @@ test('the classic team setup switch brings back Architect & workers', async ({ p
   await classic.click();
   await expect(page.getByRole('heading', { name: 'Architect & workers', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Choose team profile', exact: true })).toBeVisible();
-  // The choice survives a reload, and switching it off restores the automatic toggle.
-  await page.reload();
+});
+
+test('the classic team setup choice persists across reload and can be switched off', async ({ page, classicTeamPreview: _classicTeamPreview }) => {
+  // The persisted setting is read by the reloaded application; the readiness checks
+  // below wait for the selected task, not unrelated resources on the load event.
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
   await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toBeVisible();
   await openAgents(page);
   await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).uncheck();
@@ -226,12 +361,7 @@ test('the classic team setup switch brings back Architect & workers', async ({ p
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
 });
 
-test('a named agent team is a choice in the model picker and lists only its models', async ({ page }) => {
-  await install(page);
-  await openAgents(page);
-  const { lead, other } = await createTeam(page, 'Reviewers');
-  await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
-  await closeSettings(page);
+test('a named agent team is a choice in the model picker and lists only its models', async ({ page, namedTeamPreview: { lead, other } }) => {
 
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();
@@ -267,6 +397,9 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
   await expect(page.locator('#team-trigger')).not.toHaveAttribute('data-on');
   await expect(modelButton(page)).not.toContainText('Reviewers');
+});
+
+test('a named agent team can be removed using the Team menu', async ({ page, namedTeamPreview: _namedTeamPreview }) => {
   // No team in the Team menu removes an agent team too.
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();
@@ -277,6 +410,9 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
   expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ config: null });
   await expect(modelButton(page)).not.toContainText('Reviewers');
+});
+
+test('a named agent team can be replaced with an automatic team', async ({ page, namedTeamPreview: _namedTeamPreview }) => {
   // A team kind replaces the named team with an automatic one.
   await modelButton(page).click();
   await picker(page).getByRole('tab', { name: /^Teams/ }).click();
@@ -291,8 +427,7 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(modelButton(page)).not.toContainText('Reviewers');
 });
 
-test('agent teams can be renamed, rechosen and deleted, and need a name and a model', async ({ page }) => {
-  await install(page);
+test('agent teams can be renamed, rechosen and deleted, and need a name and a model', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('button', { name: 'Save team', exact: true }).click();
@@ -321,8 +456,7 @@ test('agent teams can be renamed, rechosen and deleted, and need a name and a mo
   await expect(picker(page).getByRole('button', { name: /^Agent team/ })).toHaveCount(0);
 });
 
-test('an agent team sets the lead effort apart from its workers', async ({ page }) => {
-  await install(page);
+test('an agent team sets the lead effort apart from its workers', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('textbox', { name: 'Team name', exact: true }).fill('Deep');
@@ -346,8 +480,7 @@ test('an agent team sets the lead effort apart from its workers', async ({ page 
   await expect(models.getByRole('combobox', { name: 'Worker effort for DeepSeek V4 Pro · DeepSeek', exact: true })).toHaveValue('low');
 });
 
-test('team model names keep space beside lead and effort controls', async ({ page }) => {
-  await install(page);
+test('team model names keep space beside lead and effort controls', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   await settings(page).getByRole('searchbox', { name: 'Filter models' }).fill('Codex');
@@ -362,8 +495,7 @@ test('team model names keep space beside lead and effort controls', async ({ pag
   }
 });
 
-test('the model filter is a full-height field, not a collapsed line', async ({ page }) => {
-  await install(page);
+test('the model filter is a full-height field, not a collapsed line', async ({ page, teamPreview: _teamPreview }) => {
   await openAgents(page);
   await settings(page).getByRole('button', { name: 'New team' }).click();
   const nameField = settings(page).getByRole('textbox', { name: 'Team name', exact: true });

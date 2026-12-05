@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
+import { PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -10,21 +11,48 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
   (window as any).__queueEmit('agent-event', event);
 }, event);
 
-test.beforeEach(async ({ page }) => {
-  await page.route('**/src/preview.ts*', async route => {
-    const response = await route.fetch(), source = await response.text();
-    const marker = /switch\s*\(command\)\s*\{/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
+// Preview boot is a fixture precondition, not part of the queue interaction budget.
+const test = base.extend<{ queueReady: void }>({
+  queueReady: [async ({ page }, use) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
+      if (command === 'queue_take' && window.__loseQueueTake) {
+        window.__loseQueueTake = false;
+        await invoke('queue_remove', { id: args.id });
+        throw new Error('This queued message was already sent or removed.');
+      }
+      if (command === 'queue_list' && typeof window.__holdQueueList === 'string' && args.sessionId === window.__holdQueueList) {
+        window.__holdQueueList = undefined;
+        const snapshot = structuredClone(await invoke('queue_list', args));
+        return await new Promise(resolve => { window.__releaseQueueList = () => resolve(snapshot); });
+      }
+      if (command === 'get_task' && typeof window.__holdDetails === 'string' && args.sessionId === window.__holdDetails) {
+        window.__holdDetails = undefined;
+        const snapshot = structuredClone(session(args.sessionId));
+        return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
+      }
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\n' });
-  });
-  await page.addInitScript(() => { (window as any).__holdAgent = true; });
-  await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+      await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
+    });
+    await page.addInitScript(() => { (window as any).__holdAgent = true; });
+    // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
+    await withPreviewBootDiagnostics(page, async () => {
+      await page.goto('/');
+      // Queue scenarios drive the known local preview task, not the default-selection policy.
+      // Select it through the same UI as a user and wait for its own composer to be mounted.
+      await page.locator('.task-item[data-id="session-1"]').click();
+      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await expect(prompt(page)).toBeEnabled();
+    });
+    await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
 });
 
 async function startRun(page: Page): Promise<void> {
@@ -118,9 +146,13 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Queued for delivery');
   await expect(panel(page)).not.toContainText('Sending next');
 
-  // This simulates a native bot drain: it changes SQLite, not the local UI state.
-  await page.evaluate(id => (window as any).__queueInvoke('queue_take', { id }), firstId);
+  // A native bot drain takes the entry in storage, then emits a plain queue-changed
+  // before launching and a delivery event after launch (bots/gateway.rs). Mutate storage
+  // directly so the fixture does not depend on the public queue_take command's events.
+  await page.evaluate(id => (window as any).__queueNativeTake(id), firstId);
   await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id }), sessionId);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
   await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id, delivery: 'started' }), sessionId);
   await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
 
@@ -130,6 +162,7 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Paused after the run failed');
   await expect(panel(page).getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0);
   await expect(page.locator('#toast')).toContainText('The bot could not start the next queued message');
+  expect(await calls(page, 'send_message')).toEqual([]);
 });
 
 test('a follow-up queued by an agent for an idle task is sent right away', async ({ page }) => {
@@ -139,6 +172,25 @@ test('a follow-up queued by an agent for an idle task is sent right away', async
     (window as any).__queueEmit('queue-changed', { sessionId: 'session-2' });
   });
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued by the architect']]);
+});
+
+test('a queued message waiting on a thread load that a switch left still goes once its details land', async ({ page }) => {
+  // session-2's details are held, so its first load is still waiting for them when a follow-up is queued for it.
+  await page.evaluate(() => { (window as any).__holdDetails = 'session-2'; });
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseDetails)).toBe('function');
+  await page.evaluate(async () => {
+    await (window as any).__queueInvoke('queue_add', { sessionId: 'session-2', text: 'Queued while loading', attachments: [] });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-2' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Queued while loading']);
+  // Nothing goes while the load that knows the team is pending; then the reader moves on before it lands.
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.evaluate(() => (window as any).__releaseDetails());
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
 });
 
 test('Send now delivers a held entry right away and keeps the rest held', async ({ page }) => {
@@ -177,6 +229,7 @@ test('Steer sends a queued entry into a steerable running turn', async ({ page }
   await expect(steer).toHaveText('Steer');
   await steer.click();
   await expect.poll(async () => (await calls(page, 'steer_task')).map(c => c.args.text)).toEqual(['Steer me']);
+  await expect.poll(async () => (await calls(page, 'queue_take_steered')).length).toBe(1);
   await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
   expect(await calls(page, 'stop_session')).toEqual([]);
 });
@@ -258,3 +311,44 @@ for (const [name, ime] of [['keyCode 229', { keyCode: 229 }], ['isComposing', { 
     await expect(find.locator('.thread-find-count')).toHaveText('2 of 2');
   });
 }
+
+
+test('a queue entry claimed by another client does not hold remaining messages', async ({ page }) => {
+  await startRun(page);
+  for (const text of ['Claimed elsewhere', 'Still queued']) { await prompt(page).fill(text); await prompt(page).press('Enter'); }
+  await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(() => { (window as any).__loseQueueTake = true; });
+  await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Still queued']);
+  await expect(panel(page)).not.toContainText('Paused after the run failed');
+  expect((await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Still queued']);
+});
+
+
+test('a delayed native queue snapshot cannot restore a removed entry', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Keep');
+  await prompt(page).press('Enter');
+  await prompt(page).fill('Remove');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep', 'Remove']);
+  await page.evaluate(() => {
+    (window as any).__holdQueueList = 'session-1';
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseQueueList)).toBe('function');
+  await page.evaluate(async () => {
+    const invoke = (window as any).__queueInvoke;
+    const entries = await invoke('queue_list', { sessionId: 'session-1' });
+    await invoke('queue_remove', { id: entries.find((entry: any) => entry.text === 'Remove').id });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+  await page.evaluate(async () => {
+    (window as any).__releaseQueueList();
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+});

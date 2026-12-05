@@ -5,7 +5,11 @@ use serde_json::{json, Value};
 const NOW: i64 = 1_767_225_600_000; // 2026-01-01 00:00 UTC, a Thursday.
 
 fn store() -> Store {
-    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store_at(std::path::Path::new(":memory:"))
+}
+
+fn store_at(path: &std::path::Path) -> Store {
+    let store = Store::open(path).unwrap();
     store.db.execute_batch("INSERT INTO projects(id,name,path) VALUES('p1','One','/tmp/one'),('p2','Two','/tmp/two');").unwrap();
     for (id, project, draft) in [("a", "p1", 0), ("b", "p1", 0), ("c", "p2", 0), ("d", "p1", 1)] {
         store
@@ -27,9 +31,117 @@ fn once(store: &Store) -> TaskSchedule {
 #[test]
 fn latest_schema_migration_preserves_schedule_tables() {
     let store = store();
+    assert!(store.db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name='saved_remotely')", [], |row| row.get::<_, bool>(0)).unwrap());
     assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
     assert!(list(&store, None).unwrap().is_empty());
     assert_eq!(settings(&store).unwrap(), SchedulerSettings::default());
+}
+
+#[test]
+fn version_37_survives_malformed_settings_json() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let id = {
+        let store = store_at(&path);
+        let id = once(&store).id;
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
+        // The CHECK keeps this out today; a damaged or hand-edited file can still carry it.
+        store.db.execute_batch("PRAGMA ignore_check_constraints=1; INSERT INTO scheduler_settings(id,content) VALUES(1,'{not json'); PRAGMA ignore_check_constraints=0;").unwrap();
+        id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    // Version 36 recorded nothing, so a user-made schedule fails closed.
+    assert!(saved_remotely(&store, &id).unwrap());
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn version_37_moves_remotely_saved_ids_into_a_column() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let id = {
+        let store = store_at(&path);
+        let id = once(&store).id;
+        // What version 36 shipped: no column, ids listed in the settings row beside the settings.
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
+        store.db.execute("INSERT INTO scheduler_settings(id,content) VALUES(1,?1)", [json!({"paused": true, "remoteSaved": [id]}).to_string()]).unwrap();
+        id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    assert!(saved_remotely(&store, &id).unwrap());
+    assert!(settings(&store).unwrap().paused);
+    let content: String = store.db.query_row("SELECT content FROM scheduler_settings WHERE id=1", [], |r| r.get(0)).unwrap();
+    assert!(!content.contains("remoteSaved"));
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn version_37_marks_user_schedules_but_not_agent_wakeups() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let (user, agent) = {
+        let store = store_at(&path);
+        let user = once(&store).id;
+        let agent = create(&store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "agent", None, NOW).unwrap().id;
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
+        (user, agent)
+    };
+    let store = Store::open(&path).unwrap();
+    assert!(saved_remotely(&store, &user).unwrap(), "fails closed: version 36 never recorded a phone's save");
+    assert!(!saved_remotely(&store, &agent).unwrap());
+    assert!(REMOTE_TEAM_SKIP.contains("save it again"), "the skip says how to clear the mark");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn extended_37_database_is_upgraded_to_38_without_skipping_remote_schedule_migration() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let id = {
+        let store = store_at(&path);
+        let id = once(&store).id;
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=37;").unwrap();
+        id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    assert!(saved_remotely(&store, &id).unwrap(), "Extended v37 must not skip the upstream schedule provenance migration");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn upstream_v37_upgrade_preserves_existing_schedule_provenance() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let (local, remote, agent) = {
+        let store = store_at(&path);
+        let local = once(&store).id;
+        let remote = once(&store).id;
+        mark_saved_remotely(&store, &remote, true).unwrap();
+        let agent = create(&store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "agent", None, NOW).unwrap().id;
+        // Reconstruct a stock v37 database rather than a mixed Extended layout.
+        // The latter did not maintain remote provenance and must fail closed.
+        let tables: Vec<String> = {
+            let mut statement = store.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'sa_*'").unwrap();
+            let names = statement.query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            names
+        };
+        assert!(!tables.is_empty());
+        store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        for table in tables {
+            store.db.execute_batch(&format!("DROP TABLE \"{}\";", table.replace('"', "\"\""))).unwrap();
+        }
+        store.db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA user_version=37;").unwrap();
+        (local, remote, agent)
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    assert!(!saved_remotely(&store, &local).unwrap(), "an already-migrated desktop schedule must remain local");
+    assert!(saved_remotely(&store, &remote).unwrap(), "remote provenance must not be cleared");
+    assert!(!saved_remotely(&store, &agent).unwrap(), "agent wakeups must remain local");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -50,7 +162,7 @@ fn a_long_message_is_taken_and_a_listing_previews_it() {
     let long = "x".repeat(100_000);
     create(&store, &ScheduleInput { prompt: long.clone(), interval_minutes: Some(30), session_id: "a".into(), ..input("interval") }, "user", Some("a"), NOW).unwrap();
     assert_eq!(list(&store, Some("a")).unwrap()[0].prompt, long, "kept whole");
-    let (listed, _) = tools::dispatch(&store, "a", "pandacode_list_schedules", &json!({"taskId": "a"}), &std::collections::HashSet::new(), NOW).unwrap();
+    let (listed, _) = tools::dispatch(&store, "a", "pandacode_list_schedules", &json!({"taskId": "a"}), &std::collections::HashSet::new(), false, NOW).unwrap();
     assert_eq!(listed["schedules"][0]["schedule"]["prompt"].as_str().unwrap().chars().count(), tools::PROMPT_PREVIEW + 1);
 }
 
@@ -207,7 +319,7 @@ fn failures_turn_a_schedule_off_after_three() {
 fn agent_tools_respect_scope_limits_and_defaults() {
     let store = store();
     let running: std::collections::HashSet<String> = ["b".to_owned()].into();
-    let call = |session: &str, name: &str, args: Value| tools::dispatch(&store, session, name, &args, &running, NOW);
+    let call = |session: &str, name: &str, args: Value| tools::dispatch(&store, session, name, &args, &running, false, NOW);
     let (made, changed) = call("a", "pandacode_schedule_wakeup", json!({"note": "Poll CI", "kind": "interval", "intervalMinutes": 60})).unwrap();
     assert_eq!(changed.as_deref(), Some("a"));
     assert_eq!(made["scheduled"]["schedule"]["maxRuns"], 20);
@@ -241,7 +353,7 @@ fn agent_tools_respect_scope_limits_and_defaults() {
 fn messages_from_another_thread_say_where_they_came_from() {
     let store = store();
     let running = std::collections::HashSet::new();
-    let (made, _) = tools::dispatch(&store, "b", "pandacode_schedule_message", &json!({"taskId": "a", "text": "Rebase now", "inMinutes": 5}), &running, NOW).unwrap();
+    let (made, _) = tools::dispatch(&store, "b", "pandacode_schedule_message", &json!({"taskId": "a", "text": "Rebase now", "inMinutes": 5}), &running, false, NOW).unwrap();
     let schedule = get(&store, made["scheduled"]["id"].as_str().unwrap()).unwrap();
     let text = message(&advance(&store, &schedule, NOW, true).unwrap(), true, NOW);
     let lines: Vec<&str> = text.lines().collect();
@@ -326,7 +438,7 @@ fn agent_timing_infers_the_kind_and_after_defaults_to_one_run() {
 
     let store = store();
     let running = std::collections::HashSet::new();
-    let call = |name: &str, args: Value| tools::dispatch(&store, "a", name, &args, &running, NOW);
+    let call = |name: &str, args: Value| tools::dispatch(&store, "a", name, &args, &running, false, NOW);
     let (made, _) = call("pandacode_schedule_wakeup", json!({"note": "Review b", "afterTaskId": "b"})).unwrap();
     assert_eq!((made["scheduled"]["schedule"]["kind"].as_str(), made["scheduled"]["schedule"]["maxRuns"].as_i64()), (Some("after"), Some(1)));
     assert_eq!(made["scheduled"]["stopsAfter"], "runs once; pass maxRuns for repeats");
@@ -334,4 +446,124 @@ fn agent_timing_infers_the_kind_and_after_defaults_to_one_run() {
     assert_eq!(every["scheduled"]["stopsAfter"], "stops after 20 runs; pass maxRuns up to 1000 to keep going");
     assert!(call("pandacode_schedule_wakeup", json!({"note": "x", "afterTaskId": "a"})).unwrap_err().contains("its own turn end"));
     assert!(call("pandacode_schedule_message", json!({"taskId": "zz", "text": "x", "inMinutes": 5})).unwrap_err().starts_with("No thread"));
+}
+
+#[test]
+fn a_remotely_saved_schedule_rechecks_the_team_gate_when_it_fires() {
+    let store = store();
+    let schedule = once(&store);
+    assert_eq!(remote_team_gate(&store, &schedule, false).unwrap(), None, "saved on the desktop");
+    mark_saved_remotely(&store, &schedule.id, true).unwrap();
+    assert_eq!(remote_team_gate(&store, &schedule, false).unwrap(), None, "no team yet");
+    // The thread came to lead a team after the phone saved the schedule.
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES('a','{}')", []).unwrap();
+    assert_eq!(remote_team_gate(&store, &schedule, false).unwrap(), Some(REMOTE_TEAM_SKIP));
+    assert_eq!(remote_team_gate(&store, &schedule, true).unwrap(), None, "full access for remote tasks is on");
+    // Saving the user's settings keeps the record.
+    set_settings(&store, &SchedulerSettings { paused: true, ..Default::default() }).unwrap();
+    assert!(saved_remotely(&store, &schedule.id).unwrap());
+    assert!(settings(&store).unwrap().paused);
+    // Saved again on the desktop: it fires.
+    mark_saved_remotely(&store, &schedule.id, false).unwrap();
+    assert_eq!(remote_team_gate(&store, &schedule, false).unwrap(), None);
+    // A deleted schedule leaves no record.
+    mark_saved_remotely(&store, &schedule.id, true).unwrap();
+    delete(&store, &schedule.id).unwrap();
+    assert!(!saved_remotely(&store, &schedule.id).unwrap());
+}
+
+#[test]
+fn an_agents_message_to_another_thread_is_gated_like_a_remote_save_while_hosting() {
+    let store = store();
+    let running = std::collections::HashSet::new();
+    let send = |hosting: bool| {
+        let (made, _) = tools::dispatch(&store, "b", "pandacode_schedule_message", &json!({"taskId": "a", "text": "Go", "inMinutes": 5}), &running, hosting, NOW).unwrap();
+        get(&store, made["scheduled"]["id"].as_str().unwrap()).unwrap()
+    };
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES('a','{}')", []).unwrap();
+    // A phone may be driving b, which messages lead a: the fire-time gate holds.
+    let hosted = send(true);
+    assert!(saved_remotely(&store, &hosted.id).unwrap());
+    assert_eq!(remote_team_gate(&store, &hosted, false).unwrap(), Some(REMOTE_TEAM_SKIP));
+    assert_eq!(remote_team_gate(&store, &hosted, true).unwrap(), None);
+    // Not hosting: no phone can drive b.
+    let local = send(false);
+    assert_eq!(remote_team_gate(&store, &local, false).unwrap(), None);
+    // A wakeup for the agent's own thread stays as it was.
+    let (made, _) = tools::dispatch(&store, "a", "pandacode_schedule_wakeup", &json!({"note": "x", "inMinutes": 5}), &running, true, NOW).unwrap();
+    assert!(!saved_remotely(&store, made["scheduled"]["id"].as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn a_remote_save_and_its_mark_land_together_or_not_at_all() {
+    let store = store();
+    let at = ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") };
+    let made = create_marked(&store, &at, true, NOW).unwrap();
+    assert!(saved_remotely(&store, &made.id).unwrap());
+    // A failing mark rolls the row write back: no enabled schedule without its mark.
+    store.db.execute_batch("CREATE TRIGGER reject_mark BEFORE UPDATE OF saved_remotely ON task_schedules BEGIN SELECT RAISE(ABORT,'injected mark failure'); END;").unwrap();
+    assert!(create_marked(&store, &at, true, NOW).unwrap_err().contains("injected mark failure"));
+    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM task_schedules", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    let edit = ScheduleInput { prompt: "Changed".into(), ..at };
+    assert!(update_marked(&store, &made.id, &edit, false, NOW).unwrap_err().contains("injected mark failure"));
+    assert_eq!(get(&store, &made.id).unwrap().prompt, "Check the deploy");
+    assert!(saved_remotely(&store, &made.id).unwrap());
+}
+
+#[test]
+fn an_agents_remote_message_and_its_mark_land_together_or_not_at_all() {
+    let store = store();
+    let running = std::collections::HashSet::new();
+    store.db.execute_batch("CREATE TRIGGER reject_mark BEFORE UPDATE OF saved_remotely ON task_schedules BEGIN SELECT RAISE(ABORT,'injected mark failure'); END;").unwrap();
+    let failed = tools::dispatch(&store, "b", "pandacode_schedule_message", &json!({"taskId": "a", "text": "Go", "inMinutes": 5}), &running, true, NOW).unwrap_err();
+    assert!(failed.contains("injected mark failure"), "{failed}");
+    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM task_schedules", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0, "no unmarked schedule left behind");
+}
+
+#[test]
+fn existing_extended_v38_recreates_schedule_creator_index_without_changing_provenance() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    let id = {
+        let store = store_at(&path);
+        let schedule = once(&store);
+        mark_saved_remotely(&store, &schedule.id, false).unwrap();
+        store.db.execute_batch("DROP INDEX task_schedules_creator;").unwrap();
+        schedule.id
+    };
+    let store = Store::open(&path).unwrap();
+    let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_schedules_creator')", [], |r| r.get(0)).unwrap();
+    assert!(exists);
+    assert!(!saved_remotely(&store, &id).unwrap());
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn failed_run_retention_rolls_back_the_new_history_row() {
+    let store = store();
+    let schedule = once(&store);
+    for at in 0..RUNS_PER_SESSION {
+        record_run(&store, &schedule, NOW + at, "started", "", false).unwrap();
+    }
+    store.db.execute_batch("CREATE TRIGGER fail_run_prune BEFORE DELETE ON task_schedule_runs BEGIN SELECT RAISE(ABORT,'prune failed'); END;").unwrap();
+    assert!(record_run(&store, &schedule, NOW + RUNS_PER_SESSION, "started", "", false).unwrap_err().contains("prune failed"));
+    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM task_schedule_runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, RUNS_PER_SESSION);
+    assert_eq!(runs(&store, Some("a"), None, RUNS_PER_SESSION).unwrap()[0].at, NOW + RUNS_PER_SESSION - 1);
+}
+
+#[test]
+fn failed_schedule_disable_rolls_back_the_failure_counter() {
+    let store = store();
+    let schedule = once(&store);
+    note_outcome(&store, &schedule, Some("Boom.")).unwrap();
+    note_outcome(&store, &schedule, Some("Boom.")).unwrap();
+    store.db.execute_batch("CREATE TRIGGER fail_schedule_disable BEFORE UPDATE OF enabled ON task_schedules BEGIN SELECT RAISE(ABORT,'disable failed'); END;").unwrap();
+    assert!(note_outcome(&store, &schedule, Some("Boom.")).unwrap_err().contains("disable failed"));
+    let failures: i64 = store.db.query_row("SELECT consecutive_failures FROM task_schedules WHERE id=?1", [&schedule.id], |r| r.get(0)).unwrap();
+    assert_eq!(failures, FAILURE_LIMIT - 1);
+    assert!(get(&store, &schedule.id).unwrap().enabled);
 }

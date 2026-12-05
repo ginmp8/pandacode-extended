@@ -359,15 +359,17 @@ pub fn connect(key: &str, _options: &Value) -> Result<()> {
     }
     let count = http::block(InstaBox::new(None, key.to_string()).list())?.len();
     super::set_secret(KEY, key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("instabox".into(), [("detail".to_string(), format!("InstaBox · {count} PandaCode machines"))].into());
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("instabox".into(), [("detail".to_string(), format!("InstaBox · {count} PandaCode machines"))].into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret(KEY);
-    let mut settings = super::settings();
-    settings.providers.remove("instabox");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("instabox");
+        Ok(())
+    })
 }
 fn connected() -> Result<InstaBox> {
     let key = super::secret(KEY).ok_or("Connect InstaBox in Settings → Cloud first.")?;
@@ -386,14 +388,15 @@ pub fn images() -> Result<Images> {
 /// Save the image new machines start from, once InstaBox shows the account can use it.
 pub fn set_image(value: &str) -> Result<Images> {
     let images = http::block(connected()?.check_image(value))?;
-    let mut settings = super::settings();
-    let options = settings.providers.entry("instabox".into()).or_default();
-    options.remove("snapshotId");
-    options.remove("template");
-    if let Some((name, id)) = image_options(value) {
-        options.insert(name.into(), id.into());
-    }
-    super::save_settings(&settings)?;
+    super::update_settings(|settings| {
+        let options = settings.providers.entry("instabox".into()).or_default();
+        options.remove("snapshotId");
+        options.remove("template");
+        if let Some((name, id)) = image_options(value) {
+            options.insert(name.into(), id.into());
+        }
+        Ok(())
+    })?;
     Ok(Images { images, selected: value.into() })
 }
 

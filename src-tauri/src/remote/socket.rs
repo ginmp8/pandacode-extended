@@ -54,6 +54,8 @@ enum Outcome {
     /// The computer slept: the socket is surely dead, so reconnect at once.
     Woke,
     Failed,
+    /// The relay edge challenged the upgrade; retry without clearing credentials.
+    Blocked,
     Unauthorized,
 }
 
@@ -68,6 +70,26 @@ fn backoff(delay: Duration, outcome: &Outcome) -> Option<(Duration, Duration)> {
     };
     let wait = if matches!(outcome, Outcome::Closed { code: Some(REPLACED), .. }) { base.max(MAX_BACKOFF) } else { base };
     Some((wait, (base * 2).clamp(FIRST_BACKOFF, MAX_BACKOFF)))
+}
+
+/// A refused upgrade. Only the relay's own 401 signs out: it never sends 403 here, and a
+/// Cloudflare challenge (`cf-mitigated`) is the edge blocking this network, so both retry.
+fn upgrade_refused(status: u16, challenged: bool) -> Outcome {
+    match status {
+        _ if challenged => Outcome::Blocked,
+        401 => Outcome::Unauthorized,
+        _ => Outcome::Failed,
+    }
+}
+
+/// How a failed connect ends; a challenged upgrade is logged as `socket.blocked`.
+fn connect_failed(error: tungstenite::Error) -> Outcome {
+    let tungstenite::Error::Http(response) = error else { return Outcome::Failed };
+    let (status, challenged) = (response.status().as_u16(), response.headers().contains_key("cf-mitigated"));
+    if challenged {
+        super::diagnostics::record("socket.blocked", format!("Cloudflare challenged the connection (HTTP {status})"));
+    }
+    upgrade_refused(status, challenged)
 }
 
 /// Spreads waits over 75–125 %, so computers that lost the relay together don't return together.
@@ -159,14 +181,21 @@ async fn run(app: tauri::AppHandle, generation: u64) {
     }
 }
 
-/// Logs how a socket ended; returns the kind of the next attempt.
-fn record_outcome(outcome: &Outcome) -> &'static str {
-    let (kind, detail, next) = match outcome {
+/// The event for how a socket ended: (kind, detail, kind of the next attempt).
+fn outcome_event(outcome: &Outcome) -> (&'static str, String, &'static str) {
+    match outcome {
         Outcome::Closed { up, code } => ("socket.close", format!("Closed after {}s{}", up.as_secs(), code.map(|c| format!(" (code {c})")).unwrap_or_default()), "socket.reconnect"),
         Outcome::Woke => ("socket.close", "The computer slept".to_owned(), "socket.reconnect"),
         Outcome::Failed => ("socket.error", "Could not reach the relay".to_owned(), "socket.retry"),
+        // The relay summary's last error: say what blocked it and what to try.
+        Outcome::Blocked => ("socket.error", super::auth::BLOCKED.to_owned(), "socket.retry"),
         Outcome::Unauthorized => ("socket.error", "The relay refused the sign-in".to_owned(), "socket.retry"),
-    };
+    }
+}
+
+/// Logs how a socket ended; returns the kind of the next attempt.
+fn record_outcome(outcome: &Outcome) -> &'static str {
+    let (kind, detail, next) = outcome_event(outcome);
     super::diagnostics::record(kind, detail);
     next
 }
@@ -185,8 +214,8 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
     let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 4096)).max_frame_size(Some(MAX_FRAME + 4096));
     let stream = match tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(request, Some(limits), false, Some(tls()))).await {
         Ok(Ok((stream, _))) => stream,
-        Ok(Err(tungstenite::Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403) => return Outcome::Unauthorized,
-        _ => return Outcome::Failed,
+        Ok(Err(error)) => return connect_failed(error),
+        Err(_) => return Outcome::Failed,
     };
     let opened = Instant::now();
     let (mut write, mut read) = stream.split();
@@ -311,11 +340,12 @@ struct Request {
     message: Value,
     key: crypto::Key,
     queued_at: Instant,
+    access: Option<ReplayAccess>,
 }
 
 impl Request {
     fn new(message: Value, key: crypto::Key) -> Self {
-        Self { message, key, queued_at: Instant::now() }
+        Self { message, key, queued_at: Instant::now(), access: None }
     }
 }
 
@@ -329,11 +359,17 @@ enum Lane {
     /// Each `task.start` on its own (bounded by [`MAX_STARTS`]): a clone can take minutes,
     /// and stops, answers and prompts must not wait behind it.
     Start,
+    /// A slow PR merge must not hold the ordered lane; the host claims one merge per task.
+    Background,
+    /// Slow reads have their own slots so reconnect reads remain responsive.
+    SlowRead,
 }
 
 fn lane(method: &str) -> Lane {
     match method {
         "task.start" => Lane::Start,
+        "task.pullMerge" => Lane::Background,
+        "usage.get" | "slash.list" => Lane::SlowRead,
         "batch" | "task.cancelStart" => Lane::Read,
         method if host::is_read_only_method(method) => Lane::Read,
         _ => Lane::Ordered,
@@ -345,11 +381,13 @@ struct PendingRequests {
     reads: VecDeque<Request>,
     ordered: VecDeque<Request>,
     starts: VecDeque<Request>,
+    background: VecDeque<Request>,
+    slow_reads: VecDeque<Request>,
 }
 
 impl PendingRequests {
     fn len(&self) -> usize {
-        self.reads.len() + self.ordered.len() + self.starts.len()
+        self.reads.len() + self.ordered.len() + self.starts.len() + self.background.len() + self.slow_reads.len()
     }
 
     fn push(&mut self, request: Request) {
@@ -357,7 +395,28 @@ impl PendingRequests {
             Lane::Read => self.reads.push_back(request),
             Lane::Ordered => self.ordered.push_back(request),
             Lane::Start => self.starts.push_back(request),
+            Lane::Background => self.background.push_back(request),
+            Lane::SlowRead => self.slow_reads.push_back(request),
         }
+    }
+
+    /// At most two slow merges from one peer run beside its ordered requests.
+    fn next_background(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= BACKGROUND_PER_PEER {
+            return None;
+        }
+        let request = self.background.pop_front()?;
+        *active += 1;
+        Some(request)
+    }
+
+    fn next_slow_read(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= SLOW_READS_PER_PEER {
+            return None;
+        }
+        let request = self.slow_reads.pop_front()?;
+        *active += 1;
+        Some(request)
     }
 
     fn next_ordered(&mut self, active: &mut bool) -> Option<Request> {
@@ -453,70 +512,104 @@ const ANSWERED: Duration = Duration::from_secs(60);
 const MAX_ANSWERED: usize = 512;
 const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayAccess {
+    scope: Option<&'static str>,
+    grant_revision: u64,
+    full_access: bool,
+}
+
+fn replay_access(app: &tauri::AppHandle, from: &str) -> ReplayAccess {
+    let (scope, grant_revision) = super::grants::scope_revision(app, from);
+    ReplayAccess {
+        scope,
+        grant_revision,
+        full_access: super::full_access_for_remote_tasks(app),
+    }
+}
+
+/// The direct-to-relay retry carries the same sealed request, including its nonce.
+fn request_fingerprint(request: &Request) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(request.key);
+    hash.update(request.message.to_string().as_bytes());
+    hash.finalize().into()
+}
+
+struct CachedAnswer {
+    value: Value,
+    access: ReplayAccess,
+}
+
 enum Seen {
     Running,
-    /// The answer sent, or None when it was too large to keep.
-    Answered(Option<Value>, usize),
+    Answered(Option<CachedAnswer>, usize),
+}
+
+struct SeenRequest {
+    at: Instant,
+    fingerprint: [u8; 32],
+    seen: Seen,
 }
 
 enum Repeat {
     New,
     Running,
     Answered(Value),
+    Conflict,
 }
 
-/// Requests by (device, id) for a minute. A viewer retries a request on the relay after its
-/// direct link failed (the identical sealed frame); the copy is answered again from here, or
-/// dropped while the first one runs, so a request never runs twice whichever route carried it.
+/// Requests by (device, id) for a minute. Only an identical request under the same
+/// authorization can reuse a reply; changing the method, parameters or peer key cannot
+/// reveal a previous response or make a second state-changing request run.
 #[derive(Default)]
 struct Answers {
-    seen: HashMap<(String, String), (Instant, Seen)>,
+    seen: HashMap<(String, String), SeenRequest>,
     bytes: usize,
 }
 
 impl Answers {
     fn prune(&mut self, now: Instant) {
         let bytes = &mut self.bytes;
-        self.seen.retain(|_, (at, seen)| {
-            let keep = now.saturating_duration_since(*at) < ANSWERED;
-            if let (false, Seen::Answered(Some(_), size)) = (keep, seen) {
+        self.seen.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.at) < ANSWERED;
+            if let (false, Seen::Answered(Some(_), size)) = (keep, &entry.seen) {
                 *bytes -= *size;
             }
             keep
         });
     }
 
-    fn arrive(&mut self, from: &str, id: &str, now: Instant) -> Repeat {
+    fn arrive(&mut self, from: &str, id: &str, now: Instant, fingerprint: [u8; 32], access: ReplayAccess) -> Repeat {
         self.prune(now);
         let key = (from.to_owned(), id.to_owned());
-        match self.seen.get(&key) {
-            Some((_, Seen::Running)) => return Repeat::Running,
-            Some((_, Seen::Answered(Some(answer), _))) => return Repeat::Answered(answer.clone()),
-            // Not kept: the copy goes on, and its repeated nonce gets it refused.
-            Some((_, Seen::Answered(None, _))) => return Repeat::New,
-            None => {}
+        if let Some(entry) = self.seen.get(&key) {
+            if entry.fingerprint != fingerprint { return Repeat::Conflict; }
+            return match &entry.seen {
+                Seen::Running => Repeat::Running,
+                Seen::Answered(Some(answer), _) if answer.access == access => Repeat::Answered(answer.value.clone()),
+                // A reply was not retained, or the device's scope changed. Never run the same id again.
+                Seen::Answered(_, _) => Repeat::Conflict,
+            };
         }
         if self.seen.len() >= MAX_ANSWERED {
-            if let Some(oldest) = self.seen.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
-                if let Some((_, Seen::Answered(Some(_), size))) = self.seen.remove(&oldest) {
+            if let Some(oldest) = self.seen.iter().min_by_key(|(_, entry)| entry.at).map(|(key, _)| key.clone()) {
+                if let Some(SeenRequest { seen: Seen::Answered(Some(_), size), .. }) = self.seen.remove(&oldest) {
                     self.bytes -= size;
                 }
             }
         }
-        self.seen.insert(key, (now, Seen::Running));
+        self.seen.insert(key, SeenRequest { at: now, fingerprint, seen: Seen::Running });
         Repeat::New
     }
 
-    fn answered(&mut self, to: &str, id: &str, answer: &Value, size: usize) {
-        let Some((_, seen)) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
-        if !matches!(seen, Seen::Running) {
-            return;
-        }
-        let kept = self.bytes + size <= MAX_ANSWER_BYTES;
-        if kept {
-            self.bytes += size;
-        }
-        *seen = Seen::Answered(kept.then(|| answer.clone()), size);
+    fn answered(&mut self, to: &str, id: &str, fingerprint: [u8; 32], answer: &Value, size: usize, access: Option<ReplayAccess>) {
+        let Some(entry) = self.seen.get_mut(&(to.to_owned(), id.to_owned())) else { return };
+        if entry.fingerprint != fingerprint || !matches!(entry.seen, Seen::Running) { return; }
+        let cached = access.filter(|_| self.bytes + size <= MAX_ANSWER_BYTES).map(|access| CachedAnswer { value: answer.clone(), access });
+        if cached.is_some() { self.bytes += size; }
+        entry.seen = Seen::Answered(cached, size);
     }
 }
 
@@ -562,16 +655,21 @@ fn peers() -> std::sync::MutexGuard<'static, (u64, HashMap<String, mpsc::Sender<
 /// Queues a request for its peer. Freshness and replays are checked here, on arrival, so
 /// time spent waiting in the queue never makes a valid request expire.
 fn queue(app: &tauri::AppHandle, from: &str, (message, key): (Value, crypto::Key)) {
-    let request = Request::new(message, key);
+    let mut request = Request::new(message, key);
+    let access = replay_access(app, from);
+    request.access = Some(access);
     if let Some(id) = request.message["id"].as_str().filter(|id| host::valid_id(id).is_ok()) {
-        let repeat = answers().arrive(from, id, Instant::now());
+        let repeat = answers().arrive(from, id, Instant::now(), request_fingerprint(&request), access);
         match repeat {
             Repeat::New => {}
             Repeat::Running => return,
+            Repeat::Conflict => return refuse(app, from, request, "This request cannot be replayed. Send a new request."),
             Repeat::Answered(answer) => {
                 // The device may have lost access since: check as a new request would be.
                 let answer = cached_reply(id, answer, still_allowed(app, from, &request.message));
-                let _ = send_reply(app, from, &request, &answer);
+                if let Err(error) = send_reply(app, from, &request, &answer) {
+                    refuse(app, from, request, &error);
+                }
                 return;
             }
         }
@@ -652,18 +750,30 @@ fn refuse(app: &tauri::AppHandle, from: &str, request: Request, error: &str) {
 /// Whether a request waited so long that its caller gave up; running it now could run a
 /// retried prompt twice. A start is kept: `startId` makes a repeated one harmless.
 fn expired(method: &str, waited: Duration) -> bool {
-    method != "task.start" && waited >= EXPIRED
+    match method {
+        "task.start" => false,
+        // The phone's MERGE_TIMEOUT_MS is 60 s; reserve two seconds for relay transit.
+        "task.pullMerge" | "usage.get" => waited >= Duration::from_secs(58),
+        "slash.list" => waited >= Duration::from_secs(28),
+        _ => waited >= EXPIRED,
+    }
 }
 
 const READS_PER_PEER: usize = 4;
+const BACKGROUND_PER_PEER: usize = 2;
+const SLOW_READS_PER_PEER: usize = 2;
 
 /// Read-only requests overlap up to a small bound. State-changing requests share one FIFO
-/// lane; each `task.start` runs on its own. Response ids let replies return in any order.
+/// lane; each `task.start` runs on its own and slow PR merges use a bounded background lane.
+/// Slow usage and slash discovery reads never occupy reconnect read slots.
+/// Response ids let replies return in any order.
 async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<Request>) {
     let mut pending = PendingRequests::default();
     let mut in_flight = FuturesUnordered::<BoxFuture<'static, Lane>>::new();
     let mut active_reads = 0usize;
     let mut active_starts = 0usize;
+    let mut active_background = 0usize;
+    let mut active_slow_reads = 0usize;
     let mut ordered_active = false;
     let mut input_open = true;
 
@@ -685,6 +795,20 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
                 Lane::Read
             }));
         }
+        while let Some(request) = pending.next_slow_read(&mut active_slow_reads) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::SlowRead
+            }));
+        }
+        while let Some(request) = pending.next_background(&mut active_background) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::Background
+            }));
+        }
         if let Some(request) = pending.next_ordered(&mut ordered_active) {
             let (app, from) = (app.clone(), from.clone());
             in_flight.push(Box::pin(async move {
@@ -698,13 +822,15 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 
         tokio::select! {
             request = requests.recv(), if input_open => match request {
-                Some(request) if pending.len() + active_reads + active_starts + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
+                Some(request) if pending.len() + active_reads + active_starts + active_background + active_slow_reads + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
                 Some(request) => busy(&app, &from, request),
                 None => input_open = false,
             },
             completed = in_flight.next(), if !in_flight.is_empty() => match completed {
                 Some(Lane::Read) => active_reads -= 1,
                 Some(Lane::Start) => active_starts -= 1,
+                Some(Lane::Background) => active_background -= 1,
+                Some(Lane::SlowRead) => active_slow_reads -= 1,
                 Some(Lane::Ordered) => ordered_active = false,
                 None => {}
             },
@@ -712,7 +838,7 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
     }
 }
 
-async fn answer(app: &tauri::AppHandle, from: &str, request: Request) {
+async fn answer(app: &tauri::AppHandle, from: &str, mut request: Request) {
     let method = request.message["method"].as_str().unwrap_or("unknown").to_owned();
     let queue_wait = request.queued_at.elapsed();
     if expired(&method, queue_wait) {
@@ -727,7 +853,12 @@ async fn answer(app: &tauri::AppHandle, from: &str, request: Request) {
     };
     let start_slot_wait = if method == "task.start" { start_waiting.elapsed() } else { Duration::ZERO };
     let handling = Instant::now();
+    if request.access != Some(replay_access(app, from)) {
+        return refuse(app, from, request, "Device authorization changed. Send a new request.");
+    }
     let response = host::handle(app, from, &request.message).await;
+    // Redeeming a pairing code deliberately changes the approved scope.
+    if method == super::grants::REDEEM { request.access = Some(replay_access(app, from)); }
     let handle_time = handling.elapsed();
     let mut send_stats = None;
     if let Some(response) = response {
@@ -812,7 +943,12 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
         return Err("PandaCode Connect is disabled.".into());
     }
     let build = config::build().ok_or("Remote access is not configured in this build.")?;
-    let token = remote(app).lock().token.clone().ok_or("Sign in to PandaCode Connect first.")?;
+    let (token, generation) = {
+        let state = remote(app);
+        let inner = state.lock();
+        if !inner.settings.connection_enabled { return Err("PandaCode Connect is disabled.".into()); }
+        (inner.token.clone().ok_or("Sign in to PandaCode Connect first.")?, inner.generation)
+    };
     let reply = match auth::relay(&build, &token, reqwest::Method::GET, "/v1/devices").await {
         Err(error) if error == auth::SIGNED_OUT => {
             sign_out_local(app, Some(&token));
@@ -824,17 +960,24 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
     {
         let state = remote(app);
         let mut inner = state.lock();
-        // An in-flight HTTP request may finish after Connect was disabled.
-        if !inner.settings.connection_enabled { return Ok(()); }
-        // Presence that arrived meanwhile is newer.
-        if !inner.presence {
-            inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
-            super::remember_names(&devices);
-            inner.devices = devices;
-        }
+        if !apply_refreshed_devices(&mut inner, generation, &token, devices) { return Ok(()); }
     }
     emit_presence(app);
     Ok(())
+}
+
+/// Accepts a successful HTTP refresh only in the connection context that requested it.
+fn apply_refreshed_devices(inner: &mut Inner, generation: u64, token: &str, devices: Vec<Device>) -> bool {
+    if !inner.settings.connection_enabled || inner.generation != generation || inner.token.as_deref() != Some(token) {
+        return false;
+    }
+    // Presence that arrived meanwhile is newer.
+    if !inner.presence {
+        inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
+        super::remember_names(&devices);
+        inner.devices = devices;
+    }
+    true
 }
 
 /// The pair key with a device, derived from its current presence key. Keys are cached
@@ -870,15 +1013,26 @@ fn stamp(message: &Value, now_ms: i64) -> Value {
 /// device's direct link when one is up, else on the relay socket. Replies go straight out;
 /// only mirrored event frames use the 100 ms flush.
 fn send_sealed(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value) -> Result<SendStats> {
-    seal_and_send(app, to, key, message, true, None)
+    seal_and_send(app, to, key, message, true, None, None)
 }
 
 /// [`send_sealed`] for a reply to `request`, packed exactly when the request said `"z": 1`.
-fn send_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<SendStats> {
-    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1))
+fn check_successful_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<()> {
+    if message["ok"] == true {
+        if request.access != Some(replay_access(app, to)) || peer_key(app, to)? != request.key {
+            return Err("Device authorization changed. Send a new request.".into());
+        }
+        still_allowed(app, to, &request.message)?;
+    }
+    Ok(())
 }
 
-fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>) -> Result<SendStats> {
+fn send_reply(app: &tauri::AppHandle, to: &str, request: &Request, message: &Value) -> Result<SendStats> {
+    check_successful_reply(app, to, request, message)?;
+    seal_and_send(app, to, &request.key, message, true, Some(request.message["z"] == 1), Some(request))
+}
+
+fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &Value, direct: bool, packs: Option<bool>, request: Option<&Request>) -> Result<SendStats> {
     let me = remote(app).device_id();
     let json_started = Instant::now();
     let plain = stamp(message, chrono::Utc::now().timestamp_millis()).to_string();
@@ -900,8 +1054,15 @@ fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &
     let frame_bytes = frame.len();
     let stats = SendStats { payload_bytes, frame_bytes, json_micros, seal_micros };
     let id = message["id"].as_str();
-    if let (Some("res"), Some(id)) = (message["type"].as_str(), id) {
-        answers().answered(to, id, message, payload_bytes);
+    // Recheck after serialization and sealing; do not send a successful response merely
+    // because it was authorized when execution began. The transport enqueue is a separate
+    // operation and still requires a cross-process authorization boundary review.
+    if let Some(request) = request {
+        check_successful_reply(app, to, request, message)?;
+    }
+    if let (Some("res"), Some(id), Some(request)) = (message["type"].as_str(), id, request) {
+        let access = request.access.filter(|access| *access == replay_access(app, to));
+        answers().answered(to, id, request_fingerprint(request), message, payload_bytes, access);
     }
     if !direct {
         return relay(app, frame).map(|_| stats);
@@ -936,7 +1097,7 @@ pub(crate) fn send_to_device(app: &tauri::AppHandle, to: &str, message: &Value) 
 pub(super) fn send_relay(app: &tauri::AppHandle, to: &str, message: &Value) -> Result<()> {
     remote(app).lock().callable(to)?;
     let key = peer_key(app, to)?;
-    seal_and_send(app, to, &key, message, false, None).map(|_| ())
+    seal_and_send(app, to, &key, message, false, None, None).map(|_| ())
 }
 
 #[cfg(test)]
@@ -971,7 +1132,7 @@ mod tests {
     fn state_changing_requests_keep_arrival_order_while_reads_use_a_separate_lane() {
         let mut pending = PendingRequests::default();
         for method in ["task.send", "task.messages", "task.stop", "task.start", "task.diff"] {
-            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
         }
         let ordered = pending.ordered.iter().map(|request| request.message["method"].as_str().unwrap()).collect::<Vec<_>>();
         let reads = pending.reads.iter().map(|request| request.message["method"].as_str().unwrap()).collect::<Vec<_>>();
@@ -983,8 +1144,61 @@ mod tests {
         assert!(pending.next_ordered(&mut active).is_none(), "ordered calls never overlap");
         active = false;
         assert_eq!(pending.next_ordered(&mut active).unwrap().message["method"], "task.stop");
-        pending.push(Request { message: json!({"method": "batch"}), key: [0; 32], queued_at: Instant::now() });
+        pending.push(Request { message: json!({"method": "batch"}), key: [0; 32], queued_at: Instant::now(), access: None });
         assert_eq!(pending.reads.back().unwrap().message["method"], "batch");
+    }
+
+    #[test]
+    fn replay_cache_binds_answer_to_authenticated_request_and_preserves_original() {
+        let now = Instant::now();
+        let access = ReplayAccess { scope: Some("full"), grant_revision: 1, full_access: true };
+        let original = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"one"}}), [1; 32]);
+        let changed = Request::new(json!({"id":"same", "method":"task.messages", "params":{"id":"two"}}), [1; 32]);
+        let rekeyed = Request::new(original.message.clone(), [2; 32]);
+        let a = request_fingerprint(&original);
+        let b = request_fingerprint(&changed);
+        let c = request_fingerprint(&rekeyed);
+        let mut cache = Answers::default();
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::New));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Running));
+        assert!(matches!(cache.arrive("peer", "same", now, b, access), Repeat::Conflict));
+        cache.answered("peer", "same", b, &json!({"error":"conflict"}), 20, Some(access));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Running));
+        let answer = json!({"result":"original"});
+        cache.answered("peer", "same", a, &answer, 20, Some(access));
+        assert!(matches!(cache.arrive("peer", "same", now, b, access), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, c, access), Repeat::Conflict));
+        assert!(matches!(cache.arrive("peer", "same", now, a, access), Repeat::Answered(value) if value == answer));
+        assert!(matches!(cache.arrive("other", "same", now, a, access), Repeat::New));
+        cache.answered("other", "same", a, &answer, MAX_ANSWER_BYTES + 1, Some(access));
+        assert!(matches!(cache.arrive("other", "same", now, a, access), Repeat::Conflict));
+    }
+
+    #[test]
+    fn replay_cache_rejects_changed_request_key_and_scope() {
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        let full = ReplayAccess { scope: Some("full"), grant_revision: 1, full_access: true };
+        let view = ReplayAccess { scope: Some("view"), grant_revision: 2, full_access: true };
+        let original = Request::new(json!({"method":"task.messages","params":{"id":"one"},"nonce":"same"}), [1;32]);
+        let altered = Request::new(json!({"method":"tasks.list","params":{},"nonce":"same"}), [1;32]);
+        let replaced_key = Request::new(original.message.clone(), [2;32]);
+        let fingerprint = request_fingerprint(&original);
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::New));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Running));
+        let reply = json!({"ok":true,"result":"private"});
+        let wrong = request_fingerprint(&altered);
+        assert!(matches!(answers.arrive("peer","r",now,wrong,full), Repeat::Conflict));
+        answers.answered("peer","r",wrong,&json!({"ok":false}),32,Some(full));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Running));
+        answers.answered("peer","r",fingerprint,&reply,32,Some(full));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,full), Repeat::Answered(value) if value == reply));
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,view), Repeat::Conflict));
+        let regranted = ReplayAccess { grant_revision: 3, ..full };
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,regranted), Repeat::Conflict));
+        assert!(matches!(answers.arrive("peer","r",now,request_fingerprint(&replaced_key),full), Repeat::Conflict));
+        let off = ReplayAccess { full_access:false, ..full };
+        assert!(matches!(answers.arrive("peer","r",now,fingerprint,off), Repeat::Conflict));
     }
 
     #[test]
@@ -1002,9 +1216,10 @@ mod tests {
     #[test]
     fn stops_and_answers_never_wait_behind_a_start() {
         assert_eq!(lane("task.start"), Lane::Start);
-        for method in ["task.stop", "approval.respond", "input.respond", "task.send", "task.pullMerge"] {
+        for method in ["task.stop", "approval.respond", "input.respond", "task.send"] {
             assert_eq!(lane(method), Lane::Ordered, "{method}");
         }
+        assert_eq!(lane("task.pullMerge"), Lane::Background);
         // Cancelling and asking about a start overlap with it.
         for method in ["task.cancelStart", "task.startStatus", "subscribe", "batch"] {
             assert_eq!(lane(method), Lane::Read, "{method}");
@@ -1018,6 +1233,51 @@ mod tests {
         assert!(expired("task.send", EXPIRED));
         assert!(expired("approval.respond", Duration::from_secs(60)));
         assert!(!expired("task.start", Duration::from_secs(600)), "startId makes a repeated start harmless");
+        assert!(!expired("task.pullMerge", Duration::from_secs(50)));
+        assert!(expired("task.pullMerge", Duration::from_secs(58)));
+        assert!(!expired("usage.get", Duration::from_secs(55)));
+        assert!(expired("usage.get", Duration::from_secs(58)));
+        assert!(!expired("slash.list", Duration::from_secs(25)));
+        assert!(expired("slash.list", Duration::from_secs(28)));
+    }
+
+    #[test]
+    fn slow_merges_are_bounded_and_do_not_delay_a_stop() {
+        let mut pending = PendingRequests::default();
+        for method in ["task.pullMerge", "task.pullMerge", "task.pullMerge", "task.stop"] {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
+        }
+        let (mut background, mut ordered) = (0, false);
+        assert_eq!(pending.len(), 4);
+        for _ in 0..BACKGROUND_PER_PEER {
+            assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "task.pullMerge");
+        }
+        assert!(pending.next_background(&mut background).is_none());
+        assert_eq!(pending.next_ordered(&mut ordered).unwrap().message["method"], "task.stop");
+        assert_eq!(pending.len(), 1);
+        background -= 1;
+        assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "task.pullMerge");
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn slow_reads_leave_the_reconnect_reads_free() {
+        let mut pending = PendingRequests::default();
+        for method in ["usage.get", "slash.list", "usage.get", "subscribe", "tasks.list", "task.messages"] {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now(), access: None });
+        }
+        let mut active = 0;
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "usage.get");
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "slash.list");
+        assert!(pending.next_slow_read(&mut active).is_none());
+        for method in ["subscribe", "tasks.list", "task.messages"] {
+            assert_eq!(lane(method), Lane::Read);
+            assert_eq!(pending.reads.pop_front().unwrap().message["method"], method);
+        }
+        assert_eq!(pending.len(), 1);
+        active -= 1;
+        assert_eq!(pending.next_slow_read(&mut active).unwrap().message["method"], "usage.get");
+        assert_eq!(pending.len(), 0);
     }
 
     #[test]
@@ -1055,6 +1315,45 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a, &b));
     }
 
+    /// Answers one WebSocket upgrade on loopback with `head` (status line and headers).
+    async fn refusing_relay(head: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        });
+        format!("ws://127.0.0.1:{port}/v1/connect?host=0")
+    }
+
+    async fn refused_upgrade(head: &'static str) -> Outcome {
+        let url = refusing_relay(head).await;
+        let error = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.expect("upgrade answered").expect_err("upgrade refused");
+        connect_failed(error)
+    }
+
+    #[tokio::test]
+    async fn a_challenged_upgrade_retries_with_the_blocked_message() {
+        let blocked = refused_upgrade("HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge").await;
+        assert_eq!(blocked, Outcome::Blocked);
+        assert!(backoff(Duration::from_secs(1), &blocked).is_some(), "a challenge never signs out");
+        assert_eq!(outcome_event(&blocked), ("socket.error", super::super::auth::BLOCKED.to_owned(), "socket.retry"));
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized\r\ncf-mitigated: challenge").await, Outcome::Blocked);
+        // A plain 403 is not the relay's refusal: retry. Only its own 401 signs out.
+        assert_eq!(refused_upgrade("HTTP/1.1 403 Forbidden").await, Outcome::Failed);
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized").await, Outcome::Unauthorized);
+    }
+
     #[test]
     fn backoff_resets_only_after_a_stable_socket() {
         let s = Duration::from_secs;
@@ -1069,8 +1368,52 @@ mod tests {
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REPLACED) }), Some((s(60), s(1))));
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REVOKED) }), None);
         assert_eq!(backoff(s(1), &Outcome::Unauthorized), None);
+        // Only the relay's own 401 signs out; a Cloudflare challenge or a plain 403 retries.
+        assert_eq!(upgrade_refused(401, false), Outcome::Unauthorized);
+        assert_eq!(upgrade_refused(401, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, false), Outcome::Failed);
+        // A challenge backs off exactly like any failed connect.
+        for delay in [s(0), s(1), s(8), s(40), s(60)] {
+            assert_eq!(backoff(delay, &Outcome::Blocked), backoff(delay, &Outcome::Failed));
+        }
         assert_eq!(jitter(s(0), 0.7), s(0));
         assert_eq!((jitter(s(8), 0.0), jitter(s(8), 1.0)), (s(6), s(10)));
+    }
+
+    #[test]
+    fn http_device_refresh_rejects_retired_connection_contexts() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        inner.subscribers.insert("refresh-current".into(), super::super::Subscriber::default());
+        let stale = || parse_devices(&[json!({"id": "refresh-stale"})]);
+        // Off/on may retain the same account token but always retires the connection generation.
+        assert!(!apply_refreshed_devices(&mut inner, 7, "current", stale()));
+        assert!(!apply_refreshed_devices(&mut inner, 8, "previous", stale()));
+        inner.settings.connection_enabled = false;
+        assert!(!apply_refreshed_devices(&mut inner, 8, "current", stale()));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(inner.subscribers.contains_key("refresh-current"));
+    }
+
+    #[test]
+    fn current_http_device_refresh_applies_before_presence_only() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-previous"})]);
+        inner.subscribers.insert("refresh-previous".into(), super::super::Subscriber::default());
+        let devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", devices));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(!inner.subscribers.contains_key("refresh-previous"));
+        apply_presence(&mut inner, &[json!({"id": "refresh-presence"})]);
+        let older_http = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", older_http));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-presence");
     }
 
     #[test]

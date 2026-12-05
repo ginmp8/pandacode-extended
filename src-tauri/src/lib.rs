@@ -5,10 +5,21 @@ mod account_sign_in;
 mod agent_tools;
 mod agents_dock;
 mod agent_usage;
+mod agent_usage_claude;
+mod agent_usage_claude_env;
+mod agent_usage_claude_limits;
+mod agent_usage_claude_remote;
+mod agent_usage_claude_store;
 mod agent_updates;
 mod agent_usage_providers;
+
+pub(crate) fn is_main_webview(label: &str) -> bool {
+    label == "main"
+}
 mod memory;
 mod app_updates;
+#[cfg(target_os = "macos")]
+mod app_menu;
 mod appearance;
 mod architect;
 mod bots;
@@ -18,7 +29,9 @@ mod child_env;
 mod checks;
 mod code_search;
 mod connections;
+mod crash_guard;
 mod command_operations;
+mod commit_message;
 mod context_recovery;
 mod conversation_fork;
 mod conversation_import;
@@ -40,6 +53,8 @@ mod feature_controls;
 mod capabilities;
 mod vsix_themes;
 mod token_saver;
+mod tool_images;
+mod tool_images_auth;
 mod task_usage;
 mod skill_manager;
 mod skills;
@@ -57,17 +72,22 @@ mod model_routing;
 mod moodboards;
 mod attachments;
 mod prompt_attachments;
+mod notifications;
 mod overlay;
 mod panda_router;
 mod provider_settings;
 mod remote;
+mod registry_locks;
+mod worker_approvals;
 mod providers;
 mod session_titles;
 mod slash_commands;
 mod recipes;
 mod schedules;
+mod stale_resume;
 mod storage;
 mod subagent_state;
+mod debug_bundle;
 mod support;
 mod task_controls;
 mod task_deletion;
@@ -88,6 +108,8 @@ mod superagent;
 pub use usage_keychain::handle_usage_keychain_helper;
 pub use cloud_agents::handle_cloud_bridge;
 pub use headless::handle as handle_serve;
+pub use headless::handle_version;
+pub use crash_guard::handle as handle_crash_guard;
 // Native-only task API: no webview command or caller-provided authority is exposed.
 pub use architect::native_council_task;
 pub use voice::local::handle_speech_worker;
@@ -120,6 +142,8 @@ struct RunningAgent {
     last_event: Arc<std::sync::atomic::AtomicI64>,
     /// A maintenance command on a team's lead: Stop ends this run and leaves the team alone.
     team_maintenance: bool,
+    /// Only an explicitly admitted, native full-access, non-reviewer worker may auto-answer.
+    team_worker: bool,
 }
 impl RunningAgent {
     fn new(input: UnboundedSender<RunInput>, stopped: Arc<AtomicBool>) -> Self {
@@ -128,6 +152,7 @@ impl RunningAgent {
             stopped,
             run_id: uuid::Uuid::new_v4().to_string(),
             team_maintenance: false,
+            team_worker: false,
             approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
@@ -192,6 +217,9 @@ impl RunningAgent {
     ) -> std::result::Result<(), tokio::sync::mpsc::error::SendError<RunInput>> {
         if matches!(input, RunInput::Stop) {
             self.stopped.store(true, Ordering::SeqCst);
+            if self.team_worker {
+                worker_approvals::stopped_by_owner(&self.run_id);
+            }
         } else {
             // An answered approval or question restarts the silence clock.
             self.last_event.store(storage::now(), Ordering::SeqCst);
@@ -211,12 +239,26 @@ fn save_approval(
     save_approval_with_pending(store, approvals, None, run_id, activity)
 }
 
+/// The pending-request save with the task status following it (tests use it directly).
+#[cfg(test)]
 fn save_approval_with_pending(
     store: &Mutex<Store>,
     approvals: &Mutex<HashSet<String>>,
     pending_requests: Option<&Mutex<HashMap<String, AgentEvent>>>,
     run_id: &str,
     activity: &mut AgentEvent,
+) -> Result<()> {
+    save_pending_request(store, approvals, pending_requests, run_id, activity, true)
+}
+
+/// `write_status`: whether the task's running/waiting status follows the pending list.
+fn save_pending_request(
+    store: &Mutex<Store>,
+    approvals: &Mutex<HashSet<String>>,
+    pending_requests: Option<&Mutex<HashMap<String, AgentEvent>>>,
+    run_id: &str,
+    activity: &mut AgentEvent,
+    write_status: bool,
 ) -> Result<()> {
     let request_id = activity
         .request_id
@@ -227,6 +269,9 @@ fn save_approval_with_pending(
     let mut approvals = approvals.lock().map_err(|error| error.to_string())?;
     let mut pending_requests = pending_requests.map(|requests| requests.lock().map_err(|error| error.to_string())).transpose()?;
     update_pending_request(&mut approvals, pending_requests.as_deref_mut(), &request_id, activity);
+    if !write_status {
+        return Ok(());
+    }
     store.lock().map_err(|error| error.to_string())?.status(
         &activity.session_id,
         if approvals.is_empty() {
@@ -235,6 +280,89 @@ fn save_approval_with_pending(
             "waiting"
         },
     )
+}
+
+/// Saves an approval or question and, for a team worker, resolves it or stops the run at once,
+/// even when it could not be saved (no request ID, a storage error). Command Code plan exits
+/// require explicit human approval and are recorded like other interactive requests.
+///
+/// # Locking
+/// Resolving a worker's request locks the agents registry (`worker_approvals::resolve_if_worker`)
+/// with a plain `std::sync::Mutex`, which is not reentrant: the run's event sink, and so this
+/// function, must never be called on a thread that already holds `agents`, or it deadlocks.
+/// Providers emit events from their own tasks with no registry lock held; keep it that way, and
+/// release any `agents` guard before emitting from code that holds one. Debug builds assert it
+/// for guards taken through `lock_agents`, which every non-test registry lock uses; a plain
+/// `agents.lock()` is not tracked, so don't add one.
+pub(crate) fn record_request_event(
+    store: &Arc<Mutex<Store>>,
+    run: &worker_approvals::Run,
+    worker: bool,
+    agents: &Arc<Mutex<HashMap<String, RunningAgent>>>,
+    event: &mut AgentEvent,
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    debug_assert!(!registry_locks::registry_held(), "the run's event sink was called with the agents registry locked");
+    let had_id = event.request_id.is_some();
+    // The harness cancelled its own request: a decline reason kept for it has nothing to reach.
+    if event.kind == "approval_cancelled" {
+        if let Some(id) = &event.request_id {
+            providers::take_decline_reason(&event.session_id, id);
+        }
+    }
+    // Automatically resolved requests only join the internal approvals set. Human
+    // approvals also enter the snapshot payload list and set the task's waiting status.
+    let quiet = worker && worker_approvals::resolves_automatically(event);
+    let requests = (!quiet).then_some(&*run.requests);
+    let saved = save_pending_request(store, &run.approvals, requests, &run.id, event, !quiet);
+    if saved.is_ok() || worker {
+        let handled = worker_approvals::resolve_if_worker(worker, run, agents, store, event);
+        // A worker request resolved or stopped here does not fail the run for its save: the
+        // error is logged, and the run's error slot stays clear.
+        if worker && handled {
+            if let Err(error) = &saved {
+                if had_id {
+                    eprintln!("PandaCode: could not save team worker {} request: {error}", event.session_id);
+                }
+            }
+            return Ok(());
+        }
+    }
+    saved
+}
+
+/// Records and shows a confirmed automatic stop: its transcript notes and its error event.
+pub(crate) fn show_settled_stop(app: &tauri::AppHandle, store: &Arc<Mutex<Store>>, settled: worker_approvals::Settled) {
+    if !settled.notes.is_empty() {
+        if let Ok(db) = store.lock() {
+            for (session_id, text) in &settled.notes {
+                if let Err(error) = db.message(session_id, "system", text) {
+                    eprintln!("PandaCode: could not record a team worker stop: {error}");
+                }
+            }
+        }
+    }
+    for event in settled.shown {
+        let _ = app.emit("agent-event", event);
+    }
+}
+
+/// A pooled run moved to another account (any run, a user's too): the old account's open
+/// requests are cleared, the task reads as running again, approval cards forwarded to a bot
+/// conversation are withdrawn, and the returned cancel events drop the window's cards.
+pub(crate) fn settle_account_switch(store: &Arc<Mutex<Store>>, run: &worker_approvals::Run, session_id: &str) -> Vec<AgentEvent> {
+    let cancelled = worker_approvals::account_switched(run, session_id);
+    if cancelled.is_empty() {
+        return cancelled;
+    }
+    if let Ok(db) = store.lock() {
+        if let Err(error) = db.status(session_id, "running") {
+            eprintln!("PandaCode: could not update task {session_id} after an account switch: {error}");
+        }
+    }
+    let withdrawn: Vec<String> = cancelled.iter().filter(|e| e.kind == "approval_cancelled").filter_map(|e| e.request_id.clone()).collect();
+    bots::gateway::approvals_withdrawn(session_id, &withdrawn);
+    cancelled
 }
 
 fn update_pending_request(
@@ -302,11 +430,36 @@ mod concurrent_task_tests;
 fn reconcile_inactive_task(
     store: &Store,
     agents: &HashMap<String, RunningAgent>,
+    task: Session,
+) -> Session {
+    reconcile_inactive_task_with_active(store, agents, None, task)
+}
+
+/// `tasks` as a listing shows them: every working team is read once
+/// (`architect::active_team_session_ids`) instead of once per task; if that read fails, each task
+/// falls back to its own lookup.
+pub(crate) fn reconcile_listed(store: &Store, agents: &HashMap<String, RunningAgent>, tasks: Vec<Session>) -> Vec<Session> {
+    let active_teams = architect::active_team_session_ids(store).ok();
+    tasks
+        .into_iter()
+        .map(|task| reconcile_inactive_task_with_active(store, agents, active_teams.as_ref(), task))
+        .collect()
+}
+
+/// `reconcile_inactive_task` with the working teams already known (`None` reads this task's).
+fn reconcile_inactive_task_with_active(
+    store: &Store,
+    agents: &HashMap<String, RunningAgent>,
+    active_teams: Option<&HashSet<String>>,
     mut task: Session,
 ) -> Session {
+    let team_active = match active_teams {
+        Some(leads) => leads.contains(&task.id),
+        None => architect::is_active(store, &task.id),
+    };
     // Team coordination continues while the architect process is between review rounds.
     // The raw row remains idle for internal admission; the UI sees logical activity.
-    if architect::is_active(store, &task.id) {
+    if team_active {
         if !agents.contains_key(&task.id) {
             task.status = "waiting".into();
         }
@@ -315,13 +468,23 @@ fn reconcile_inactive_task(
     }
     // A mirror runs on its host; its events keep the status. A cloud run keeps going on its
     // machine until `cloud_agents::resume` re-attaches and finishes it.
-    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) && task.remote_device.is_none()
-        && !cloud_agents::load(store, &task.id).ok().flatten().is_some_and(|cloud| cloud.active()) {
-        if let Err(error) = store.finish_task_turn(&task.id, false, true) {
-            eprintln!("Could not persist interrupted task state: {error}");
+    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) {
+        let mut confirmed_stale = false;
+        let result = store.in_transaction_immediate(|| {
+            if store.local_recovery_status(&task.id)?.is_some_and(|s| matches!(s.as_str(), "running" | "waiting")) {
+                confirmed_stale = true;
+                store.finish_task_turn(&task.id, false, true)?;
+                store.finish_subagents(&task.id, "stopped")?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("Could not reconcile interrupted task: {error}"));
         }
-        if let Err(error) = store.finish_subagents(&task.id, "stopped") {
-            eprintln!("Could not persist interrupted subagent state: {error}");
+        // Confirmed local work has stopped even if saving its status must wait for the next read.
+        if !confirmed_stale {
+            return task;
         }
         task.status = "interrupted".into();
         task.task_stage = "in_progress".into();
@@ -333,6 +496,50 @@ fn reconcile_inactive_task(
 #[cfg(test)]
 mod task_agent_tests {
     use super::*;
+
+    #[test]
+    fn stale_listing_never_settles_an_unreadable_or_live_external_route() {
+        for (team, cloud) in [
+            (Some("{}"), None),
+            (Some("not json"), None),
+            (None, Some("not json")),
+            (None, Some(r#"{"runId":"live"}"#)),
+        ] {
+            let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            store.begin_task_turn(&task.id, "Recover safely").unwrap();
+            let listed = store.session(&task.id).unwrap();
+            if let Some(snapshot) = team {
+                store.db.execute(
+                    "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    [task.id.as_str(), snapshot],
+                ).unwrap();
+            }
+            if let Some(snapshot) = cloud {
+                let write = || store.db.execute("UPDATE sessions SET cloud=?2 WHERE id=?1",
+                    [task.id.as_str(), snapshot]);
+                if snapshot == "not json" {
+                    // Fresh databases reject malformed JSON. Simulate a damaged legacy row
+                    // only in this isolated test, then restore normal constraint enforcement.
+                    assert!(write().is_err(), "the production JSON constraint rejects malformed cloud data");
+                    store.db.execute_batch("PRAGMA ignore_check_constraints=ON;").unwrap();
+                    let injected = write();
+                    store.db.execute_batch("PRAGMA ignore_check_constraints=OFF;").unwrap();
+                    injected.unwrap();
+                    assert!(write().is_err(), "the JSON constraint is active again");
+                } else {
+                    write().unwrap();
+                }
+            }
+            let recovered = reconcile_inactive_task(&store, &HashMap::new(), listed);
+            assert_eq!(recovered.status, "running", "{team:?} {cloud:?}");
+            let status: String = store.db.query_row("SELECT status FROM sessions WHERE id=?1",
+                [&task.id], |row| row.get(0)).unwrap();
+            assert_eq!(status, "running");
+        }
+    }
+
 
     #[test]
     fn a_listing_reads_a_teams_status_alone_and_survives_a_corrupt_row() {
@@ -347,6 +554,27 @@ mod task_agent_tests {
         assert_eq!(listed(r#"{"status":"waiting"}"#), "waiting");
         assert_eq!(listed(r#"{"status":"paused"}"#), "idle");
         assert_eq!(listed("not json"), "idle");
+    }
+
+    #[test]
+    fn a_listing_reads_every_working_team_once_with_the_same_answer_as_each_task() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let contents = [Some(r#"{"status":"running"}"#), Some(r#"{"status":"waiting"}"#), Some(r#"{status:'waiting'}"#), Some(r#"{"status":"paused"}"#), Some("not json"), None];
+        let tasks = contents.map(|content| {
+            let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+            if let Some(content) = content {
+                store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", rusqlite::params![task.id, content]).unwrap();
+            }
+            task.id
+        });
+        let leads = architect::active_team_session_ids(&store).unwrap();
+        assert_eq!(leads, tasks[..3].iter().cloned().collect::<HashSet<_>>());
+        for id in &tasks {
+            let one = reconcile_inactive_task(&store, &HashMap::new(), store.session(id).unwrap());
+            let batched = reconcile_inactive_task_with_active(&store, &HashMap::new(), Some(&leads), store.session(id).unwrap());
+            assert_eq!((one.status, one.task_stage), (batched.status, batched.task_stage));
+        }
     }
 
     #[test]
@@ -749,6 +977,7 @@ async fn delete_session_with_attachment_cleanup(
     session_id: String,
 ) -> Result<task_deletion::DeletedSessions> {
     let deleted = task_deletion::delete_session(app.clone(), window, session_id).await?;
+    for sid in &deleted.deleted_session_ids { cloud::colab::activity::forget_session(sid); }
     match app.path().app_data_dir() {
         Ok(data_dir) => {
             let sessions = deleted.deleted_session_ids.clone();
@@ -794,22 +1023,169 @@ async fn remove_project(state: State<'_, AppState>, project_id: String) -> Resul
             return Err("Stop this project's agents first.".into());
         }
     }
-    let active_team:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id WHERE s.project_id=?1 AND json_extract(t.content,'$.status') IN ('running','waiting'))",[&project_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if active_team {
-        return Err("Stop this project's architect teams first.".into());
-    }
-    let removed = store.remove_project(&project_id);
+    let removed = remove_project_with_team_check(&store, &project_id);
     skill_manager::projects_changed();
     removed
 }
+pub(crate) fn remove_project_with_team_check(store: &Store, project_id: &str) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        // Check the saved snapshots before cascading deletion, even if tracker rows are missing.
+        store.check_project_teams_for_removal(project_id)?;
+        store.remove_project(project_id)
+    })
+}
+
+#[cfg(test)]
+mod project_removal_tests {
+    use super::*;
+
+    fn assert_removal_rejects_untracked_team(snapshot: &str, expected: &str) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(store.team_meta_usable());
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+            [session.id.as_str(), snapshot],
+        ).unwrap();
+        assert_eq!(store.db.execute("DELETE FROM architect_team_meta", []).unwrap(), 1);
+
+        assert_eq!(remove_project_with_team_check(&store, &project.id), Err(expected.into()));
+        assert!(store.project(&project.id).is_ok());
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(content, snapshot);
+    }
+
+    #[test]
+    fn project_removal_rejects_untracked_running_team() {
+        assert_removal_rejects_untracked_team(
+            r#"{"status":"running"}"#,
+            "Stop this project's architect teams first.",
+        );
+    }
+
+    #[test]
+    fn project_removal_rejects_untracked_json5_team() {
+        assert_removal_rejects_untracked_team(
+            "{status:'running',}",
+            "Stop this project's architect teams first.",
+        );
+    }
+
+    #[test]
+    fn project_removal_allows_completed_json5_team_snapshots() {
+        use crate::storage::{id, SCHEMA_VERSION};
+
+        for version in [SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+            let path = std::env::temp_dir().join(format!("pandacode-project-removal-{}.db", id()));
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                [session.id.as_str(), "{status:'completed',}"],
+            ).unwrap();
+            store.db.pragma_update(None, "user_version", version).unwrap();
+            drop(store);
+
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.team_meta_usable(), version == SCHEMA_VERSION);
+            let result = remove_project_with_team_check(&store, &project.id);
+            let project_preserved = store.project(&project.id).is_ok();
+            drop(store);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                result,
+                Ok(()),
+                "schema v{version}",
+            );
+            assert!(!project_preserved, "schema v{version}");
+        }
+    }
+
+    #[test]
+    fn project_removal_guards_active_and_malformed_team_snapshots() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let save_snapshot = |content: &str| {
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                [session.id.as_str(), content],
+            ).unwrap();
+        };
+        for snapshot in [r#"{"status":"running"}"#, "{status:'waiting',}"] {
+            save_snapshot(snapshot);
+            assert_eq!(
+                remove_project_with_team_check(&store, &project.id),
+                Err("Stop this project's architect teams first.".into()),
+            );
+        }
+
+        let malformed = r#"{"status":"completed""#;
+        save_snapshot(malformed);
+        assert!(remove_project_with_team_check(&store, &project.id).unwrap_err().contains("malformed JSON"));
+        assert!(store.project(&project.id).is_ok());
+        assert!(store.session(&session.id).is_ok());
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_teams WHERE session_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(content, malformed);
+
+        save_snapshot(r#"{"status":"completed"}"#);
+        remove_project_with_team_check(&store, &project.id).unwrap();
+        assert!(store.project(&project.id).is_err());
+        assert!(store.session(&session.id).is_err());
+        assert!(!store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)",
+            [&session.id],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+
+    #[test]
+    fn project_removal_refuses_unreadable_status_without_touching_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        for snapshot in [r#"{}"#, r#"{"status":7}"#, r#"{"status":null}"#, r#"{"status":"future"}"#] {
+            store.db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",
+                [session.id.as_str(), snapshot],
+            ).unwrap();
+            assert_eq!(remove_project_with_team_check(&store, &project.id),
+                Err("Cannot remove this project: a saved architect team has an unreadable status.".into()));
+            assert!(store.project(&project.id).is_ok());
+            assert!(store.session(&session.id).is_ok());
+            let saved: String = store.db.query_row(
+                "SELECT content FROM architect_teams WHERE session_id=?1",
+                [&session.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(saved, snapshot);
+        }
+    }
+
+}
+
 #[tauri::command]
 async fn relink_project(state: State<'_, AppState>, project_id: String, path: String) -> Result<Project> {
     let (project, worktrees) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let project = store.relink_project(&project_id, &PathBuf::from(path));
+        let updated = store.in_transaction_immediate(|| {
+            let worktrees = store.project_worktrees(&project_id)?;
+            let project = store.relink_project(&project_id, &PathBuf::from(path))?;
+            Ok((project, worktrees))
+        })?;
         skill_manager::projects_changed();
-        let project = project?;
-        (project, store.project_worktrees(&project_id)?)
+        updated
     };
     // Task worktrees stay where they are, but their `.git` files still name the old folder:
     // `git worktree repair` from the moved checkout points them back. Best effort, since a
@@ -833,15 +1209,19 @@ async fn relink_project(state: State<'_, AppState>, project_id: String, path: St
 async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>> {
     listed_sessions(&state)
 }
+/// The ids among `ids` with no task row at all (launch restore drops their saved drafts).
+/// Store lock alone, on the blocking pool.
+#[tauri::command]
+async fn sessions_missing(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<String>> {
+    let store = state.store.clone();
+    blocking(move || store.lock().map_err(|e| e.to_string())?.missing_sessions(&ids)).await
+}
 /// Tasks as the sidebar shows them, with stale running states settled.
 pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
-    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let agents = registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    Ok(store
-        .sessions()?
-        .into_iter()
-        .map(|task| reconcile_inactive_task(&store, &agents, task))
-        .collect())
+    let tasks = store.sessions()?;
+    Ok(reconcile_listed(&store, &agents, tasks))
 }
 #[tauri::command]
 async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool) -> Result<Session> {
@@ -866,6 +1246,11 @@ async fn pin_session(app: tauri::AppHandle, state: State<'_, AppState>, session_
     Ok(task)
 }
 #[tauri::command]
+async fn dismiss_error_messages(state: State<'_, AppState>, session_id: String, ids: Vec<i64>) -> Result<usize> {
+    let store = state.store.clone();
+    blocking(move || store.lock().map_err(|e| e.to_string())?.dismiss_error_messages(&session_id, &ids)).await
+}
+#[tauri::command]
 async fn reorder_sessions(app: tauri::AppHandle, state: State<'_, AppState>, session_ids: Vec<String>) -> Result<Vec<Session>> {
     let store = state.store.clone();
     let tasks = blocking(move || store.lock().map_err(|e| e.to_string())?.reorder_sessions(&session_ids)).await?;
@@ -874,7 +1259,7 @@ async fn reorder_sessions(app: tauri::AppHandle, state: State<'_, AppState>, ses
 }
 #[tauri::command]
 async fn get_task(state: State<'_, AppState>, session_id: String) -> Result<Session> {
-    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let agents = registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     Ok(reconcile_inactive_task(
         &store,
@@ -888,7 +1273,16 @@ async fn configure_window_appearance(
     reduced_transparency: bool,
     increased_contrast: bool,
     dark_mode: Option<bool>,
+    solid_surfaces: Option<bool>,
 ) -> Result<appearance::Appearance> {
+    // Settings → Solid surfaces, kept natively so the next launch starts solid (#556).
+    if let Some(enabled) = solid_surfaces {
+        if let Err(error) = appearance::store_solid(enabled) {
+            eprintln!("Could not store Solid surfaces: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        app_menu::sync_solid(window.app_handle(), enabled);
+    }
     appearance::configure(
         window,
         reduced_transparency,
@@ -897,6 +1291,8 @@ async fn configure_window_appearance(
     )
     .await
 }
+// Each argument is a field of the `create_session` IPC call.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn create_session(
     state: State<'_, AppState>,
@@ -905,16 +1301,19 @@ async fn create_session(
     model: String,
     mode: Option<String>,
     draft: Option<bool>,
+    team: Option<bool>,
+    main_session_id: Option<String>,
 ) -> Result<Session> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let task = architect::profiles::create_user_task(
-        &store,
-        &project_id,
-        &provider,
-        &model,
-        mode.as_deref(),
-        None,
-    )?;
+    // A /btw side thread names its main thread, so a team worker's full access stays out of it.
+    let mode = architect::side_thread_mode(&store, main_session_id.as_deref(), mode)?;
+    // `team: false` (a /btw side thread) skips the saved default team.
+    let create = if team.unwrap_or(true) {
+        architect::profiles::create_user_task
+    } else {
+        architect::profiles::create_task_without_team
+    };
+    let task = create(&store, &project_id, &provider, &model, mode.as_deref(), None)?;
     if draft.unwrap_or(false) {
         store.mark_draft(&task.id)
     } else {
@@ -981,17 +1380,20 @@ async fn set_task_stage(
     state: State<'_, AppState>,
     session_id: String,
     stage: String,
+    automatic: Option<bool>,
 ) -> Result<Session> {
     let task = {
         let agents = state.agents.lock().map_err(|e| e.to_string())?;
         if agents.contains_key(&session_id) {
             return Err("Stop the agent before changing its task stage.".into());
         }
-        state
-            .store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .set_task_stage(&session_id, &stage)?
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        // A merged pull request is not a SuperAgent ticket approval. Keep the native
+        // assignment lifecycle authoritative, including detached or settled assignments.
+        if automatic.unwrap_or(false) && superagent::read_only_policy(&store, &session_id)?.is_some() {
+            return Err("Use the SuperAgent controls to settle this task.".into());
+        }
+        store.set_task_stage(&session_id, &stage)?
     };
     // Reopened: machine threads that settled meanwhile are reported now.
     remote::orchestrate::retry(&app, &session_id);
@@ -1101,8 +1503,8 @@ async fn get_messages(
 async fn list_subagents(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<subagent_state::SubagentRow>> {
-    task_subagents(&state, &session_id)
+) -> Result<Vec<storage::ListedChildRow>> {
+    listed_task_subagents(&state, &session_id)
 }
 
 /// One child in full, for the row the user opened; `None` if it no longer exists.
@@ -1122,25 +1524,36 @@ fn live_subagents(state: &AppState, session_id: &str) -> Result<Option<Arc<Mutex
 /// A task's children as list rows. Live snapshots are read after the store, so stale disk data
 /// can't beat an in-memory update or the final flush, and neither lock waits on the other.
 fn task_subagents(state: &AppState, session_id: &str) -> Result<Vec<subagent_state::SubagentRow>> {
+    Ok(listed_task_subagents(state, session_id)?.into_iter().map(storage::ListedChildRow::into_row).collect())
+}
+
+fn listed_task_subagents(state: &AppState, session_id: &str) -> Result<Vec<storage::ListedChildRow>> {
     let live = {
         // Held only when no run owns the task, so none can start while its children are settled.
         let agents = state.agents.lock().map_err(|error| error.to_string())?;
         let live = agents.get(session_id).map(|agent| agent.subagents.clone());
         if live.is_none() {
             let store = state.store.lock().map_err(|error| error.to_string())?;
-            let task = store.session(session_id)?;
-            // A mirror's children run on its host: they settle there while its turn is open.
-            if task.remote_device.is_none() || !matches!(task.status.as_str(), "running" | "waiting") {
-                // Retry a completion write that may have failed without reviving old
-                // children just because their final snapshot could not reach disk.
-                store.finish_subagents(session_id, if task.status == "error" { "failed" } else { "stopped" })?;
-            }
+            store.in_transaction_immediate(|| {
+                match store.local_recovery_status(session_id) {
+                    Ok(Some(status)) => store.finish_subagents(session_id, if status == "error" { "failed" } else { "stopped" })?,
+                    Ok(None) => {}
+                    Err(error) => {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| eprintln!("Skipping child settlement with unreadable routing data: {error}"));
+                    }
+                }
+                Ok(())
+            })?;
         }
         live
     };
-    let history = state.store.lock().map_err(|error| error.to_string())?.subagent_rows(session_id)?;
+    let history = state.store.lock().map_err(|error| error.to_string())?.listed_subagent_rows(session_id)?;
     Ok(match live {
-        Some(live) => live.lock().map_err(|error| error.to_string())?.merge_rows(history),
+        Some(live) => {
+            let live = live.lock().map_err(|error| error.to_string())?;
+            storage::ListedChildRow::merge_live(&live, history)
+        }
         None => history,
     })
 }
@@ -1680,6 +2093,25 @@ struct PreparedRun {
     assistant: Arc<Mutex<String>>,
     last_event: Arc<std::sync::atomic::AtomicI64>,
     team: Option<architect::Admission>,
+    team_worker: bool,
+}
+
+/// Reviewer boundaries and human-approval modes are never elevated by upstream worker automation.
+fn automatic_worker_approvals_allowed(team: Option<&architect::Admission>, session_id: &str, mode: &str, reviewer: bool) -> bool {
+    mode == "full" && !reviewer && worker_approvals::is_worker_launch(team, session_id)
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_worker_approvals_require_explicit_full_worker_admission() {
+    let admission = architect::Admission { parent: "lead".into(), generation: 1 };
+    assert!(automatic_worker_approvals_allowed(Some(&admission), "worker", "full", false));
+    for mode in ["ask", "plan", "unknown"] {
+        assert!(!automatic_worker_approvals_allowed(Some(&admission), "worker", mode, false));
+    }
+    assert!(!automatic_worker_approvals_allowed(Some(&admission), "worker", "full", true));
+    assert!(!automatic_worker_approvals_allowed(Some(&admission), "lead", "full", false));
+    assert!(!automatic_worker_approvals_allowed(None, "worker", "full", false));
 }
 
 #[cfg(test)]
@@ -1909,6 +2341,7 @@ fn prepare_task_run_in_project(
         reviewer_boundary,
         reviewer_policy,
         native_reviewer_host: None,
+        no_fresh_resume_fallback: false,
         cwd,
         resume_id: session.resume_id,
         prompt,
@@ -1921,6 +2354,8 @@ fn prepare_task_run_in_project(
     architect::mark_started(&store, &session_id, admission.team.as_ref()).map_err(restore)?;
     let mut agent = RunningAgent::new(tx, stopped.clone());
     agent.team_maintenance = team_maintenance;
+    let team_worker = automatic_worker_approvals_allowed(admission.team.as_ref(), &session_id, &config.mode, config.reviewer_boundary);
+    agent.team_worker = team_worker;
     let run_id = agent.run_id.clone();
     let pending_approvals = agent.approvals.clone();
     let pending_requests = agent.pending_requests.clone();
@@ -1941,6 +2376,7 @@ fn prepare_task_run_in_project(
         assistant,
         last_event,
         team: admission.team,
+        team_worker,
     })
 }
 
@@ -1969,6 +2405,7 @@ fn prepare_cloud_attach(
         reviewer_boundary: false,
         reviewer_policy: None,
         native_reviewer_host: None,
+        no_fresh_resume_fallback: false,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -1992,6 +2429,8 @@ fn prepare_cloud_attach(
         assistant: agent.assistant.clone(),
         last_event: agent.last_event.clone(),
         team: None,
+        // A cloud re-attach does not itself confer a new team-worker authorization.
+        team_worker: false,
     };
     agents.insert(session_id, agent);
     Ok(prepared)
@@ -2221,6 +2660,7 @@ async fn launch_operation_admitted(
         })
         .collect::<Result<Vec<_>>>()?;
     let (tx, rx) = unbounded_channel();
+    let own_input = tx.downgrade();
     let stopped = Arc::new(AtomicBool::new(false));
     let PreparedRun {
         mut config,
@@ -2235,6 +2675,7 @@ async fn launch_operation_admitted(
         assistant,
         last_event,
         team,
+        team_worker,
     } = prepare_task_run_in_project(
         &state,
         session_id.clone(),
@@ -2305,6 +2746,31 @@ async fn launch_operation_admitted(
             }
         }
     }
+    // Keep the managed-worker marker scoped to this exact admitted run.
+    // Unknown ancestry is restricted rather than granting worker-only tools.
+    let managed_worker = team.as_ref().map_or_else(
+        || store.lock().map_or(true, |db| architect::parent_of(&db, &session_id).map_or(true, |parent| parent.is_some())),
+        |admission| admission.parent != session_id,
+    );
+    providers::mark_worker_run(&session_id, &run_id, managed_worker);
+    struct WorkerRunMarker { session: String, run: String, settled: bool }
+    impl WorkerRunMarker {
+        fn settle(&mut self, stopped: bool) -> worker_approvals::Settled {
+            self.settled = true;
+            let settled = worker_approvals::settle_run(&self.run, stopped);
+            providers::clear_worker_run(&self.session, &self.run);
+            settled
+        }
+    }
+    impl Drop for WorkerRunMarker {
+        fn drop(&mut self) {
+            if !self.settled {
+                worker_approvals::forget_run(&self.run);
+                providers::clear_worker_run(&self.session, &self.run);
+            }
+        }
+    }
+    let mut worker_marker = WorkerRunMarker { session: session_id.clone(), run: run_id.clone(), settled: false };
     tauri::async_runtime::spawn(async move {
         let changes_root = config.cwd.clone();
         let changes_cache = app
@@ -2336,14 +2802,26 @@ async fn launch_operation_admitted(
         let assistant_sink = assistant.clone();
         let store_sink = store.clone();
         let app_sink = app.clone();
-        let pending_requests_sink = pending_requests.clone();
         let subagents_sink = subagents.clone();
         let goal_reply_sink = goal_reply.clone();
         let goal_agents_sink = agents.clone();
         let native_turn_sink = Mutex::new(String::new());
         let team_sink = team.clone();
+        let settle_id = run_id.clone();
+        let own_run = worker_approvals::Run {
+            id: run_id.clone(),
+            input: own_input,
+            stopped: stopped.clone(),
+            approvals: pending_approvals.clone(),
+            requests: pending_requests.clone(),
+        };
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let coalescer_sink = coalescer.clone();
+        // Capture the refused resume ID and any session ID reported by this run.
+        let resumed = (config.provider.clone(), config.resume_id.clone());
+        let resumed_sink = resumed.clone();
+        let reported_session = Arc::new(Mutex::new(None::<String>));
+        let reported_sink = reported_session.clone();
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
@@ -2351,6 +2829,18 @@ async fn launch_operation_admitted(
             last_event.store(storage::now(), Ordering::SeqCst);
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
                 return;
+            }
+            if e.kind == storage::model_audit::REPORTED_MODEL_EVENT {
+                if store_sink.lock().is_ok_and(|db| db.record_reported_model(turn_message_id, &e.text).is_err()) {
+                    eprintln!("Could not save the reported model for this turn.");
+                }
+                return;
+            }
+            if e.kind == "session" {
+                *reported_sink.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(e.text.clone());
+            } else if e.kind == "error" && stale_resume::refused(&resumed_sink.0, resumed_sink.1.as_deref(), &e.text) {
+                eprintln!("Claude Code refused the saved session.");
+                e.text = stale_resume::MESSAGE.into();
             }
             let usage = if e.kind == "usage" {
                 let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {
@@ -2390,6 +2880,20 @@ async fn launch_operation_admitted(
                     }
                 });
             }
+            if e.kind == providers::ACCOUNT_SWITCHED {
+                let cancelled = settle_account_switch(&store_sink, &own_run, &e.session_id);
+                if !cancelled.is_empty() {
+                    for event in cancelled {
+                        emit_coalesced(&app_sink, &coalescer_sink, event);
+                    }
+                    tray::refresh(&app_sink);
+                }
+                return;
+            }
+            if e.kind == providers::UNANSWERED_APPROVAL && team_worker {
+                worker_approvals::stop_unanswered(team_worker, &own_run, &e);
+                return;
+            }
             if e.kind == "text" {
                 if let Ok(mut text) = assistant_sink.lock() {
                     text.push_str(&e.text);
@@ -2405,10 +2909,11 @@ async fn launch_operation_admitted(
                     e.kind.as_str(),
                     "approval" | "approval_cancelled" | "input_request" | "input_cancelled"
                 ) {
-                    let saved = save_approval_with_pending(&store_sink, &pending_approvals, Some(&pending_requests_sink), &run_id, &mut e);
+                    let saved = record_request_event(&store_sink, &own_run, team_worker, &goal_agents_sink, &mut e);
                     if saved.is_ok() && e.kind == "approval" {
                         if let Some(request_id) = &e.request_id {
-                            bots::approval_requested(&app_sink, &e.session_id, request_id, &e.text);
+                            let lasting_only = e.data.as_ref().is_some_and(|data| data[providers::LASTING_ONLY] == true);
+                            bots::approval_requested(&app_sink, &e.session_id, request_id, &e.text, lasting_only);
                         }
                         tray::refresh(&app_sink);
                     }
@@ -2545,6 +3050,8 @@ async fn launch_operation_admitted(
                 let host = schedules::tools::with_schedules(host, app.clone(), session_id.clone(), stopped.clone());
                 let host = simulator::tools::with_simulator_for(host, app.clone(), session_id.clone(), stopped.clone());
                 let host = vm::tools::with_vm(host, app.clone(), session_id.clone(), stopped.clone());
+                // Keep native Colab tools outside reviewer and managed-team authority.
+                let host = if cloud || config.reviewer_boundary || team.is_some() { host } else { cloud::colab_tools::with_colab(host, app.clone(), session_id.clone(), stopped.clone()) };
                 let host = remote::orchestrate::with_machines(host, app.clone(), session_id.clone(), stopped.clone(), team.is_some());
                 let host = design::with_design(host, app.clone(), session_id.clone(), stopped.clone());
                 let host = if cloud { host } else { progress::with_progress(host, app.clone(), session_id.clone(), stopped.clone()) };
@@ -2596,7 +3103,6 @@ async fn launch_operation_admitted(
         // What the next turn's warm agent needs: this launch and the tools it listed.
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
-        let managed_worker = team.as_ref().is_some_and(|admission| admission.parent != session_id);
         let warm_next = (providers::warms(&config) && !managed_worker && !cloud).then(|| {
             let tools = host.as_ref().map(|host| (host.tools.clone(), host.approval_tools.clone())).unwrap_or_default();
             (config.clone(), tools)
@@ -2604,6 +3110,7 @@ async fn launch_operation_admitted(
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
         let reached_harness = Arc::new(AtomicBool::new(false));
+        let loop_took_stop = Arc::new(AtomicBool::new(false));
         let result = if stopped.load(Ordering::SeqCst) {
             Ok(())
         } else if let Some(error) = reviewer_host_error {
@@ -2614,7 +3121,12 @@ async fn launch_operation_admitted(
                     .into(),
             )
         } else {
-            providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
+            if !cloud_attach && store.lock().is_ok_and(|db| {
+                db.record_requested_model(turn_message_id, &config.provider, &config.model, config.reasoning_effort.as_deref()).is_err()
+            }) {
+                eprintln!("Could not save the requested model for this turn.");
+            }
+            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
         };
         flush_coalesced(&app, &coalescer);
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
@@ -2674,23 +3186,43 @@ async fn launch_operation_admitted(
         }
         // Match the registry -> store lock order used for Start and Stop. Stop
         // cannot arrive between the final stage decision and registry removal.
-        let mut registry = agents.lock().ok();
-        let was_stopped = stopped.load(Ordering::SeqCst);
+        let mut registry = registry_locks::lock_agents(&agents).ok();
+        if loop_took_stop.load(Ordering::SeqCst) && team_worker {
+            worker_approvals::stop_taken(&settle_id);
+        }
+        let mut settled = worker_marker.settle(stopped.load(Ordering::SeqCst));
+        if settled.reason.is_some() && store.lock().ok().is_some_and(|db| architect::stopped_by_team(&db, team.as_ref(), &session_id)) {
+            settled = worker_approvals::Settled { stopped: true, ..Default::default() };
+        }
+        let unresolved = settled.reason.clone();
+        let was_stopped = settled.stopped && unresolved.is_none();
+        show_settled_stop(&app, &store, settled);
         // Provider completion revokes callbacks too; a delayed collaboration/MCP
         // request must not write into the next run while the team remains active.
         stopped.store(true, Ordering::SeqCst);
-        let mut successful = result.is_ok() && !was_stopped;
+        let mut successful = result.is_ok() && !was_stopped && unresolved.is_none();
         // Only the harness's own outcome counts for model health (Settings → Model routing): a stop
         // says nothing, and PandaCode's own failures before the harness (validation, attachments,
         // connections, team tools) are not the model's.
+        // A refused saved session is stale local state, not a model failure.
+        let refused_resume = !was_stopped
+            && reached_harness.load(Ordering::SeqCst)
+            && result.as_ref().err().is_some_and(|error| stale_resume::refused(&resumed.0, resumed.1.as_deref(), error));
         let provider_error = match &result {
-            Err(error) if !was_stopped && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
+            Err(error) if !was_stopped && !refused_resume && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
             _ => None,
         };
         if let Some(error) = &provider_error {
             model_health::record_failure(&ran.0, &ran.1, error);
         } else if successful {
             model_health::record_success(&ran.0, &ran.1);
+        }
+        if refused_resume {
+            let reported = reported_session.lock().ok().and_then(|id| id.clone());
+            let ids: Vec<&str> = resumed.1.as_deref().into_iter().chain(reported.as_deref()).collect();
+            if let Err(error) = store.lock().map_err(|e| e.to_string()).and_then(|db| stale_resume::recover(&db, &session_id, &ids)) {
+                eprintln!("Could not clear a refused saved session: {error}");
+            }
         }
         let mut children = subagents.lock().ok();
         if let Ok(db) = store.lock() {
@@ -2823,7 +3355,11 @@ async fn launch_operation_admitted(
         };
         // Before `done`, so the window's tray_seen for the open task lands after it.
         tray::finished(&app, &session_id, was_stopped, successful);
-        let _ = app.emit("agent-event", event(&session_id, "done", done));
+        // Report the actual native outcome even when a window missed the preceding events.
+        let outcome = if was_stopped { "stopped" } else if successful { "successful" } else { "failed" };
+        let mut end = event(&session_id, "done", done);
+        end.data = Some(serde_json::json!({ "outcome": outcome }));
+        let _ = app.emit("agent-event", end);
         remote::run_finished(&app, &session_id, successful, was_stopped, done);
         // A wake turn that never reached the agent gives its claim back (at-least-once).
         let restored = kind.is_some() && turn_message_id != 0 && store.lock().ok().is_some_and(|db| remote::orchestrate::restore_wake(&db, &session_id, turn_message_id).unwrap_or(false));
@@ -2857,7 +3393,14 @@ async fn launch_operation_admitted(
         // Read before the team scheduler can start this task's next turn.
         let launch = providers::warm_epoch(&session_id);
         if let Some(registry) = registry.as_ref() {
-            architect::completed(&app, &session_id, team.as_ref(), successful, was_stopped, provider_error.as_deref(), registry);
+            if let Some(reason) = &unresolved {
+                architect::completed_after_request_failure(&app, &session_id, team.as_ref(), reason, registry);
+            } else if refused_resume {
+                // Keep the existing Extended callback admission and unresolved outcome path.
+                architect::completed_after_request_failure(&app, &session_id, team.as_ref(), stale_resume::MESSAGE, registry);
+            } else {
+                architect::completed(&app, &session_id, team.as_ref(), successful, was_stopped, provider_error.as_deref(), registry);
+            }
         }
         drop(registry);
         // A turn's approval requests expire even if Council is still reviewing
@@ -2962,20 +3505,46 @@ async fn list_providers(app: tauri::AppHandle, force: Option<bool>, device_id: O
     if let Some(remote) = remote::catalog::providers(&app, device_id, force).await? {
         return Ok(remote);
     }
-    serde_json::to_value(local_providers(force).await).map_err(|e| e.to_string())
+    serde_json::to_value(listed_providers(force).await).map_err(|e| e.to_string())
 }
-/// This computer's harnesses; `force` drops the cached ACP catalogs first.
+/// This computer's harnesses for the app, from path lookups only: each version is the
+/// remembered one, else "". Versions unknown or due for a check are probed in the background and
+/// arrive as the `provider-versions` event, `{ versions: { [providerId]: string }, done: bool }`
+/// ('' for a failed or timed-out probe; `done` once no round is pending), announced by
+/// `announce_provider_versions`.
+async fn listed_providers(force: bool) -> Vec<providers::ProviderInfo> {
+    forget_provider_details(force);
+    tauri::async_runtime::spawn_blocking(providers::discover_now).await.unwrap_or_default()
+}
+/// This computer's harnesses with every version answered (joins the background probe and waits
+/// up to 8 s for versions never asked; the saved cache usually answers). For callers that show
+/// versions but cannot hear `provider-versions`.
 pub(crate) async fn local_providers(force: bool) -> Vec<providers::ProviderInfo> {
+    forget_provider_details(force);
+    tauri::async_runtime::spawn_blocking(providers::discover)
+        .await
+        .unwrap_or_default()
+}
+/// Sends every CLI version round's report to the webview as `provider-versions`.
+fn announce_provider_versions(app: tauri::AppHandle) {
+    providers::set_version_announcer(move |report| {
+        // Called by the probe thread with no lock held.
+        if let Err(error) = app.emit("provider-versions", &report) {
+            eprintln!("PandaCode: could not announce CLI versions: {error}");
+        }
+    });
+}
+/// `force` drops the cached ACP catalogs and CLI versions (failures included).
+fn forget_provider_details(force: bool) {
     if force {
         providers::acp_catalog::invalidate("antigravity");
         providers::acp_catalog::invalidate("grok");
         providers::acp_catalog::invalidate("devin");
         providers::acp_catalog::invalidate("zcode");
         providers::acp_catalog::invalidate("hermes");
+        providers::acp_catalog::invalidate("cursor");
+        providers::forget_versions();
     }
-    tauri::async_runtime::spawn_blocking(providers::discover)
-        .await
-        .unwrap_or_default()
 }
 #[tauri::command]
 async fn list_provider_models(app: tauri::AppHandle, provider: String, force: Option<bool>, device_id: Option<String>) -> Result<serde_json::Value> {
@@ -3061,6 +3630,7 @@ fn list_app_tools() -> serde_json::Value {
     serde_json::json!(agent_tools::catalog()
         .into_iter()
         .chain(agent_tools::enabled_jev_catalog())
+        .chain(cloud::colab_tools::enabled_catalog())
         .map(|t| serde_json::json!({"name":t["name"],"description":t["description"]}))
         .collect::<Vec<_>>())
 }
@@ -3246,6 +3816,29 @@ async fn git_diff(
     blocking(move || workspace::git_diff(&root, path, staged.unwrap_or(false))).await
 }
 #[tauri::command]
+async fn git_compare(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    base: String,
+    commit: Option<String>,
+) -> Result<workspace::GitCompare> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::git_compare(&root, &base, commit.as_deref())).await
+}
+#[tauri::command]
+async fn git_compare_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    base: String,
+    commit: Option<String>,
+    path: String,
+) -> Result<String> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::git_compare_diff(&root, &base, commit.as_deref(), &path)).await
+}
+#[tauri::command]
 async fn git_stage(
     state: State<'_, AppState>,
     project_id: String,
@@ -3266,6 +3859,39 @@ async fn git_commit(
     let root = state.root(&project_id, session_id.as_deref())?;
     blocking(move || workspace::git_commit(&root, message)).await
 }
+/// The native desktop message writer does not approve assignments or commit anything.
+/// Restrict it to a local, ordinary task; its provider is outside the team run boundary.
+#[tauri::command]
+async fn commit_message_generate(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    provider: String,
+    model: String,
+    staged: Option<bool>,
+) -> Result<String> {
+    let id = session_id.ok_or("Select a local task to write a commit message.")?;
+    let root = {
+        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let session = store.session(&id)?;
+        if session.project_id != project_id || session.remote_device.is_some() || session.cloud.is_some() {
+            return Err("Commit message generation requires a local task in this project.".into());
+        }
+        architect::check_manual(&store, &id)?;
+        if superagent::read_only_policy(&store, &id)?.is_some() {
+            return Err("Commit message generation is unavailable for managed SuperAgent assignments.".into());
+        }
+        let running = agents.keys().cloned().collect::<Vec<_>>();
+        superagent::guard_run_admission(&store, &id, &running)?;
+        if agents.contains_key(&id) {
+            return Err("Wait for this task to finish before writing a commit message.".into());
+        }
+        store.workspace_root(&project_id, Some(&id))?
+    };
+    blocking(move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
+}
+
 fn create_worktree_task(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -3773,6 +4399,54 @@ async fn github_link_pull_request(state: State<'_, AppState>, session_id: String
     .await
 }
 #[tauri::command]
+async fn manage_workspace_entry(
+    state: State<'_, AppState>, project_id: String, session_id: Option<String>,
+    action: String, path: String, name: Option<String>,
+) -> Result<String> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::manage_entry(&root, &action, &path, name.as_deref())).await
+}
+
+
+#[tauri::command]
+async fn write_workspace_file(
+    state: State<'_, AppState>, project_id: String, session_id: Option<String>,
+    path: String, content: String, expected: String,
+) -> Result<()> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::write_file(&root, &path, &content, &expected)).await
+}
+
+
+#[tauri::command]
+async fn workspace_file_stamp(
+    state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: String,
+) -> Result<String> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::file_stamp(&root, &path)).await
+}
+
+
+#[tauri::command]
+async fn open_workspace_file(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: String) -> Result<()> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    // Canonical regular file inside the project. A symlink is opened only when its
+    // target stays in the checkout, and the path handed to the OS is that target.
+    let target = workspace::openable_file(&root, &path)?;
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new("/usr/bin/open");
+    #[cfg(target_os = "windows")]
+    let mut command = tokio::process::Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = tokio::process::Command::new("xdg-open");
+    child_env::sanitize(&mut command);
+    command.arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), command.status()).await.map_err(|_| "Opening the file timed out.")?.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+
+#[tauri::command]
 async fn list_files(
     state: State<'_, AppState>,
     project_id: String,
@@ -3849,6 +4523,29 @@ async fn workspace_image(
     };
     let root = state.root(&project_id, session_id.as_deref())?;
     blocking(move || workspace::image_data_url(&root, &path)).await
+}
+
+/// Only recorded image-bearing tool paths for the local session may be served.
+#[tauri::command]
+async fn tool_image(state: State<'_, AppState>, session_id: String, path: String, max_edge: Option<u32>) -> Result<String> {
+    let store = state.store.clone();
+    blocking(move || {
+        tool_images_auth::ensure_on_this_machine(&store, &session_id)?;
+        let key = path.trim().to_owned();
+        let root = || {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let project_id = store.session(&session_id)?.project_id;
+            store.workspace_root(&project_id, Some(&session_id))
+        };
+        tool_images::load_sized(
+            &path,
+            root,
+            |spellings| tool_images_auth::session_viewed(&store, &session_id, &key, spellings),
+            tool_images::TOOL_IMAGE_LIMIT,
+            max_edge,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4013,7 +4710,9 @@ async fn start_terminal(
     }
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
-    blocking(move || {
+    let start_app = app.clone();
+    let terminal_id = blocking(move || {
+        let app = start_app;
         let state = app.state::<AppState>();
         let _admission = state
             .agents
@@ -4022,7 +4721,30 @@ async fn start_terminal(
         agent_updates::ensure_not_installing()?;
         terminal::start(app.clone(), terms, &root, cols, rows)
     })
-    .await
+    .await?;
+    // terminal.list on a phone groups shells by task; the webview adopts the ones it did not
+    // open itself (a phone's terminal.open comes through here too).
+    if let Some(session_id) = &session_id {
+        terminal::tag_output(&terminal_id, session_id);
+    }
+    let _ = app.emit(
+        "terminal-opened",
+        TerminalOpened { terminal_id: &terminal_id, project_id: &project_id, session_id: session_id.as_deref() },
+    );
+    Ok(terminal_id)
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalOpened<'a> {
+    terminal_id: &'a str,
+    project_id: &'a str,
+    session_id: Option<&'a str>,
+}
+/// One page of a terminal's recorded output, for a webview tab attaching to a running shell.
+const TERMINAL_REPLAY_PAGE: usize = 64 * 1024;
+#[tauri::command]
+async fn read_terminal_output(terminal_id: String, after: u64) -> Result<terminal::OutputChunk> {
+    terminal::read_output(&terminal_id, after, TERMINAL_REPLAY_PAGE)
 }
 #[tauri::command]
 async fn write_terminal(
@@ -4192,8 +4914,14 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Ok(webview_data) = app.path().app_local_data_dir() {
+        crash_guard::narrow_webview_data(&webview_data);
+    }
     secret_store::setup(&dir);
     feature_controls::setup();
+    providers::load_version_cache(&dir);
+    announce_provider_versions(app.handle().clone());
     providers::sweep_cline_mcp_settings(&dir);
     provider_settings::setup(&dir)?;
     connections::setup(&dir)?;
@@ -4206,6 +4934,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     // Retain the database filename and bundle identifier so upgrades reuse existing data.
     let store = Store::open(&dir.join("kingcode.sqlite3"))?;
+    crash_guard::store_opened(store.restart_interrupted);
     if let Err(error) = store.discard_empty_drafts() {
         eprintln!("Could not clear unsent new tasks: {error}");
     }
@@ -4235,6 +4964,13 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
 /// Run-loop events shared by the desktop and serve: an exit request stops local agents
 /// (cloud runs keep going on their machines) within a deadline, then the process exits.
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::WindowEvent { label, event: window_event, .. } = &event {
+        match window_event {
+            tauri::WindowEvent::Focused(focused) => crash_guard::window_focused(label, *focused),
+            tauri::WindowEvent::Destroyed => crash_guard::window_focused(label, false),
+            _ => {}
+        }
+    }
     // A Dock click: other PandaCode windows can be up while the main one is hidden, so always show it.
     #[cfg(target_os = "macos")]
     if matches!(event, tauri::RunEvent::Reopen { .. }) {
@@ -4254,6 +4990,10 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         api.prevent_exit();
         if state.shutdown.swap(1, Ordering::SeqCst) == 1 {
             return;
+        }
+        crash_guard::notify_exit();
+        if let Err(error) = app.emit_to("main", "app-quitting", ()) {
+            eprintln!("Could not tell the window PandaCode is quitting: {error}");
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         jev::shutdown();
@@ -4293,6 +5033,10 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        crash_guard::notify_exit();
+        if let Err(error) = app.emit_to("main", "app-quitting", ()) {
+            eprintln!("Could not tell the window PandaCode is quitting: {error}");
+        }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         app.state::<file_preview::FilePreviews>().shutdown();
         // VMs PandaCode started release their memory when it quits.
@@ -4318,54 +5062,620 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     context
 }
 
+/// The workspace window's own setup: native appearance, the close listeners that hide it instead of
+/// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
+pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if let Err(error) = appearance::setup(window) {
+        eprintln!("Native appearance setup failed: {error}");
+    }
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        // A close that only hides the window (macOS, Windows with a menu bar item)
+        // stops recording and keeps downloads. A close that quits (tray::hide_on_close)
+        // cancels everything at once: transcribing would upload audio only for the
+        // exit to throw the result away.
+        let Some(voice) = handle.try_state::<voice::Voice>() else { return };
+        match event {
+            tauri::WindowEvent::CloseRequested { .. } if tray::main_close_quits(&handle) => voice.shutdown(),
+            tauri::WindowEvent::CloseRequested { .. } => voice.stop_recording(&handle),
+            tauri::WindowEvent::Destroyed => voice.shutdown(),
+            _ => {}
+        }
+    });
+    tray::hide_on_close(window);
+}
+
+/// Main-window application commands. The window check remains at this IPC boundary;
+/// auxiliary and embedded browser webviews must never reach the main command table.
+pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    if invoke.message.webview_ref().label() != "main" {
+        invoke
+            .resolver
+            .reject("Browser content has no application access.");
+        return true;
+    }
+    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        voice::voice_configuration,
+        voice::voice_save_profile,
+        voice::voice_select_profile,
+        voice::voice_delete_profile,
+        voice::voice_start,
+        voice::voice_stop,
+        voice::voice_retry,
+        voice::voice_cancel,
+        voice::local::voice_local_catalog,
+        voice::local::voice_local_download,
+        voice::local::voice_local_cancel_download,
+        voice::local::voice_local_delete,
+        voice::local::voice_local_select,
+        voice::local::test_recordings::voice_local_test_model,
+        voice::local::test_recordings::voice_mic_devices,
+        voice::local::test_recordings::voice_mic_test_start,
+        voice::local::test_recordings::voice_mic_test_stop,
+        voice::local::test_recordings::voice_mic_test_cancel,
+        voice::local::voice_preferences,
+        voice::local::voice_update_preferences,
+        agents_dock::agents_dock_snapshot,
+        agents_dock::agents_dock_preferences,
+        agents_dock::agents_dock_save_preferences,
+        agents_dock::agents_dock_pin,
+        support::open_support,
+        support::support_details,
+        model_routing::model_routing_status_command,
+        model_routing::model_routing_exclusions,
+        model_routing::model_routing_set_exclusions,
+        model_routing::model_routing_configure_command,
+        model_routing::model_routing_prepare,
+        model_routing::model_routing_route,
+        model_routing::model_routing_tiers,
+        model_routing::model_routing_set_tiers,
+        model_routing::model_routing_tier_models,
+        model_health::model_health_list,
+        model_health::model_health_clear,
+        local_sign_app,
+        crash_guard::commands::crash_recovery_take,
+        crash_guard::commands::crash_recovery_shown,
+        crash_guard::commands::crash_restart_enabled,
+        crash_guard::commands::set_crash_restart_enabled,
+        crash_guard::commands::crash_report_reveal,
+        sessions_missing,
+        app_updates::app_update_install_supported,
+        agent_updates::check_agent_updates,
+        agent_updates::update_agent,
+        feature_controls::feature_controls_get,
+        feature_controls::feature_controls_set,
+        moodboards::list_moodboards,
+        moodboards::create_moodboard,
+        moodboards::read_moodboard,
+        moodboards::rename_moodboard,
+        moodboards::delete_moodboard,
+        moodboards::add_moodboard_image,
+        moodboards::import_moodboard_images,
+        moodboards::update_moodboard_image,
+        moodboards::remove_moodboard_image,
+        moodboards::moodboard_image,
+        overlay::overlay_preferences,
+        overlay::overlay_save_preferences,
+        overlay::overlay_recording,
+        overlay::overlay_sync_context,
+        overlay::overlay_toggle,
+        overlay::overlay_hide,
+        overlay::overlay_snapshot,
+        overlay::overlay_thread,
+        overlay::overlay_launch,
+        overlay::overlay_select_model,
+        overlay::overlay_open_task,
+        notifications::notifications_show,
+        remote::remote_status,
+        remote::remote_sign_in_start,
+        remote::remote_sign_in_finish,
+        remote::remote_sign_in_cancel,
+        remote::remote_sign_out,
+        remote::remote_set_host_enabled,
+        remote::remote_set_connection_enabled,
+        remote::remote_set_notify_enabled,
+        remote::remote_devices,
+        remote::remote_revoke_device,
+        remote::remote_targets,
+        remote::mirror::remote_start_task,
+        remote::orchestrate::links::orchestration_status,
+        remote::orchestrate::links::orchestration_set_enabled,
+        remote::orchestrate::links::orchestration_set_link,
+        remote::orchestrate::links::orchestration_pending,
+        remote::orchestrate::links::orchestration_link_respond,
+        remote::orchestrate::orchestration_children,
+        remote::orchestrate::orchestration_threads,
+        remote::mirror::remote_team,
+        remote::mirror::remote_worker_messages,
+        remote::mirror::remote_cancel_start,
+        remote::routes::remote_reconnect,
+        remote::routes::remote_direct_routes_status,
+        remote::routes::remote_set_direct_routes,
+        remote::grants::remote_device_grants,
+        remote::grants::remote_set_device_grant,
+        remote::grants::remote_pair_code,
+        remote::grants::remote_pair_code_cancel,
+        remote::grants::remote_pair_redeem,
+        remote::diagnostics::remote_diagnostics,
+        remote::diagnostics::remote_diagnostics_export,
+        remote_resubscribe,
+        remote_workspace_image,
+        cloud_agents::tasks::cloud_agent_targets,
+        cloud_agents::tasks::cloud_agent_start,
+        cloud_agents::tasks::cloud_agent_action,
+        cloud_agents::tasks::cloud_agent_set_claude_token,
+        remote::mirror::remote_repo_check,
+        provider_settings::provider_configuration,
+        connections::connections_list,
+        connections::connection_save,
+        connections::connection_delete,
+        connections::connection_assign,
+        connections::connection_pool_set,
+        connections::connection_new_account,
+        connections::connection_pool_member_set,
+        account_pool::account_pool_status,
+        account_pool::account_pool_clear,
+        account_sign_in::account_sign_in_start,
+        account_sign_in::account_sign_in_code,
+        account_sign_in::account_sign_in_cancel,
+        agent_usage::agent_usage,
+        agent_usage::agent_usage_asking_claude,
+        tray::tray_seen,
+        usage_ledger::usage_ledger,
+        capabilities::capabilities_inventory,
+        capabilities::cache_alignment,
+        prompt_activity,
+        set_resume_at_reset,
+        clear_usage_limit,
+        discard_draft,
+        message_queue::queue_list,
+        message_queue::queue_add,
+        message_queue::queue_update,
+        message_queue::queue_remove,
+        message_queue::queue_take_steered,
+        message_queue::queue_reorder,
+        message_queue::queue_take,
+        message_queue::queue_restore,
+        message_queue::steer_task,
+        extended_bot_manifest::bot_manifest_import,
+        extended_bot_manifest::bot_manifest_export,
+        extended_bot_manifest::bot_manifest_export_file,
+        extended_bot_manifest::bot_manifest_export_folder,
+        extended_bot_git::bot_manifest_sources_list,
+        extended_bot_git::bot_manifest_sources_save,
+        extended_bot_git::bot_manifest_sources_check,
+        extended_bot_git::bot_manifest_sources_sync,
+        bots::bots_list,
+        bots::bot_desktop_thread,
+        bots::bot_detail,
+        bots::bot_create,
+        bots::bot_update,
+        bots::extended::bot_set_fresh_context,
+        bots::extended::bot_set_channel_history,
+        bots::extended::bot_set_shared_channel_history_override,
+        bots::bot_set_mode,
+        bots::bot_set_paused,
+        bots::bot_reset,
+        bots::bot_delete,
+        bots::bot_remember,
+        bots::bot_forget,
+        bots::bot_activity,
+        bots::bot_project_ids,
+        bots::bot_message,
+        superagent::superagent_create,
+        superagent::events::superagent_source_create,
+        superagent::events::superagent_source_list,
+        superagent::events::superagent_source_decisions,
+        superagent::events::superagent_source_set_mode,
+        superagent::events::superagent_source_observe,
+        superagent::events::superagent_source_link_thread,
+        superagent::events::superagent_source_thread_links,
+        superagent::superagent_list,
+        superagent::superagent_set_enabled,
+        superagent::superagent_update,
+        superagent::superagent_delete,
+        superagent::superagent_ticket,
+        superagent::superagent_mandate,
+        superagent::superagent_tickets,
+        superagent::superagent_assignments,
+        superagent::superagent_activity,
+        superagent::superagent_snapshot,
+        superagent_council_task_request,
+        superagent_council_evidence_read,
+        superagent::superagent_submit,
+        superagent::superagent_submit_coordinated,
+        superagent::superagent_dispatch_worker,
+        superagent::superagent_retry,
+        superagent::superagent_accept,
+        superagent::superagent_reject,
+        superagent::manifest::superagent_manifest_export,
+        superagent::manifest::superagent_manifest_preview,
+        superagent::manifest::superagent_manifest_import,
+        superagent::superagent_stop,
+        bots::shared_channels::bot_shared_channels,
+        bots::shared_channels::bot_shared_channel_detail,
+        bots::shared_channels::bot_shared_channel_create,
+        bots::shared_channels::bot_shared_channel_update,
+        bots::shared_channels::bot_shared_channel_archive,
+        bots::shared_channels::bot_shared_channel_post,
+    bots::shared_channels::bot_shared_channel_council_accept,
+        bots::shared_channels::bot_shared_channel_stop,
+        bots::shared_channels::bot_shared_channel_continue,
+        bots::shared_channels::bot_shared_channel_reassign,
+        bots::shared_channels::bot_message_markers,
+        bots::failover::bot_failover_decide,
+        bots::failover::bot_failover_pending,
+        bots::failover::bot_model_switches,
+        bots::bot_set_capabilities, bots::bot_assign_task, bots::bot_task_links, bots::bot_task_brief,
+        bots::schedule::bot_schedule_create,
+        bots::schedule::bot_schedule_set_enabled,
+        bots::schedule::bot_schedule_delete,
+        bots::schedule::bot_run_schedule_now,
+        schedules::schedules_list,
+        schedules::schedule_create,
+        schedules::schedule_update,
+        schedules::schedule_set_enabled,
+        schedules::schedule_delete,
+        schedules::schedule_run_now,
+        schedules::schedule_snooze,
+        schedules::schedule_runs,
+        schedules::scheduler_settings,
+        schedules::scheduler_set_settings,
+        bots::channels::bot_channel_add,
+        bots::channels::bot_channel_test,
+        bots::channels::bot_channel_configure,
+        bots::channels::bot_channel_set_enabled,
+        bots::channels::bot_channel_remove,
+        bots::channels::bot_pairing_decide,
+        bots::channels::bot_web_link,
+        bots::channels::bot_web_new_link,
+        bots::guard::bot_rule_add,
+        bots::guard::bot_rule_delete,
+        conversation_import::list_importable_conversations,
+        conversation_import::import_conversations,
+        provider_settings::provider_set_claude_connection_mode,
+        provider_settings::provider_set_claude_cli_refresh,
+        providers::privacy::harness_privacy,
+        providers::privacy::harness_privacy_set,
+        providers::claude_auth::provider_claude_status,
+        provider_settings::list_opencode_models,
+        provider_settings::save_opencode_models,
+        provider_settings::provider_set_executable,
+        provider_settings::provider_set_environment_variable,
+        provider_settings::provider_remove_environment_variable,
+        provider_settings::provider_set_global_environment_variable,
+        provider_settings::provider_remove_global_environment_variable,
+        provider_settings::provider_set_use_global_environment,
+        provider_settings::provider_save_glm_key,
+        provider_settings::provider_remove_glm_key,
+        provider_settings::provider_save_mimo_key,
+        provider_settings::provider_remove_mimo_key,
+        provider_settings::provider_save_alibaba_key,
+        provider_settings::provider_remove_alibaba_key,
+        provider_settings::provider_save_deepseek_key,
+        provider_settings::provider_remove_deepseek_key,
+        provider_settings::provider_save_commandcode_key,
+        provider_settings::provider_remove_commandcode_key,
+        provider_settings::provider_set_mimo_endpoint,
+        architect::profiles::architect_profiles,
+        architect::profiles::architect_set_lead_guidance,
+        architect::profiles::architect_save_profile,
+        architect::profiles::architect_delete_profile,
+        architect::architect_get,
+        architect::architect_council_inspect,
+        architect::architect_configure,
+        architect::architect_set_council,
+        architect::architect_council_reviewer_options,
+        architect::architect_council_accept,
+        architect::architect_council_waive_finding,
+        architect::architect_start,
+        architect::architect_control,
+        architect::architect_worker_messages,
+        architect::coordination::architect_team_messages,
+        task_controls::task_goal,
+        task_controls::codex_command,
+        task_controls::codex_jobs,
+        task_controls::set_task_preference,
+        task_controls::fork_codex_task,
+        task_controls::fork_session_at_message,
+        task_controls::get_message_content,
+        task_controls::archive_codex_task,
+        task_controls::export_task,
+        task_controls::save_task_export,
+        task_controls::export_debug_bundle,
+        task_controls::save_debug_bundle,
+        task_controls::start_harness_terminal,
+        list_projects,
+        add_project,
+        remove_project,
+        relink_project,
+        list_sessions,
+        pin_session,
+        dismiss_error_messages,
+        reorder_sessions,
+        get_task,
+        configure_window_appearance,
+        create_session,
+        create_board_task,
+        update_task_details,
+        set_task_stage,
+        start_task,
+        configure_session,
+        set_reasoning_effort,
+        update_session,
+        delete_session_with_attachment_cleanup,
+        chats::chat_create,
+        chats::chat_cleanup,
+        get_messages,
+        turn_changes::turn_change_diff,
+        turn_changes::turn_change_summary,
+        list_subagents,
+        get_subagent,
+        send_message,
+        list_slash_commands,
+        recipes_list,
+        recipes_save,
+        recipes_delete,
+        recipes_dry_run,
+        providers::acp::provider_check_connection,
+        resolve_slash_command,
+        stop_session,
+        respond_approval,
+        respond_user_input,
+        list_agent_integrations,
+        list_app_tools,
+        open_external_url,
+        agent_tools::agent_ui_request_active,
+        agent_tools::resolve_agent_ui_action,
+        browser::browser_inspect,
+        list_providers,
+        list_provider_models,
+        git_status,
+        git_diff,
+        git_compare,
+        git_compare_diff,
+        jj_status,
+        jj_diff,
+        jj_describe,
+        jj_new,
+        jj_commit,
+        jj_log,
+        git_stage,
+        git_commit,
+        commit_message_generate,
+        git_branches,
+        git_switch_branch,
+        git_push,
+        create_worktree,
+        attach_worktree,
+        worktree_status,
+        remove_worktree,
+        merge_worktree,
+        recreate_worktree,
+        github_status,
+        github_repos,
+        project_icon,
+        github_repo_pulls,
+        github_repo_issues,
+        github_repo_runs,
+        github_run_details,
+        github_project_repos,
+        github_clone_repo,
+        github_search,
+        github_issues,
+        github_resolve,
+        github_refresh_links,
+        github_create_pull_request,
+        github_pull_request,
+        github_pull_request_diff,
+        github_merge_pull_request,
+        github_detect_pull_request,
+        github_link_pull_request,
+        simulator::commands::simulator_status,
+        simulator::commands::simulator_select,
+        simulator::commands::simulator_create_duo,
+        simulator::commands::simulator_pose,
+        simulator::commands::simulator_power,
+        simulator::commands::simulator_frame,
+        simulator::commands::simulator_input,
+        simulator::commands::simulator_appearance,
+        simulator::commands::simulator_capture,
+        simulator::android_setup::android_setup,
+        vm::commands::vm_status,
+        vm::commands::vm_show,
+        vm::commands::vm_create,
+        vm::commands::vm_power,
+        vm::commands::vm_frame,
+        vm::commands::vm_input,
+        vm::commands::vm_desktop,
+        vm::setup::vm_setup,
+        cloud::commands::cloud_connections,
+        cloud::commands::cloud_connect,
+        cloud::commands::cloud_disconnect,
+        cloud::commands::cloud_set_inherit_environment,
+        cloud::commands::cloud_setup_sandboxes,
+        cloud::commands::cloud_instabox_images,
+        cloud::commands::cloud_instabox_set_image,
+        cloud::commands::cloud_digitalocean_catalog,
+        cloud::commands::cloud_digitalocean_set_options,
+        cloud::commands::cloud_colab_sign_in_start,
+        cloud::commands::cloud_colab_sign_in_status,
+        cloud::commands::cloud_colab_usage,
+        cloud::commands::cloud_colab_sign_in_cancel,
+        cloud::commands::cloud_colab_config,
+        cloud::commands::cloud_colab_set_config,
+        cloud::commands::cloud_colab_install_cli,
+        cloud::commands::cloud_colab_thread_runtimes,
+        cloud::commands::cloud_colab_runtime_action,
+        cloud::commands::cloud_machines,
+        cloud::commands::cloud_create,
+        cloud::commands::cloud_power,
+        cloud::commands::cloud_frame,
+        cloud::commands::cloud_input,
+        vsix_themes::themes_list,
+        vsix_themes::theme_import,
+        vsix_themes::theme_install,
+        vsix_themes::theme_remove,
+        token_saver::token_saver_tools,
+        token_saver::token_saver_install,
+        task_usage::task_token_usage,
+        skill_manager::skill_manager_list,
+        skill_manager::skill_manager_set,
+        skill_manager::skill_manager_reset,
+        skill_manager::skill_manager_restore,
+        skill_manager::skill_manager_uninstall,
+        skill_manager::skill_manager_undo_uninstall,
+        skill_manager::skill_manager_preview,
+        skill_manager::skill_manager_add,
+        skill_manager::skill_manager_add_library,
+        skills::skills_list,
+        skills::skills_icons,
+        skills::skills_import_folder,
+        skills::skills_import_github,
+        skills::skills_activate,
+        skills::skills_deactivate,
+        skills::skills_deactivate_all,
+        skills::skills_matrix,
+        skills::skills_scan,
+        skills::skills_remove,
+        skills::skills_catalogs,
+        skills::skills_catalog_add,
+        skills::skills_catalog_refresh,
+        skills::skills_catalog_state,
+        skills::skills_catalog_import,
+        skills::skills_discover,
+        skills::skills_source_preview,
+        skills::skills_source_list,
+        skills::skills_source_import,
+        skills::skills_source_import_tracked,
+        skills::skills_source_remove,
+        skills::skills_source_set_selection,
+        skills::skills_import_zip,
+        skills::skills_import_zip_tracked,
+        skills::skills_sync_tracked,
+        skills::skills_preview_file,
+        skills::skills_github_preview_file,
+        skills::skills_sync_saved_source,
+        skills::skills_sync_item,
+        skills::skills_sync_all,
+        skills::skills_sync_source,
+        skills::skills_sync_policy,
+        skills::skills_sync_set_global,
+        skills::skills_sync_trust,
+        skills::skills_sync_override,
+        skills::skills_sync_set_ref,
+        skills::skills_sync_report,
+        set_task_link,
+        import_prompt_image,
+        read_clipboard_image,
+        prompt_image,
+        reveal_path,
+        open_third_party_notices,
+        open_workspace_file,
+        read_document,
+        dragged_file_paths,
+        describe_folder,
+        list_files,
+        manage_workspace_entry,
+        write_workspace_file,
+        workspace_file_stamp,
+        search_files,
+        search_text,
+        read_file,
+        read_document_file,
+        design::design_list,
+        design::design_read,
+        design::design_comments,
+        design::design_save_comments,
+        progress::progress_list,
+        progress::progress_media,
+        progress::progress_thumb,
+        progress::progress_clear,
+        workspace_image,
+        tool_image,
+        resolve_workspace_files,
+        prepare_file_preview,
+        get_run_script,
+        get_run_script_preview,
+        run_turn_checks,
+        start_run_script_terminal,
+        start_terminal,
+        write_terminal,
+        resize_terminal,
+        close_terminal,
+        get_terminal_activity,
+        read_terminal_output,
+        get_terminal_preferences,
+        get_metrics,
+        list_local_servers,
+        jev::jev_configuration,
+        jev::jev_save_configuration,
+        jev::jev_decision_models,
+        jev::jev_doctor,
+        jev::jev_install_runtime,
+        jev::jev_start,
+        jev::jev_watch_run,
+        jev::jev_cancel,
+        jev::jev_list_runs,
+        jev::jev_read_run,
+        jev_decisions::jev_assist_prepare,
+        jev_decisions::jev_assist_run,
+        jev_decisions::jev_assist_list,
+        jev_decisions::jev_assist_save_rules,
+        browser::browser_open,
+        browser::browser_bounds,
+        browser::browser_action,
+        browser::browser_pick,
+        browser::browser_capture,
+        browser::browser_close
+    ];
+    handler(invoke)
+}
+
 pub fn run() {
     // The npx installer signs the fresh bundle this way, before any window exists.
     if std::env::args().skip(1).any(|arg| arg == "--local-sign") {
         std::process::exit(local_signing::cli());
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate)
+        .menu(app_menu::build).on_menu_event(app_menu::on_menu_event);
+    let app = builder
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // Updates come only from GitHub Releases, verified against the public key in tauri.conf.json.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            crash_guard::start(crash_guard::Mode::Desktop);
             // Covers DMG installs and earlier failures; only ad hoc bundles change, on disk only.
             std::thread::spawn(|| {
                 if let Err(error) = local_signing::sign_running_app() {
                     eprintln!("Local signing failed: {error}");
                 }
             });
-            let dir = setup_common(app)?;
-            app.manage(voice::Voice::new(dir.clone()));
-            agents_dock::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
-            overlay::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
+            let ready = (|| -> Result<()> {
+                let dir = setup_common(app)?;
+                app.manage(voice::Voice::new(dir.clone()));
+                agents_dock::setup(app.handle(), &dir)?;
+                overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())?;
+                notifications::setup(app.handle());
+                Ok(())
+            })();
+            if let Err(error) = ready {
+                crash_guard::desktop_startup_failed(&error);
+            }
             vm::watch_idle(app.handle().clone());
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Menu bar item is unavailable: {error}");
             }
             if let Some(window) = app.get_webview_window("main") {
-                if let Err(error) = appearance::setup(&window) {
-                    eprintln!("Native appearance setup failed: {error}");
-                }
-                let handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    // A close that only hides the window (macOS, Windows with a menu bar item)
-                    // stops recording and keeps downloads. A close that quits (tray::hide_on_close)
-                    // cancels everything at once: transcribing would upload audio only for the
-                    // exit to throw the result away.
-                    let Some(voice) = handle.try_state::<voice::Voice>() else { return };
-                    match event {
-                        tauri::WindowEvent::CloseRequested { .. } if tray::main_close_quits(&handle) => voice.shutdown(),
-                        tauri::WindowEvent::CloseRequested { .. } => voice.stop_recording(&handle),
-                        tauri::WindowEvent::Destroyed => voice.shutdown(),
-                        _ => {}
-                    }
-                });
-                tray::hide_on_close(&window);
+                install_main_window(app.handle(), &window);
             }
             Ok(())
         })
@@ -4380,10 +5690,12 @@ pub fn run() {
                     overlay::overlay_open_task,
                     task_controls::fork_session_at_message,
                     task_controls::get_message_content,
+                    dismiss_error_messages,
                     list_providers,
                     list_provider_models,
                     search_files,
                     open_external_url,
+                    tool_image,
                 ];
                 return handler(invoke);
             }
@@ -4408,513 +5720,7 @@ pub fn run() {
                 ];
                 return handler(invoke);
             }
-            if invoke.message.webview_ref().label() != "main" {
-                invoke
-                    .resolver
-                    .reject("Browser content has no application access.");
-                return true;
-            }
-            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-                voice::voice_configuration,
-                voice::voice_save_profile,
-                voice::voice_select_profile,
-                voice::voice_delete_profile,
-                voice::voice_start,
-                voice::voice_stop,
-                voice::voice_retry,
-                voice::voice_cancel,
-                voice::local::voice_local_catalog,
-                voice::local::voice_local_download,
-                voice::local::voice_local_cancel_download,
-                voice::local::voice_local_delete,
-                voice::local::voice_local_select,
-                voice::local::test_recordings::voice_local_test_model,
-                voice::local::test_recordings::voice_mic_devices,
-                voice::local::test_recordings::voice_mic_test_start,
-                voice::local::test_recordings::voice_mic_test_stop,
-                voice::local::test_recordings::voice_mic_test_cancel,
-                voice::local::voice_preferences,
-                voice::local::voice_update_preferences,
-                agents_dock::agents_dock_snapshot,
-                agents_dock::agents_dock_preferences,
-                agents_dock::agents_dock_save_preferences,
-                agents_dock::agents_dock_pin,
-                support::open_support,
-                support::support_details,
-                model_routing::model_routing_status,
-                model_routing::model_routing_exclusions,
-                model_routing::model_routing_set_exclusions,
-                model_routing::model_routing_configure,
-                model_routing::model_routing_prepare,
-                model_routing::model_routing_route,
-                model_routing::model_routing_tiers,
-                model_routing::model_routing_set_tiers,
-                model_routing::model_routing_tier_models,
-                model_health::model_health_list,
-                model_health::model_health_clear,
-                local_sign_app,
-                app_updates::app_update_install_supported,
-                agent_updates::check_agent_updates,
-                agent_updates::update_agent,
-                feature_controls::feature_controls_get,
-                feature_controls::feature_controls_set,
-                moodboards::list_moodboards,
-                moodboards::create_moodboard,
-                moodboards::read_moodboard,
-                moodboards::rename_moodboard,
-                moodboards::delete_moodboard,
-                moodboards::add_moodboard_image,
-                moodboards::import_moodboard_images,
-                moodboards::update_moodboard_image,
-                moodboards::remove_moodboard_image,
-                moodboards::moodboard_image,
-                overlay::overlay_preferences,
-                overlay::overlay_save_preferences,
-                overlay::overlay_recording,
-                overlay::overlay_sync_context,
-                overlay::overlay_toggle,
-                overlay::overlay_hide,
-                overlay::overlay_snapshot,
-                overlay::overlay_thread,
-                overlay::overlay_launch,
-                overlay::overlay_select_model,
-                overlay::overlay_open_task,
-                remote::remote_status,
-                remote::remote_sign_in_start,
-                remote::remote_sign_in_finish,
-                remote::remote_sign_in_cancel,
-                remote::remote_sign_out,
-                remote::remote_set_host_enabled,
-                remote::remote_set_connection_enabled,
-                remote::remote_set_notify_enabled,
-                remote::remote_devices,
-                remote::remote_revoke_device,
-                remote::remote_targets,
-                remote::mirror::remote_start_task,
-                remote::orchestrate::links::orchestration_status,
-                remote::orchestrate::links::orchestration_set_enabled,
-                remote::orchestrate::links::orchestration_set_link,
-                remote::orchestrate::links::orchestration_pending,
-                remote::orchestrate::links::orchestration_link_respond,
-                remote::orchestrate::orchestration_children,
-                remote::orchestrate::orchestration_threads,
-                remote::mirror::remote_team,
-                remote::mirror::remote_worker_messages,
-                remote::mirror::remote_cancel_start,
-                remote::routes::remote_reconnect,
-                remote::routes::remote_direct_routes_status,
-                remote::routes::remote_set_direct_routes,
-                remote::grants::remote_device_grants,
-                remote::grants::remote_set_device_grant,
-                remote::grants::remote_pair_code,
-                remote::grants::remote_pair_code_cancel,
-                remote::grants::remote_pair_redeem,
-                remote::diagnostics::remote_diagnostics,
-                remote::diagnostics::remote_diagnostics_export,
-                remote_resubscribe,
-                remote_workspace_image,
-                cloud_agents::tasks::cloud_agent_targets,
-                cloud_agents::tasks::cloud_agent_start,
-                cloud_agents::tasks::cloud_agent_action,
-                cloud_agents::tasks::cloud_agent_set_claude_token,
-                remote::mirror::remote_repo_check,
-                provider_settings::provider_configuration,
-                connections::connections_list,
-                connections::connection_save,
-                connections::connection_delete,
-                connections::connection_assign,
-                connections::connection_pool_set,
-                connections::connection_new_account,
-                connections::connection_pool_member_set,
-                account_pool::account_pool_status,
-                account_pool::account_pool_clear,
-                account_sign_in::account_sign_in_start,
-                account_sign_in::account_sign_in_code,
-                account_sign_in::account_sign_in_cancel,
-                agent_usage::agent_usage,
-                tray::tray_seen,
-                usage_ledger::usage_ledger,
-                capabilities::capabilities_inventory,
-                capabilities::cache_alignment,
-                prompt_activity,
-                set_resume_at_reset,
-                clear_usage_limit,
-                discard_draft,
-                message_queue::queue_list,
-                message_queue::queue_add,
-                message_queue::queue_update,
-                message_queue::queue_remove,
-                message_queue::queue_reorder,
-                message_queue::queue_take,
-                message_queue::queue_restore,
-                message_queue::steer_task,
-                extended_bot_manifest::bot_manifest_import,
-                extended_bot_manifest::bot_manifest_export,
-                extended_bot_manifest::bot_manifest_export_file,
-                extended_bot_manifest::bot_manifest_export_folder,
-                extended_bot_git::bot_manifest_sources_list,
-                extended_bot_git::bot_manifest_sources_save,
-                extended_bot_git::bot_manifest_sources_check,
-                extended_bot_git::bot_manifest_sources_sync,
-                bots::bots_list,
-                bots::bot_desktop_thread,
-                bots::bot_detail,
-                bots::bot_create,
-                bots::bot_update,
-                bots::extended::bot_set_fresh_context,
-                bots::extended::bot_set_channel_history,
-                bots::extended::bot_set_shared_channel_history_override,
-                bots::bot_set_mode,
-                bots::bot_set_paused,
-                bots::bot_reset,
-                bots::bot_delete,
-                bots::bot_remember,
-                bots::bot_forget,
-                bots::bot_activity,
-                bots::bot_project_ids,
-                bots::bot_message,
-                superagent::superagent_create,
-                superagent::events::superagent_source_create,
-                superagent::events::superagent_source_list,
-                superagent::events::superagent_source_decisions,
-                superagent::events::superagent_source_set_mode,
-                superagent::events::superagent_source_observe,
-                superagent::events::superagent_source_link_thread,
-                superagent::events::superagent_source_thread_links,
-                superagent::superagent_list,
-                superagent::superagent_set_enabled,
-                superagent::superagent_update,
-                superagent::superagent_delete,
-                superagent::superagent_ticket,
-                superagent::superagent_mandate,
-                superagent::superagent_tickets,
-                superagent::superagent_assignments,
-                superagent::superagent_activity,
-                superagent::superagent_snapshot,
-                superagent_council_task_request,
-                superagent_council_evidence_read,
-                superagent::superagent_submit,
-                superagent::superagent_submit_coordinated,
-                superagent::superagent_dispatch_worker,
-                superagent::superagent_retry,
-                superagent::superagent_accept,
-                superagent::superagent_reject,
-                superagent::manifest::superagent_manifest_export,
-                superagent::manifest::superagent_manifest_preview,
-                superagent::manifest::superagent_manifest_import,
-                superagent::superagent_stop,
-                bots::shared_channels::bot_shared_channels,
-                bots::shared_channels::bot_shared_channel_detail,
-                bots::shared_channels::bot_shared_channel_create,
-                bots::shared_channels::bot_shared_channel_update,
-                bots::shared_channels::bot_shared_channel_archive,
-                bots::shared_channels::bot_shared_channel_post,
-            bots::shared_channels::bot_shared_channel_council_accept,
-                bots::shared_channels::bot_shared_channel_stop,
-                bots::shared_channels::bot_shared_channel_continue,
-                bots::shared_channels::bot_shared_channel_reassign,
-                bots::shared_channels::bot_message_markers,
-                bots::failover::bot_failover_decide,
-                bots::failover::bot_failover_pending,
-                bots::failover::bot_model_switches,
-                bots::bot_set_capabilities, bots::bot_assign_task, bots::bot_task_links, bots::bot_task_brief,
-                bots::schedule::bot_schedule_create,
-                bots::schedule::bot_schedule_set_enabled,
-                bots::schedule::bot_schedule_delete,
-                bots::schedule::bot_run_schedule_now,
-                schedules::schedules_list,
-                schedules::schedule_create,
-                schedules::schedule_update,
-                schedules::schedule_set_enabled,
-                schedules::schedule_delete,
-                schedules::schedule_run_now,
-                schedules::schedule_snooze,
-                schedules::schedule_runs,
-                schedules::scheduler_settings,
-                schedules::scheduler_set_settings,
-                bots::channels::bot_channel_add,
-                bots::channels::bot_channel_test,
-                bots::channels::bot_channel_configure,
-                bots::channels::bot_channel_set_enabled,
-                bots::channels::bot_channel_remove,
-                bots::channels::bot_pairing_decide,
-                bots::channels::bot_web_link,
-                bots::channels::bot_web_new_link,
-                bots::guard::bot_rule_add,
-                bots::guard::bot_rule_delete,
-                conversation_import::list_importable_conversations,
-                conversation_import::import_conversations,
-                provider_settings::provider_set_claude_connection_mode,
-                providers::privacy::harness_privacy,
-                providers::privacy::harness_privacy_set,
-                providers::claude_auth::provider_claude_status,
-                provider_settings::list_opencode_models,
-                provider_settings::save_opencode_models,
-                provider_settings::provider_set_executable,
-                provider_settings::provider_set_environment_variable,
-                provider_settings::provider_remove_environment_variable,
-                provider_settings::provider_set_global_environment_variable,
-                provider_settings::provider_remove_global_environment_variable,
-                provider_settings::provider_set_use_global_environment,
-                provider_settings::provider_save_glm_key,
-                provider_settings::provider_remove_glm_key,
-                provider_settings::provider_save_mimo_key,
-                provider_settings::provider_remove_mimo_key,
-                provider_settings::provider_save_deepseek_key,
-                provider_settings::provider_remove_deepseek_key,
-                provider_settings::provider_save_commandcode_key,
-                provider_settings::provider_remove_commandcode_key,
-                provider_settings::provider_set_mimo_endpoint,
-                architect::profiles::architect_profiles,
-                architect::profiles::architect_set_lead_guidance,
-                architect::profiles::architect_save_profile,
-                architect::profiles::architect_delete_profile,
-                architect::architect_get,
-                architect::architect_council_inspect,
-                architect::architect_configure,
-                architect::architect_set_council,
-                architect::architect_council_reviewer_options,
-                architect::architect_council_accept,
-                architect::architect_council_waive_finding,
-                architect::architect_start,
-                architect::architect_control,
-                architect::architect_worker_messages,
-                architect::coordination::architect_team_messages,
-                task_controls::task_goal,
-                task_controls::codex_command,
-                task_controls::codex_jobs,
-                task_controls::set_task_preference,
-                task_controls::fork_codex_task,
-                task_controls::fork_session_at_message,
-                task_controls::get_message_content,
-                task_controls::archive_codex_task,
-                task_controls::export_task,
-                task_controls::save_task_export,
-                task_controls::start_harness_terminal,
-                list_projects,
-                add_project,
-                remove_project,
-                relink_project,
-                list_sessions,
-                pin_session,
-                reorder_sessions,
-                get_task,
-                configure_window_appearance,
-                create_session,
-                create_board_task,
-                update_task_details,
-                set_task_stage,
-                start_task,
-                configure_session,
-                set_reasoning_effort,
-                update_session,
-                delete_session_with_attachment_cleanup,
-                chats::chat_create,
-                chats::chat_cleanup,
-                get_messages,
-                turn_changes::turn_change_diff,
-                turn_changes::turn_change_summary,
-                list_subagents,
-                get_subagent,
-                send_message,
-                list_slash_commands,
-                recipes_list,
-                recipes_save,
-                recipes_delete,
-                recipes_dry_run,
-                providers::acp::provider_check_connection,
-                resolve_slash_command,
-                stop_session,
-                respond_approval,
-                respond_user_input,
-                list_agent_integrations,
-                list_app_tools,
-                open_external_url,
-                agent_tools::agent_ui_request_active,
-                agent_tools::resolve_agent_ui_action,
-                browser::browser_inspect,
-                list_providers,
-                list_provider_models,
-                git_status,
-                git_diff,
-                jj_status,
-                jj_diff,
-                jj_describe,
-                jj_new,
-                jj_commit,
-                jj_log,
-                git_stage,
-                git_commit,
-                git_branches,
-                git_switch_branch,
-                git_push,
-                create_worktree,
-                attach_worktree,
-                worktree_status,
-                remove_worktree,
-                merge_worktree,
-                recreate_worktree,
-                github_status,
-                github_repos,
-                project_icon,
-                github_repo_pulls,
-                github_repo_issues,
-                github_repo_runs,
-                github_run_details,
-                github_project_repos,
-                github_clone_repo,
-                github_search,
-                github_issues,
-                github_resolve,
-                github_refresh_links,
-                github_create_pull_request,
-                github_pull_request,
-                github_pull_request_diff,
-                github_merge_pull_request,
-                github_detect_pull_request,
-                github_link_pull_request,
-                simulator::commands::simulator_status,
-                simulator::commands::simulator_select,
-                simulator::commands::simulator_create_duo,
-                simulator::commands::simulator_pose,
-                simulator::commands::simulator_power,
-                simulator::commands::simulator_frame,
-                simulator::commands::simulator_input,
-                simulator::commands::simulator_appearance,
-                simulator::commands::simulator_capture,
-                simulator::android_setup::android_setup,
-                vm::commands::vm_status,
-                vm::commands::vm_show,
-                vm::commands::vm_create,
-                vm::commands::vm_power,
-                vm::commands::vm_frame,
-                vm::commands::vm_input,
-                vm::commands::vm_desktop,
-                vm::setup::vm_setup,
-                cloud::commands::cloud_connections,
-                cloud::commands::cloud_connect,
-                cloud::commands::cloud_disconnect,
-                cloud::commands::cloud_set_inherit_environment,
-                cloud::commands::cloud_setup_sandboxes,
-                cloud::commands::cloud_instabox_images,
-                cloud::commands::cloud_instabox_set_image,
-                cloud::commands::cloud_machines,
-                cloud::commands::cloud_create,
-                cloud::commands::cloud_power,
-                cloud::commands::cloud_frame,
-                cloud::commands::cloud_input,
-                vsix_themes::themes_list,
-                vsix_themes::theme_import,
-                vsix_themes::theme_install,
-                vsix_themes::theme_remove,
-                token_saver::token_saver_tools,
-                token_saver::token_saver_install,
-                task_usage::task_token_usage,
-                skill_manager::skill_manager_list,
-                skill_manager::skill_manager_set,
-                skill_manager::skill_manager_reset,
-                skill_manager::skill_manager_restore,
-                skill_manager::skill_manager_uninstall,
-                skill_manager::skill_manager_undo_uninstall,
-                skill_manager::skill_manager_preview,
-                skill_manager::skill_manager_add,
-                skill_manager::skill_manager_add_library,
-                skills::skills_list,
-                skills::skills_icons,
-                skills::skills_import_folder,
-                skills::skills_import_github,
-                skills::skills_activate,
-                skills::skills_deactivate,
-                skills::skills_deactivate_all,
-                skills::skills_matrix,
-                skills::skills_scan,
-                skills::skills_remove,
-                skills::skills_catalogs,
-                skills::skills_catalog_add,
-                skills::skills_catalog_refresh,
-                skills::skills_catalog_state,
-                skills::skills_catalog_import,
-                skills::skills_discover,
-                skills::skills_source_preview,
-                skills::skills_source_list,
-                skills::skills_source_import,
-                skills::skills_source_import_tracked,
-                skills::skills_source_remove,
-                skills::skills_source_set_selection,
-                skills::skills_import_zip,
-                skills::skills_import_zip_tracked,
-                skills::skills_sync_tracked,
-                skills::skills_preview_file,
-                skills::skills_github_preview_file,
-                skills::skills_sync_saved_source,
-                skills::skills_sync_item,
-                skills::skills_sync_all,
-                skills::skills_sync_source,
-                skills::skills_sync_policy,
-                skills::skills_sync_set_global,
-                skills::skills_sync_trust,
-                skills::skills_sync_override,
-                skills::skills_sync_set_ref,
-                skills::skills_sync_report,
-                set_task_link,
-                import_prompt_image,
-                read_clipboard_image,
-                prompt_image,
-                reveal_path,
-                open_third_party_notices,
-                read_document,
-                dragged_file_paths,
-                describe_folder,
-                list_files,
-                search_files,
-                search_text,
-                read_file,
-                read_document_file,
-                design::design_list,
-                design::design_read,
-                design::design_comments,
-                design::design_save_comments,
-                progress::progress_list,
-                progress::progress_media,
-                progress::progress_thumb,
-                progress::progress_clear,
-                workspace_image,
-                resolve_workspace_files,
-                prepare_file_preview,
-                get_run_script,
-                get_run_script_preview,
-                run_turn_checks,
-                start_run_script_terminal,
-                start_terminal,
-                write_terminal,
-                resize_terminal,
-                close_terminal,
-                get_terminal_activity,
-                get_terminal_preferences,
-                get_metrics,
-                list_local_servers,
-                jev::jev_configuration,
-                jev::jev_save_configuration,
-                jev::jev_decision_models,
-                jev::jev_doctor,
-                jev::jev_install_runtime,
-                jev::jev_start,
-                jev::jev_watch_run,
-                jev::jev_cancel,
-                jev::jev_list_runs,
-                jev::jev_read_run,
-                jev_decisions::jev_assist_prepare,
-                jev_decisions::jev_assist_run,
-                jev_decisions::jev_assist_list,
-                jev_decisions::jev_assist_save_rules,
-                browser::browser_open,
-                browser::browser_bounds,
-                browser::browser_action,
-                browser::browser_pick,
-                browser::browser_capture,
-                browser::browser_close
-            ];
-            handler(invoke)
+            main_invoke_handler(invoke)
         })
         .build(app_context())
         .expect("Failed to launch PandaCode");

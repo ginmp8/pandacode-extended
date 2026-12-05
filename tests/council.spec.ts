@@ -650,8 +650,8 @@ test('current-cycle projected records hide stale cycles and open evidence only t
   const evidence = rootFinding.getByRole('button', { name: 'src/main.ts', exact: true }).first();
   await expect(evidence).toHaveClass(/workspace-file-link/);
   await evidence.click();
-  await expect(page.locator('#inspector #file-tabs').getByRole('tab', { name: 'main.ts', exact: true })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#inspector #file-view')).toBeVisible();
+  await expect(page.locator('#file-panel #file-tabs').getByRole('tab', { name: 'main.ts', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#file-panel #file-view')).toBeVisible();
 });
 
 test('legacy Council and hosts without projection fields explain why no ledger appears', async ({ page }) => {
@@ -1398,7 +1398,7 @@ test('with Council on and nothing reviewed yet, the panel says so quietly', asyn
 test('panel readability: the footer is meta size, and the panel is near-opaque over the card', async ({ page }) => {
   await open(page, '/?council=asking');
   await button(page).click();
-  const [foot, meta] = await panel(page).locator('.council-new').evaluate(node => { const probe = document.createElement('span'); probe.style.fontSize = 'var(--ds-text-meta)'; node.append(probe); const sizes = [getComputedStyle(node).fontSize, getComputedStyle(probe).fontSize]; probe.remove(); return sizes; });
+  const [foot, meta] = await panel(page).locator('.council-new').evaluate(node => { const probe = document.createElement('span'); probe.style.fontSize = 'var(--type-meta)'; node.append(probe); const sizes = [getComputedStyle(node).fontSize, getComputedStyle(probe).fontSize]; probe.remove(); return sizes; });
   expect(foot).toBe(meta);
   const alpha = await panel(page).evaluate(node => { const n = getComputedStyle(node).backgroundColor.match(/[\d.]+/g)!.map(Number); return n.length > 3 ? n[3] : 1; });
   expect(alpha).toBeGreaterThanOrEqual(0.9);

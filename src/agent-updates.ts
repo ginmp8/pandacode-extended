@@ -27,7 +27,7 @@ export interface AgentUpdatesHost {
   providers(): Provider[];
   report(error: unknown): void;
 }
-export interface AgentUpdatesController { show(): Promise<void>; dispose(): void; }
+export interface AgentUpdatesController { show(): Promise<void>; providersChanged(): void; dispose(): void; }
 
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 const DISMISS_KEY = 'pandacode.agent-updates.dismissed';
@@ -93,7 +93,9 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
       showPopover(popup, popup);
     } else {
       for (const entry of candidates()) popupIds.add(entry.provider);
-      renderRows(popup.querySelector('ul')!, visibleEntries().filter(entry => popupIds.has(entry.provider)));
+      const visible = visibleEntries().filter(entry => popupIds.has(entry.provider));
+      if (!visible.length) { hidePopup(); return; }
+      renderRows(popup.querySelector('ul')!, visible);
     }
   }
 
@@ -172,7 +174,7 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
         const result = await call<AgentUpdate[]>('check_agent_updates', { force });
         if (disposed) return;
         updates = result; failures.clear();
-        if (automatic && presentation === manualRevision) allowPopup = true;
+        if (automatic && backgroundEnabled && presentation === manualRevision) allowPopup = true;
       } catch (error) { if (!disposed) checkError = errorText(error); }
       finally { checking = undefined; if (!disposed) { render(); schedule(); } }
     })();
@@ -222,16 +224,22 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
     if (disposed || !pending.has(value.provider)) return;
     pending.set(value.provider, value); render();
   }).then(off => { if (disposed) off(); else unlisten = off; }).catch(() => { /* The IPC result still reports success or failure. */ });
-  void call<{ agentUpdateChecks: boolean }>('feature_controls_get')
-    .then(flags => { if (!disposed) { backgroundEnabled = flags.agentUpdateChecks; schedule(); } })
-    .catch(() => { /* If unavailable, do not start background requests. */ });
+  let flagsRevision = 0;
   void subscribe('feature-controls-changed', (flags: { agentUpdateChecks: boolean }) => {
     if (disposed) return;
+    flagsRevision++;
     backgroundEnabled = flags.agentUpdateChecks;
     if (!backgroundEnabled) { allowPopup = false; hidePopup(); }
     schedule();
-  }).then(off => { if (disposed) off(); else flagsUnlisten = off; }).catch(() => undefined);
-  return { show, dispose() {
+  }).then(async off => {
+    if (disposed) { off(); return; }
+    flagsUnlisten = off;
+    // Listen before reading and ignore a snapshot superseded by a change event.
+    const revision = flagsRevision;
+    const flags = await call<{ agentUpdateChecks: boolean }>('feature_controls_get');
+    if (!disposed && revision === flagsRevision) { backgroundEnabled = flags.agentUpdateChecks; schedule(); }
+  }).catch(() => { /* If unavailable, do not start background requests. */ });
+  return { show, providersChanged: render, dispose() {
     disposed = true; clearTimeout(timer); unlisten?.(); flagsUnlisten?.(); overlayObserver.disconnect();
     document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', backgroundCheck);
     hidePopup(); dialogBody?.removeEventListener('click', onClick); dialogBody = undefined;

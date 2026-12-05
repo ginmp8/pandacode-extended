@@ -160,26 +160,40 @@ pub(crate) fn route_recipients(members: &[String], lead: Option<&str>, requested
 }
 
 fn member_ids(store: &Store, channel_id: &str) -> Result<Vec<String>> {
-    let mut statement = store.db.prepare("SELECT bot_id FROM bot_shared_channel_members WHERE channel_id=?1 ORDER BY position,bot_id").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT bot_id FROM bot_shared_channel_members WHERE channel_id=?1 ORDER BY position,bot_id").map_err(|e| e.to_string())?;
     let rows = statement.query_map([channel_id], |row| row.get(0)).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
 fn shared_channel(store: &Store, id: &str) -> Result<SharedChannel> {
-    let row: (String, String, Option<String>, bool, i64) = store.db.query_row(
-        "SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels WHERE id=?1", [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).optional().map_err(|e| e.to_string())?.ok_or("This channel no longer exists.")?;
+    let row: (String, String, Option<String>, bool, i64) = store.db
+        .prepare_cached("SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels WHERE id=?1")
+        .and_then(|mut statement| statement.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional())
+        .map_err(|e| e.to_string())?.ok_or("This channel no longer exists.")?;
     Ok(SharedChannel { id: row.0.clone(), name: row.1, lead_bot_id: row.2, archived: row.3, updated_at: row.4, member_ids: member_ids(store, &row.0)? })
 }
 
+/// Every channel with its members: one query for the channels and one for all members.
 pub(crate) fn list(store: &Store) -> Result<Vec<SharedChannel>> {
-    let ids = {
-        let mut statement = store.db.prepare("SELECT id FROM bot_shared_channels ORDER BY archived,name COLLATE NOCASE").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-    };
-    ids.iter().map(|id| shared_channel(store, id)).collect()
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut statement = store.db.prepare_cached("SELECT channel_id,bot_id FROM bot_shared_channel_members ORDER BY channel_id,position,bot_id").map_err(|e| e.to_string())?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (channel_id, bot_id) = row.map_err(|e| e.to_string())?;
+            members.entry(channel_id).or_default().push(bot_id);
+        }
+    }
+    let mut statement = store.db.prepare_cached("SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels ORDER BY archived,name COLLATE NOCASE").map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)))
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| {
+        let (id, name, lead_bot_id, archived, updated_at) = row.map_err(|e| e.to_string())?;
+        let member_ids = members.remove(&id).unwrap_or_default();
+        Ok(SharedChannel { id, name, member_ids, lead_bot_id, archived, updated_at })
+    })
+    .collect()
 }
 
 pub(crate) fn create(store: &Store, raw_name: &str, requested: &[String]) -> Result<SharedChannel> {
@@ -188,11 +202,19 @@ pub(crate) fn create(store: &Store, raw_name: &str, requested: &[String]) -> Res
     let id = crate::storage::id();
     let now = crate::storage::now();
     let lead = members.first().cloned();
-    store.db.execute("INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)", params![id,name,lead,now]).map_err(|e| e.to_string())?;
-    for (position, bot_id) in members.iter().enumerate() {
-        store.db.execute("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)", params![id,bot_id,position as i64]).map_err(|e| e.to_string())?;
-    }
+    store.in_transaction(|| {
+        store.db.prepare_cached("INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)").and_then(|mut statement| statement.execute(params![id,name,lead,now])).map_err(|e| e.to_string())?;
+        insert_members(store, &id, &members)
+    })?;
     shared_channel(store, &id)
+}
+
+fn insert_members(store: &Store, channel_id: &str, members: &[String]) -> Result<()> {
+    let mut statement = store.db.prepare_cached("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)").map_err(|e| e.to_string())?;
+    for (position, bot_id) in members.iter().enumerate() {
+        statement.execute(params![channel_id,bot_id,position as i64]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn update(store: &Store, id: &str, raw_name: &str, requested: &[String], requested_lead: Option<&str>) -> Result<SharedChannel> {
@@ -206,9 +228,7 @@ pub(crate) fn update(store: &Store, id: &str, raw_name: &str, requested: &[Strin
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute("UPDATE bot_shared_channels SET name=?2,lead_bot_id=?3,updated_at=?4 WHERE id=?1", params![id,name,lead,crate::storage::now()]).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM bot_shared_channel_members WHERE channel_id=?1", [id]).map_err(|e| e.to_string())?;
-    for (position, bot_id) in members.iter().enumerate() {
-        tx.execute("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)", params![id,bot_id,position as i64]).map_err(|e| e.to_string())?;
-    }
+    insert_members(store, id, &members)?;
     // Channel membership edits replace the join rows; preserve only continuing members' choices.
     tx.execute(
         "DELETE FROM extended_bot_channel_history_overrides
@@ -492,6 +512,13 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
     Ok(Some(ChannelCouncilView { cycle_id, session_id: session_id.to_owned(), state, round, target, lowest, artifact_revision: revision, notice, reviewers, followup_status, followup_url, followup_error, acceptance_reason, accepted_by }))
 }
 
+/// A channel's latest assignments, newest first (index `bot_shared_channel_deliveries_channel`).
+pub(crate) const CHANNEL_DELIVERIES_SQL: &str = "SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2";
+/// A post's deliveries, oldest first (index `bot_shared_channel_deliveries_message`).
+pub(crate) const MESSAGE_DELIVERIES_SQL: &str = "SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id";
+/// Posts with unfinished work for a bot (index `bot_shared_channel_deliveries_bot_status`).
+pub(crate) const OPEN_POSTS_SQL: &str = "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')";
+
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
 pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
     let limit = limit.clamp(1, 10_000);
@@ -503,7 +530,7 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
     {
-        let mut statement = store.db.prepare("SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows = statement.query_map(params![id,limit as i64+1], |r| {
             let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
             let delivery_id: String = r.get(0)?;
@@ -554,7 +581,7 @@ fn status_label(status: String) -> String {
 /// stopped, so it can be continued.
 pub(crate) fn message_status(store: &Store, message_id: &str) -> Result<String> {
     let rows: Vec<(String, i64, i64)> = {
-        let mut statement = store.db.prepare("SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(MESSAGE_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows=statement.query_map([message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
     };
@@ -578,7 +605,7 @@ pub(crate) fn update_message_status(store: &Store, message_id: &str) -> Result<(
 
 /// Posts with unfinished work for `bot_id`, read before a reset or delete cascades its deliveries away.
 pub(crate) fn open_posts(store: &Store, bot_id: &str) -> Result<Vec<String>> {
-    let mut statement = store.db.prepare("SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(OPEN_POSTS_SQL).map_err(|e| e.to_string())?;
     let rows = statement.query_map([bot_id], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
@@ -1370,7 +1397,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
             if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
             let queued = if status == "queued" { message_queue::list(&store,Some(&session_id))?.into_iter().find(|item| prompt_matches(&item.text,&assignment_prefix,&text)) } else { None };
             if let Some(queued) = queued {
-                let _=message_queue::remove(&store,&queued.id);
+                let _=message_queue::remove_delivered(&store,&queued.id);
             } else if status == "in_progress" {
                 let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
                 if latest.as_deref().is_some_and(|content| prompt_matches(content,&assignment_prefix,&text)) {

@@ -135,15 +135,17 @@ pub fn connect(key: &str, _options: &Value) -> Result<()> {
     }
     block(Runloop::new(None, key.into()).call(reqwest::Method::GET, "/v1/devboxes?limit=1", None))?;
     super::set_secret("runloop_key", key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("runloop".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("runloop".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("runloop_key");
-    let mut settings = super::settings();
-    settings.providers.remove("runloop");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("runloop");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Runloop::connected()?))

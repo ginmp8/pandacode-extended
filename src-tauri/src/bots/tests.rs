@@ -1705,6 +1705,29 @@ fn channel_council_inspector_requires_owning_delivery_and_frozen_cycle() {
     let valid_list = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
     assert_eq!(valid_list.messages.iter().find(|message| message.id == delivery_id)
         .unwrap().council.as_ref().unwrap().lowest, Some(8.0));
+    let projection = valid_list.messages.iter().find(|message| message.id == delivery_id)
+        .unwrap().council.as_ref().unwrap();
+    let pin = Some((projection.cycle_id.as_str(), projection.artifact_revision.as_str()));
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id, pin).is_ok());
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id,
+        Some(("foreign-cycle", projection.artifact_revision.as_str())))
+        .err().unwrap().contains("stale"));
+    // A new dispatch revision can precede its asynchronous Channel refresh.
+    // The old projection must not read the new review, even for the same task.
+    let old_dispatch_revision = team.dispatch_revision;
+    team.dispatch_revision += 1;
+    f.store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()]).unwrap();
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id, pin)
+        .err().unwrap().contains("stale"));
+    let fresh = shared_channels::detail(&f.store, &channel.id, 100).unwrap();
+    let fresh = fresh.messages.iter().find(|message| message.id == delivery_id).unwrap().council.as_ref().unwrap();
+    assert_ne!(fresh.artifact_revision, projection.artifact_revision);
+    assert!(shared_channels::inspect_channel_delivery_native(&f.store, &channel.id, &delivery_id,
+        Some((fresh.cycle_id.as_str(), fresh.artifact_revision.as_str()))).is_ok());
+    team.dispatch_revision = old_dispatch_revision;
+    f.store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![session_id,serde_json::to_string(&team).unwrap()]).unwrap();
     // A modified objective is as stale as a modified Council policy.
     f.store.db.execute(
         "UPDATE extended_channel_council_deliveries SET objective='Different task'

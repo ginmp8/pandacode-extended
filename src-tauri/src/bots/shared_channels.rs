@@ -591,23 +591,24 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
 /// Read one channel-owned Council projection through its durable delivery identity.
 /// This is a read-only view, not a new Council verdict or an approval capability.
 /// An unrelated task id, changed review policy or superseded cycle is never inspected.
-fn inspect_channel_delivery_native(
+pub(super) fn inspect_channel_delivery_native(
     store: &Store, channel_id: &str, delivery_id: &str,
+    expected_projection: Option<(&str, &str)>,
 ) -> Result<crate::architect::CouncilInspection> {
     // The local user may inspect an archived channel's historical Council,
     // but its delivery must have originated in this exact channel.
     shared_channel(store, channel_id)?;
-    let delivery: Option<(String, String, String, String, String)> = store.db.query_row(
-        "SELECT d.session_id,c.source_message_id,c.artifact_revision,c.executor_bot_id,d.bot_id
+    let delivery: Option<(String, String, String, String, String, String)> = store.db.query_row(
+        "SELECT d.session_id,c.source_message_id,c.artifact_revision,c.executor_bot_id,d.bot_id,c.cycle_id
          FROM bot_shared_channel_deliveries d
          JOIN extended_channel_council_deliveries c
            ON c.delivery_id=d.id AND c.channel_id=d.channel_id
               AND c.source_message_id=d.message_id
          WHERE d.id=?1 AND d.channel_id=?2",
         params![delivery_id,channel_id],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let Some((session_id, message_id, artifact_revision, executor, assigned_bot)) = delivery else {
+    let Some((session_id, message_id, artifact_revision, executor, assigned_bot, cycle_id)) = delivery else {
         return Err("channel_council_inspection_denied: delivery does not belong to this channel.".into());
     };
     let thread: Option<String> = store.db.query_row(
@@ -636,6 +637,15 @@ fn inspect_channel_delivery_native(
     ) {
         return Err("channel_council_inspection_stale: frozen native request no longer matches this delivery.".into());
     }
+    // Pin the displayed Channel projection under the native store lock.
+    // A newer dispatch must not be disclosed through an older delivery view.
+    if let Some((expected_cycle, expected_revision)) = expected_projection {
+        if expected_cycle != cycle_id.as_str()
+            || expected_revision != format!("{}:{}", team.council_since, team.dispatch_revision).as_str()
+        {
+            return Err("channel_council_inspection_stale: displayed cycle or artifact revision changed.".into());
+        }
+    }
     let inspection = crate::architect::council_inspection_state(store, &session_id)?
         .ok_or("channel_council_inspection_denied: no native Council exists.")?;
     if inspection.session_id != session_id || inspection.cycle_started_at != team.council_since {
@@ -647,7 +657,7 @@ fn inspect_channel_delivery_native(
 pub(crate) fn inspect_channel_delivery(
     store: &Store, channel_id: &str, delivery_id: &str,
 ) -> Result<serde_json::Value> {
-    serde_json::to_value(inspect_channel_delivery_native(store, channel_id, delivery_id)?)
+    serde_json::to_value(inspect_channel_delivery_native(store, channel_id, delivery_id, None)?)
         .map_err(|e| e.to_string())
 }
 
@@ -1496,14 +1506,23 @@ pub async fn bot_shared_channel_detail(state: State<'_,AppState>, channel_id:Str
 #[tauri::command]
 pub async fn bot_shared_channel_council_inspect(
     state: State<'_,AppState>, window: tauri::WebviewWindow, channel_id: String, delivery_id: String,
-    include_local_usage: Option<bool>,
+    include_local_usage: Option<bool>, expected_cycle_id: Option<String>, expected_artifact_revision: Option<String>,
 ) -> Result<serde_json::Value> {
+    let expected_projection = match (expected_cycle_id.as_deref(), expected_artifact_revision.as_deref()) {
+        (None, None) => None,
+        (Some(cycle), Some(revision)) if !cycle.is_empty() && !revision.is_empty() => Some((cycle, revision)),
+        _ => return Err("channel_council_inspection_denied: cycle and artifact revision must be supplied together.".into()),
+    };
     if !include_local_usage.unwrap_or(false) || window.label() != "main" {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        return inspect_channel_delivery(&store, &channel_id, &delivery_id);
+        if expected_projection.is_none() {
+            return inspect_channel_delivery(&store, &channel_id, &delivery_id);
+        }
+        return serde_json::to_value(inspect_channel_delivery_native(&store, &channel_id, &delivery_id, expected_projection)?)
+            .map_err(|e| e.to_string());
     }
     let inspection = crate::architect::inspect_with_local_usage(&state, true, |store|
-        inspect_channel_delivery_native(store, &channel_id, &delivery_id).map(Some)).await?;
+        inspect_channel_delivery_native(store, &channel_id, &delivery_id, expected_projection).map(Some)).await?;
     serde_json::to_value(inspection).map_err(|e| e.to_string())
 }
 

@@ -1848,7 +1848,7 @@ test.describe('shared bot channels', () => {
       const body = source.replace(
         /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
         match => "if (command === 'bot_shared_channel_detail' && window.__replacementInspectionDetail) return structuredClone(window.__replacementInspectionDetail);\n"
-          + "if (command === 'bot_shared_channel_council_inspect') return await new Promise(resolve => { (window.__inspectionResolvers ??= []).push(resolve); window.__releaseOldInspection = value => window.__inspectionResolvers.splice(0).forEach(release => release(value)); });\n" + match,
+          + "if (command === 'bot_shared_channel_council_inspect') { window.__inspectionProjectionPin = [args.channelId, args.deliveryId, args.expectedCycleId, args.expectedArtifactRevision]; return await new Promise(resolve => { (window.__inspectionResolvers ??= []).push(resolve); window.__releaseOldInspection = value => window.__inspectionResolvers.splice(0).forEach(release => release(value)); }); }\n" + match,
       );
       if (body === source) throw new Error('Channel inspection replacement interceptor was not installed.');
       await route.fulfill({ response, body });
@@ -1860,6 +1860,9 @@ test.describe('shared bot channels', () => {
     const dialog = page.getByRole('dialog', { name: 'Council inspection' });
     await expect(dialog).toBeVisible();
     await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseOldInspection)).toBe('function');
+    expect(await page.evaluate(() => (window as any).__inspectionProjectionPin)).toEqual([
+      'sample-launch', 'delivery-one', 'cycle-one', 'artifact',
+    ]);
     // The same root session is no longer the same frozen delivery revision.
     // Return a valid detail while the previous inspection remains pending.
     await page.evaluate(() => {

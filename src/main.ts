@@ -7447,7 +7447,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
           || channelInspectionMatches(state.sharedChannelDetail, binding);
         if (!stillCurrent()) throw new Error('Council delivery changed.');
         const result = await call<import('./architect-types').CouncilInspection>('bot_shared_channel_council_inspect',
-          { channelId, deliveryId, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) });
+          { channelId, deliveryId, expectedCycleId: binding.cycleId,
+            expectedArtifactRevision: binding.artifactRevision, ...(includeLocalUsage ? { includeLocalUsage: true } : {}) });
         if (!stillCurrent()) throw new Error('Council delivery changed.');
         return result;
       }, expectedSessionId);

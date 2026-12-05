@@ -198,6 +198,27 @@ jobs:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
         run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1
 
+  connect-preview-e2e:
+    name: Connect preview regressions (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    # Keep Connect acceptance independent of the external PandaOS bundle and the long wizard suite.
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with: { node-version: '22', cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Connect settings and remote task regressions (${{ matrix.browser }})
+        env:
+          PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
+        # The WebKit config has a title allowlist for the full suite. Run every test in this explicit file.
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/remote.spec.ts --grep '.' --trace=off --retries=1
+
   relay:
     name: Connect relay typecheck and tests
     runs-on: ubuntu-latest

@@ -137,7 +137,7 @@ pub struct CouncilCriterionNativeEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_text: Option<String>,
 }
-fn valid_evidence_path(path: &str) -> bool {
+pub(super) fn valid_evidence_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= 240
         && !path.starts_with('/') && !path.contains('\\') && !path.contains(':')
         && !path.chars().any(char::is_control)

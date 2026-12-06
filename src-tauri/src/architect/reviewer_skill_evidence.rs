@@ -355,7 +355,7 @@ pub(super) fn dispatch_state(
 
 // Reuse precisely the same bounded, checkout-relative read at issue and
 // verification time. No new reviewer tool or file access is exposed.
-fn read_bounded_review_file(root_path: &std::path::Path, relative: &str) -> Result<Vec<u8>> {
+pub(super) fn read_bounded_review_file(root_path: &std::path::Path, relative: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     // Frozen, checkout-relative evidence paths must not traverse mutable links.
     // Even an in-checkout symlink can later be redirected to a private file.

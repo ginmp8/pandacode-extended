@@ -14410,6 +14410,17 @@ fn nested_child_required_file_evidence_case(divergent_bytes: bool) {
             && seat.criterion_evidence[0].lowest_score == 9.6));
     assert!(verified_council_pass(&store, &root),
         "two independent host-verified child Councils may pass the same required file check");
+    let proof_file = checkout.join("proof.txt");
+    std::fs::write(&proof_file, b"Changed after both child reviewers settled\n").unwrap();
+    assert!(!verified_council_pass(&store, &root),
+        "two matching child receipts cannot authorize subsequently changed bytes");
+    assert!(child_council::verified_parent_seats(&store, &root).unwrap().is_none());
+    std::fs::remove_file(&proof_file).unwrap();
+    assert!(!verified_council_pass(&store, &root),
+        "missing child evidence bytes must fail closed");
+    std::fs::write(&proof_file, contents).unwrap();
+    assert!(verified_council_pass(&store, &root),
+        "restoring the exact bytes preserves the existing authorized receipt");
     let mut forged = seats.clone();
     forged[0].criterion_evidence[0].native_evidence_verified = false;
     assert!(council::status_for_authenticated_children(&root, &forged).is_none(),

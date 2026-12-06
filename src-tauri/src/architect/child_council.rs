@@ -2420,6 +2420,21 @@ fn merge_current_file_observations(
     true
 }
 
+/// Recheck the agreed host-observed bytes in the same authorized checkout.
+fn live_file_observations_current(
+    store: &Store, root: &TeamSnapshot, observations: &HashMap<String, String>,
+) -> bool {
+    if observations.is_empty() { return true; }
+    let Ok(session) = store.session(&root.session_id) else { return false };
+    let Ok(checkout) = store.workspace_root(&session.project_id, Some(&root.session_id))
+        else { return false };
+    observations.iter().all(|(path, expected)| {
+        super::council::valid_evidence_path(path)
+            && super::reviewer_skill_evidence::read_bounded_review_file(&checkout, path)
+                .is_ok_and(|bytes| digest(&bytes) == *expected)
+    })
+}
+
 /// Revalidate the *entire* frozen root composite roster before any consumer can
 /// use it. Individual receipts prove leaves, but cannot prove that sibling
 /// child seats are distinct or that an extra persisted parent seat was not
@@ -2538,7 +2553,8 @@ pub(super) fn verified_parent_seats(
     if recorded != seats.len() as i64 {
         return Err("child_council_stale: unexpected or unverifiable composite seat in root cycle.".into());
     }
-    Ok((ready && artifact_pinned && coherent_files).then_some(seats))
+    Ok((ready && artifact_pinned && coherent_files
+        && live_file_observations_current(store, root, &file_observations)).then_some(seats))
 }
 
 /// Reauthenticate triggered S2 child seats for M4-M7 without manufacturing
@@ -2677,7 +2693,8 @@ pub(super) fn verified_triggered_s2_parent_seats(
         }
     }
     Ok((ready && coherent_files && escalated_count > 0
-        && seats.len() == config.nested_bot_reviewers.len()).then_some(seats))
+        && seats.len() == config.nested_bot_reviewers.len()
+        && live_file_observations_current(store, root, &file_observations)).then_some(seats))
 }
 
 /// Reauthenticate every forced-S2 child wave from independently persisted

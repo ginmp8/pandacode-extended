@@ -10140,6 +10140,54 @@ mod tests {
     }
 
     #[test]
+    fn native_coordinator_continuation_retains_capacity_under_queue_pressure() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let input = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+            request_key: "capacity-coordinator".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+            max_duration_minutes: None, continue_after_coordinator: true,
+        };
+        let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+        let initial = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+        prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        // The first Coordinator still owns its admitted slot. Fill the
+        // other 199 slots through real Desktop intake, never through a second
+        // scheduler or forged provider authority.
+        let mut independent = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect independent task".into(),
+            request_key: String::new(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: false, max_worker_attempts: Some(1),
+            max_duration_minutes: None, continue_after_coordinator: false,
+        };
+        for index in 0..199 {
+            independent.request_key = format!("capacity-independent-{index}");
+            queue_desktop_manual_demand(&mut store, &independent).unwrap();
+        }
+        independent.request_key = "capacity-overflow".into();
+        let error = queue_desktop_manual_demand(&mut store, &independent).unwrap_err();
+        assert!(error.contains("dispatch capacity"), "{error}");
+        assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap().len(), 199);
+
+        store.message(&session, "user", "Inspect checkout").unwrap();
+        store.message(&session, "assistant", "Inspect the tests").unwrap();
+        assert!(crate::bots::gateway::settle_native_turn(&store, &session, true).unwrap());
+        assert!(!on_run_finished(&store, &session, true, "Duplicate callback").unwrap());
+        let queued = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(queued.state, "queued");
+        let pending = headless_dispatch::pending_for_host(&store, true).unwrap();
+        assert_eq!(pending.len(), 200);
+        let request = pending.iter().find(|request| request.ticket_id == ticket.id).unwrap();
+        assert!(request.request_key.starts_with("coordinator-next."));
+        assert_eq!(request.expected_revision, queued.revision);
+        assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        assert!(queue_desktop_manual_demand(&mut store, &independent).is_err());
+    }
+
+    #[test]
     fn historical_serve_coordinator_receipt_cannot_continue_on_desktop_or_restart() {
         let mut store = fixture();
         let cfg = enabled(&store);

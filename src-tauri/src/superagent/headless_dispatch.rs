@@ -1122,6 +1122,8 @@ fn enqueue_mode_in_transaction(
 
 /// An admitted reviewed chain with remaining unattempted work retains one
 /// queue slot while its exact native Assignment runs or awaits a decision.
+/// An opted-in Desktop Coordinator also retains the original slot until its
+/// settlement transfers the reservation atomically to the next Worker intent.
 /// Without this reservation, unrelated pending intents can fill the queue
 /// between admission and acceptance and strand an already authorized plan.
 /// This is conservative capacity accounting, never admission authority:
@@ -1160,7 +1162,32 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
             AND EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id
                 AND NOT EXISTS(SELECT 1 FROM sa_work_item_attempts x WHERE x.item_id=w.id)
                 AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations x WHERE x.item_id=w.id)
-                AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)))",
+                AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id))) +
+         (SELECT COUNT(DISTINCT t.id) FROM sa_native_coordinator_continuation opt
+          JOIN sa_tickets t ON t.id=opt.ticket_id AND t.worker_bot_id=opt.worker_bot_id
+          JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
+          JOIN sa_orchestrations o ON o.id=t.orchestration_id
+          JOIN sa_headless_dispatch_requests r ON r.id=opt.initial_request_id AND r.ticket_id=t.id
+          JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
+          JOIN sa_assignments a ON a.id=r.assignment_id AND a.ticket_id=t.id
+          JOIN sa_ticket_attempt_limits budget ON budget.ticket_id=t.id
+          WHERE opt.desktop_allowed=1 AND r.request_key='manual-create.initial'
+            AND r.kind='retry' AND r.state='admitted'
+            AND t.state='running' AND t.active_assignment_id=a.id AND t.revision=r.expected_revision+1
+            AND a.bot_id=o.coordinator_bot_id AND a.attempt=1 AND a.state='running'
+            AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0 AND m.expires_at>?1
+            AND m.allowed_side_effects=0 AND m.allowed_tools='[]' AND o.enabled=1
+            AND t.project_id=m.project_id AND m.project_id=o.project_id
+            AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
+            AND budget.policy_revision=t.policy_revision AND typeof(budget.max_worker_attempts)='integer'
+            AND budget.max_worker_attempts BETWEEN 1 AND 4
+            AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
+                       AND marker.kind='manual_dispatch_authorized' AND marker.detail=r.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id AND other.id<>a.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests n WHERE n.ticket_id=t.id AND n.state='pending')
+            AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_demand_archives d WHERE d.ticket_id=t.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_effect_receipts e WHERE e.ticket_id=t.id AND e.state!='applied'))",
         [now], |row| row.get(0),
     ).map_err(|e| e.to_string())
 }

@@ -19059,14 +19059,39 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                     }
                     call(&state, &sid, "pandacode_dispatch_workers",
                         json!({"assignments": assignments})).unwrap();
+                    let mut reviewer_sessions = std::collections::HashSet::new();
+                    let mut selected_bots = std::collections::HashSet::new();
                     for _ in 0..(direct_count + automatic) {
                         let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
                         let (run, _) = claim(&state, action);
                         assert!(run.config.reviewer_boundary,
                             "{mode}/{strategy:?}: reviewer not read-only");
+                        assert_eq!(run.config.mode, "plan");
+                        assert_eq!(run.config.reviewer_policy,
+                            Some(reviewer_security::ReviewerToolPolicy::NativeReadOnly));
+                        assert_ne!(run.config.session_id, sid);
+                        assert!(reviewer_sessions.insert(run.config.session_id.clone()),
+                            "each reviewer needs its own native session");
+                        {
+                            let store = state.store.lock().unwrap();
+                            let root = load(&store, &sid).unwrap().unwrap();
+                            let worker = root.workers.iter().find(|worker|
+                                worker.session_id == run.config.session_id).unwrap();
+                            let binding = worker.reviewer_binding.as_ref().unwrap();
+                            assert_eq!(binding.council_cycle_id,
+                                format!("{}:{}", sid, root.council_since));
+                            if let Some(bot_id) = &binding.reviewer_bot_id {
+                                assert!(selected_bots.insert(bot_id.clone()),
+                                    "a configured bot cannot count twice in a single wave");
+                            }
+                        }
                         finish(&state, &run,
                             "Independent native root reviewer report.\nCouncil score: 9.7/10", true);
                     }
+                    assert_eq!(reviewer_sessions.len(), direct_count + automatic);
+                    assert_eq!(selected_bots, (0..direct_count)
+                        .map(|index| format!("direct-{index}"))
+                        .collect::<std::collections::HashSet<_>>());
                     let settlement = dispatch_state(
                         &state, &sid, started.generation, "pandacode_finish_team",
                         json!({"summary":"Native independent reviewer callbacks finished"}),
@@ -19117,6 +19142,18 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
 
                         // A selected bot's live identity is part of the native
                         // authority, not just its persistent ID or cached score.
+                        assert!(council_requests::read_native_terminal(
+                            &store, &sid, &project, "root-matrix-task",
+                            &"0".repeat(64), &request.request_id,
+                        ).is_err(), "a different artifact cannot reuse the terminal proof");
+                        assert!(council_requests::record_native_terminal(
+                            &store, &sid, &project, "root-matrix-task",
+                            &"0".repeat(64), &request.request_id,
+                        ).is_err(), "a different artifact cannot mint another terminal result");
+                        assert_eq!(council_requests::record_native_terminal(
+                            &store, &sid, &project, "root-matrix-task",
+                            &artifact, &request.request_id,
+                        ).unwrap(), receipt);
                         let snapshot = load(&store, &sid).unwrap().unwrap();
                         for index in 0..direct_count {
                             let bot_id = format!("direct-{index}");

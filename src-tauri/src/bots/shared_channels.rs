@@ -1112,9 +1112,8 @@ pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Resu
     // Older deliveries admitted before v44 have no request and retain the
     // existing independent native/acceptance gates below.
     let issued_request: Option<String> = store.db.query_row(
-        "SELECT request_id FROM extended_council_task_requests
-         WHERE delivery_id=?1 AND session_id=?2",
-        params![delivery_id,session_id], |row| row.get(0),
+        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1",
+        [delivery_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
     if let Some(request_id) = issued_request {
         // Request IDs are not approval tokens. Deny stale or inconsistent

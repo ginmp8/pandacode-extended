@@ -1157,6 +1157,31 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
     }
     let project = f.store.session(&session_id).unwrap().project_id;
     let foreign_session = f.store.create_session(&project, "codex", "", "full").unwrap();
+    // A foreign-session pointer must not downgrade issued authority to legacy.
+    f.store.db.execute(
+        "UPDATE extended_council_task_requests SET session_id=?2 WHERE delivery_id=?1",
+        params![delivery_id, foreign_session.id],
+    ).unwrap();
+    assert_owner_denied();
+    assert!(crate::architect::council_requests::record_terminal_channel(
+        &f.store, &delivery_id, &session_id,
+    ).is_err(), "a mismatched issued request is not a legacy missing request");
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+        [&delivery_id],
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store, &session_id).unwrap(),
+        ChannelCouncilOutcome::Denied(_)),
+        "live terminal settlement must also deny a foreign request owner");
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_deliveries SET status='completed' WHERE id=?1",
+        [&delivery_id],
+    ).unwrap();
+    f.store.db.execute(
+        "UPDATE extended_council_task_requests SET session_id=?2 WHERE delivery_id=?1",
+        params![delivery_id, session_id],
+    ).unwrap();
+    assert_owner_restored();
     for (parent, child) in [(&foreign_session.id, &session_id), (&session_id, &foreign_session.id)] {
         f.store.db.execute(
             "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",

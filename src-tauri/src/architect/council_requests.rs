@@ -293,9 +293,11 @@ fn current_terminal(
 pub(crate) fn record_terminal_channel(
     store: &Store, delivery_id: &str, session_id: &str,
 ) -> Result<Option<CouncilTaskTerminalReceipt>> {
+    // An existing request with mismatched ownership must fail validation,
+    // not be mistaken for a legacy absence.
     let issued: Option<String> = store.db.query_row(
-        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1 AND session_id=?2",
-        params![delivery_id,session_id], |row| row.get(0),
+        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1",
+        [delivery_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
     let Some(request_id) = issued else { return Ok(None) };
     let expected = current_terminal(store, &request_id, delivery_id, session_id)?;

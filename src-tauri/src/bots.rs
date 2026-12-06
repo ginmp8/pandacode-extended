@@ -1402,6 +1402,17 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
     if frozen != format!("cycle:{}",team.council_since) {
         return Ok(ChannelCouncilOutcome::Waiting);
     }
+    // An issued request with a foreign session is corrupt, not a legacy
+    // delivery. Reject stale native authority before claiming settlement.
+    let issued: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM extended_council_task_requests WHERE delivery_id=?1)",
+        [&delivery_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if issued && !crate::architect::council_requests::channel_request_is_current(
+        store, &delivery_id, session_id,
+    ) {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery has a stale native task request."));
+    }
     match team.status.as_str() {
         "completed" if !crate::architect::root_session_allows_council_proof(store, &team) =>
             Ok(ChannelCouncilOutcome::Denied("Native root Council session is unavailable or revoked.")),

@@ -114,6 +114,115 @@ CREATE TRIGGER IF NOT EXISTS sa_desktop_manual_dispatch_immutable_delete
  BEGIN SELECT RAISE(ABORT,'Desktop manual authorization is immutable'); END;
 ";
 
+/// Immutable local-user authorization for exactly one selected read-only
+/// continuation from the initial native Coordinator. Legacy Demands have no row.
+pub(crate) const COORDINATOR_CONTINUATION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sa_coordinator_continuation_opt_in (
+ ticket_id TEXT PRIMARY KEY REFERENCES sa_tickets(id) ON DELETE RESTRICT,
+ initial_request_id TEXT NOT NULL UNIQUE REFERENCES sa_desktop_manual_dispatch(request_id) ON DELETE RESTRICT,
+ worker_bot_id TEXT NOT NULL,
+ authorization_id TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS sa_coordinator_continuation_immutable_update
+ BEFORE UPDATE ON sa_coordinator_continuation_opt_in
+ BEGIN SELECT RAISE(ABORT,'Coordinator continuation authorization is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_coordinator_continuation_immutable_delete
+ BEFORE DELETE ON sa_coordinator_continuation_opt_in
+ BEGIN SELECT RAISE(ABORT,'Coordinator continuation authorization is immutable'); END;
+";
+
+const COORDINATOR_NEXT_PREFIX: &str = "coordinator-next.";
+
+pub(super) fn coordinator_continuation_opted_in(store: &Store, ticket_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_coordinator_continuation_opt_in WHERE ticket_id=?1)",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+/// Called only in the original trusted manual intake transaction.
+pub(super) fn authorize_coordinator_continuation(
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+) -> Result<()> {
+    let initial = initial_manual_request(store, &ticket.id)?
+        .ok_or("Coordinator continuation requires its original manual request.")?;
+    let changed = tx.execute(
+        "INSERT INTO sa_coordinator_continuation_opt_in(ticket_id,initial_request_id,worker_bot_id,authorization_id)
+         SELECT t.id,r.id,t.worker_bot_id,m.authorization_id
+         FROM sa_tickets t JOIN sa_mandates m ON m.ticket_id=t.id
+         JOIN sa_headless_dispatch_requests r ON r.ticket_id=t.id
+         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
+         WHERE t.id=?1 AND r.id=?2 AND r.state='pending' AND r.kind='retry'
+           AND r.request_key='manual-create.initial' AND r.expected_revision=t.revision
+           AND t.state='blocked' AND t.actor='local-user' AND m.actor=t.actor
+           AND m.revoked=0 AND m.allowed_tools='[]' AND m.allowed_side_effects=0
+           AND EXISTS(SELECT 1 FROM sa_audit a WHERE a.ticket_id=t.id AND a.kind='coordinator_staged')",
+        params![ticket.id,initial.id],
+    ).map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("Coordinator continuation has no trusted initial admission.".into()); }
+    Ok(())
+}
+
+/// Derive a single deterministic intent from the original admitted Coordinator
+/// Assignment and its exact settled evidence. A subsequent Worker reservation is
+/// visible during consume, but no other attempt or WorkItem may exist.
+fn coordinator_continuation_key(
+    db: &rusqlite::Connection, ticket: &Ticket, new_assignment: Option<&str>,
+) -> Result<String> {
+    let origin: Option<(String,String)> = db.query_row(
+        "SELECT a.id,a.result
+         FROM sa_coordinator_continuation_opt_in opt
+         JOIN sa_tickets t ON t.id=opt.ticket_id AND t.worker_bot_id=opt.worker_bot_id
+         JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
+         JOIN sa_orchestrations o ON o.id=t.orchestration_id
+         JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
+         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         JOIN sa_assignments a ON a.id=initial.assignment_id AND a.ticket_id=t.id
+         WHERE t.id=?1 AND initial.request_key='manual-create.initial' AND initial.state='admitted'
+           AND initial.expected_revision+2=?2 AND a.bot_id=o.coordinator_bot_id
+           AND a.attempt=1 AND a.state='finished' AND length(trim(a.result))>0
+           AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0
+           AND m.allowed_tools='[]' AND m.allowed_side_effects=0
+           AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
+           AND t.project_id=m.project_id AND m.project_id=o.project_id AND o.enabled=1
+           AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
+                      AND proof.kind='coordinator_planned' AND proof.detail='queued')
+           AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
+                      AND marker.kind='manual_dispatch_authorized' AND marker.detail=initial.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
+                 AND other.id<>a.id AND (?3 IS NULL OR other.id<>?3))
+           AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sa_assignments worker
+                 WHERE worker.id=?3 AND worker.ticket_id=t.id AND worker.bot_id=opt.worker_bot_id
+                   AND worker.attempt=2 AND worker.state='running'))",
+        params![ticket.id,ticket.revision,new_assignment], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let (assignment, evidence) = origin.ok_or("Original Coordinator continuation authority changed.")?;
+    if ticket.evidence.as_deref() != Some(evidence.as_str()) || super::structured_coordinator_advice(&evidence) {
+        return Err("Coordinator continuation requires exact original unstructured advice.".into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(assignment.as_bytes());
+    hash.update([0u8]);
+    hash.update(evidence.as_bytes());
+    Ok(format!("{COORDINATOR_NEXT_PREFIX}{:x}", hash.finalize()))
+}
+
+pub(super) fn enqueue_coordinator_continuation(
+    store: &Store, tx: &Transaction<'_>, ticket_id: &str, now: i64,
+) -> Result<()> {
+    let ticket = get_ticket(store, ticket_id)?;
+    let key = coordinator_continuation_key(tx, &ticket, None)?;
+    let request = enqueue_in_transaction(store, tx, ticket_id, ticket.revision, &key, now, Some(ticket_id))?;
+    if request.state != "pending" { return Err("Coordinator continuation already settled.".into()); }
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         VALUES(?1,'coordinator_continuation_queued',?2,?3)",
+        params![ticket_id,request.id,now],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Database-local pause authority shared by Desktop and detached hosts.
 /// NULL is the legacy state: use the existing local feature control until
 /// the first explicit pause/resume operation records a durable decision.
@@ -819,6 +928,9 @@ fn enqueue_mode(
     }
     let tx = Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    if key.starts_with(COORDINATOR_NEXT_PREFIX) {
+        return Err("This request key namespace is reserved for native Coordinator continuation.".into());
+    }
     if key.starts_with("plan-next.") || key.starts_with("plan-retry.")
         || (key.starts_with("plan-create.") && by_key(store,ticket_id,key)?.is_none()) {
         return Err("This request key namespace is reserved for native plan operations.".into());
@@ -1436,7 +1548,10 @@ pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<
             OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch d
                       WHERE d.request_id=sa_headless_dispatch_requests.id)
              OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
-                      WHERE d.request_id=sa_headless_dispatch_requests.id))
+                      WHERE d.request_id=sa_headless_dispatch_requests.id)
+             OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
+                 EXISTS(SELECT 1 FROM sa_coordinator_continuation_opt_in c
+                     WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id)))
          ORDER BY created_at,id LIMIT 200"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], row).map_err(|e| e.to_string())?;
@@ -1577,6 +1692,17 @@ pub(super) fn consume(
         return Err("Headless dispatch request is stale, expired or bound to a different Demand.".into());
     }
     require_current_initial_source_dispatch(tx, request, ticket)?;
+    let continuation_bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+         AND kind='coordinator_continuation_queued' AND detail=?2)",
+        params![ticket.id,request.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if request.request_key.starts_with(COORDINATOR_NEXT_PREFIX) || continuation_bound {
+        if expected_kind != "coordinated" || coordinator_continuation_key(tx, ticket, Some(assignment_id))? != request.request_key {
+            return Err("Coordinator continuation request identity changed.".into());
+        }
+        if !continuation_bound { return Err("Coordinator continuation receipt missing.".into()); }
+    }
     if request.request_key == MANUAL_INITIAL_KEY {
         let authorized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1

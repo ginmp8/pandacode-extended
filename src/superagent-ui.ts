@@ -1514,7 +1514,8 @@ let demandArchived = false;
       '<button class="primary-button" type="submit"' + (manualAdmissionReady ? '' : ' disabled') +
       '>' + (demandPreflight?.canStageBlocked && preflightCurrent
         ? 'Submit busy Demand' : 'Dispatch manually') + '</button>' +
-      (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' : '') + '</form>' +
+      (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' +
+        (demandMode === 'coordinated' ? '<button type="submit" data-sa-continue-coordinator>Queue and continue read-only Worker</button>' : '') : '') + '</form>' +
       (chosen.enabled && !manualAdmissionReady
         ? '<p role="status">Review an eligible native read-only preflight before dispatch. ' +
           'Changes to the objective, role, attempt ceiling or Team policy require a new review.</p>'
@@ -4777,9 +4778,12 @@ let demandArchived = false;
       });
     }
     if (form.dataset.saForm === 'run') {
-      const queue = (event as SubmitEvent).submitter?.hasAttribute('data-sa-queue-manual') === true;
+      const submitter = (event as SubmitEvent).submitter;
+      const continueAfterCoordinator = submitter?.hasAttribute('data-sa-continue-coordinator') === true;
+      const queue = continueAfterCoordinator || submitter?.hasAttribute('data-sa-queue-manual') === true;
       const selectedConfig = current(), objective = String(data.get('objective') ?? '').trim();
       const coordinated = data.get('mode') !== 'direct';
+      if (continueAfterCoordinator && !coordinated) return;
       const isMulti=(selectedConfig?.workerCount ?? 1)>1;
       const workerId=isMulti ? selectedDemandWorkerId : selectedConfig?.workerBotId ?? '';
       const command = coordinated ? 'superagent_submit_coordinated'
@@ -4811,6 +4815,7 @@ let demandArchived = false;
           : '? Native admission will recheck scope and availability.') +
         (limit === null ? '' : ' Worker attempt ceiling: ' + limit + '.') +
         ' Authorization lifetime: ' + (duration ?? 240) + ' minutes, including queue and review.' +
+        (continueAfterCoordinator ? ' After successful plain-text Coordinator advice, authorize one read-only continuation to the selected Worker. Structured plans and final evidence still require explicit review.' : '') +
         ' No write grant is issued.', async () => {
         if (selected !== selectedConfig.id || demandPreflight !== reviewed ||
             (isMulti && selectedDemandWorkerId !== workerId) ||
@@ -4856,6 +4861,7 @@ let demandArchived = false;
         const admitted = queue
           ? await call<Ticket>('superagent_queue_manual_demand', {input:{
             ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit, ...durationOption,
+            ...(continueAfterCoordinator ? {continueAfterCoordinator:true} : {}),
           }})
           : limit === null && duration === null ? await call<Ticket>(command, admission)
           : await call<Ticket>('superagent_submit_bounded', {input:{

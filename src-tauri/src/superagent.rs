@@ -2717,7 +2717,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>), ManualDesktop(i64, Option<i64>) }
+enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>), ManualDesktop(i64, Option<i64>, bool) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -4387,8 +4387,12 @@ fn admit_role_with_observed_issue(
     intake: (Option<&events::ObservedIssueSelection>, ObservedDispatch),
 ) -> Result<(Ticket, bool)> {
     let (selection, dispatch_observed) = intake;
+    let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true));
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision,
         requested_worker_attempt_limit, requested_duration_minutes } = options;
+    if continue_after_coordinator && (!coordinate || selected_worker_id.is_none()) {
+        return Err("Coordinator continuation requires an explicitly selected read-only Worker.".into());
+    }
     if requested_worker_attempt_limit.is_some()
         && (selection.is_some() || headless_staging || expected_team_revision.is_none()
             || dispatch_observed != ObservedDispatch::StageOnly)
@@ -4406,7 +4410,7 @@ fn admit_role_with_observed_issue(
         }
     }
     let requested_limit = match dispatch_observed {
-        ObservedDispatch::ManualServe(_, limit) | ObservedDispatch::ManualDesktop(_, limit) => limit,
+        ObservedDispatch::ManualServe(_, limit) | ObservedDispatch::ManualDesktop(_, limit, _) => limit,
         _ => requested_worker_attempt_limit,
     };
     if matches!(dispatch_observed, ObservedDispatch::ManualServe(..) | ObservedDispatch::ManualDesktop(..))
@@ -4466,6 +4470,9 @@ fn admit_role_with_observed_issue(
         }
         if selection.is_none() {
             let original = headless_dispatch::initial_manual_request(store, &ticket.id)?;
+            if headless_dispatch::coordinator_continuation_opted_in(store, &ticket.id)? != continue_after_coordinator {
+                return Err("Manual request key cannot change its original Coordinator continuation authorization.".into());
+            }
             let original_limit: Option<String> = tx.query_row(
                 "SELECT detail FROM sa_audit WHERE ticket_id=?1
                  AND kind='manual_demand_attempt_limit' ORDER BY id LIMIT 1",
@@ -4494,7 +4501,7 @@ fn admit_role_with_observed_issue(
                 }
             }
             let same_authority = match dispatch_observed {
-                ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _) => {
+                ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _, _) => {
                     let admitted_revision: i64 = tx.query_row(
                         "SELECT policy_revision FROM sa_tickets WHERE id=?1",
                         [&ticket.id], |row| row.get(0),
@@ -4582,7 +4589,7 @@ fn admit_role_with_observed_issue(
     if expected_team_revision.is_some_and(|revision| revision != config.policy_revision) {
         return Err("Team revision changed; review the current policy before admitting this Demand.".into());
     }
-    if let ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _) = dispatch_observed {
+    if let ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _, _) = dispatch_observed {
         if config.policy_revision != revision {
             return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
         }
@@ -4694,6 +4701,10 @@ fn admit_role_with_observed_issue(
         ObservedDispatch::ManualServe(..) | ObservedDispatch::ManualDesktop(..) => {
             headless_dispatch::enqueue_initial_manual(store, &tx, &ticket,
                 matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
+            if continue_after_coordinator {
+                headless_dispatch::authorize_coordinator_continuation(store, &tx, &ticket)?;
+                coordinator_capability_packet(store, &ticket)?;
+            }
         }
         ObservedDispatch::Serve | ObservedDispatch::Desktop => {
             headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
@@ -5837,6 +5848,23 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
             ).map_err(|e|e.to_string())?;
         } else {
             tx.execute_batch("RELEASE sa_failure_continuation").map_err(|e|e.to_string())?;
+        }
+    }
+    if next == "queued" && coordinator && !structured
+        && headless_dispatch::coordinator_continuation_opted_in(store, &task_id)?
+    {
+        // Settlement and the new bounded intent share this transaction. If
+        // capacity or authority changed, retain the settled plan for manual review.
+        tx.execute_batch("SAVEPOINT sa_coordinator_continuation").map_err(|e| e.to_string())?;
+        if headless_dispatch::enqueue_coordinator_continuation(store, &tx, &task_id, now).is_err() {
+            tx.execute_batch("ROLLBACK TO sa_coordinator_continuation; RELEASE sa_coordinator_continuation")
+                .map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                VALUES(?1,'coordinator_continuation_paused',
+                'Native continuation unavailable; explicit dispatch review required',?2)",
+                params![task_id,now]).map_err(|e| e.to_string())?;
+        } else {
+            tx.execute_batch("RELEASE sa_coordinator_continuation").map_err(|e| e.to_string())?;
         }
     }
     if authorized && oversized_plan {
@@ -7334,10 +7362,13 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
         "workers": candidates,
         "unavailableWorkers": unavailable,
     });
-    let packet = format!(
+    let mut packet = format!(
         "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Never route to unavailableWorkers. Assigned Skill IDs do not prove invocation. A matching admitted reference bundle is only a current bounded preflight, not provider execution or tool eligibility; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
         initial_manual_packet(ticket, true), context,
     );
+    if headless_dispatch::coordinator_continuation_opted_in(store, &ticket.id)? {
+        packet.push_str("\n\nThe operator authorized one read-only continuation to the already selected Worker. For a single advisory assignment, give plain-text advice for that Worker only. Structured dependency proposals still require explicit review. No write grant or final acceptance is implied.");
+    }
     // The native gateway truncates messages at 32 Ki characters. Enforce a
     // stricter byte bound so neither metadata nor the scope reminder is lost.
     if packet.len() > 32 * 1024 {
@@ -7553,6 +7584,8 @@ pub struct BoundedManualDemandInput {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueuedManualDemandInput {
+    #[serde(default)]
+    continue_after_coordinator: bool,
     orchestration_id: String,
     objective: String,
     request_key: String,
@@ -7569,7 +7602,7 @@ fn queue_desktop_manual_demand(store: &mut Store, input: &QueuedManualDemandInpu
         ManualAdmissionOptions { requested_duration_minutes: input.max_duration_minutes, requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: input.coordinated, headless_staging: true,
             selected_worker_id: Some(&input.worker_bot_id) },
-        (None, ObservedDispatch::ManualDesktop(input.expected_team_revision, input.max_worker_attempts)),
+        (None, ObservedDispatch::ManualDesktop(input.expected_team_revision, input.max_worker_attempts, input.continue_after_coordinator)),
     )?;
     debug_assert!(!launched);
     Ok(ticket)
@@ -9922,6 +9955,83 @@ mod tests {
     }
 
     #[test]
+    fn native_coordinator_continuation_is_opt_in_and_consumed_once() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let mut input = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+            request_key: "coordinator-continuation".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+            max_duration_minutes: None, continue_after_coordinator: true,
+        };
+        let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+        input.continue_after_coordinator = false;
+        assert!(queue_desktop_manual_demand(&mut store, &input).is_err());
+        input.continue_after_coordinator = true;
+        let initial = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+        prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &session, true, "Inspect the tests").unwrap());
+        assert!(!on_run_finished(&store, &session, true, "Duplicate callback").unwrap());
+        let queued = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(queued.state, "queued");
+        let requests = headless_dispatch::pending_for_host(&store, true).unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].clone();
+        assert_eq!(request.expected_revision, queued.revision);
+        assert!(request.request_key.starts_with("coordinator-next."));
+        assert!(headless_dispatch::enqueue(&store, &ticket.id, queued.revision,
+            "coordinator-next.forged").is_err());
+        assert!(prepare_coordinated_worker_with_request(&mut store, &ticket.id,
+            queued.revision, true, Some(&request)).is_err());
+        let path = store.path.clone();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap()[0].id, request.id);
+        // The current Ticket and original Coordinator evidence must agree with
+        // the exact native key; a changed result must not reserve a Worker.
+        store.db.execute("UPDATE sa_tickets SET evidence='changed' WHERE id=?1", [&ticket.id]).unwrap();
+        assert!(prepare_coordinated_worker_with_request(&mut store, &ticket.id,
+            queued.revision, false, Some(&request)).is_err());
+        store.db.execute("UPDATE sa_tickets SET evidence='Inspect the tests' WHERE id=?1", [&ticket.id]).unwrap();
+        let (running, _, recipient, _) = prepare_coordinated_worker_with_request(
+            &mut store, &ticket.id, queued.revision, false, Some(&request)).unwrap();
+        assert_eq!(recipient, "worker");
+        assert_eq!(running.state, "running");
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        assert!(prepare_coordinated_worker_with_request(&mut store, &ticket.id,
+            queued.revision, false, Some(&request)).is_err());
+        let worker = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &worker).unwrap().is_some());
+        assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        assert!(on_run_finished(&store, &worker, true, "Worker evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+        assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn native_coordinator_continuation_never_dispatches_structured_or_legacy_advice() {
+        for (opt_in, advice) in [(false, "Inspect the tests"), (true, "[{\"requestKey\":\"review\"}]")] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let input = QueuedManualDemandInput {
+                orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+                request_key: "manual-review".into(), expected_team_revision: cfg.policy_revision,
+                worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+                max_duration_minutes: None, continue_after_coordinator: opt_in,
+            };
+            let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+            let initial = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+            prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(on_run_finished(&store, &session, true, advice).unwrap());
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "queued");
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn desktop_manual_queue_respects_lease_and_original_authority() {
         let mut store = fixture();
         let cfg = enabled(&store);
@@ -9930,6 +10040,7 @@ mod tests {
         let mut input = QueuedManualDemandInput {
             orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
             request_key: "desktop-worker".into(), expected_team_revision: cfg.policy_revision,
+            continue_after_coordinator: false,
             worker_bot_id: "worker".into(), coordinated: false, max_worker_attempts: Some(1), max_duration_minutes: None,
         };
         let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
@@ -9967,6 +10078,7 @@ mod tests {
         let mut input = QueuedManualDemandInput {
             orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
             request_key: "duration-desktop".into(), expected_team_revision: cfg.policy_revision,
+            continue_after_coordinator: false,
             worker_bot_id: "worker".into(), coordinated: false, max_worker_attempts: None,
             max_duration_minutes: Some(0),
         };
@@ -10019,6 +10131,7 @@ mod tests {
         let input = QueuedManualDemandInput {
             orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
             request_key: "desktop-rollback".into(), expected_team_revision: cfg.policy_revision,
+            continue_after_coordinator: false,
             worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: None, max_duration_minutes: None,
         };
         assert!(queue_desktop_manual_demand(&mut store, &input).is_err());

@@ -12,6 +12,9 @@ pub(crate) const KEY_CHANGED: &str = "The relay has another key for this device.
 /// Also the relay summary's last error for a challenged live connection (no `/`: diagnostics
 /// would scrub it as a path).
 pub(crate) const BLOCKED: &str = "The relay was blocked by a Cloudflare challenge. Try another network or turn off your VPN; details are in Settings → Remote access → Diagnostics.";
+/// A stable native timeout message consumed by the relay setup UI.
+pub(crate) const TIMED_OUT: &str = "The relay did not answer in time.";
+const UNREACHABLE: &str = "Could not reach the relay. Check your connection.";
 const GITHUB: &str = "https://github.com";
 const LIMIT: usize = 1024 * 1024;
 
@@ -87,19 +90,27 @@ pub(crate) async fn relay(build: &Build, token: &str, method: reqwest::Method, p
 }
 
 async fn request(build: &Build, token: Option<&str>, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
-    let mut request = http::client(Duration::from_secs(20))?.request(method, format!("{}{path}", build.relay));
+    request_with_timeout(build, token, method, path, body, Duration::from_secs(20)).await
+}
+
+async fn request_with_timeout(build: &Build, token: Option<&str>, method: reqwest::Method, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
+    let mut request = http::client(timeout)?.request(method, format!("{}{path}", build.relay));
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
     if let Some(body) = body {
         request = request.header("Content-Type", "application/json").body(body.to_string());
     }
-    let response = request.send().await.map_err(|e| if e.is_timeout() { "The relay did not answer in time.".to_string() } else { "Could not reach the relay. Check your connection.".to_string() })?;
+    let mut response = request.send().await.map_err(|e| if e.is_timeout() { TIMED_OUT } else { UNREACHABLE })?;
     let status = response.status().as_u16();
     let challenged = response.headers().contains_key("cf-mitigated");
-    let bytes = response.bytes().await.map_err(|_| "The relay's response was cut off.")?;
-    if bytes.len() > LIMIT {
-        return Err("The relay sent a response that is too large.".into());
+    // Enforce the decoded body budget before appending each chunk, not after buffering the response.
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "The relay's response was cut off.")? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err("The relay sent a response that is too large.".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     match status {
@@ -120,6 +131,16 @@ mod tests {
 
     /// A loopback relay answering every request with `head` and a JSON error body.
     async fn relay_answering(head: &'static str) -> Build {
+        relay_answering_with_body(head, br#"{"error":"edge said no"}"#.to_vec()).await
+    }
+
+    async fn relay_answering_with_body(head: &'static str, body: Vec<u8>) -> Build {
+        let mut reply = format!("{head}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(&body);
+        relay_answering_raw(reply).await
+    }
+
+    async fn relay_answering_raw(reply: Vec<u8>) -> Build {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -133,11 +154,48 @@ mod tests {
                         Ok(n) => request.extend_from_slice(&buf[..n]),
                     }
                 }
-                let body = r#"{"error":"edge said no"}"#;
-                let _ = stream.write_all(format!("{head}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = stream.write_all(&reply).await;
             }
         });
         Build { relay: format!("http://127.0.0.1:{port}"), client_id: "test".into() }
+    }
+
+    #[tokio::test]
+    async fn relay_timeout_keeps_the_setup_ui_error_contract() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let build = Build { relay: format!("http://127.0.0.1:{port}"), client_id: "test".into() };
+        let error = request_with_timeout(&build, Some("token"), reqwest::Method::GET, "/v1/devices", None, Duration::from_millis(100)).await.unwrap_err();
+        peer.abort();
+        assert_eq!(error, TIMED_OUT);
+    }
+
+    #[tokio::test]
+    async fn relay_response_stays_within_body_budget() {
+        let mut body = vec![b' '; LIMIT];
+        body[..2].copy_from_slice(b"{}");
+        let build = relay_answering_with_body("HTTP/1.1 200 OK", body.clone()).await;
+        assert_eq!(relay(&build, "token", reqwest::Method::GET, "/v1/devices").await.unwrap(), json!({}));
+        body.push(b' ');
+        let build = relay_answering_with_body("HTTP/1.1 200 OK", body).await;
+        assert_eq!(relay(&build, "token", reqwest::Method::GET, "/v1/devices").await.unwrap_err(), "The relay sent a response that is too large.");
+    }
+
+    #[tokio::test]
+    async fn oversized_relay_body_is_rejected_before_waiting_for_its_end() {
+        let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for size in [LIMIT / 2, LIMIT / 2 + 1] {
+            reply.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            reply.resize(reply.len() + size, b' ');
+            reply.extend_from_slice(b"\r\n");
+        }
+        // No final chunk: the reader must apply the size cap before inspecting the end.
+        let build = relay_answering_raw(reply).await;
+        assert_eq!(relay(&build, "token", reqwest::Method::GET, "/v1/devices").await.unwrap_err(), "The relay sent a response that is too large.");
     }
 
     #[tokio::test]

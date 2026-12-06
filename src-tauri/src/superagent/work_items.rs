@@ -1170,7 +1170,11 @@ pub(super) fn dependencies_have_evidence(store: &Store, ticket_id: &str, item_id
          LEFT JOIN sa_work_item_attempts b ON b.assignment_id=v.assignment_id
            AND b.item_id=w.id AND b.ticket_id=w.ticket_id
          LEFT JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
-           AND a.state='finished' AND length(trim(a.result))>0",
+           AND a.state='finished' AND length(trim(a.result))>0
+           AND EXISTS(SELECT 1 FROM sa_assignment_worker_authority authority
+                          WHERE authority.assignment_id=a.id AND authority.worker_bot_id=a.bot_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_routes route
+                          WHERE route.item_id=w.id AND route.worker_bot_id<>a.bot_id)",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![ticket_id, item_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
@@ -1575,6 +1579,20 @@ mod headless_tests {
         store.db.execute(
             "UPDATE sa_assignments SET result='First evidence' WHERE session_id=?1", [&first_session],
         ).unwrap();
+        // The accepted bytes are still present, but a restored Assignment
+        // now claims another bot. Historical evidence must retain its
+        // immutable Worker authority even when the final item is independent.
+        store.db.execute(
+            "UPDATE sa_assignments SET bot_id='router' WHERE session_id=?1", [&first_session],
+        ).unwrap();
+        assert!(superagent::accepted_work_item_evidence(&store, &ticket.id, &accepted_item.id)
+            .unwrap().is_none());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("An accepted WorkItem has no correlated native evidence"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        store.db.execute(
+            "UPDATE sa_assignments SET bot_id='worker' WHERE session_id=?1", [&first_session],
+        ).unwrap();
         // Even with all individual result digests intact, an already accepted
         // branch with a missing or cyclic predecessor is not a valid delivery.
         // First prove the live schema rejects mutation. Only the disposable
@@ -1794,12 +1812,28 @@ mod headless_tests {
         assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
         store.db.execute("UPDATE sa_assignments SET result='Root evidence' WHERE id=?1", [root_attempt]).unwrap();
 
+        // A matching digest cannot authorize an Assignment whose historical
+        // Worker identity no longer matches the immutable native receipt.
+        store.db.execute("UPDATE sa_assignments SET bot_id='router' WHERE id=?1", [root_attempt]).unwrap();
+        assert!(superagent::next_work_item(&store, &ticket.id).is_err());
+        assert!(superagent::retry_blocked_at_revision(
+            &mut store, &ticket.id, blocked.revision, false,
+        ).is_err());
+        assert_eq!(superagent::assignments(&store, &ticket.id, 100).unwrap().len(), 2);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+        store.db.execute("UPDATE sa_assignments SET bot_id='worker' WHERE id=?1", [root_attempt]).unwrap();
+
         // The same ancestor can disappear after admission. Verify is an
         // intermediate item, so the final-demand evidence check is not enough.
         superagent::retry_blocked_at_revision(&mut store, &ticket.id, blocked.revision, false).unwrap();
         let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
         assert!(superagent::on_run_finished(&store, &session, true, "Verification evidence").unwrap());
         let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        store.db.execute("UPDATE sa_assignments SET bot_id='router' WHERE id=?1", [root_attempt]).unwrap();
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
+            .contains("WorkItem dependency has no correlated native evidence"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        store.db.execute("UPDATE sa_assignments SET bot_id='worker' WHERE id=?1", [root_attempt]).unwrap();
         store.db.execute("UPDATE sa_assignments SET result='' WHERE id=?1", [root_attempt]).unwrap();
         assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
             .contains("WorkItem dependency has no correlated native evidence"));

@@ -7658,6 +7658,10 @@ fn accepted_work_item_evidence(
          JOIN sa_assignments a ON a.id=b.assignment_id AND a.ticket_id=b.ticket_id
          WHERE w.id=?1 AND w.ticket_id=?2 AND a.state='finished'
            AND length(trim(a.result))>0
+           AND EXISTS(SELECT 1 FROM sa_assignment_worker_authority authority
+                          WHERE authority.assignment_id=a.id AND authority.worker_bot_id=a.bot_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_routes route
+                          WHERE route.item_id=w.id AND route.worker_bot_id<>a.bot_id)
            AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)",
         params![item_id,ticket_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional().map_err(|e| e.to_string())?;

@@ -1,4 +1,4 @@
-import { expect, test as base, type Page, type Locator } from '@playwright/test';
+import { expect, test, type Page, type Locator } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
 import { replaceEditor } from './file-editor-helper';
 
@@ -30,7 +30,7 @@ async function disk(page: Page, command: string, args: Record<string, unknown>) 
     return preview.invoke(command, args);
   }, { command, args: { ...workspace, ...args } });
 }
-const test = base.extend<{ explorerReady: void }>({
+const workspaceTest = test.extend<{ explorerReady: void }>({
   // Isolate preview startup from the polling scenario's existing deadline.
   explorerReady: [async ({ page }, use) => {
     await page.goto('/');
@@ -40,7 +40,7 @@ const test = base.extend<{ explorerReady: void }>({
   }, { auto: true, timeout: 30_000 }],
 });
 
-test('file explorer: right panel keeps the current project available with mouse and keyboard disclosure', async ({ page }) => {
+workspaceTest('file explorer: right panel keeps the current project available with mouse and keyboard disclosure', async ({ page }) => {
   await expect(page.locator('#workspace-sidebar').getByRole('region', { name: 'File explorer', exact: true })).toHaveCount(0);
   await expect(explorer(page).locator('.file-folder-path>span')).toHaveText('orbit');
   await expect(page.getByRole('button', { name: 'Toggle file explorer', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -62,7 +62,7 @@ test('file explorer: right panel keeps the current project available with mouse 
   await expect(item(page, 'README.md')).toBeVisible();
 });
 
-test('file explorer: creates, edits, renames and deletes nested files and folders', async ({ page }) => {
+workspaceTest('file explorer: creates, edits, renames and deletes nested files and folders', async ({ page }) => {
   await explorer(page).getByRole('button', { name: 'New folder', exact: true }).click();
   await submitName(page, 'scratch');
   await menu(page, item(page, 'scratch'), 'New File');
@@ -83,7 +83,7 @@ test('file explorer: creates, edits, renames and deletes nested files and folder
   await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
 });
 
-test('file explorer: rejects duplicate names and traversal without dismissing the dialog', async ({ page }) => {
+workspaceTest('file explorer: rejects duplicate names and traversal without dismissing the dialog', async ({ page }) => {
   await menu(page, item(page, 'README.md'), 'New File');
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('README.md');
@@ -94,7 +94,7 @@ test('file explorer: rejects duplicate names and traversal without dismissing th
   await expect(dialog.getByRole('alert')).toContainText('single file or folder name');
 });
 
-test('file explorer: preserves unsaved edits across file tabs and rejects stale saves', async ({ page }) => {
+workspaceTest('file explorer: preserves unsaved edits across file tabs and rejects stale saves', async ({ page }) => {
   await item(page, 'README.md').click();
   await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   const original = await disk(page, 'read_file', { path: 'README.md' });
@@ -113,7 +113,7 @@ test('file explorer: preserves unsaved edits across file tabs and rejects stale 
   await expect(page.locator('#file-panel [contenteditable="true"]')).toContainText('External edit');
 });
 
-test('file explorer: auto-refreshes new, changed and deleted files on disk', async ({ page }) => {
+workspaceTest('file explorer: auto-refreshes new, changed and deleted files on disk', async ({ page }) => {
   await disk(page, 'manage_workspace_entry', { action: 'new-file', path: 'external.txt' });
   await expect(item(page, 'external.txt')).toBeVisible();
   await item(page, 'external.txt').click();
@@ -125,7 +125,7 @@ test('file explorer: auto-refreshes new, changed and deleted files on disk', asy
   await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
 });
 
-test('file explorer: dirty files cannot be renamed or deleted from their folder', async ({ page }) => {
+workspaceTest('file explorer: dirty files cannot be renamed or deleted from their folder', async ({ page }) => {
   await item(page, 'src').click();
   await item(page, 'main.ts').click();
   await replaceEditor(page, 'src/main.ts', 'unsaved');
@@ -135,7 +135,7 @@ test('file explorer: dirty files cannot be renamed or deleted from their folder'
   await expect(item(page, 'main.ts')).toBeVisible();
 });
 
-test('file explorer: inspector shares explorer actions and supports the keyboard menu', async ({ page }) => {
+workspaceTest('file explorer: inspector shares explorer actions and supports the keyboard menu', async ({ page }) => {
   const row = item(page, 'README.md');
   await row.focus(); await row.press('Shift+F10');
   await expect(page.getByRole('menuitem', { name: 'Copy Path', exact: true })).toBeVisible();
@@ -149,7 +149,7 @@ test('file explorer: inspector shares explorer actions and supports the keyboard
   await expect(page.getByRole('menuitem', { name: 'New Folder', exact: true })).toBeVisible();
 });
 
-test('file explorer: switching projects shows only the active checkout', async ({ page }) => {
+workspaceTest('file explorer: switching projects shows only the active checkout', async ({ page }) => {
   await disk(page, 'manage_workspace_entry', { action: 'new-file', path: 'only-in-orbit.txt' });
   await expect(item(page, 'only-in-orbit.txt')).toBeVisible();
   await page.locator('.task-item[data-id="session-4"]').click();
@@ -163,23 +163,17 @@ test('file explorer: switching projects shows only the active checkout', async (
   await expect(item(page, 'only-in-orbit.txt')).toBeVisible();
 });
 
-/** Counts the poll's IPC (`list_files` for the tree, `workspace_file_stamp` for the file on screen) by patching the preview's
- * command switch, as `observeWorktreeCommands` in ui.spec.ts does. */
+/** Counts actual file-poll IPC in the preview without rewriting a Vite response on reload. */
 async function countPolls(page: Page): Promise<() => Promise<number>> {
-  await page.route('**/src/preview.ts*', async route => {
-    const response = await route.fetch();
-    const marker = /switch\s*\(command\)\s*\{/, source = await response.text();
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `if (command === 'list_files' || command === 'workspace_file_stamp') window.__filePolls = (window.__filePolls ?? 0) + 1;
-      switch (command) {`) + '\nwindow.__pandacodePreviewUrl = import.meta.url;\n';
-    await route.fulfill({ response, body });
-  });
-  await page.reload();
-  // The reload restores the open Files panel; let it draw (or settle closed) before toggling it.
-  await expect(item(page, 'README.md').or(page.locator('#files-toggle[aria-pressed="false"]'))).toBeVisible();
-  await showExplorer(page);
+  await page.addInitScript(() => { (window as any).__filePolls = 0; });
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  // The toolbar renders before boot restores the selected thread.
+  await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled({ timeout: 15_000 });
+  const toggle = page.getByRole('button', { name: 'Toggle file explorer', exact: true });
+  if (await toggle.getAttribute('aria-pressed') === 'false') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(item(page, 'README.md')).toBeVisible();
-  return () => page.evaluate(() => (window as any).__filePolls as number ?? 0);
+  return () => page.evaluate(() => (window as any).__filePolls as number);
 }
 /** ms between two consecutive poll reads, timed from one of the poll's own reads (never from a test step). */
 async function readGap(polls: () => Promise<number>, within: number, why: string): Promise<number> {
@@ -449,7 +443,7 @@ test('file explorer: read-only tools and stdout-only Command snapshots keep the 
   const sessionId = await page.locator('#prompt').getAttribute('data-session-id');
   // Time and count in the page: slow driver round trips must not add whole poll ticks to the measurement.
   const reads = await page.evaluate(async sessionId => {
-    const w = window as any, preview = await import(w.__pandacodePreviewUrl);
+    const w = window as any, preview = await import('/src/preview.ts');
     const count = () => w.__filePolls as number;
     const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
     const tool = (name: string) => w.__previewEmit('agent-event', { sessionId, kind: 'tool', text: name, tool: { id: name, name, status: 'completed', input: '', output: '' } });

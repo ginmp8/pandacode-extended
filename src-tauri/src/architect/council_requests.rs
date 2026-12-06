@@ -288,10 +288,16 @@ pub(crate) fn channel_request_is_current(store: &Store, delivery_id: &str, sessi
 /// Before starting or issuing a native child reviewer, revalidate the durable
 /// request while the delivery is still active. An ordinary direct task or a
 /// historical unmarked Channel delivery keeps its existing admission path.
+/// Find a modern delivery by any surviving native owner link: changing its
+/// mutable session pointer must not make the originally admitted task ordinary.
 pub(super) fn require_active_channel_request(store: &Store, session_id: &str) -> Result<()> {
     let mut query = store.db.prepare(
         "SELECT d.id FROM bot_shared_channel_deliveries d
-         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')
+         WHERE d.status IN ('queued','in_progress')
+         AND (d.session_id=?1
+              OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id AND r.session_id=?1)
+              OR EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=?1 AND t.channel_id='desktop'
+                        AND t.external_id='channel-council:' || d.id))
          AND (EXISTS(SELECT 1 FROM extended_council_task_request_required r WHERE r.delivery_id=d.id)
               OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id))
          LIMIT 2",

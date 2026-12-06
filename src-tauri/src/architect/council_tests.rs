@@ -19721,8 +19721,7 @@ fn nested_channel_requires_current_request_before_child_reservation_and_leaf_aut
             terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shutdown: std::sync::atomic::AtomicU8::new(0),
         };
-        assert!(start_state(&state, &sid, &prompt, None, None).err()
-            .expect("stale Channel workspace must deny child reservation").contains("council_task_stale"));
+        assert!(start_state(&state, &sid, &prompt, None, None).expect_err("stale Channel workspace must deny child reservation").contains("council_task_stale"));
         {
             let store = state.store.lock().unwrap();
             let count: i64 = store.db.query_row(
@@ -19849,8 +19848,7 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                     let store = state.store.lock().unwrap();
                     store.relink_project(&project.id, &foreign).unwrap();
                 }
-                assert!(start_state(&state, &sid, &prompt, None, None).err()
-                    .expect("a stale workspace must not start a native Council")
+                assert!(start_state(&state, &sid, &prompt, None, None).expect_err("a stale workspace must not start a native Council")
                     .contains("council_task_stale"));
                 {
                     let store = state.store.lock().unwrap();
@@ -19859,6 +19857,36 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                     assert!(unchanged.workers.is_empty());
                     store.relink_project(&project.id, &directory).unwrap();
                     assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                }
+                // The original isolated session must not become an ordinary
+                // task when the active delivery's mutable owner is redirected.
+                let substitute = {
+                    let store = state.store.lock().unwrap();
+                    let substitute = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+                    store.db.execute(
+                        "UPDATE bot_shared_channel_deliveries SET session_id=?2 WHERE id=?1",
+                        rusqlite::params![&delivery_id, &substitute.id],
+                    ).unwrap();
+                    assert!(council_requests::require_active_channel_request(&store, &sid)
+                        .unwrap_err().contains("council_task_stale"));
+                    assert!(council_requests::require_active_channel_request(&store, &substitute.id)
+                        .unwrap_err().contains("council_task_stale"));
+                    substitute
+                };
+                assert!(start_state(&state, &sid, &prompt, None, None)
+                    .expect_err("redirected Channel delivery must not start the original Council")
+                    .contains("council_task_stale"));
+                {
+                    let store = state.store.lock().unwrap();
+                    let unchanged = load(&store, &sid).unwrap().unwrap();
+                    assert_eq!(unchanged.council_since, 0);
+                    assert!(unchanged.workers.is_empty());
+                    store.db.execute(
+                        "UPDATE bot_shared_channel_deliveries SET session_id=?2 WHERE id=?1",
+                        rusqlite::params![&delivery_id, &sid],
+                    ).unwrap();
+                    assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                    assert!(council_requests::require_active_channel_request(&store, &substitute.id).is_ok());
                 }
                 let (started, _) = start_state(&state, &sid, &prompt, None, None).unwrap();
                 let assignments = criteria.iter().map(|(id, lens, _, _)| {

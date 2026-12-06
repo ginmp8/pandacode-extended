@@ -1969,7 +1969,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 39] = [
+    const DESKTOP_ONLY: &[&str] = &[
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -2008,7 +2008,8 @@ fn web_blocked_command(command: &str) -> bool {
         "open_external_url",
         "save_debug_bundle",
         "take_pending_deep_link",
-        // Host CLI installation belongs to the desktop; the gh probe returns the executable path.
+        // Host CLI installation belongs to the desktop. The gh installer probe also
+        // returns the host executable path; tabs can use github_status for the integration.
         "gh_status",
         "gh_install",
         "simulator_axe_install",

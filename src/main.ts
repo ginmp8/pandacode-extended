@@ -731,6 +731,7 @@ const fileExplorer = createFileExplorer({
   },
   created: (context, parent) => { if (parent && context.projectId === state.projectId && (context.sessionId ?? '') === state.sessionId) state.openFolders.add(parent); },
   hasChanges: (context, path) => fileTabs.hasChanges(context, path),
+  isCurrent: context => context.projectId === state.projectId && (context.sessionId ?? '') === state.sessionId && !state.sharedChannelId && !session()?.remoteDevice,
   refresh: async () => { fileTabs.reload(); return refreshExplorerFiles(); },
   busy: () => Boolean(state.sessionId) && isRunning(state.sessionId),
   notify, report,

@@ -83,6 +83,42 @@ workspaceTest('file explorer: creates, edits, renames and deletes nested files a
   await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
 });
 
+test('file explorer: deletion refreshes after an older root listing finishes', async ({ page }) => {
+  await page.clock.install();
+  await countPolls(page);
+  await item(page, 'README.md').click();
+  await expect(page.locator('#file-tabs .file-tab')).toHaveCount(1);
+  await menu(page, item(page, 'README.md'), 'Delete');
+  await expect(page.getByRole('dialog')).toContainText('This permanently deletes README.md');
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  const frozenAt = await page.evaluate(() => Date.now());
+  const rootReads = () => page.evaluate(() => (window as any).__deleteRootReads as string[]);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__deleteRootReads = [];
+    w.__previewFileListGate = (args: { projectId: string; sessionId?: string; path: string }, entries: { path: string }[]) => {
+      if (args.projectId !== 'project-1' || args.sessionId !== 'session-1' || args.path !== '') return;
+      const present = entries.some(entry => entry.path === 'README.md');
+      w.__deleteRootReads.push(present ? 'present' : 'absent');
+      if (present && !w.__releaseOldFileList) return new Promise<void>(resolve => { w.__releaseOldFileList = resolve; });
+    };
+    dispatchEvent(new Event('focus'));
+  });
+  await expect.poll(rootReads, { message: 'capture a pre-delete root listing' }).toEqual(['present']);
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete permanently', exact: true }).click();
+  await expect(page.getByRole('dialog')).not.toBeVisible();
+  // The real preview mutation must have committed, not just closed the dialog.
+  await expect(disk(page, 'read_file', { path: 'README.md' })).rejects.toThrow('File no longer exists');
+  await expect(item(page, 'README.md')).toBeVisible();
+  await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
+  await page.evaluate(() => (window as any).__releaseOldFileList());
+  await expect.poll(rootReads, { message: 'one fresh root listing follows the held response' }).toEqual(['present', 'absent']);
+  await expect(item(page, 'README.md')).toHaveCount(0);
+  await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
+  // No clock advance, so a later periodic poll cannot accidentally satisfy this regression.
+  expect(await page.evaluate(() => Date.now())).toBe(frozenAt);
+});
+
 workspaceTest('file explorer: rejects duplicate names and traversal without dismissing the dialog', async ({ page }) => {
   await menu(page, item(page, 'README.md'), 'New File');
   const dialog = page.getByRole('dialog');

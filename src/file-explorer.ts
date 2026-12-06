@@ -15,6 +15,8 @@ type Deps = {
   changed(context: Context, path: string, next?: string): void;
   hasChanges(context: Context, path: string): boolean;
   created(context: Context, parent: string): void;
+  /** Whether a completed mutation still belongs to the active local workspace. */
+  isCurrent(context: Context): boolean;
   /** Re-reads the tree and the open file; true when the tree changed. */
   refresh(): Promise<boolean>;
   /** Whether the open thread's agent is working: its edits land without any input, so the poll keeps the quick rate. */
@@ -127,11 +129,30 @@ function startPolling(refresh: PollRefresh, busy: () => boolean): Poll {
 }
 
 export function createFileExplorer(deps: Deps) {
-  let refreshing = false;
+  let refreshing: Promise<void> | undefined;
+  let queuedMutation: { context: Context; done: Promise<void> } | undefined;
   async function refresh(): Promise<boolean | undefined> {
     if (refreshing) return undefined;
-    refreshing = true;
-    try { return await deps.refresh(); } finally { refreshing = false; }
+    let finish!: () => void;
+    refreshing = new Promise<void>(resolve => { finish = resolve; });
+    try { return await deps.refresh(); } finally { refreshing = undefined; finish(); }
+  }
+  function refreshAfterMutation(context: Context): Promise<void> {
+    if (!deps.isCurrent(context) || document.hidden || !pollMounted || !watchedVisible()) return Promise.resolve();
+    // A pre-mutation listing may still be in flight. Do not drop this refresh like an ordinary poll,
+    // or its stale result can redraw deleted entries until the next interval. Coalesce completed mutations
+    // into one follow-up, and recheck workspace and visibility before it starts.
+    if (queuedMutation) { queuedMutation.context = context; return queuedMutation.done; }
+    if (!refreshing) return refresh().then(() => undefined);
+    const queued: { context: Context; done: Promise<void> } = {
+      context,
+      done: refreshing.then(async () => {
+        queuedMutation = undefined;
+        await refreshAfterMutation(queued.context);
+      }),
+    };
+    queuedMutation = queued;
+    return queued.done;
   }
   function edit(context: Context, action: string, path: string, directory: boolean): void {
     const name = path.split('/').pop() ?? '';
@@ -158,7 +179,7 @@ export function createFileExplorer(deps: Deps) {
           if (deleting || renaming) deps.changed(context, path, deleting ? undefined : next);
           if (!deleting && !renaming) deps.created(context, parent);
           if (form.isConnected && dialog.open) deps.closeModal();
-          await refresh();
+          await refreshAfterMutation(context);
           if (action === 'new-file') await deps.open(target, context);
           deps.notify(deleting ? 'Deleted' : renaming ? 'Renamed' : 'Created');
         } catch (error) {

@@ -2512,7 +2512,18 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'simulator_input': result = previewSimulator.input(args.udid, args.input); break;
     case 'simulator_appearance': result = previewSimulator.appearance(args.mode); break;
     case 'simulator_capture': result = await previewSimulator.capture(args.udid); break;
-    case 'list_files': recordPreviewFileRead(args.path === ''); result = previewExplorer.list(args); break;
+    case 'list_files': {
+      recordPreviewFileRead(args.path === '');
+      const entries = previewExplorer.list(args);
+      // Browser tests can hold a response that was captured before a workspace mutation.
+      const gate = (window as Window & { __previewFileListGate?: (args: Record<string, unknown>, entries: FileEntry[]) => Promise<void> | undefined }).__previewFileListGate;
+      if (gate) {
+        const snapshot = structuredClone(entries);
+        await gate(args, snapshot);
+        result = snapshot;
+      } else result = entries;
+      break;
+    }
     case 'search_files': {
       const query = String(args.query ?? '').trim().toLocaleLowerCase().replace(/\/$/, '');
       const files = previewWorkspaceFiles.map(path => ({ path, isDir: false }));

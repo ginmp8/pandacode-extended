@@ -18480,6 +18480,27 @@ fn nested_m5_unforced_s2_low_root_score_admits_only_authenticated_fresh_root_rev
     let admitted = call(&state, &sid, "pandacode_dispatch_workers", second).unwrap();
     assert_eq!(admitted["queued"], true);
     let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &sid).unwrap().unwrap();
+        let key = format!("native-council-root-s2-trigger:{}", root.council_since);
+        let original: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &key], |row| row.get(0),
+        ).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_str(&original).unwrap();
+        changed["reportPins"][0]["reportSha256"] = json!("substituted");
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &key, changed.to_string()],
+        ).unwrap();
+        let error = validate_admission(&store, &action.sid, Some(&action.admission)).unwrap_err();
+        assert!(error.contains("council_root_s2_stale"), "{error}");
+        store.db.execute(
+            "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![&sid, &key, &original],
+        ).unwrap();
+    }
     let (second_run, _) = claim(&state, action);
     assert_ne!(first_run.config.session_id, second_run.config.session_id);
     assert!(second_run.config.reviewer_boundary);
@@ -18495,6 +18516,31 @@ fn nested_m5_unforced_s2_low_root_score_admits_only_authenticated_fresh_root_rev
     assert_eq!(final_status.lowest, Some(9.7));
     assert!(verified_council_pass(&store, &root),
         "only native current-policy receipts may authorize the completed S2 root gate");
+    let key = format!("native-council-root-s2-trigger:{}", root.council_since);
+    let original: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &key], |row| row.get(0),
+    ).unwrap();
+    let mut altered: serde_json::Value = serde_json::from_str(&original).unwrap();
+    assert_eq!(altered["triggers"], json!(["below_target"]));
+    assert_eq!(altered["reportPins"].as_array().unwrap().len(), 1);
+    altered["triggers"] = json!(["required_evidence"]);
+    store.db.execute(
+        "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &key, altered.to_string()],
+    ).unwrap();
+    assert!(!verified_council_pass(&store, &root));
+    assert!(child_council::bind_root_s2_trigger(&store, &root, true).is_err(),
+        "a changed reason cannot be replaced by a new receipt");
+    store.db.execute(
+        "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+        rusqlite::params![&sid, &key],
+    ).unwrap();
+    assert!(!verified_council_pass(&store, &root));
+    assert!(child_council::bind_root_s2_trigger(&store, &root, true).is_err(),
+        "a legacy second wave cannot create a trigger receipt after dispatch");
+    record_request(&store, &sid, &key, "council_root_s2_trigger", &original, &sid).unwrap();
+    assert!(verified_council_pass(&store, &root));
     // Both waves are authenticated native evidence. Changing only the stored
     // branch while retaining the project, checkout path and grant must revoke
     // approval, including when the original low-scoring reviewer is changed.

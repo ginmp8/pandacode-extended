@@ -1792,6 +1792,70 @@ struct FrozenS2TriggerReceipt {
     report_pins: Vec<VerifiedChildReportPin>,
 }
 
+/// Freeze the authenticated root wave before admitting additional root
+/// reviewers in an unforced hierarchical S2 cycle. Revalidate the exact
+/// reports, reasons and artifact/policy pins at launch and settlement.
+/// This is not authority to add another reviewer source or child seat.
+pub(super) fn bind_root_s2_trigger(
+    store: &Store, root: &TeamSnapshot, allow_create: bool,
+) -> Result<()> {
+    let config = root.config.council.as_ref().ok_or("Council is not configured.")?;
+    if config.strategy != super::council::CouncilExecutionStrategy::Escalated
+        || config.force_escalation || config.nested_bot_reviewers.is_empty()
+    {
+        return Ok(());
+    }
+    require_local_root_context(store, &root.session_id)?;
+    let required = config.reviewer_bot_ids.len() + config.automatic_reviewers;
+    let first = root.workers.iter().filter(|worker| worker.created_at >= root.council_since
+        && worker.council.as_ref().is_some_and(|seat| seat.round == 1))
+        .collect::<Vec<_>>();
+    if required == 0 || first.len() != required
+        || !super::mixed_native_authority_current(store, root)
+        || !super::council::independent_s2_root_identities(root)
+    {
+        return Err("council_root_s2_stale: first-wave reviewer authority changed.".into());
+    }
+    let reasons = super::council::root_s2_unforced_trigger_reasons(root, config, 1);
+    if reasons.is_empty() {
+        return Err("council_root_s2_revoked: original escalation trigger is no longer present.".into());
+    }
+    let mut pins = first.into_iter().map(|worker| child_report_pin(store, worker))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("council_root_s2_stale: original native report is unavailable.")?;
+    pins.sort_by(|left, right| left.worker_id.cmp(&right.worker_id));
+    let artifact = read_bound_receipt(store, root, &root_artifact_revision_key(root),
+        "council_root_artifact", &root.session_id)?
+        .ok_or("council_root_s2_stale: original root artifact pin is missing.")?;
+    let pinned: RootArtifactRevision = serde_json::from_str(&artifact)
+        .map_err(|_| "council_root_s2_stale: invalid root artifact pin.")?;
+    if pinned.observed_changes_sha256 != super::council::observed_change_revision(store, root)? {
+        return Err("council_root_s2_stale: observed artifact changed.".into());
+    }
+    let receipt = serde_json::json!({
+        "schemaVersion": 1,
+        "objectiveSha256": digest(root.objective.as_bytes()),
+        "policySha256": digest(&serde_json::to_vec(config).map_err(|e| e.to_string())?),
+        "artifactPinSha256": digest(artifact.as_bytes()),
+        "triggers": reasons,
+        "reportPins": pins,
+    });
+    let payload = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+    let key = format!("native-council-root-s2-trigger:{}", root.council_since);
+    match read_bound_receipt(store, root, &key, "council_root_s2_trigger", &root.session_id)? {
+        Some(existing) if existing == payload => Ok(()),
+        Some(_) => Err("council_root_s2_stale: original escalation receipt changed.".into()),
+        None if allow_create && !root.workers.iter().any(|worker|
+            worker.created_at >= root.council_since
+                && worker.council.as_ref().is_some_and(|seat| seat.round > 1)) =>
+        {
+            super::record_request(store, &root.session_id, &key, "council_root_s2_trigger",
+                &payload, &root.session_id)
+        }
+        None => Err("council_root_s2_stale: original escalation receipt is missing; start a fresh review.".into()),
+    }
+}
+
 /// Freeze authenticated first-wave reports and trigger reasons in the
 /// scheduler transaction. Reentry, launch/callback and settlement may only
 /// read the original receipt, never replace it with a different trigger.

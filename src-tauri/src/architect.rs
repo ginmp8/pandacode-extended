@@ -645,10 +645,15 @@ fn authenticated_hierarchical_status(
         // Fresh root callbacks can settle a root-only S2 trigger without
         // unnecessarily repeating an independently passing child Council.
         // Untriggered first-wave success retains the existing parallel gate.
-        let triggered = child_council::fresh_s2_root_reviewers(store, team, config)
-            .then(|| council::status_for_authenticated_triggered_s2_roots(team, &children))
-            .flatten();
-        triggered.or_else(|| council::status_for_authenticated_children(team, &children))
+        if team.workers.iter().any(|worker| worker.created_at >= team.council_since
+            && worker.council.as_ref().is_some_and(|seat| seat.round > 1))
+        {
+            child_council::bind_root_s2_trigger(store, team, false).ok()?;
+            return child_council::fresh_s2_root_reviewers(store, team, config)
+                .then(|| council::status_for_authenticated_triggered_s2_roots(team, &children))
+                .flatten();
+        }
+        council::status_for_authenticated_children(team, &children)
     } else {
         council::status_for_authenticated_children(team, &children)
     }
@@ -815,6 +820,9 @@ fn require_composed_root_reviewer_authority(
     binding.validate(team, worker)?;
     reviewer_security::validate_recorded_root_authority(store, team, binding)?;
     bot_reviewers::validate_frozen_seat(store, binding, false)?;
+    if worker.council.as_ref().is_some_and(|seat| seat.round > 1) {
+        child_council::bind_root_s2_trigger(store, team, false)?;
+    }
     Ok(())
 }
 
@@ -3052,6 +3060,9 @@ fn dispatch_as(
                         "child_council_unavailable: a second root wave requires complete, authenticated first-phase root and child receipts."
                     };
                     return Err(denial.into());
+                }
+                if seat.as_ref().is_some_and(|seat| seat.round > 1) {
+                    child_council::bind_root_s2_trigger(&store, &team, true)?;
                 }
                 if seat.is_some() {
                     // The budget covers actual new admissions, not duplicated keys;

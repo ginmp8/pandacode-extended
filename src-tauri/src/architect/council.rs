@@ -3499,12 +3499,23 @@ pub(super) fn independent_s2_root_identities(team: &TeamSnapshot) -> bool {
 pub(super) fn root_s2_unforced_trigger(
     team: &TeamSnapshot, config: &CouncilConfig, round: usize,
 ) -> bool {
-    in_round(team, round).any(|(worker, seat)| counts(worker, seat)
-        && seat.score.is_some_and(|score| score.is_finite() && score < config.target))
-        || severe_findings(team, round)
-        || reported_conflicts(team, round)
-        || !criterion_blockers(team, config, round).is_empty()
-        || !unverified_required_skill_checks(team, round).is_empty()
+    !root_s2_unforced_trigger_reasons(team, config, round).is_empty()
+}
+
+/// Stable trigger categories derived from native first-wave evidence.
+pub(super) fn root_s2_unforced_trigger_reasons(
+    team: &TeamSnapshot, config: &CouncilConfig, round: usize,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if in_round(team, round).any(|(worker, seat)| counts(worker, seat)
+        && seat.score.is_some_and(|score| score.is_finite() && score < config.target)) {
+        reasons.push("below_target");
+    }
+    if severe_findings(team, round) { reasons.push("severe_finding"); }
+    if reported_conflicts(team, round) { reasons.push("conflicting_verdict"); }
+    if !criterion_blockers(team, config, round).is_empty() { reasons.push("required_criterion"); }
+    if !unverified_required_skill_checks(team, round).is_empty() { reasons.push("required_evidence"); }
+    reasons
 }
 
 /// Settle an unforced S2 root-score trigger only after a genuinely fresh,

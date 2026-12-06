@@ -438,60 +438,13 @@ native twin in serve mode (`headless.rs`), or server behavior silently diverges:
       deliberately desktop-only)
 - [ ] queue events (`queue-changed` emitters call `headless::queue_changed`)
 
+## SuperAgent (Extended)
 
-## Headless SuperAgent preset administration (Extended)
-
-The local operator can explicitly export or import the same portable
-configuration-only companion manifest used by the desktop UI:
-
-```sh
-pandacode serve --export-orchestrations orchestrations.json
-pandacode serve --preview-orchestrations orchestrations.json
-pandacode serve --import-orchestrations orchestrations.json
-```
-
-Each command exits after the local operation. Import parses and preflights the
-1 MB-bounded document, writes a verified private recovery snapshot before a
-new preset is inserted, commits native SQLite changes transactionally, and
-leaves every imported preset **Off**. No task starts, no credential or live
-Ticket is imported, and no remote unauthenticated management endpoint is
-opened. Repeating the same import is idempotent; headless errors produce a
-non-zero exit code. This is configuration administration, **not** headless
-task dispatch/approval parity; that remains a separate implementation gate.
-
-### Read-only task inspection (local CLI)
-
-```sh
-pandacode serve --inspect-orchestrations
-pandacode serve --inspect-ticket <ticket-id>
-```
-
-These one-shot local commands return bounded JSON operational metadata from the
-existing native orchestration and Ticket queries. Ticket listing and inspection
-include the state/revision, mandate revocation and policy version, assignment
-IDs/statuses, and audit event kinds/timestamps. They deliberately exclude
-objectives, message transcripts, worker results, rejection reasons, approval
-identifiers and secrets. Unknown Ticket IDs and incompatible database schemas
-fail with a nonzero exit code. Output is local stdout, not an unauthenticated
-remote API.
-
-Unlike import/export or ordinary serve startup, inspection opens
-`kingcode.sqlite3` **read-only before `setup_common`**. It neither starts bots
-nor runs the Store's migration/restart recovery; inspecting a live host must
-not mark a healthy worker as interrupted.
-
-### Ticket review and stop commands
-
-```sh
-pandacode serve --list-tickets
-pandacode serve --accept-ticket <ticket-id> <expected-revision>
-pandacode serve --reject-ticket <ticket-id> <expected-revision> "Needs changes"
-pandacode serve --stop-ticket <ticket-id>
-```
-
-Accept and reject use the current Ticket revision; reject also requires a
-nonempty reason. Stop revokes the Ticket mandate in the shared database. A
-provider call already held in memory by a running serve process is not forcibly
-terminated; its late completion is denied by the native state and mandate
-checks. These commands do not create, retry, or resume tasks, and authenticated
-event intake remains unavailable.
+Manage presets, inspect Demands and run SuperAgent from the PandaCode desktop
+window. The Connect server does not host SuperAgent. Historical SuperAgent
+operator flags are refused before the server starts or opens the local data.
+Closing the desktop window also interrupts active SuperAgent assignments, even
+when PandaCode remains in the tray. Reopening does not replay an interrupted
+assignment. Minimizing leaves the desktop open.
+PandaCode Connect, its normal task controls, and normal bot configuration
+commands remain available.

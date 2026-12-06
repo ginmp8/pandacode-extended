@@ -1,3 +1,4 @@
+import { revealSetting } from './settings-reveal';
 import { copyToClipboard } from './clipboard.ts';
 import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning } from './launch-restore';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
@@ -74,6 +75,7 @@ import { starPanda } from './star-panda';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
@@ -4960,6 +4962,8 @@ function onAgent(event: AgentEvent): void {
   if (event.kind === 'done') tilePages.delete(event.sessionId);
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
+  // Managed workers share local tool-health tallies even without a sidebar task.
+  if (event.kind === 'tool' && event.tool && event.tool.status !== 'running') recordTool(event.tool, event.sessionId);
   if (event.kind === 'done') cancelSession(event.sessionId);
   if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
   if (event.kind === 'input_cancelled' && event.requestId) cancelRequest('input', event.sessionId, event.requestId);
@@ -7684,7 +7688,12 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'search': showCommands(); break;
     case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
     case 'settings': case 'refresh-settings': if (customizeShown) closeCustomize(false); await showSettings(); break;
-    case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); break;
+    case 'settings-page': {
+      const { id, reveal } = element.dataset;
+      await showSettings(id as import('./settings').SettingsSection);
+      if (id === 'providers' && reveal === 'claude-cli-refresh') revealSetting(reveal);
+      break;
+    }
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
     case 'opencode-models': await showOpenCodeModels(); break;

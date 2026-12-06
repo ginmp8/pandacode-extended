@@ -144,6 +144,7 @@ struct RunningAgent {
     team_maintenance: bool,
     /// Only an explicitly admitted, native full-access, non-reviewer worker may auto-answer.
     team_worker: bool,
+    desktop_superagent_assignment: Option<String>,
 }
 impl RunningAgent {
     fn new(input: UnboundedSender<RunInput>, stopped: Arc<AtomicBool>) -> Self {
@@ -153,6 +154,7 @@ impl RunningAgent {
             run_id: uuid::Uuid::new_v4().to_string(),
             team_maintenance: false,
             team_worker: false,
+            desktop_superagent_assignment: None,
             approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
@@ -2070,6 +2072,7 @@ async fn start_task(
 
 #[derive(Default)]
 struct RunAdmission<'a> {
+    desktop_gate: Option<&'a superagent::desktop_lifecycle::DesktopGate>,
     expected_project: Option<&'a str>,
     command: Option<PreparedCommand>,
     goal: Option<goal_state::GoalRequest>,
@@ -2094,6 +2097,7 @@ struct PreparedRun {
     last_event: Arc<std::sync::atomic::AtomicI64>,
     team: Option<architect::Admission>,
     team_worker: bool,
+    desktop_superagent: bool,
 }
 
 /// Reviewer boundaries and human-approval modes are never elevated by upstream worker automation.
@@ -2167,6 +2171,13 @@ fn prepare_task_run_in_project(
     // snapshot and this final project/lease check.
     let running_sessions = agents.keys().cloned().collect::<Vec<_>>();
     superagent::guard_run_admission(&store, &session_id, &running_sessions)?;
+    let superagent_assignment = superagent::continuation::active_assignment_for_session(&store, &session_id)?;
+    let desktop_superagent = superagent_assignment.is_some();
+    if desktop_superagent && (!admission.desktop_gate.is_some_and(|gate| gate.allows_work())
+        || admission.cloud_attach || session.remote_device.is_some() || session.cloud.is_some())
+    {
+        return Err("SuperAgent assignments require an open local desktop.".into());
+    }
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
     }
@@ -2328,6 +2339,9 @@ fn prepare_task_run_in_project(
     };
     let prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
     let reviewer_policy = match superagent::read_only_policy(&store, &session_id).map_err(restore)? {
+        Some(_) if headless::active() => {
+            return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
+        }
         Some(policy) => Some(policy),
         None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,
     };
@@ -2356,6 +2370,7 @@ fn prepare_task_run_in_project(
     agent.team_maintenance = team_maintenance;
     let team_worker = automatic_worker_approvals_allowed(admission.team.as_ref(), &session_id, &config.mode, config.reviewer_boundary);
     agent.team_worker = team_worker;
+    agent.desktop_superagent_assignment = superagent_assignment;
     let run_id = agent.run_id.clone();
     let pending_approvals = agent.approvals.clone();
     let pending_requests = agent.pending_requests.clone();
@@ -2377,6 +2392,7 @@ fn prepare_task_run_in_project(
         last_event,
         team: admission.team,
         team_worker,
+        desktop_superagent,
     })
 }
 
@@ -2431,6 +2447,7 @@ fn prepare_cloud_attach(
         team: None,
         // A cloud re-attach does not itself confer a new team-worker authorization.
         team_worker: false,
+        desktop_superagent: false,
     };
     agents.insert(session_id, agent);
     Ok(prepared)
@@ -2676,6 +2693,7 @@ async fn launch_operation_admitted(
         last_event,
         team,
         team_worker,
+        desktop_superagent,
     } = prepare_task_run_in_project(
         &state,
         session_id.clone(),
@@ -2684,6 +2702,8 @@ async fn launch_operation_admitted(
         tx,
         stopped.clone(),
         RunAdmission {
+            desktop_gate: app.try_state::<superagent::desktop_lifecycle::DesktopGate>()
+                .map(|gate| gate.inner()),
             expected_project: expected_project.as_deref(),
             command,
             goal: goal_request,
@@ -3103,7 +3123,7 @@ async fn launch_operation_admitted(
         // What the next turn's warm agent needs: this launch and the tools it listed.
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
-        let warm_next = (providers::warms(&config) && !managed_worker && !cloud).then(|| {
+        let warm_next = (providers::warms(&config) && !managed_worker && !cloud && !desktop_superagent).then(|| {
             let tools = host.as_ref().map(|host| (host.tools.clone(), host.approval_tools.clone())).unwrap_or_default();
             (config.clone(), tools)
         });
@@ -3111,7 +3131,10 @@ async fn launch_operation_admitted(
         let ran = (config.provider.clone(), config.model.clone());
         let reached_harness = Arc::new(AtomicBool::new(false));
         let loop_took_stop = Arc::new(AtomicBool::new(false));
-        let result = if stopped.load(Ordering::SeqCst) {
+        let result = if stopped.load(Ordering::SeqCst)
+            || (desktop_superagent && !superagent::desktop_continuation_open(&app))
+        {
+            stopped.store(true, Ordering::SeqCst);
             Ok(())
         } else if let Some(error) = reviewer_host_error {
             Err(error)
@@ -3128,6 +3151,9 @@ async fn launch_operation_admitted(
             }
             providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
         };
+        if desktop_superagent {
+            providers::end_lingering(&session_id).await;
+        }
         flush_coalesced(&app, &coalescer);
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
             // The remote run continues; the next launch re-attaches to it.
@@ -5665,6 +5691,9 @@ pub fn run() {
                 agents_dock::setup(app.handle(), &dir)?;
                 overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())?;
                 notifications::setup(app.handle());
+                app.manage(superagent::desktop_lifecycle::DesktopGate::default());
+                superagent::start_desktop_continuations(app.handle().clone());
+                superagent::watch_desktop_assignments(app.handle().clone());
                 Ok(())
             })();
             if let Err(error) = ready {
@@ -5676,6 +5705,9 @@ pub fn run() {
             }
             if let Some(window) = app.get_webview_window("main") {
                 install_main_window(app.handle(), &window);
+                if window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                    superagent::show_desktop_continuations(app.handle());
+                }
             }
             Ok(())
         })

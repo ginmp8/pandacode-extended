@@ -1,5 +1,9 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-06 — OpenCode local usage ledger
+
+Source: PandaCode Extended `07ec7fa387b45be12e52627c19aae25c562c8ff5` (PR #119), compared to its parent `81302927f7d3e83e4919ce865632fd7333805900` and integration parent `9db1784d98ba535612aea330d3efaea550b7321a`. Reconcile read-only OpenCode message accounting, unknown versus reported-zero costs, usage views, preview data and regression tests. The Extended Council retains its separate frozen price cards and estimate tests. This does not attest whole-branch parity or PandaOS bundle integrity.
+
 ## 2026-11-30 — Desktop updater pre-install admission
 
 Source `b83127129b9bd1da7380d6694352c45b0fbbf285` (app 0.3.165) and Extended parent `4d072d62fb5235369ece34419eaf0516e0a28129` were re-read. Non-truncated inventory: 2,234 upstream paths, 2,135 exact, 99 shared differences, zero missing, 58 Extended-only before this change. All 210 inherited release-note blobs and all six required application version fields match. The registered source baseline remains unchanged; planned Extended 0.12.0 remains DRAFT. The previous 99 static review entries were rechecked against current blob prefixes (94 direct matches; five changed by the recorded schedule provenance, format-string and agent-update corrective commits, whose exact patches and final blobs were re-read).

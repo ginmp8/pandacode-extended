@@ -104,8 +104,20 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 pub fn show(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main").or_else(|| reopen_main_window(app)) else { return };
     let _ = window.unminimize();
-    let _ = window.show();
+    let _ = show_main(&window);
     let _ = window.set_focus();
+}
+
+/// Mark a successful explicit workspace show, not focus/movement/minimize.
+pub(crate) fn show_main(window: &WebviewWindow) -> tauri::Result<()> {
+    let main = window.clone();
+    // Keep the native show and its lifecycle notification in the same UI
+    // event, never between the fullscreen delayed-hide check and actual hide.
+    window.run_on_main_thread(move || {
+        if main.show().is_ok() {
+            crate::superagent::show_desktop_continuations(main.app_handle());
+        }
+    })
 }
 
 /// The configured window the menu bar item opens: the workspace window, labelled `main`.
@@ -149,6 +161,7 @@ pub(crate) fn hide_on_close(window: &WebviewWindow) {
     window.on_window_event(move |event| {
         let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
         api.prevent_close();
+        let epoch = crate::superagent::close_desktop_continuations(main.app_handle());
         if main_close_quits(main.app_handle()) {
             main.app_handle().exit(0);
         } else if cfg!(target_os = "macos") && main.is_fullscreen().unwrap_or(false) {
@@ -158,7 +171,12 @@ pub(crate) fn hide_on_close(window: &WebviewWindow) {
             let main = main.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(FULLSCREEN_EXIT).await;
-                let _ = main.hide();
+                let target = main.clone();
+                let _ = main.run_on_main_thread(move || {
+                    if crate::superagent::desktop_close_should_hide(target.app_handle(), epoch) {
+                        let _ = target.hide();
+                    }
+                });
             });
         } else {
             let _ = main.hide();

@@ -403,6 +403,104 @@ fn missing_native_cycle_cannot_downgrade_opted_in_council_to_ordinary_delivery()
 }
 
 #[test]
+fn migrated_council_opt_in_survives_loss_of_all_optional_delivery_metadata() {
+    let f = fixture();
+    let path = f.root.join("council-marker-v45.sqlite");
+    let store = Store::open(&path).unwrap();
+    let executor = create(&store, &input("Executor"), &f.root).unwrap();
+    let channel = shared_channels::create(
+        &store, "migration", std::slice::from_ref(&executor.id),
+    ).unwrap();
+    let request = crate::architect::CouncilConfig::default();
+    let admitted = || shared_channels::ChannelDeliveryAdmission {
+        created_at: crate::storage::now(),
+        depth: 0,
+    };
+
+    let provision = |message_id: &str, delivery_id: &str, selected: bool| {
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES(?1,?2,'user','Work','in_progress',?3)",
+            params![message_id,channel.id,crate::storage::now()],
+        ).unwrap();
+        if selected {
+            store.db.execute(
+                "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+                 VALUES(?1,?2,?3,?4)",
+                params![message_id,serde_json::to_string(&request).unwrap(),
+                    json!([executor.id]).to_string(),crate::storage::now()],
+            ).unwrap();
+        }
+        shared_channels::provision_channel_delivery(
+            &store,&channel.id,message_id,&executor.id,"Work",admitted(),delivery_id,
+        ).unwrap();
+        store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+            [delivery_id],
+        ).unwrap();
+        store.db.query_row(
+            "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+            [delivery_id],|row|row.get::<_,String>(0),
+        ).unwrap()
+    };
+    let council_session = provision("council-post","council-delivery",true);
+    let ordinary_session = provision("ordinary-post","ordinary-delivery",false);
+    assert_ne!(ordinary_session, council_session);
+    store.db.execute_batch(
+        "DROP TRIGGER extended_channel_council_required_request_insert;
+         DROP TRIGGER extended_channel_council_required_link_insert;
+         DROP TRIGGER extended_channel_council_required_delivery_insert;
+         DROP TABLE extended_channel_council_required_deliveries;
+         DROP TABLE extended_channel_council_required_posts;
+         DELETE FROM extended_channel_council_requests WHERE message_id='council-post';
+         DELETE FROM extended_channel_council_deliveries WHERE delivery_id='council-delivery';
+         PRAGMA user_version=45;",
+    ).unwrap(); // The exact isolated thread is the only remaining legacy evidence.
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.db.pragma_query_value(None,"user_version",|row|row.get::<_,i64>(0)).unwrap(),
+        crate::storage::SCHEMA_VERSION,
+    );
+    let marked: Vec<String> = {
+        let mut query = reopened.db.prepare(
+            "SELECT delivery_id FROM extended_channel_council_required_deliveries ORDER BY delivery_id",
+        ).unwrap();
+        query.query_map([],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_eq!(marked, vec!["council-delivery"]);
+    reopened.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&council_session]).unwrap();
+    drop(reopened);
+    let reopened = Store::open(&path).unwrap();
+    assert!(matches!(channel_council_outcome(&reopened,&council_session).unwrap(),
+        ChannelCouncilOutcome::Denied(_)));
+    assert!(shared_channels::validate_delivery_reviewers(&reopened,&council_session,&[]).is_err());
+    assert!(shared_channels::bind_delivery_cycle(&reopened,&council_session,1234).is_err());
+    assert_eq!(channel_council_outcome(&reopened,&ordinary_session).unwrap(),ChannelCouncilOutcome::Ordinary);
+    assert!(shared_channels::council_callback_allowed(&reopened,"ordinary-delivery").unwrap());
+    assert!(!shared_channels::council_callback_allowed(&reopened,"council-delivery").unwrap());
+
+    shared_channels::reconcile_in_progress(&reopened).unwrap();
+    assert_eq!(shared_channels::message_status(&reopened,"council-post").unwrap(),"failed");
+    let replies: i64 = reopened.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE kind='reply'",[],|row|row.get(0),
+    ).unwrap();
+    assert_eq!(replies, 0);
+    // Deleting a real work item cleans up its marker, not the post's opt-in;
+    // Continue/Reassign must not turn the original post into Council-off.
+    reopened.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='council-delivery'", []).unwrap();
+    let error = shared_channels::provision_channel_delivery(
+        &reopened, &channel.id, "council-post", &executor.id, "Work", admitted(), "retry",
+    ).unwrap_err();
+    assert!(error.contains("original Council opt-in is absent"));
+    let marker_count: i64 = reopened.db.query_row(
+        "SELECT COUNT(*) FROM extended_channel_council_required_deliveries",[],|row|row.get(0),
+    ).unwrap();
+    assert_eq!(marker_count,0);
+}
+
+#[test]
 fn council_channel_callback_waits_for_approval_and_terminal_claim_is_idempotent() {
     let f = fixture();
     upgrade(&f.store.db).unwrap();
@@ -909,6 +1007,24 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         [&delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).unwrap();
     assert_eq!(pending,("owner/repo".into(),"pending".into(),"explicit-user-action".into()));
+    let winning = shared_channels::verified_terminal_reply(&f.store,&delivery_id).unwrap().unwrap();
+    assert_eq!(winning,"Accepted finding: fix the permission boundary.");
+    let (reply_id,original_reply): (String,String) = f.store.db.query_row(
+        "SELECT r.reply_message_id,m.text FROM extended_channel_council_terminal_receipts r
+         JOIN bot_shared_channel_messages m ON m.id=r.reply_message_id WHERE r.delivery_id=?1",
+        [&delivery_id],|r| Ok((r.get(0)?,r.get(1)?)),
+    ).unwrap();
+    f.store.db.execute("UPDATE bot_shared_channel_messages SET text='Superseded' WHERE id=?1",[&reply_id]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    f.store.db.execute("UPDATE bot_shared_channel_messages SET text=?2 WHERE id=?1",params![reply_id,original_reply]).unwrap();
+    assert!(shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    let original_body:String=f.store.db.query_row(
+        "SELECT body FROM extended_channel_council_followups WHERE delivery_id=?1",[&delivery_id],|r|r.get(0),
+    ).unwrap();
+    f.store.db.execute("UPDATE extended_channel_council_followups SET body='Changed' WHERE delivery_id=?1",[&delivery_id]).unwrap();
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    f.store.db.execute("UPDATE extended_channel_council_followups SET body=?2 WHERE delivery_id=?1",params![delivery_id,original_body]).unwrap();
     // The durable pending flag alone must never authorize an external write.
     f.store.db.execute(
         "UPDATE extended_channel_council_followups SET repository='outside/scope' WHERE delivery_id=?1",
@@ -2497,6 +2613,18 @@ fn council_delivery_callbacks_require_the_matching_root_and_survive_replay_and_r
         params![second_session,crate::storage::now()],
     ).unwrap();
     assert_eq!(channel_council_outcome(&store, second_session).unwrap(), ChannelCouncilOutcome::Approved);
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, second_session, (second_delivery,&channel.id,first_message,second_recipient),
+        true, "A different post cannot settle this delivery.",
+    ).unwrap(), None);
+    let origin_session = thread_session(&store,&first_bot,DESKTOP,DESKTOP,"Origin").unwrap().0;
+    store.db.execute(
+        "INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,origin_channel_id,
+         origin_external_id,recipients,depth,route,idempotency_key,created_at)
+         VALUES(?1,'assignment',?2,?3,'desktop','desktop',?4,0,?5,'native-council-callback',?6)",
+        params![second_message,first_bot.id,origin_session,json!([second_recipient]).to_string(),
+            json!([first_bot.id]).to_string(),crate::storage::now()],
+    ).unwrap();
     let callback = shared_channels::settle_channel_delivery(
         &store, second_session, (second_delivery,&channel.id,second_message,second_recipient),
         true, &shared_channels::latest_reply(&store,second_session).unwrap(),
@@ -2507,10 +2635,24 @@ fn council_delivery_callbacks_require_the_matching_root_and_survive_replay_and_r
         true, "Replayed response must not publish",
     ).unwrap(), None, "a terminal delivery can be claimed only once");
 
+    let text = collaboration::claim_callback_text_for_test(&store,second_delivery,"Approved second response")
+        .unwrap().expect("the native approved delivery claims its own callback");
+    assert!(collaboration::claim_callback_text_for_test(&store,second_delivery,"Replay")
+        .unwrap().is_none());
+    crate::message_queue::add(&store,&origin_session,&text,&json!([])).unwrap();
+    store.db.execute(
+        "UPDATE extended_bot_channel_results SET state='failed' WHERE delivery_id=?1",
+        [second_delivery],
+    ).unwrap();
+
     drop(store);
     let reopened = Store::open(&db_path).unwrap();
     upgrade(&reopened.db).unwrap();
     for _ in 0..2 { shared_channels::reconcile_in_progress(&reopened).unwrap(); }
+    assert!(collaboration::claim_callback_text_for_test(&reopened,second_delivery,"Replay")
+        .unwrap().is_none(),"restart must not re-admit the already queued callback");
+    assert_eq!(crate::message_queue::list(&reopened,Some(&origin_session)).unwrap().len(),1);
+
     let replies: Vec<(String,String)> = {
         let mut query = reopened.db.prepare(
             "SELECT author_bot_id,text FROM bot_shared_channel_messages
@@ -2530,6 +2672,14 @@ fn council_delivery_callbacks_require_the_matching_root_and_survive_replay_and_r
     };
     assert_eq!(statuses.iter().filter(|status| status.as_str()=="completed").count(),1);
     assert_eq!(statuses.iter().filter(|status| status.as_str()=="failed").count(),1);
+    reopened.db.execute("DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [second_message]).unwrap();
+    reopened.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [second_delivery]).unwrap();
+    reopened.db.execute("DELETE FROM bot_threads WHERE session_id=?1",
+        [second_session]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&reopened, second_delivery).unwrap(),
+        "a completed row must not reclassify as Council-off after metadata loss");
 }
 
 #[test]

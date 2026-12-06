@@ -947,3 +947,30 @@ test('OpenCode shows an unknown cost and still renders explicitly reported zero'
   await expect(openCode).toContainText('unpriced');
   await expect(openCode).not.toContainText('$0.00');
 });
+
+test('the cost chart distinguishes unknown, explicit zero and an empty day for one provider', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(({ now, yesterday }) => {
+    const fixture = (window as any).__usageFixture;
+    fixture.ledger.sources = [{ provider: 'opencode', files: 1 }];
+    fixture.ledger.models = [{ provider: 'opencode', name: 'same-model', priced: true }];
+    fixture.ledger.rows = [[yesterday, 0, 25, 0, 0, 0, null, 0], [now, 0, 10, 0, 0, 0, 0, 0]];
+    fixture.ledger.sessions = [];
+  }, { now: hourOn(0), yesterday: hourOn(1) });
+  await openUsage(page);
+  const overview = dialog(page).locator('.usage-overview');
+  await overview.getByRole('button', { name: 'Week', exact: true }).click();
+  const chart = overview.locator('.cost-chart-frame');
+  const readout = overview.locator('.cost-chart-readout [data-provider="opencode"]');
+  const point = chart.locator('.cost-chart-dot[data-provider="opencode"]');
+  await chart.focus();
+  await chart.press('End');
+  await expect(readout).toContainText('$0.00');
+  await expect(point).toBeVisible();
+  await chart.press('ArrowLeft');
+  await expect(readout).toContainText('Cost unavailable');
+  await expect(readout).not.toContainText('$0.00');
+  await expect(point).toBeHidden();
+  await chart.press('ArrowLeft');
+  await expect(readout).toContainText('No recorded usage');
+});

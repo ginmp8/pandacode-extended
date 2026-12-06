@@ -11,6 +11,34 @@ async function showBots(page: Page): Promise<void> {
 
 test.describe('shared bot channels', () => {
 
+  test('loads actual file icons without importing the entire icon catalog in Channel preview', async ({ page }) => {
+    // This is an asset-loading check, not a live wallpaper or motion test.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const iconModules: string[] = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.pathname.includes('/material-icon-theme/icons/') &&
+          url.searchParams.has('import') && url.searchParams.has('url')) iconModules.push(url.pathname);
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
+    // This suite uses the actual Vite preview modules (including preview-bots
+    // fixture routes), so exercise the same dev asset resolver as the application.
+    const urls = await page.evaluate(async moduleUrl => {
+      const { fileIconUrl } = await import(moduleUrl);
+      const urls: string[] = [fileIconUrl('example.unknown', false), fileIconUrl('README.md', false)];
+      await Promise.all(urls.map(async url => {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+      }));
+      return urls;
+    }, '/src/file-icons.ts');
+    expect(urls.map(url => new URL(url).pathname.split('/').at(-1))).toEqual(['file.svg', 'markdown.svg']);
+    expect(iconModules, 'unused SVG URL modules must not compete with Channel rendering').toEqual([]);
+  });
+
   test('a completed post in a departed Channel cannot invalidate the active detail read', async ({ page }) => {
     test.setTimeout(60_000);
     await page.addInitScript(() => {

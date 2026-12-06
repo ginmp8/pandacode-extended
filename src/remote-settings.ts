@@ -97,7 +97,7 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (!status.connectionEnabled) return connection + (status.signedIn
       ? `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>Connection paused. No remote devices are reachable.</small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>`
       : '<p class="remote-note" role="status">Connect is off. Turn it on to sign in.</p>') + (onPandaOs ? relayRow() : '');
-    if (!status.configured && !onPandaOs) return connection + '<p class="remote-note" role="status">Remote access is not configured in this build. You can pair a PandaOS relay from the PandaOS settings page.</p>';
+    if (!status.configured && !onPandaOs) return connection + '<p class="remote-note" role="status">Remote access is not configured in this build.</p>';
     if (!status.signedIn && onPandaOs) {
       const again = host.connectPandaOs ? `<button type="button" class="secondary-button" data-relay-connect>Connect to PandaOS again</button>` : '';
       return connection + `${relayRow()}<div class="setting-row remote-relay-again"><p class="remote-note" role="status">Not paired with this PandaOS relay. Connect to PandaOS again, or switch back to PandaCode Connect.</p>${again}</div>`;

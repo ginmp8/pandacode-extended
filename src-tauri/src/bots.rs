@@ -283,6 +283,62 @@ pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
             error TEXT,
             updated_at INTEGER NOT NULL);",
     ).map_err(|e| e.to_string())?;
+    upgrade_council_required(db)
+}
+
+pub(crate) fn upgrade_council_required(db: &rusqlite::Connection) -> Result<()> {
+    // Startup repairs the additive schema if a prior optional bot upgrade
+    // could not finish. Do not make an unrelated legacy bot failure fatal
+    // for Store::open; without all prerequisites no Council work can start.
+    let prerequisites: bool = db.query_row(
+        "SELECT COUNT(*)=7 FROM sqlite_schema WHERE type='table' AND name IN (
+             'bot_threads','bot_shared_channel_messages','bot_shared_channel_deliveries',
+             'extended_channel_council_requests','extended_channel_council_deliveries',
+             'extended_channel_council_acceptances','extended_channel_council_followups'
+         )",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !prerequisites { return Ok(()); }
+    let marker_schema_present: bool = db.query_row(
+        "SELECT COUNT(*)=5 FROM sqlite_schema
+         WHERE (type='table' AND name IN (
+             'extended_channel_council_required_posts','extended_channel_council_required_deliveries'
+         )) OR (type='trigger' AND name IN (
+             'extended_channel_council_required_request_insert',
+             'extended_channel_council_required_link_insert',
+             'extended_channel_council_required_delivery_insert'
+         ))",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !marker_schema_present {
+        crate::storage::run_savepoint(db, "channel_council_required", || {
+            db.execute_batch(include_str!("bots/council_required.sql")).map_err(|e| e.to_string())
+        }, |e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// v48 terminal receipts also prove negative Council intent, even when
+/// neither the request nor isolated context survived. This is not a receipt
+/// repair and does not reconstruct authority to emit a callback.
+pub(crate) fn backfill_council_required_from_terminal_receipts(db: &rusqlite::Connection) -> Result<()> {
+    let marker_schema_present: bool = db.query_row(
+        "SELECT COUNT(*)=4 FROM sqlite_schema WHERE type='table' AND name IN (
+             'bot_shared_channel_deliveries','extended_channel_council_required_posts',
+             'extended_channel_council_required_deliveries','extended_channel_council_terminal_receipts'
+         )",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if marker_schema_present {
+        db.execute_batch(
+            "INSERT OR IGNORE INTO extended_channel_council_required_posts(message_id)
+             SELECT d.message_id FROM bot_shared_channel_deliveries d
+             JOIN extended_channel_council_terminal_receipts r ON r.delivery_id=d.id;
+             INSERT OR IGNORE INTO extended_channel_council_required_deliveries(delivery_id)
+             SELECT d.id FROM bot_shared_channel_deliveries d
+             JOIN extended_channel_council_required_posts p ON p.message_id=d.message_id;",
+        ).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1587,34 +1643,39 @@ pub(crate) fn team_state(store: &Store, session_id: &str) -> Result<Option<Strin
 }
 
 pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result<ChannelCouncilOutcome> {
-    let active: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM extended_channel_council_deliveries c
-         JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
+    let (required, delivery_id): (i64, Option<String>) = store.db.query_row(
+        "SELECT COUNT(*),MIN(d.id) FROM bot_shared_channel_deliveries d
+         JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
          WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-        [session_id], |row| row.get(0),
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|error| error.to_string())?;
-    if active == 0 {
-        // A Council-enabled assignment with a lost cycle link must never
-        // silently fall back to ordinary completion or callback behavior.
-        let requested: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_requests r ON r.message_id=d.message_id
-             WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-            [session_id], |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        if requested != 0 {
-            return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its native cycle."));
-        }
-        return Ok(ChannelCouncilOutcome::Ordinary);
+    match (required, delivery_id) {
+        (0, _) => Ok(ChannelCouncilOutcome::Ordinary),
+        (1, Some(id)) => channel_council_outcome_for_delivery(store, session_id, &id),
+        _ => Ok(ChannelCouncilOutcome::Waiting),
     }
-    if active != 1 { return Ok(ChannelCouncilOutcome::Waiting); }
-    let delivery_id: String = store.db.query_row(
-        "SELECT c.delivery_id FROM extended_channel_council_deliveries c
-         JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
-         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-        [session_id], |row| row.get(0),
-    ).map_err(|error| error.to_string())?;
-    if !shared_channels::council_scope_active(store, &delivery_id)? {
+}
+
+fn channel_council_outcome_for_delivery(
+    store: &Store, session_id: &str, delivery_id: &str,
+) -> Result<ChannelCouncilOutcome> {
+    let delivery: Option<(String, Option<String>)> = store.db.query_row(
+        "SELECT d.message_id,c.artifact_revision FROM bot_shared_channel_deliveries d
+         JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
+         LEFT JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
+             AND c.channel_id=d.channel_id AND c.source_message_id=d.message_id
+             AND c.executor_bot_id=d.bot_id
+             AND EXISTS(SELECT 1 FROM bot_threads t
+                 WHERE t.session_id=d.session_id AND t.bot_id=d.bot_id AND t.channel_id='desktop'
+                   AND t.external_id='channel-council:' || d.id)
+         WHERE d.id=?1 AND d.session_id=?2 AND d.status IN ('queued','in_progress')",
+        params![delivery_id,session_id], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    let Some((original, frozen)) = delivery else { return Ok(ChannelCouncilOutcome::Ordinary) };
+    let Some(frozen) = frozen else {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its matching native cycle."));
+    };
+    if !shared_channels::council_scope_active(store, delivery_id)? {
         return Ok(ChannelCouncilOutcome::Denied("Council delivery channel or executor is no longer available."));
     }
     let Some(team) = crate::architect::load(store, session_id)? else {
@@ -1623,22 +1684,10 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
     let Some(config) = team.config.council.as_ref() else {
         return Ok(ChannelCouncilOutcome::Denied("Council was removed from the delivery."));
     };
-    let original: String = store.db.query_row(
-        "SELECT c.source_message_id FROM extended_channel_council_deliveries c
-         JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
-         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-        [session_id], |r| r.get(0),
-    ).map_err(|e|e.to_string())?;
-    let requested = super::bots::shared_channels::council_request(store,&original)?;
+    let requested = shared_channels::council_request(store, &original)?;
     if requested.is_none_or(|request| request.council != *config) {
         return Ok(ChannelCouncilOutcome::Denied("Council settings changed after the channel message was authorized."));
     }
-    let frozen: String = store.db.query_row(
-        "SELECT c.artifact_revision FROM extended_channel_council_deliveries c
-         JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
-         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-        [session_id], |r| r.get(0),
-    ).map_err(|e|e.to_string())?;
     if frozen != format!("cycle:{}",team.council_since) {
         return Ok(ChannelCouncilOutcome::Waiting);
     }
@@ -1655,8 +1704,9 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
                      FROM extended_channel_council_acceptances a
                      JOIN extended_channel_council_deliveries c ON c.delivery_id=a.delivery_id
                      JOIN bot_shared_channel_deliveries d ON d.id=a.delivery_id
-                     WHERE d.session_id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id",
-                    [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+                     WHERE d.id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id
+                       AND a.actor='local_user'",
+                    [delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
                 ).optional().map_err(|error| error.to_string())?;
                 if proof.is_some_and(|(_, since, revision, changed)| {
                     team.council_accepted == Some(since) && team.council_since == since
@@ -1689,6 +1739,34 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful:
     let app = app.clone();
     let session_id = session_id.to_owned();
     tauri::async_runtime::spawn(async move {
+        // Use the provider outcome before the ordinary Channel Council denial
+        // and failover rules can reinterpret it.
+        let native = {
+            let state = app.state::<AppState>();
+            let Ok(store) = state.store.lock() else { return };
+            // After the desktop closes, only its close drain may finish a native assignment.
+            // Hold the same store lock through the ownership/claim decision and settlement.
+            if !crate::superagent::desktop_continuation_open(&app)
+                && !matches!(crate::superagent::native_session_owned(&store, &session_id), Ok(false))
+            {
+                return;
+            }
+            gateway::settle_native_turn(&store, &session_id, successful)
+        };
+        match native {
+            Ok(false) => {}
+            Ok(true) => {
+                gateway::turn_ended(&session_id);
+                if successful { failover::completed(&session_id); }
+                else { failover::cancel(&session_id); }
+                let _ = app.emit("bots-changed", ());
+                return;
+            }
+            Err(_) => {
+                eprintln!("Native callback ownership or settlement could not be verified.");
+                return;
+            }
+        }
         let gate = app.state::<AppState>().store.lock().ok()
             .and_then(|store| channel_council_outcome(&store, &session_id).ok())
             .unwrap_or(ChannelCouncilOutcome::Waiting);

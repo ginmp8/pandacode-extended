@@ -1,4 +1,5 @@
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
+import { mountToolHealthPanel } from './tool-health-panel';
 import './settings.css';
 import { mountSkillManager } from './skill-manager';
 import type { SkillManagerHost } from './skill-manager-model';
@@ -184,6 +185,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${settingRow('Jev', '<button type="button" class="secondary-button" data-action="jev-settings">Set up Jev</button>', 'Optional add-on for browser tests and decision assistance. Your agents work without it.')}
       </div>
       ${fold('Capabilities and cache', '<div id="capabilities-settings"></div>')}`;
+    case 'tool-health': return '<div id="tool-health-settings"></div>';
     case 'schedules': return '<div id="schedules-settings"></div>';
     case 'features': return '<div id="feature-controls-settings"></div>';
     case 'skills': return '<div id="skill-manager"></div>';
@@ -330,6 +332,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(() => recommended?.dispose());
     }
     if (id === 'voice') cleanups.push(mountVoiceSettings(panel.querySelector<HTMLElement>('#voice-settings')!));
+    if (id === 'tool-health') cleanups.push(mountToolHealthPanel(panel.querySelector<HTMLElement>('#tool-health-settings')!));
     if (id === 'appearance') {
       const stillSky = panel.querySelector<HTMLInputElement>('#still-sky')!;
       const row = stillSky.closest<HTMLElement>('.setting-row')!;

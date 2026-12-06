@@ -319,6 +319,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let bot = super::get(&store, &inbound.bot_id)?;
         if inbound.channel_id == crate::superagent::CHANNEL {
+            crate::superagent::require_open_desktop(app)?;
             crate::superagent::guard_gateway_inbound(
                 &store, &bot.id, &inbound.thread, &inbound.sender_id, inbound.trusted,
             )?;
@@ -445,12 +446,29 @@ pub(crate) fn turn_ended(session_id: &str) {
     }
 }
 
+/// Consume native callbacks before normal Council, failover and delivery.
+pub(crate) fn settle_native_turn(store: &Store, session_id: &str, successful: bool) -> Result<bool> {
+    if !crate::superagent::native_session_owned(store, session_id)? {
+        return Ok(false);
+    }
+    let text = latest_reply(store, session_id)?;
+    let text = if text.is_empty() && !successful {
+        "I couldn't finish that. Check PandaCode for details.".to_owned()
+    } else { text };
+    // A replay or an unauthorized late result still belongs to the native lane.
+    crate::superagent::on_run_finished(store, session_id, successful, &text)?;
+    Ok(true)
+}
+
 /// Returns false while the turn's work is still underway on a backup model or on hold, so
 /// channel and bot-to-bot deliveries stay linked until that work really ends.
 pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) -> bool {
     let state = app.state::<AppState>();
     let found = {
-        let Ok(store) = state.store.lock() else { return true };
+        let Ok(store) = state.store.lock() else { return false };
+        if !matches!(crate::superagent::native_session_owned(&store, session_id), Ok(false)) {
+            return false;
+        }
         match owner_of(&store, session_id) {
             Ok(Some((bot, thread))) => Some((bot, thread, latest_reply(&store, session_id).unwrap_or_default())),
             _ => None,
@@ -474,17 +492,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let settled = held.is_none();
     let text = held.unwrap_or(text);
     let text = if text.is_empty() && !successful { "I couldn't finish that. Check PandaCode for details.".to_owned() } else { text };
-    if thread.channel_id == crate::superagent::CHANNEL {
-        // Internal task results are retained by the native ticket gate, never sent
-        // as an external channel reply or an ambient bot notification.
-        if settled {
-            if let Ok(store) = state.store.lock() {
-                if let Err(error) = crate::superagent::on_run_finished(&store, session_id, successful, &text) {
-                    eprintln!("SuperAgent settlement failed: {error}");
-                }
-            }
-        }
-    } else if thread.channel_id == "schedule" {
+    if thread.channel_id == "schedule" {
         if text.trim() == NOTHING || text.trim().is_empty() {
             if let Ok(store) = state.store.lock() {
                 let _ = super::log(&store, &bot.id, "scheduled", "Nothing to report", json!({}));
@@ -621,15 +629,26 @@ async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, appr
 
 pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
     let state = app.state::<AppState>();
-    let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
-    let Some((bot, thread)) = found else { return };
-    // No ambient bot approval rule can expand a SuperAgent read-only mandate.
-    if thread.channel_id == crate::superagent::CHANNEL {
-        if let Err(error) = answer(app, session_id, request_id, false).await {
-            eprintln!("SuperAgent approval denial failed: {error}");
+    let route = {
+        state.store.lock().map_err(|error| error.to_string()).and_then(|store| {
+            if crate::superagent::native_session_owned(&store, session_id)? {
+                Ok(None)
+            } else {
+                owner_of(&store, session_id).map(Some)
+            }
+        })
+    };
+    let (bot, thread) = match route {
+        Ok(Some(Some(owner))) => owner,
+        Ok(Some(None)) => return,
+        // A missing or unverified native policy cannot fall back to ambient approval.
+        Ok(None) | Err(_) => {
+            if let Err(error) = answer(app, session_id, request_id, false).await {
+                eprintln!("SuperAgent approval denial failed: {error}");
+            }
+            return;
         }
-        return;
-    }
+    };
     let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
     match decision {
         Some(guard::Decision::Allow) => {

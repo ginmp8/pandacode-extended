@@ -831,6 +831,58 @@ fn refresh_council(store: &Store, team: &mut TeamSnapshot) {
             status.notice = Some(notice);
         }
     }
+    let notice = team.council_status.as_ref()
+        .and_then(|status| direct_required_criterion_file_evidence_notice(store, team, status, &ledger));
+    if let (Some(status), Some(notice)) = (&mut team.council_status, notice) {
+        status.state = "blocked".into();
+        status.stale = true;
+        status.notice = Some(notice);
+    }
+}
+
+/// A direct parallel Council's required criterion receipts authorize only the
+/// bytes their reviewers actually observed, including edits outside change tracking.
+fn direct_required_criterion_file_evidence_notice(
+    store: &Store,
+    team: &TeamSnapshot,
+    status: &CouncilStatus,
+    ledger: &ArchitectReadSnapshot,
+) -> Option<String> {
+    if status.state != "passed" {
+        return None;
+    }
+    let composition = team.config.council.as_ref()?.composition.as_ref()?;
+    if composition.strategy != council::CouncilStrategy::Parallel
+        || composition.selected.iter().any(|reviewer| reviewer.nested.is_some())
+    {
+        return None;
+    }
+    let required = composition.criteria.iter()
+        .filter(|criterion| criterion.required && criterion.evidence_required)
+        .map(|criterion| criterion.id.as_str())
+        .collect::<HashSet<_>>();
+    if required.is_empty() {
+        return None;
+    }
+    let references = ledger.council_criterion_outcomes.iter()
+        .filter(|receipt| receipt.task_id == team.session_id
+            && receipt.round == status.round
+            && receipt.parent_seat_id.is_none()
+            && receipt.child_cycle_id.is_none()
+            && required.contains(receipt.outcome.criterion_id.as_str()))
+        .flat_map(|receipt| receipt.outcome.verified_evidence_refs.iter().map(String::as_str))
+        .collect::<std::collections::BTreeSet<_>>();
+    (!references.into_iter().all(|reference| {
+        let Some((path, digest)) = reference.strip_prefix("file:")
+            .and_then(|file_reference| file_reference.rsplit_once("#sha256:"))
+        else {
+            return false;
+        };
+        digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && verified_council_file_evidence(store, &team.session_id, path)
+                .is_ok_and(|(_, observed, _)| observed == reference)
+    })).then(|| "council_artifact_stale: required criterion files no longer match native reviewer evidence.".into())
 }
 
 /// A historical composed score is not approval after its native root was
@@ -909,6 +961,11 @@ fn native_council_status(store: &Store, team: &TeamSnapshot) -> Option<CouncilSt
         status.state = "blocked".into();
         status.notice = Some(notice);
     }
+    if let Some(notice) = direct_required_criterion_file_evidence_notice(store, team, &status, &ledger) {
+        status.state = "blocked".into();
+        status.stale = true;
+        status.notice = Some(notice);
+    }
     Some(status)
 }
 
@@ -945,6 +1002,7 @@ fn native_council_finish_refusal(store: &Store, team: &TeamSnapshot) -> Option<S
                 composed_root_lifecycle_notice(store, team, status)
                     .or_else(|| composed_native_authority_notice(store, team, status))
                     .or_else(|| composed_terminal_receipt_notice(store, team, status))
+                    .or_else(|| direct_required_criterion_file_evidence_notice(store, team, status, &ledger))
             })
         {
             return Some(notice);

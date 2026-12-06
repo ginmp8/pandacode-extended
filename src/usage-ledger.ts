@@ -21,6 +21,9 @@ export const RANGE_LABEL: Record<Range, string> = { week: 'Past 7 days', month: 
 export interface Totals { input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; savings: number; tokens: number; unpricedTokens: number; hasPricedCost: boolean; }
 export interface AgentCost extends Totals { provider: ProviderId; sessions: number; }
 export interface ModelCost { provider: ProviderId; model: string; priced: boolean; cost: number; tokens: number; }
+export type CostCoverage = 'none' | 'known' | 'unknown' | 'partial';
+export interface ProviderCostSeries { provider: ProviderId; values: number[]; coverage: CostCoverage[]; }
+
 export interface Summary {
   range: Range;
   days: string[];
@@ -29,7 +32,7 @@ export interface Summary {
   agents: AgentCost[];
   models: ModelCost[];
   /** Cost per agent for each entry in `days` (or each week for a year). */
-  series: { provider: ProviderId; values: number[] }[];
+  series: ProviderCostSeries[];
   buckets: { start: string; end: string }[];
   dailyCost: { date: string; cost: number; tokens: number; hasPricedCost: boolean }[];
 }
@@ -63,7 +66,7 @@ export function summarize(ledger: Ledger, range: Range, today = new Date()): Sum
   const bucketOf = (index: number) => Math.max(0, bucketCount - 1 - Math.floor((days.length - 1 - index) / bucketSize));
   const agentTotals = new Map<ProviderId, Totals>();
   const modelTotals = new Map<number, { cost: number; tokens: number; priced: boolean }>();
-  const series = new Map<ProviderId, number[]>();
+  const series = new Map<ProviderId, ProviderCostSeries>();
   const daily = days.map(date => ({ date, cost: 0, tokens: 0, hasPricedCost: false }));
   let totals = emptyTotals();
   for (const row of ledger.rows) {
@@ -77,10 +80,15 @@ export function summarize(ledger: Ledger, range: Range, today = new Date()): Sum
     agentTotals.set(model.provider, addRow(agentTotals.get(model.provider) ?? emptyTotals(), row, priced));
     const previous = modelTotals.get(row[1]) ?? { cost: 0, tokens: 0, priced: false };
     modelTotals.set(row[1], { cost: previous.cost + cost, tokens: previous.tokens + tokens, priced: previous.priced || priced });
-    if (priced) {
-      const values = series.get(model.provider) ?? Array<number>(bucketCount).fill(0);
-      values[bucketOf(index)] += cost; series.set(model.provider, values);
+    let line = series.get(model.provider);
+    if (!line) {
+      line = { provider: model.provider, values: Array<number>(bucketCount).fill(0), coverage: Array<CostCoverage>(bucketCount).fill('none') };
+      series.set(model.provider, line);
     }
+    const bucket = bucketOf(index);
+    const previousCoverage = line.coverage[bucket], observed = priced ? 'known' : 'unknown';
+    line.coverage[bucket] = previousCoverage === 'none' || previousCoverage === observed ? observed : 'partial';
+    if (priced) line.values[bucket] += cost;
     const day = daily[index];
     daily[index] = { ...day, cost: day.cost + cost, tokens: day.tokens + tokens, hasPricedCost: day.hasPricedCost || priced };
   }
@@ -93,7 +101,7 @@ export function summarize(ledger: Ledger, range: Range, today = new Date()): Sum
     const last = Math.min(days.length - 1, days.length - 1 - (bucketCount - 1 - bucket) * bucketSize);
     return { start: days[Math.max(0, last - bucketSize + 1)], end: days[last] };
   });
-  return { range, days, totals, sessions: inRange.length, agents, models, series: [...series].map(([provider, values]) => ({ provider, values })), buckets, dailyCost: daily };
+  return { range, days, totals, sessions: inRange.length, agents, models, series: [...series.values()].filter(line => line.coverage.some(value => value === 'known' || value === 'partial')), buckets, dailyCost: daily };
 }
 
 /** Daily totals for one agent's year calendar: tokens from logs when it has any, else PandaCode prompts. */

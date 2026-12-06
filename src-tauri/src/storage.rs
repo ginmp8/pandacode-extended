@@ -205,7 +205,11 @@ pub(crate) use schema_v38::{
 /// Version 45 reconciles the upstream v38 schedule provenance/index layout and
 /// the Extended v38-v44 SuperAgent layout. Never lower user_version or replay
 /// provenance for schedules that have already been migrated.
-pub const SCHEMA_VERSION: i64 = 45;
+/// Version 46 adds default-off local Coordinator continuation authorizations.
+/// Version 47 adds inert native reviewed-plan and reservation storage.
+/// Version 48 adds Council terminal receipts.
+/// Version 49 adds Shared Channel Council opt-in markers.
+pub const SCHEMA_VERSION: i64 = 49;
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
@@ -878,8 +882,21 @@ impl Store {
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
-                upgrade_v38(&migration)?;
-                migration.execute_batch("PRAGMA user_version=45;").map_err(|e| e.to_string())?;
+                if version < 45 {
+                    upgrade_v38(&migration)?;
+                    migration.execute_batch("PRAGMA user_version=45;").map_err(|e| e.to_string())?;
+                }
+                if version < 46 {
+                    migration.execute_batch(crate::superagent::continuation::SCHEMA).map_err(|e| e.to_string())?;
+                    migration.execute_batch("PRAGMA user_version=46;").map_err(|e| e.to_string())?;
+                }
+                migration.execute_batch(crate::superagent::plan_reservation::SCHEMA).map_err(|e| e.to_string())?;
+                migration.execute_batch(crate::bots::shared_channels::COUNCIL_TERMINAL_SCHEMA)
+                    .map_err(|e| e.to_string())?;
+                migration.execute_batch("PRAGMA user_version=48;").map_err(|e| e.to_string())?;
+                crate::bots::upgrade_council_required(&migration)?;
+                crate::bots::backfill_council_required_from_terminal_receipts(&migration)?;
+                migration.execute_batch("PRAGMA user_version=49;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

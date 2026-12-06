@@ -872,6 +872,136 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
 }
 
 
+#[test]
+fn upgrade_v45_adds_empty_continuation_queue_without_reclassifying_schedules() {
+    let dir = std::env::temp_dir().join(format!("pandacode-continuation-migration-{}", id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.db");
+    let store = Store::open(&path).unwrap();
+    let project = store.add_project(&dir).unwrap();
+    let session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+    store.db.execute(
+        "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next_run_at,created_by,saved_remotely,created_at,updated_at)
+         VALUES('v45-local',?1,'Local','Keep local','interval',20,500,'user',0,1,1)",
+        [&session.id],
+    ).unwrap();
+    store.db.execute_batch(
+        "DROP TABLE sa_coordinator_continuations; PRAGMA user_version=45;",
+    ).unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        assert_eq!(reopened.session(&session.id).unwrap().id, session.id);
+        assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM sa_coordinator_continuations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(reopened.db.query_row("SELECT saved_remotely FROM task_schedules WHERE id='v45-local'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+
+#[test]
+fn upgrade_v46_adds_inert_plan_storage_preserving_continuation_reservations() {
+    let dir = std::env::temp_dir().join(format!("pandacode-approved-plan-migration-{}", id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.db");
+    let store = Store::open(&path).unwrap();
+    let project = store.add_project(&dir).unwrap();
+    let pending_session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+    let claimed_coordinator = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+    let claimed_worker = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+
+    store.db.execute(
+        "INSERT INTO sa_orchestrations
+          (id,name,coordinator_bot_id,worker_bot_id,project_id,enabled,policy_revision,created_at,updated_at)
+         VALUES('v46-team','Migration team','router','worker',?1,1,1,1,1)",
+        [&project.id],
+    ).unwrap();
+    for (ticket, coordinator, status) in [
+        ("v46-pending", "v46-pending-coordinator", "queued"),
+        ("v46-claimed", "v46-claimed-coordinator", "waiting_approval"),
+    ] {
+        store.db.execute(
+            "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,
+               worker_bot_id,policy_revision,state,revision,original_admission_assignment_id,evidence,created_at,updated_at)
+             VALUES(?1,'v46-team',?1,'Read checkout','local-user','manual',?2,'worker',1,?3,2,?4,'Advice',1,1)",
+            rusqlite::params![ticket,project.id,status,coordinator],
+        ).unwrap();
+    }
+    for (assignment,ticket,role,session,attempt) in [
+        ("v46-pending-coordinator", "v46-pending", "router", pending_session.id, 1),
+        ("v46-claimed-coordinator", "v46-claimed", "router", claimed_coordinator.id, 1),
+        ("v46-claimed-worker", "v46-claimed", "worker", claimed_worker.id, 2),
+    ] {
+        store.db.execute(
+            "INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,'finished',?5,'Advice',1,1)",
+            rusqlite::params![assignment,ticket,role,session,attempt],
+        ).unwrap();
+    }
+    store.db.execute_batch("
+        INSERT INTO sa_coordinator_continuations
+          (ticket_id,coordinator_assignment_id,worker_bot_id,mandate_digest,state,
+           queued_revision,advice_digest,expires_at,worker_assignment_id)
+        VALUES('v46-pending','v46-pending-coordinator','worker',printf('%064d',1),'pending',
+                2,printf('%064d',2),400000,NULL),
+              ('v46-claimed','v46-claimed-coordinator','worker',printf('%064d',1),'claimed',
+                2,printf('%064d',3),400000,'v46-claimed-worker');
+        DROP TABLE sa_approved_work_item_reservations;
+        DROP TABLE sa_approved_work_item_plans;
+        PRAGMA user_version=46;
+    ").unwrap();
+
+    type ContinuationSnapshot = (String, String, String, i64, String, i64, Option<String>);
+    let snapshot = |db: &rusqlite::Connection| -> Vec<ContinuationSnapshot> {
+        let mut query=db.prepare("SELECT ticket_id,state,coordinator_assignment_id,queued_revision,advice_digest,
+                  expires_at,worker_assignment_id FROM sa_coordinator_continuations ORDER BY ticket_id").unwrap();
+        let rows=query.query_map([],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let before=snapshot(&store.db);
+    assert_eq!(before.len(),2);
+    drop(store);
+
+    for _ in 0..2 {
+        let reopened=Store::open(&path).unwrap();
+        assert_eq!(reopened.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),SCHEMA_VERSION);
+        assert_eq!(snapshot(&reopened.db),before);
+        for table in ["sa_approved_work_item_plans","sa_approved_work_item_reservations"] {
+            assert_eq!(reopened.db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        assert!(reopened.db.execute("UPDATE sa_coordinator_continuations SET worker_bot_id='changed'
+            WHERE ticket_id='v46-pending'",[]).is_err());
+        let fk_violations:i64=reopened.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get(0)).unwrap();
+        assert_eq!(fk_violations,0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn v47_adds_empty_terminal_receipt_storage_without_reopening_history() {
+    let dir=std::env::temp_dir().join(format!("pandacode-channel-terminal-{}",id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path=dir.join("store.db");
+    {
+        let store=Store::open(&path).unwrap();
+        store.db.execute_batch(
+            "DROP TABLE extended_channel_council_terminal_receipts; PRAGMA user_version=47;"
+        ).unwrap();
+    }
+    for _ in 0..2 {
+        let store=Store::open(&path).unwrap();
+        let version:i64=store.db.pragma_query_value(None,"user_version",|r|r.get(0)).unwrap();
+        assert_eq!(version,SCHEMA_VERSION);
+        let total:i64=store.db.query_row(
+            "SELECT COUNT(*) FROM extended_channel_council_terminal_receipts",[],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(total,0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Repairing additive upstream trackers on the current schema must not replay schedule provenance.
 #[test]
 fn current_tracker_repair_preserves_local_schedule_provenance() {

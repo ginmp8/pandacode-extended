@@ -38,6 +38,15 @@ enum Command {
     StopTicket { ticket_id: String },
 }
 
+/// Reject detached SuperAgent operations before enabling serve or opening app data.
+fn validate_host_command(command: &Command) -> Result<(), String> {
+    match command {
+        Command::Serve | Command::SignIn { .. } | Command::SignOut |
+        Command::FullAccess { .. } | Command::ExportBots { .. } | Command::SyncBots { .. } => Ok(()),
+        _ => Err("SuperAgent is desktop-only. Open PandaCode to manage or run Demands.".into()),
+    }
+}
+
 /// `pandacode serve …`: true when the argument was handled; the process then serves until
 /// it is stopped (or exits after a settings command). Everything else is the desktop app.
 pub fn handle() -> bool {
@@ -45,7 +54,11 @@ pub fn handle() -> bool {
     if args.first().map(String::as_str) != Some("serve") {
         return false;
     }
-    match parse(&args[1..]) {
+    let admitted = parse(&args[1..]).and_then(|parsed| {
+        validate_host_command(&parsed.0)?;
+        Ok(parsed)
+    });
+    match admitted {
         Ok((command, import)) => {
             SERVE.store(true, Ordering::Relaxed);
             // A server has no Secret Service agent: the 0600 file backend is serve's default.
@@ -329,33 +342,6 @@ fn start_services(app: tauri::AppHandle) {
             if line != last {
                 println!("{line}");
                 last = line;
-            }
-        }
-    });
-    let watchdog = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let state = watchdog.state::<AppState>();
-            if state.shutdown.load(Ordering::SeqCst) != 0 {
-                break;
-            }
-            let expired = match state.store.lock() {
-                Ok(store) => crate::superagent::watchdog_expired_assignments(
-                    &store, crate::storage::now(),
-                ),
-                Err(error) => Err(error.to_string()),
-            };
-            match expired {
-                Ok(sessions) => for session_id in sessions {
-                    println!("serve: stopping expired SuperAgent assignment {session_id}");
-                    if let Err(error) = crate::stop_session(
-                        watchdog.clone(), watchdog.state::<AppState>(), session_id,
-                    ).await {
-                        eprintln!("serve: expired SuperAgent session stop failed: {error}");
-                    }
-                },
-                Err(error) => eprintln!("serve: SuperAgent watchdog failed: {error}"),
             }
         }
     });
@@ -725,7 +711,7 @@ fn parse_ticket_revision(value: &str) -> Result<i64, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--import-orchestrations <file> | --export-orchestrations <file>] [--inspect-orchestrations | --list-tickets | --inspect-ticket <id> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --stop-ticket <id>]
+Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -741,22 +727,7 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --export-bots <file>   Write every bot's configuration (no secrets) to a JSON file and exit.
   --sync-bots <file>     Fetch pinned GitHub manifests from a source registry, back up,
                          import once, report results and exit (does not start serving).
-  --preview-orchestrations <file>
-                         Validate and preview disabled presets without importing or backing up.
-  --import-orchestrations <file>
-                         Explicitly import disabled SuperAgent presets after native validation
-                         and a verified config-only backup; exit without starting tasks.
-  --export-orchestrations <file>
-                         Export portable SuperAgent presets without tickets or secrets; exit.
-  --inspect-orchestrations
-                         List native orchestration status without modifying live tasks; exit.
-  --list-tickets         List up to 200 redacted native SuperAgent tickets; exit.
-  --inspect-ticket <id>  Inspect redacted native Ticket/mandate/attempt metadata; exit.
-  --accept-ticket <id> <revision>
-                         Accept current worker evidence at the expected Ticket revision; exit.
-  --reject-ticket <id> <revision> <reason>
-                         Reject current worker evidence with a required reason; quote it if it has spaces.
-  --stop-ticket <id>    Revoke a Ticket mandate and stop the Ticket; exit."
+  SuperAgent management and execution require the PandaCode desktop window."
         .into()
 }
 
@@ -766,6 +737,32 @@ mod tests {
 
     fn argv(flags: &str) -> Vec<String> {
         flags.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn serve_admission_rejects_superagent_and_keeps_connect() {
+        for flags in [
+            "--preview-orchestrations presets.json", "--import-orchestrations presets.json",
+            "--export-orchestrations presets.json", "--inspect-orchestrations", "--list-tickets",
+            "--inspect-ticket ticket_123", "--accept-ticket ticket_123 4",
+            "--reject-ticket ticket_123 4 decline", "--stop-ticket ticket_123",
+        ] {
+            let command = parsed(flags).unwrap();
+            assert!(validate_host_command(&command).unwrap_err().contains("desktop-only"), "{flags}");
+        }
+        for flags in [
+            "", "--sign-in", "--sign-out", "--full-access", "--no-full-access",
+            "--export-bots bots.json", "--sync-bots sources.json", "--import-bots bots.json",
+        ] {
+            assert_eq!(validate_host_command(&parsed(flags).unwrap()), Ok(()), "{flags}");
+        }
+        for flag in [
+            "--preview-orchestrations", "--import-orchestrations", "--export-orchestrations",
+            "--inspect-orchestrations", "--list-tickets", "--inspect-ticket",
+            "--accept-ticket", "--reject-ticket", "--stop-ticket",
+        ] {
+            assert!(!help().contains(flag), "{flag}");
+        }
     }
 
     /// The command half of a parse, for tests that don't care about the import path.
@@ -851,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn help_mentions_every_flag() {
+    fn help_mentions_every_supported_serve_flag() {
         let text = help();
         for flag in [
             "--sign-in",
@@ -861,15 +858,6 @@ mod tests {
             "--device-name",
             "--import-bots",
             "--export-bots",
-            "--preview-orchestrations",
-            "--import-orchestrations",
-            "--export-orchestrations",
-            "--inspect-orchestrations",
-            "--list-tickets",
-            "--inspect-ticket",
-            "--accept-ticket",
-            "--reject-ticket",
-            "--stop-ticket",
             "--sync-bots",
             "xvfb-run",
         ] {

@@ -159,13 +159,15 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
         let sql = if trackers_usable { INTERRUPT_TEAMS_SQL } else { INTERRUPT_TEAMS_FALLBACK_SQL };
         db.execute_batch(sql).map_err(|e| e.to_string())
     })?;
-    // Keep SuperAgent settlement in the same startup transaction as the
-    // native task/team recovery. Never replay external effects on restart.
-    tracked("SuperAgent recovery", &|db| {
-        db.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
-        db.execute_batch(crate::superagent::effects::RECOVER).map_err(|e| e.to_string())?;
-        Ok(())
-    })?;
+    // Native SuperAgent recovery belongs to desktop startup, not ordinary
+    // Connect. Preserve its transaction with native task/team recovery on desktop.
+    if !crate::headless::active() {
+        tracked("SuperAgent recovery", &|db| {
+            db.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
+            db.execute_batch(crate::superagent::effects::RECOVER).map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+    }
     tracked("sidebar ranking", &|db| {
         if trackers_usable || has_sidebar_ranking_columns(db)? {
             let ranked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE sidebar_order IS NOT NULL)", [], |r| r.get(0)).map_err(|e| e.to_string())?;

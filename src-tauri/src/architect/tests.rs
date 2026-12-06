@@ -6224,6 +6224,20 @@ fn saved_teams_with_the_old_objective_start_field_still_load() {
 #[test]
 fn persisted_council_criterion_receipts_drive_the_gate_and_dispositions_project_by_type() {
     let (store, mut team) = fixture();
+    struct ScratchDirectory(std::path::PathBuf);
+    impl Drop for ScratchDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("native-criterion-file-{}", storage::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let directory = ScratchDirectory(folder);
+    let proof = directory.0.join("proof.txt");
+    let reviewed = b"reviewed native criterion evidence\n";
+    std::fs::write(&proof, reviewed).unwrap();
+    store.db.execute("UPDATE sessions SET worktree_path=?2 WHERE id=?1",
+        params![&team.session_id, directory.0.to_string_lossy().as_ref()]).unwrap();
     let criterion = council::CouncilCriterion {
         id: "authorization".into(),
         lens: "authorization".into(),
@@ -6263,9 +6277,14 @@ fn persisted_council_criterion_receipts_drive_the_gate_and_dispositions_project_
 
     let root_cycle_id = format!("{}:{}", team.session_id, team.council_since);
     let project_id = store.session(&team.session_id).unwrap().project_id;
+    save(&store, &mut team).unwrap();
+    let artifact = "a".repeat(64);
+    let admitted = native_council_task::admit(
+        &store, "task-owner", &team.session_id, &project_id, "review-task", &artifact,
+    ).unwrap();
     let mut inputs = Vec::new();
     for (index, id) in ["persisted-a", "persisted-b"].into_iter().enumerate() {
-        let created_at = team.council_since + index as i64 + 1;
+        let created_at = admitted.admitted_at.max(team.council_since) + index as i64 + 1;
         let mut reviewer = worker(id, "completed", &[], &[]);
         // A native root score must originate from this reviewer's recorded reply.
         reviewer.session_id = store.create_session(&project_id, "codex", "default", "ask").unwrap().id;
@@ -6295,7 +6314,7 @@ fn persisted_council_criterion_receipts_drive_the_gate_and_dispositions_project_
         team.workers.push(reviewer);
 
         let cycle_id = binding.council_cycle_id.clone();
-        let evidence = vec![format!("file:src/{id}.rs#sha256:{}", "a".repeat(64))];
+        let evidence = vec![verified_council_file_evidence(&store, &team.session_id, "proof.txt").unwrap().1];
         let mut finding = council::CouncilFinding {
             id: String::new(),
             content_digest: String::new(),
@@ -6412,6 +6431,43 @@ fn persisted_council_criterion_receipts_drive_the_gate_and_dispositions_project_
     }
     save(&store, &mut team).unwrap();
     assert_eq!(team.council_status.as_ref().unwrap().state, "passed");
+    assert!(native_council_finish_refusal(&store, &team).is_none());
+    assert!(verified_council_pass(&store, &team));
+    team.status = "completed".into();
+    save(&store, &mut team).unwrap();
+    let terminal = native_council_task::record_terminal(
+        &store, "task-owner", &team.session_id, &project_id, "review-task",
+        &artifact, &admitted.request_id,
+    ).unwrap();
+    let read_terminal = || native_council_task::read_terminal(
+        &store, "task-owner", &team.session_id, &project_id, "review-task",
+        &artifact, &admitted.request_id,
+    );
+    assert_eq!(read_terminal().unwrap(), terminal);
+    for changed in [Some(b"changed outside tracked writes\n".as_slice()), None] {
+        match changed {
+            Some(bytes) => std::fs::write(&proof, bytes).unwrap(),
+            None => std::fs::remove_file(&proof).unwrap(),
+        }
+        let status = native_council_status(&store, &team).unwrap();
+        assert_eq!(status.state, "blocked");
+        assert!(status.stale);
+        assert!(native_council_finish_refusal(&store, &team)
+            .unwrap().contains("council_artifact_stale"));
+        let mut refreshed = team.clone();
+        refresh_council(&store, &mut refreshed);
+        assert!(refreshed.council_status.unwrap().stale);
+        assert!(!verified_council_pass(&store, &team));
+        assert!(read_terminal().is_err());
+        assert!(native_council_task::record_terminal(
+            &store, "task-owner", &team.session_id, &project_id, "review-task",
+            &artifact, &admitted.request_id,
+        ).is_err());
+    }
+    std::fs::write(&proof, reviewed).unwrap();
+    assert!(native_council_finish_refusal(&store, &team).is_none());
+    assert_eq!(read_terminal().unwrap(), terminal);
+
 
     let finding = &inputs[0].2;
     let disposition = council::CouncilFindingDisposition {

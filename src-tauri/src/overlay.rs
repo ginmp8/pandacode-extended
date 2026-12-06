@@ -1128,7 +1128,7 @@ pub async fn overlay_open_task(
         .get_webview_window("main")
         .ok_or("The workspace window is unavailable.")?;
     window.unminimize().map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
+    crate::tray::show_main(&window).map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
     window
         .emit("overlay-open-task", target)

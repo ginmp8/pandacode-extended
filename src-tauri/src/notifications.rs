@@ -52,7 +52,7 @@ fn app_focused(app: &AppHandle) -> bool {
 fn foreground(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else { return };
     let _ = window.unminimize();
-    let _ = window.show();
+    let _ = crate::tray::show_main(&window);
     let _ = window.set_focus();
 }
 

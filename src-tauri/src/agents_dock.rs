@@ -559,7 +559,7 @@ pub async fn agents_dock_open_task(
         let main = app
             .get_webview_window("main")
             .ok_or("Workspace window is unavailable.")?;
-        main.show().map_err(|error| error.to_string())?;
+        crate::tray::show_main(&main).map_err(|error| error.to_string())?;
         main.set_focus().map_err(|error| error.to_string())?;
         main.emit(
             "overlay-open-task",

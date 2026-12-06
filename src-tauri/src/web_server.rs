@@ -2011,6 +2011,9 @@ fn web_blocked_command(command: &str) -> bool {
         // Host CLI installation belongs to the desktop; the gh probe returns the executable path.
         "gh_status",
         "gh_install",
+        "simulator_axe_install",
+        "cloud_colab_install_cli",
+        "cloud_colab_uv_install",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
@@ -2109,7 +2112,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame", "simulator_input",
     "simulator_appearance", "simulator_capture", "android_setup", "vm_status", "vm_show", "vm_create",
     "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup", "cloud_connections", "cloud_connect",
-    "cloud_colab_config", "cloud_colab_install_cli", "cloud_colab_runtime_action", "cloud_colab_set_config",
+    "cloud_colab_config", "cloud_colab_runtime_action", "cloud_colab_set_config",
     "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start", "cloud_colab_sign_in_status",
     "cloud_colab_thread_runtimes", "cloud_colab_usage", "cloud_digitalocean_catalog",
     "cloud_digitalocean_set_options",
@@ -4381,7 +4384,7 @@ mod tests {
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
         // Spot checks on the review itself.
-        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "take_pending_deep_link", "gh_status", "gh_install"] {
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "take_pending_deep_link", "gh_status", "gh_install", "simulator_axe_install", "cloud_colab_install_cli", "cloud_colab_uv_install"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(commands.iter().any(|command| command == "export_debug_bundle") && web_allowed_command("export_debug_bundle") && !web_blocked_command("export_debug_bundle"));

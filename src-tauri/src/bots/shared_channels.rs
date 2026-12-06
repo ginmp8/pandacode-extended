@@ -1086,8 +1086,24 @@ pub(crate) fn latest_reply(store: &Store, session_id: &str) -> Result<String> {
 
 /// Authorize callbacks at their final durable admission boundary, including
 /// replay/restart/Stop callers that bypass the live run-finished gate.
-/// Ordinary (Council-off) collaboration retains its original callback behavior.
+/// An issued request must have its original, currently valid terminal receipt.
 pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Result<bool> {
+    let issued: Option<(String, String)> = store.db.query_row(
+        "SELECT request_id,session_id FROM extended_council_task_requests WHERE delivery_id=?1",
+        [delivery_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    if let Some((request_id, session_id)) = issued {
+        return Ok(crate::architect::council_requests::read_terminal_channel(
+            store, &request_id, delivery_id, &session_id,
+        ).is_ok());
+    }
+    council_terminal_verdict_allowed(store, delivery_id)
+}
+
+/// Native verdict gate used when minting or checking a receipt. It must not
+/// consult that receipt itself: the initial winning settlement creates it.
+/// Ordinary (Council-off) collaboration retains its original callback behavior.
+pub(crate) fn council_terminal_verdict_allowed(store: &Store, delivery_id: &str) -> Result<bool> {
     let linked: Option<(String,String,String,String)> = store.db.query_row(
         "SELECT d.session_id,d.status,c.artifact_revision,c.source_message_id
          FROM extended_channel_council_deliveries c

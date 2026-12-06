@@ -1447,6 +1447,37 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         [&delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).unwrap();
     assert_eq!(pending,("owner/repo".into(),"pending".into(),"explicit-user-action".into()));
+    // A valid live verdict is necessary but no longer sufficient for replay:
+    // the durable winning receipt must exist and match its original evidence.
+    let (request_id, receipt_json, receipt_created): (String, String, i64) = f.store.db.query_row(
+        "SELECT request_id,receipt_json,created_at FROM extended_council_task_receipts
+         WHERE delivery_id=?1",
+        [&delivery_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    let mut forged: serde_json::Value = serde_json::from_str(&receipt_json).unwrap();
+    forged["evidenceSha256"] = json!("0".repeat(64));
+    for replacement in ["{}".to_owned(), forged.to_string()] {
+        f.store.db.execute(
+            "UPDATE extended_council_task_receipts SET receipt_json=?2 WHERE delivery_id=?1",
+            params![delivery_id,replacement],
+        ).unwrap();
+        assert!(shared_channels::council_terminal_verdict_allowed(&f.store,&delivery_id).unwrap());
+        assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+        assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    }
+    f.store.db.execute(
+        "DELETE FROM extended_council_task_receipts WHERE delivery_id=?1", [&delivery_id],
+    ).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap(),
+        "a missing winning receipt cannot authorize replay");
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    f.store.db.execute(
+        "INSERT INTO extended_council_task_receipts
+         (request_id,delivery_id,session_id,receipt_json,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![request_id,delivery_id,sid,receipt_json,receipt_created],
+    ).unwrap();
+    assert!(shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap(),
+        "restoring the exact original receipt restores callback eligibility");
     f.store.db.execute("UPDATE sessions SET archived=1 WHERE id=?1", [&sid]).unwrap();
     assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
     assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none(),

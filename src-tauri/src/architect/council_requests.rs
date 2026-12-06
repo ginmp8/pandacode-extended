@@ -248,7 +248,7 @@ fn current_terminal(
     store: &Store, request_id: &str, delivery_id: &str, session_id: &str,
 ) -> Result<CouncilTaskTerminalReceipt> {
     let inspected = inspect_channel(store, request_id, delivery_id, session_id)?;
-    if !crate::bots::shared_channels::council_callback_allowed(store, delivery_id)? {
+    if !crate::bots::shared_channels::council_terminal_verdict_allowed(store, delivery_id)? {
         return Err("council_task_denied: the original native callback is not authorized.".into());
     }
     let native = &inspected.native;

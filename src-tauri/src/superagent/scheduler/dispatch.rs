@@ -611,9 +611,9 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
         }).await;
         if let Err(error)=result {
             let state=app.state::<AppState>();
-            let locked=state.store.lock();
-            if let Ok(store)=locked {
-                let _=superagent::fail_launch(&store,&child.id,&error);
+            let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            if superagent::fail_launch_for_ticket_locked(&store,&child,&error,&fence).is_ok() {
                 let _=store.db.execute(
                     "UPDATE sa_work_items SET state='blocked',
                       last_reason='Native Worker delivery failed',updated_at=?2

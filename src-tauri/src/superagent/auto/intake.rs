@@ -223,7 +223,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
     };
     let admitted={
         let state=app.state::<AppState>();
-        let _fence=superagent::effects::lock_shared_dispatch(&state.store)?;
+        let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
         let agents=state.agents.lock().map_err(|e|e.to_string())?;
         let active=agents.keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
@@ -267,7 +267,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
             ) {
                 Ok(paths)=>paths,
                 Err(error)=>{
-                    let _=superagent::fail_launch(&store,&ticket.id,&error);
+                    superagent::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence)?;
                     store.db.execute(
                         "UPDATE sa_auto_intake SET state='blocked',
                          reason='Initial source file or test scope could not be pinned',
@@ -315,8 +315,9 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
     }).await;
     if let Err(error)=delivery {
         let state=app.state::<AppState>();
-        if let Ok(store)=state.store.lock() {
-            let _=superagent::fail_launch(&store,&ticket.id,&error);
+        let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        if superagent::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence).is_ok() {
             let _=store.db.execute(
                 "UPDATE sa_auto_intake SET state='blocked',
                  reason='Native coordinator dispatch failed',updated_at=?2

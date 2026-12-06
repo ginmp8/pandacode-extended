@@ -759,6 +759,7 @@ pub async fn superagent_start_demand(
         }
     }
     let (ticket,launch,coordinator_id,workers,capabilities)={
+        let fence=super::effects::lock_shared_dispatch(&state.store)?;
         let active=state.agents.lock().map_err(|error|error.to_string())?
             .keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|error|error.to_string())?;
@@ -782,7 +783,7 @@ pub async fn superagent_start_demand(
                 if let Err(error)=issue_initial_demand_write_scope(
                     &store,&ticket.id,&paths,*team_version,*policy_revision,project_id
                 ) {
-                    let _=super::fail_launch(&store,&ticket.id,&error);
+                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence);
                     return Err(format!(
                         "Initial file consent was not recorded; Coordinator dispatch denied for {}: {error}",
                         ticket.id,
@@ -805,7 +806,7 @@ pub async fn superagent_start_demand(
                     .map_err(|_|"The authorized test checkout changed.")?;
                 if current.to_string_lossy()!=checkout.as_str() ||
                     test_runner::manifest_hash(&current,test.as_deref().unwrap_or(""))?!=*hash {
-                    let _=super::fail_launch(&store,&ticket.id,"Test checkout or manifest changed.");
+                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,"Test checkout or manifest changed.",&fence);
                     return Err("Initial test scope changed before Coordinator dispatch.".into());
                 }
                 if let Err(error)=test_runner::issue(&store,&ticket.id,
@@ -816,7 +817,7 @@ pub async fn superagent_start_demand(
                         manifest_sha256:hash,
                     },
                 ) {
-                    let _=super::fail_launch(&store,&ticket.id,&error);
+                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence);
                     return Err(format!("Initial test authorization failed for {}: {error}",ticket.id));
                 }
             }
@@ -843,8 +844,7 @@ pub async fn superagent_start_demand(
         trusted:true,image_ids:None,moodboard_ids:None,
     }).await;
     if let Err(error)=delivered {
-        let store=state.store.lock().map_err(|e|e.to_string())?;
-        let _=super::fail_launch(&store,&ticket.id,&error);
+        let _=super::fail_launch_from_shared_store(&state.store,&ticket,&error);
         return Err(format!("Coordinator launch failed; Demand {} remains inspectable: {error}",ticket.id));
     }
     let store=state.store.lock().map_err(|error|error.to_string())?;

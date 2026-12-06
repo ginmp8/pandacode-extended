@@ -313,8 +313,9 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
         }).await;
         if let Err(error)=result {
             let state=app.state::<AppState>();
-            if let Ok(store)=state.store.lock() {
-                let _=super::super::fail_launch(&store,&child.id,&error);
+            let fence=super::super::effects::lock_shared_dispatch(&state.store)?;
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            if super::super::fail_launch_for_ticket_locked(&store,&child,&error,&fence).is_ok() {
                 let _=store.db.execute(
                     "UPDATE sa_subagent_nodes SET state='blocked',
                      reason='Native descendant dispatch failed',updated_at=?2

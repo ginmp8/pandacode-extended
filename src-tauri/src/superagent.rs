@@ -4353,12 +4353,21 @@ fn fail_launch_with_lock_observer(
     shared: &std::sync::Mutex<Store>, ticket: &Ticket, reason: &str,
     before_wait: impl FnOnce(),
 ) -> Result<()> {
-    let assignment_id = ticket.active_assignment_id.as_deref()
-        .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
     let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
     let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
     let store = shared.lock().map_err(|e| e.to_string())?;
-    fail_launch_locked(&store, &ticket.id, assignment_id, reason, &fence)
+    fail_launch_for_ticket_locked(&store, ticket, reason, &fence)
+}
+
+/// Reuse the already-held fence for admission failures and related native
+/// WorkItem/source bookkeeping; reacquiring the file lock would deadlock.
+fn fail_launch_for_ticket_locked(
+    store: &Store, ticket: &Ticket, reason: &str,
+    fence: &effects::DispatchFence,
+) -> Result<()> {
+    let assignment_id = ticket.active_assignment_id.as_deref()
+        .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
+    fail_launch_locked(store, &ticket.id, assignment_id, reason, fence)
 }
 
 fn fail_launch_locked(

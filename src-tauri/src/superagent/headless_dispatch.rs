@@ -372,7 +372,7 @@ pub(super) struct DispatchRequest {
     pub(super) kind: String,
     pub(super) state: String,
     assignment_id: Option<String>,
-    rejection: Option<String>,
+    pub(super) rejection: Option<String>,
     created_at: i64,
 }
 

@@ -965,3 +965,24 @@ test('settings organization keeps selected navigation distinguishable in forced 
     await expect(selected).toHaveCSS('outline-style', 'solid');
   }
 });
+
+test('PandaOS is unavailable in desktop settings but ordinary Connect stays accessible', async ({ page }) => {
+  await open(page);
+  await settings(page);
+  await tab(page, 'Feature controls').click();
+  const controls = panel(page, 'Feature controls');
+  const pandaos = controls.getByRole('checkbox', { name: 'PandaOS', exact: true });
+  await expect(pandaos).toBeDisabled();
+  await expect(pandaos).not.toBeChecked();
+  await expect(pandaos).toHaveAccessibleDescription(/Unavailable in this desktop build/);
+  await expect(controls.getByRole('checkbox', { name: 'Use direct LAN / Tailscale routes' })).toBeVisible();
+  await tab(page, 'Connections').click();
+  await expect(tab(page, 'Remote access')).toBeVisible();
+  await expect(tab(page, 'PandaOS')).toHaveCount(0);
+  const errors = await page.evaluate(async () => {
+    const preview = await import('/src/preview.ts');
+    return Promise.all(['pandaos_install_start', 'remote_relay_connect_start'].map(command =>
+      preview.invoke(command, {}).then(() => 'unexpected success', error => String(error))));
+  });
+  for (const error of errors) expect(error).toContain('PandaOS is unavailable');
+});

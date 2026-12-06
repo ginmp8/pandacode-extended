@@ -1,5 +1,7 @@
 # PandaOS
 
+> PandaOS is intentionally unavailable in the current Extended desktop SuperAgent/Council milestone. Restore its runtime and CI together under [#164](https://github.com/ginmp8/pandacode-extended/issues/164). The rest of this guide describes the PandaOS-enabled upstream build.
+
 **Settings → Connections → PandaOS** sets up agent-ready PandaOS (NixOS) boxes and self-hosted
 `boat` microVM servers and connects them to PandaCode. Facts and commands follow PandaOS `v0.2.0` by
 default (pinned tag, commit `3756311`), and the pinned post-`v0.2.0` commit `50bf8e0` when T3 Code

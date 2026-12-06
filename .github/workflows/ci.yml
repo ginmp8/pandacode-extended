@@ -95,6 +95,7 @@ jobs:
       # `git merge-base --is-ancestor` on v0.2.0, the T3 commit and HEAD, so the fetch needs the history between them:
       # --depth=1 would cut it and fail the ancestry checks. --depth=50 keeps a wide margin.
       - name: Fetch pinned PandaOS checkout (drift guard)
+        if: ${{ false }} # Deferred with PandaOS itself; see #164.
         run: |
           git init "$RUNNER_TEMP/pandaos"
           cd "$RUNNER_TEMP/pandaos"
@@ -104,7 +105,11 @@ jobs:
       # ubuntu-latest ships pwsh and /bin/dash: require both so tests/pandaos-shell.test.mjs runs the
       # PowerShell walkthrough blocks for real and dash -n checks every sh block, and require the drift
       # guard so a missing or invalid PANDAOS_CHECKOUT fails instead of passing silently.
-      - run: npm test
+      - name: Run enabled desktop unit tests
+        run: npm test
+      - name: Run enabled-profile PandaOS compatibility only
+        if: ${{ false }} # Requires the PandaOS-compatible build. See #164.
+        run: node --test tests/pandaos-*.test.mjs
         env:
           PANDACODE_REQUIRE_PWSH: '1'
           PANDACODE_REQUIRE_DASH: '1'
@@ -114,6 +119,7 @@ jobs:
       - run: npm run site:build
 
   pandaos-relay-drift:
+    if: ${{ false }} # The desktop milestone does not include PandaOS. See #164.
     name: PandaOS relay drift guard
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -159,6 +165,7 @@ jobs:
           node --test tests/panda-relay/drift.test.mjs
 
   pandaos-e2e:
+    if: ${{ false }} # The desktop milestone does not include PandaOS. See #164.
     name: PandaOS Playwright E2E & a11y (${{ matrix.browser }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # Shard the complete suite across isolated runners; retries and failures must not exhaust one job's budget.
@@ -186,7 +193,27 @@ jobs:
       - name: PandaOS specs (${{ matrix.browser }})
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
+
+  desktop-preview-regressions:
+    name: Desktop preview regressions (${{ matrix.browser }}, shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with: { node-version: '22', cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Preserve non-PandaOS browser coverage
+        env:
+          PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
 
   connect-preview-e2e:
     name: Connect preview regressions (${{ matrix.browser }})
@@ -553,10 +580,10 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - name: PandaOS Node and shell tests (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ false }} # Deferred with PandaOS; see #164.
         run: node --test tests/pandaos-*.test.mjs
       - name: PandaOS Node unit and generator tests (Windows)
-        if: matrix.target == 'windows-x86_64'
+        if: ${{ false }} # Deferred with PandaOS; see #164.
         run: >-
           node --test tests/pandaos-model.test.mjs tests/pandaos-walkthrough.test.mjs
           tests/pandaos-walkthrough-server.test.mjs tests/pandaos-prompt.test.mjs
@@ -564,7 +591,7 @@ jobs:
       # #!/bin/sh stubs and colon-separated PATHs, so only tests matching "PowerShell|Windows" run here, and the
       # step fails unless at least the current 6 of them actually ran and all passed (a filter matching nothing passes too).
       - name: PandaOS PowerShell walkthrough tests (Windows)
-        if: matrix.target == 'windows-x86_64'
+        if: ${{ false }} # Deferred with PandaOS; see #164.
         env:
           PANDACODE_REQUIRE_PWSH: '1'
         shell: bash
@@ -579,7 +606,7 @@ jobs:
       # then powershell.exe parses each one and runs /healthz and Boat login/whoami against Node loopback servers.
       # The Boat test also checks the Windows-only atomic config replacement and protected owner ACL.
       - name: PandaOS Windows blocks for PowerShell 5.1 (extract)
-        if: matrix.target == 'windows-x86_64'
+        if: ${{ false }} # Deferred with PandaOS; see #164.
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/pandaos-ps-blocks.mjs" <<'EOF'
@@ -613,7 +640,7 @@ jobs:
           EOF
           node "$RUNNER_TEMP/pandaos-ps-blocks.mjs"
       - name: PandaOS parser, HTTP and Boat config smoke in Windows PowerShell 5.1
-        if: matrix.target == 'windows-x86_64'
+        if: ${{ false }} # Deferred with PandaOS; see #164.
         shell: powershell
         env:
           PANDACODE_REQUIRE_PWSH: '1'

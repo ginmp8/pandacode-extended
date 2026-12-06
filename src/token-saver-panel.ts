@@ -3,7 +3,7 @@ import { escape, icon, morph } from './dom';
 import { trackSegment } from './motion';
 import { hidePopover, showPopover } from './popover-motion';
 import { tokenCount } from './model-catalog';
-import { LEVELS, PACKS, availablePacks, contextFor, defaults, estimate, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread, type PackContext, type PackId } from './token-saver';
+import { LEVELS, PACKS, availablePacks, configurationKey, contextFor, defaults, estimate, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread, type PackContext, type PackId } from './token-saver';
 import { NO_TOOLS, toolInfo, type Tools } from './saver-tools.ts';
 import type { TaskTokenUsage } from './types';
 import { errorText } from './error-text';
@@ -20,6 +20,8 @@ export type TokenSaverHost = {
   contextUsage?(sessionId: string): { usedTokens: number; contextWindow?: number | null } | null;
   /** The thread's provider and model, for a pack that depends on the model. */
   sessionModel?(sessionId: string): { provider: string; model: string } | null;
+  /** Models of eligible workers in this thread, for packs they can use. */
+  workerModels?(sessionId: string): { provider: string; model: string }[];
 };
 
 /** Rough age for a measured-usage line: one precision step is enough. */
@@ -44,9 +46,10 @@ export function createTokenSaver(host: TokenSaverHost) {
   let installing: PackId | undefined;
   /** Usage since the packs changed; undefined while loading, null when the harness keeps no logs. */
   let measured: TaskTokenUsage | null | undefined;
+  let measuredFor: { key: string; since: number } | undefined;
   let measuredToken = 0;
 
-  const available = (sessionId: string): PackContext => ({ level: threadSaver(sessionId).level, tools, model: host.sessionModel?.(sessionId) ?? null, prefs: savedPrefs() });
+  const available = (sessionId: string): PackContext => ({ level: threadSaver(sessionId).level, tools, model: host.sessionModel?.(sessionId) ?? null, workerModels: host.workerModels?.(sessionId) ?? null, prefs: savedPrefs() });
   function loadTools(force = false): Promise<void> {
     if (!loading || force) loading = host.call<Tools>('token_saver_tools').then(value => { tools = value; }).catch(() => { /* Optional tools stay off. */ });
     return loading;
@@ -55,14 +58,17 @@ export function createTokenSaver(host: TokenSaverHost) {
   /** Measured usage since the configuration was sent; harnesses without local logs report nothing. */
   function loadMeasured(sessionId: string): void {
     const saver = threadSaver(sessionId);
-    const active = availablePacks(saver.packs, available(sessionId));
+    const key = configurationKey(saver.packs, available(sessionId));
+    measuredFor = undefined;
     // Only a configuration that has gone out has a meaningful window; a just-toggled one has not.
-    if (!saver.changedAt || !active.length || saver.sentKey !== `${active.join(',')}:${saver.level}`) { measured = undefined; return; }
+    if (!saver.changedAt || !key || saver.sentKey !== key) { measured = undefined; return; }
     measured = undefined;
     const token = ++measuredToken;
-    void host.call<TaskTokenUsage | null>('task_token_usage', { sessionId, since: saver.changedAt }).then(value => {
+    const since = saver.changedAt;
+    void host.call<TaskTokenUsage | null>('task_token_usage', { sessionId, since }).then(value => {
       if (token !== measuredToken || panelSession !== sessionId) return;
       measured = value ?? null;
+      measuredFor = { key, since };
       render(sessionId);
     }).catch(() => {
       if (token === measuredToken && panelSession === sessionId) { measured = null; render(sessionId); }
@@ -80,8 +86,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   function render(sessionId: string): void {
     if (!panel) return;
     const saver = threadSaver(sessionId), context = available(sessionId), saving = estimate(saver.packs, context), on = new Set(saver.packs);
-    const active = availablePacks(saver.packs, context);
-    const sentKey = active.length ? `${active.join(',')}:${saver.level}` : '';
+    const sentKey = configurationKey(saver.packs, context);
     const preset = defaults();
     const sameAsDefault = Boolean(preset) && preset!.level === saver.level && preset!.packs.join() === saver.packs.join();
     const usage = host.contextUsage?.(sessionId) ?? null, fill = usage?.contextWindow ? Math.round(usage.usedTokens / usage.contextWindow * 100) : 0;
@@ -103,7 +108,7 @@ export function createTokenSaver(host: TokenSaverHost) {
     const track = panel.querySelector<HTMLElement>('.saver-levels');
     const thumbAt = track?.getAttribute('style') ?? null, thumbReady = track?.hasAttribute('data-segment-ready');
     morph(panel, `<header class="saver-head"><strong id="saver-title" data-tip="Applies to this thread. Guidance rides along folded with your next message, then every few messages. Savings are estimates from each project's benchmarks.">Token saver</strong><span class="saver-total" aria-label="${saving ? `About ${saving}% fewer tokens` : 'Off'}">${saving ? `−${saving}%` : 'Off'}</span></header>
-      ${saver.changedAt !== undefined && measured && saver.sentKey === sentKey ? `<div class="saver-measured">${escape(measuredText(saver.changedAt, measured))}</div>` : ''}
+      ${saver.changedAt !== undefined && measured && saver.sentKey === sentKey && measuredFor?.key === sentKey && measuredFor?.since === saver.changedAt ? `<div class="saver-measured">${escape(measuredText(saver.changedAt, measured))}</div>` : ''}
       <ul class="saver-list">${PACKS.map(pack => row(pack.id)).join('')}</ul>${hint}${settings}
       <footer class="saver-foot"><label class="saver-default"><input type="checkbox" ${sameAsDefault ? 'checked' : ''} ${saver.packs.length ? '' : 'disabled'}><span>Start new threads like this</span></label><button type="button" class="saver-off" ${saver.packs.length ? '' : 'disabled'}>Turn all off</button></footer>`, 6);
     // morph sets attributes; a checkbox the user has clicked only follows its property.

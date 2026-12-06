@@ -641,6 +641,13 @@ const tokenSaver = createTokenSaver({
     const s = state.sessions.find(item => item.id === sessionId);
     return s ? { provider: s.provider, model: s.model } : null;
   },
+  workerModels: sessionId => {
+    const task = state.sessions.find(item => item.id === sessionId);
+    if (!task || task.remoteDevice || task.cloud) return [];
+    return (teams.get(sessionId)?.workers ?? [])
+      .filter(worker => workerActive(worker) && !worker.council && !worker.reviewerBinding)
+      .map(worker => ({ provider: worker.provider, model: worker.model }));
+  },
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;

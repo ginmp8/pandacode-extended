@@ -147,6 +147,32 @@ fn patches_are_immutable_scoped_persisted_and_survive_restart() {
     assert!(!patch.contains("later edit"));
 }
 #[test]
+fn persisting_a_capture_waits_for_a_wal_writer_before_reading() {
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<rusqlite::Connection>> = const { std::cell::RefCell::new(None) };
+    }
+    let f = Fixture::new(false);
+    let path = f.base.join("state.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let project = store.add_project(&f.root).unwrap();
+    let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+    let change = capture(&f, || f.write("added.txt", "saved\n"));
+    let id = change.summary.id.clone();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer.execute("UPDATE sessions SET title='Concurrent edit' WHERE id=?1", [&task.id]).unwrap();
+    WRITER.with(|slot| slot.replace(Some(writer)));
+    store.db.busy_handler(Some(|_| {
+        WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
+    })).unwrap();
+
+    persist_dated(&store, &task.id, change, 123).unwrap();
+    assert_eq!(store.session(&task.id).unwrap().title, "Concurrent edit");
+    assert!(detail(&store, &task.id, &id, "added.txt").unwrap().patch.contains("+saved"));
+    assert_eq!(store.messages(&task.id, None).unwrap().len(), 1);
+}
+
+#[test]
 fn concurrent_checkout_leases_mark_both_runs_but_separate_worktrees_do_not() {
     let f = Fixture::new(false);
     let first = Lease::start(&f.root);
@@ -234,6 +260,45 @@ fn symlink_targets_are_compared_without_reading_external_contents() {
     assert_eq!(got.summary.files.len(), 1);
     assert!(!got.details[0].patch.contains("secret never read"));
     assert!(got.details[0].patch.contains("different-target"));
+}
+#[cfg(unix)]
+#[test]
+fn hard_linked_files_are_listed_but_their_content_is_never_stored() {
+    let f = Fixture::new(false);
+    let outside = f.base.join("id_rsa");
+    fs::write(&outside, "PRIVATE KEY one\n").unwrap();
+    f.write("plain.txt", "one\n");
+    let got = capture(&f, || {
+        // An agent links a secret in under an ordinary name, then it changes.
+        fs::hard_link(&outside, f.root.join("notes.txt")).unwrap();
+        fs::write(&outside, "PRIVATE KEY two\n").unwrap();
+        f.write("plain.txt", "two\n");
+    });
+    let find = |name: &str| got.details.iter().find(|x| x.path == name).unwrap();
+    let linked = find("notes.txt");
+    assert!(linked.hard_linked() && linked.patch.is_empty() && linked.truncated, "{:?}", linked.error);
+    assert!(!find("plain.txt").hard_linked() && find("plain.txt").patch.contains("+two"));
+    let file = got.summary.files.iter().find(|x| x.path == "notes.txt").unwrap();
+    assert_eq!((file.status.as_str(), file.additions, file.binary), ("added", None, false));
+    // A file that was linked at the start and is modified in place keeps no "before" either.
+    let modified = capture(&f, || fs::write(&outside, "PRIVATE KEY three\n").unwrap());
+    assert_eq!(modified.details.len(), 1);
+    assert!(modified.details[0].hard_linked() && modified.details[0].patch.is_empty());
+    // Stored as JSON and read back, the marker survives (turn.diff refuses it).
+    let blob = serde_json::to_string(&modified.details[0]).unwrap();
+    assert!(!blob.contains("PRIVATE KEY"));
+    assert!(serde_json::from_str::<TurnChangeDiff>(&blob).unwrap().hard_linked());
+    // No snapshot copy of the linked content was written to the cache either.
+    let mut pending = vec![f.cache.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                pending.push(entry.path());
+            } else {
+                assert!(!fs::read(entry.path()).unwrap().starts_with(b"PRIVATE KEY"), "{:?}", entry.path());
+            }
+        }
+    }
 }
 
 #[test]
@@ -826,4 +891,27 @@ fn case_aliases_are_conservatively_treated_as_shared_file_claims() {
         assert!(got.summary.files.is_empty());
         assert!(got.summary.truncated);
     }
+}
+#[test]
+fn a_turn_remembers_its_last_write_until_its_boundary() {
+    let f = Fixture::new(false);
+    let mut tracker = Tracker::start(f.root.clone(), f.cache.clone());
+    assert_eq!(tracker.last_write(), 0);
+    let before = storage::now();
+    write_tool(&mut tracker, "w1", "running", &["a.txt"]);
+    f.write("a.txt", "a\n");
+    write_tool(&mut tracker, "w1", "completed", &["a.txt"]);
+    assert!(tracker.last_write() >= before);
+    tracker.boundary();
+    assert_eq!(tracker.last_write(), 0, "the next turn starts undated");
+}
+#[test]
+fn only_a_real_write_dates_a_turn() {
+    let f = Fixture::new(false);
+    let mut tracker = Tracker::start(f.root.clone(), f.cache.clone());
+    // A shell command reports no paths: it wrote nothing anyone knows of.
+    write_tool(&mut tracker, "shell", "completed", &[]);
+    assert_eq!(tracker.last_write(), 0);
+    write_tool(&mut tracker, "reported:capture", "running", &[]);
+    assert!(tracker.last_write() > 0, "a track_files capture is a real write");
 }

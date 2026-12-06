@@ -1,6 +1,8 @@
 import './thread-tiles.css';
 import { escape, icon } from './dom';
+import { ROWS_MARGIN } from './transcript-rows';
 import { MAX_TILES, tileAt, tileRects, tilesThatFit, type TileRect } from './tile-layout';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 
 /** Up to six threads tiled in the thread area (`.work-area`). The focused tile is the real thread: the one
  * `.conversation-pane`, placed over its tile, with every composer, approval and streaming path as it always was. The
@@ -20,6 +22,8 @@ export interface TileHost {
   focusPrompt(): void;
   /** Draws (or redraws) a thread's read-only rows. */
   draw(id: string, rows: HTMLElement, scroller: HTMLElement): void;
+  /** The reader neared the top of a view: draws more of its older turns, holding their place. */
+  more(id: string, rows: HTMLElement, scroller: HTMLElement): void;
   /** The thread's scene, in its tile. */
   scene(tile: HTMLElement, id: string): { setThread(id: string | null): void; refresh(): void; dispose(): void };
   notify(text: string): void;
@@ -39,7 +43,7 @@ interface Tile {
   el: HTMLElement; bar: HTMLElement; mirror: HTMLElement; scroller: HTMLElement; rows: HTMLElement;
   scene: ReturnType<TileHost['scene']>; stick: boolean; resize: ResizeObserver; timer: number;
 }
-const still = (): boolean => document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.documentElement.hasAttribute('data-ready');
+const still = (): boolean => document.hidden || prefersReducedMotion() || !document.documentElement.hasAttribute('data-ready');
 
 export function mountThreadTiles(host: TileHost) {
   const { area, pane, workspace } = host;
@@ -82,7 +86,7 @@ export function mountThreadTiles(host: TileHost) {
     });
     quiet.observe(scroller, { childList: true });
     tile.resize.observe(scroller);
-    scroller.addEventListener('scroll', () => { tile.stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48; }, { passive: true });
+    scroller.addEventListener('scroll', () => { tile.stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48; if (!tile.stick && scroller.scrollTop < ROWS_MARGIN) host.more(id, rows, scroller); }, { passive: true });
     el.addEventListener('click', event => {
       const target = event.target as Element;
       event.stopPropagation();
@@ -146,7 +150,7 @@ export function mountThreadTiles(host: TileHost) {
       if (id === focused) { place(pane, { ...rect, top: rect.top + BAR_HEIGHT, height: rect.height - BAR_HEIGHT }); place(ring, rect); ring.hidden = false; }
       if (!animate || still()) return;
       const old = before.get(id);
-      if (fresh) tile.el.animate([{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE });
+      if (fresh) animateMotion(tile.el, [{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE });
       else if (old) slide(tile.el, old, id === focused);
     });
     clipWallpaper(rects);
@@ -173,8 +177,8 @@ export function mountThreadTiles(host: TileHost) {
     const now = el.getBoundingClientRect(), dx = old.left - now.left, dy = old.top - now.top;
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
     const frames = [{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], timing = { duration: MOVE_MS, easing: EASE };
-    el.animate(frames, timing);
-    if (withPane) { pane.animate(frames, timing); ring.animate(frames, timing); }
+    animateMotion(el, frames, timing);
+    if (withPane) { animateMotion(pane, frames, timing); animateMotion(ring, frames, timing); }
   }
   function redraw(id: string): void {
     const tile = tiles.get(id);

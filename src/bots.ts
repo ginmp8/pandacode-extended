@@ -1,6 +1,7 @@
 import './bots.css';
 import './bots-settings.css';
 import { escape, icon, morph } from './dom';
+import { errorText } from './error-text';
 import { providerLogo } from './provider-logos';
 import { infoMark } from './tooltip';
 import type { Provider, ProviderId, ProviderModel, ReasoningEffort } from './types';
@@ -84,6 +85,7 @@ export interface BotsOptions {
   /** Opens the bot's own conversation in the workspace, like any task. */
   openChat(botId: string): void;
   notify(text: string): void;
+  notifyError?(text: string): void;
   /** Open on this bot, or on the New bot form. */
   initialBot?: string;
   startNew?: boolean;
@@ -122,7 +124,7 @@ const card = (title: string, body: string, more = '') => `<section class="bs-car
 /** OpenBot-style permission levels over the harness modes; Plan only stays for bots that already use it. */
 const PERMISSIONS = [{ id: 'auto', label: 'Workspace only', hint: 'Edits files in its workspace without asking' }, { id: 'ask', label: 'Ask first', hint: 'Asks before edits and commands' }, { id: 'review', label: 'Approve for me', hint: 'A reviewer model approves safe steps and asks you about the rest' }, { id: 'full', label: 'Full access', hint: 'Runs anything without asking' }, { id: 'plan', label: 'Plan only', hint: 'Reads and plans, never changes anything' }];
 const permissionChoices = (provider: ProviderId, current: string) => PERMISSIONS.filter(item => (item.id !== 'plan' || current === 'plan')
-  && (item.id !== 'review' || ['claude', 'glm', 'mimo'].includes(provider))
+  && (item.id !== 'review' || ['claude', 'glm', 'mimo', 'alibaba'].includes(provider))
   && (item.id !== 'auto' || !['github-copilot', 'devin'].includes(provider)));
 const permissionOptions = (provider: ProviderId, current: string) => {
   const choices = permissionChoices(provider, current), chosen = choices.some(item => item.id === current) ? current : 'ask';
@@ -130,6 +132,7 @@ const permissionOptions = (provider: ProviderId, current: string) => {
 };
 const CHECK_INS = [{ minutes: 0, label: 'Off' }, { minutes: 30, label: 'Every 30 minutes' }, { minutes: 60, label: 'Every hour' }, { minutes: 180, label: 'Every 3 hours' }, { minutes: 360, label: 'Every 6 hours' }, { minutes: 1440, label: 'Once a day' }];
 const PURPOSE_MAX = 2000;
+const BOT_MISSING = 'This bot no longer exists.';
 const SAVE_TEXT = { '': '', saving: 'Saving…', saved: 'Saved', error: 'Not saved' } as const;
 
 /** Suggested bots: picking one fills the create form's name and purpose. */
@@ -186,7 +189,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
   const pane = host.querySelector<HTMLElement>('.bots-detail')!;
 
   const context: PanelContext = {
-    call: options.call, notify: options.notify, openTask: id => options.openTask(id), running: options.running,
+    call: options.call, notify: options.notify, notifyError: options.notifyError, openTask: id => options.openTask(id), running: options.running,
     detail: () => detail, reload: () => load(), rerender: () => render(),
     work: action => work(action),
     confirm: (title, text, button, action) => { confirming = { title, text, button, action }; render(); pane.querySelector<HTMLButtonElement>('.bots-confirm .secondary-button')?.focus(); },
@@ -196,18 +199,29 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const id = ++request;
     invalidateActivity();
     try {
-      const next = await options.call<Bot[]>('bots_list');
+      // The single-bot dialog already has its ID. Only the multi-bot window needs the sidebar summaries.
+      if (!single) {
+        const next = await options.call<Bot[]>('bots_list');
+        if (disposed || id !== request) return;
+        bots = next;
+        if (!bots.some(bot => bot.id === selected)) selected = bots[0]?.id ?? '';
+      }
+      const nextDetail = selected ? await options.call<BotDetail>('bot_detail', { botId: selected }) : null;
       if (disposed || id !== request) return;
-      bots = next;
-      if (!bots.some(bot => bot.id === selected)) selected = single ? '' : bots[0]?.id ?? '';
-      detail = selected ? await options.call<BotDetail>('bot_detail', { botId: selected }) : null;
-      if (disposed || id !== request) return;
+      detail = nextDetail;
       if (!bots.length && !single) editing ??= 'new';
       // A background refresh keeps a message the user has not acted on yet; the next action clears it.
     } catch (cause) {
+      if (disposed || id !== request) return;
       error = message(cause);
-      // Never leave another bot's settings actionable under the newly selected row.
-      if (detail && detail.bot.id !== selected) detail = null;
+      if (single && error === BOT_MISSING) {
+        selected = '';
+        detail = null;
+        error = '';
+      } else if (detail && detail.bot.id !== selected) {
+        // Never leave another bot's settings actionable under the newly selected row.
+        detail = null;
+      }
     }
     loading = false;
     render();
@@ -217,7 +231,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     busy = true; error = ''; host.setAttribute('aria-busy', 'true');
     try { await action(); } catch (cause) { error = message(cause); render(); } finally { busy = false; host.removeAttribute('aria-busy'); }
   }
-  function message(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause); }
+  function message(cause: unknown): string { return errorText(cause); }
   function working(bot: Bot): boolean { return bot.id === detail?.bot.id && detail.threads.some(thread => options.running(thread.sessionId)); }
 
   function botModelChoices(provider: ProviderId, catalog: ProviderModel[], selected: string): ProviderModel[] {
@@ -233,6 +247,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
   }
   function loadFormModels(providerId: ProviderId, select: HTMLSelectElement, preferred: string): void {
     const generation = ++formModelGeneration;
+    pane.querySelectorAll('.bots-model-note').forEach(note => note.remove());
     const provider = options.providers.find(item => item.id === providerId);
     if (!provider) return;
     const apply = (catalog: ProviderModel[]) => {
@@ -257,7 +272,14 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       }).finally(() => modelCatalogRequests.delete(providerId));
       modelCatalogRequests.set(providerId, pending);
     }
-    void pending.then(apply).catch(() => undefined);
+    void pending.then(apply).catch((err: unknown) => {
+      if (disposed || generation !== formModelGeneration || !select.isConnected) return;
+      const note = document.createElement('div');
+      note.className = 'bots-model-note';
+      const reason = errorText(err, '');
+      note.innerHTML = `<span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="bots-model-note-text" role="alert">Models could not load${reason ? `: ${escape(reason)}` : ''}</span><button type="button" class="secondary-button" data-bots-action="models-retry">Retry</button>`;
+      (select.closest('.bc-brain') ?? select.closest('label') ?? select).after(note);
+    });
   }
   function hydrateFormModels(): void {
     const form = pane.querySelector<HTMLFormElement>('.bots-form');
@@ -432,7 +454,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       setSaved('saved');
       refreshHeader();
     } catch (cause) {
-      if (disposed) options.notify(message(cause)); else { setSaved('error'); error = message(cause); render(); }
+      if (disposed) (options.notifyError ?? options.notify)(message(cause)); else { setSaved('error'); error = message(cause); render(); }
     } finally {
       saving = false;
       if (pendingSave) void flushSave();
@@ -494,7 +516,9 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     if (dialog && title) { title.textContent = editing === 'new' ? 'New bot' : 'Bots'; dialog.setAttribute('aria-label', title.textContent); }
     renderList();
     const confirm = confirming ? `<div class="bots-confirm" role="alertdialog" aria-label="${escape(confirming.title)}"><b>${escape(confirming.title)}</b><p>${escape(confirming.text)}</p><div class="dialog-footer"><button type="button" class="secondary-button" data-bots-action="confirm-cancel">Cancel</button><button type="button" class="primary-button danger" data-bots-action="confirm-run">${escape(confirming.button)}</button></div></div>` : '';
-    const alert = error ? `<p class="bots-error" role="alert">${escape(error)}</p>` : '';
+    const retry = single && selected && !detail
+      ? '<button type="button" class="ds-btn" data-bots-action="detail-retry">Retry</button>' : '';
+    const alert = error ? `<div class="message-error error-row bots-error-row"><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary bots-error-text" role="alert">${escape(error)}</span>${retry}<button type="button" class="error-row-button error-row-dismiss" data-bots-action="dismiss-error" aria-label="Dismiss error">${icon('close')}</button></div></div>` : '';
     if (loading) { pane.innerHTML = '<p class="dialog-loading" role="status">Loading bots…</p>'; return; }
     // Keep a half-typed setting (a new memory, a schedule prompt) and its caret through background refreshes.
     const typing = pane.contains(document.activeElement) ? document.activeElement as HTMLInputElement | HTMLTextAreaElement : null;
@@ -506,8 +530,13 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const focusTag = typing?.tagName;
     // A selected bot whose detail is loading or failed shows only that state, never the create form.
     if (!detail && selected && editing !== 'new' && !single) { pane.innerHTML = alert || '<p class="dialog-loading" role="status">Loading bot…</p>'; return; }
+    if (single && !detail) {
+      const note = selected ? 'Bot settings could not load. Close and reopen this dialog to retry.' : BOT_MISSING;
+      pane.innerHTML = alert || `<p class="bots-empty-note">${note}</p>`;
+      return;
+    }
     if (editing === 'new' || !detail) {
-      pane.innerHTML = alert + (single && !detail ? '<p class="bots-empty-note">This bot no longer exists.</p>' : renderCreate());
+      pane.innerHTML = alert + renderCreate();
       const list = pane.querySelector<HTMLElement>('.bc-rail');
       if (list) { list.scrollLeft = rail; railFades(list); }
     } else {
@@ -615,6 +644,20 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const action = target.dataset.botsAction;
     if (moreOpen && action !== 'more') moreOpen = false;
     if (action === 'new') { editing = 'new'; draft = newDraft(); nameError = ''; confirming = null; render(); pane.querySelector<HTMLInputElement>('input[name=name]')?.focus(); }
+    else if (action === 'detail-retry') {
+      if (!single || !selected || detail || loading) return;
+      loading = true;
+      error = '';
+      render();
+      void load();
+    }
+    else if (action === 'dismiss-error') {
+      error = ''; render();
+      const focus = pane.querySelector<HTMLElement>('[role=tab][aria-selected=true],.bots-form input[name=name],button')
+        ?? host.closest('dialog')?.querySelector<HTMLElement>('[data-action="close-dialog"]');
+      focus?.focus();
+    }
+    else if (action === 'models-retry') { const select = pane.querySelector<HTMLSelectElement>('.bots-form select[name=model]'), provider = pane.querySelector<HTMLSelectElement>('.bots-form select[name=provider]'); if (select && provider) { loadFormModels(provider.value as ProviderId, select, select.value); select.focus(); } }
     else if (action === 'cancel-edit') { editing = null; nameError = ''; render(); }
     else if (action === 'more') { moreOpen = !moreOpen; render(); if (moreOpen) pane.querySelector<HTMLElement>('.bp-menu [role=menuitem]')?.focus(); }
     else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus(); }

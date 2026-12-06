@@ -2,7 +2,9 @@
 
 Open **Settings → Agents → Agent updates → Check updates** to see the agents
 PandaCode finds on this computer. The update check reads provider release metadata;
-checking alone never installs an update. **Later** dismisses the current version notification.
+checking alone never installs an update. When background checks are enabled,
+PandaCode checks every six hours while the app is active and can show a popup for
+a newer version. **Later** dismisses that release; a newer release can appear again.
 
 **PandaCode Extended only:** background agent-update checks are disabled by default and
 are controlled from Settings → Feature controls. See the independent [Extended 0.7.0

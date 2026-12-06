@@ -1,12 +1,28 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Locator, type Page } from '@playwright/test';
+import { PREVIEW_BOOT_TIMEOUT_MS, PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+
+type RemoteSeed = 'default' | 'behind' | 'sign-in-delay' | 'kimi';
+const test = base.extend<{ remoteSeed: RemoteSeed; remoteReady: void }>({
+  remoteSeed: ['default', { option: true }],
+  remoteReady: [async ({ page, remoteSeed }, use) => {
+    if (remoteSeed === 'behind') await page.addInitScript(() => { (window as any).__remoteBehind = { ahead: 2, dirty: true }; });
+    if (remoteSeed === 'sign-in-delay') await page.addInitScript(() => { (window as any).__signInDelay = 60_000; });
+    if (remoteSeed === 'kimi') await page.addInitScript(() => { localStorage.setItem('pandacode.defaultProvider', 'kimi'); localStorage.setItem('pandacode.provider', 'kimi'); });
+    await withPreviewBootDiagnostics(page, async () => {
+      await page.goto('/');
+      await expect(page.getByRole('textbox', { name: 'Message your coding agent', exact: true })).toBeEnabled({ timeout: PREVIEW_BOOT_TIMEOUT_MS });
+    });
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
+});
 
 /* PandaCode Connect on the preview's sample account (src/preview-remote.ts): sign in, allow
  * remote control, then start a new task on another computer from the context bar. */
 async function openRemoteSettings(page: Page) {
-  await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Connections', exact: true }).click(); await page.getByRole('tab', { name: 'Remote access' }).click();
+  await page.getByRole('tab', { name: 'Connections', exact: true }).click();
+  await page.getByRole('tab', { name: 'Remote access' }).click();
   return page.getByRole('tabpanel', { name: 'Remote access' });
 }
 
@@ -61,8 +77,7 @@ test('signs in with a device code, toggles remote control and lists devices', as
   await expect(panel.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible();
 });
 
-async function signedInNewTask(page: Page) {
-  const panel = await openRemoteSettings(page);
+async function signInFromPanel(page: Page, panel: Locator) {
   await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
   await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
   await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
@@ -70,6 +85,22 @@ async function signedInNewTask(page: Page) {
   await page.locator('.new-task-button').click();
   return page.locator('#composer-computer');
 }
+async function signedInNewTask(page: Page) {
+  return signInFromPanel(page, await openRemoteSettings(page));
+}
+
+// Separate navigation/sign-in setup from the remote-task journey while retaining all sign-in assertions.
+const signedInTest = test.extend<{ remoteTaskReady: void }>({
+  remoteTaskReady: [async ({ page, remoteReady }, use) => {
+    void remoteReady;
+    await signedInNewTask(page);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
+});
+const behindTest = signedInTest.extend({ remoteSeed: 'behind' });
+const kimiTest = signedInTest.extend({ remoteSeed: 'kimi' });
+const delayedSignInTest = test.extend({ remoteSeed: 'sign-in-delay' });
+
 async function chooseStudio(page: Page) {
   const computer = page.locator('#composer-computer');
   await computer.click();
@@ -78,14 +109,14 @@ async function chooseStudio(page: Page) {
 }
 
 test('the computer choice offers setup before sign-in and one row per computer after', async ({ page }) => {
-  await page.goto('/');
   await page.locator('.new-task-button').click();
   // Signed out, Run on still shows so other computers can be set up from it.
   await page.locator('#composer-computer').click();
   await page.getByRole('menu', { name: 'Run on' }).getByRole('menuitemradio', { name: 'Set up other computers…' }).click();
-  await expect(page.getByRole('tabpanel', { name: 'Remote access' })).toBeVisible();
-  await page.keyboard.press('Escape');
-  const computer = await signedInNewTask(page);
+  const panel = page.getByRole('tabpanel', { name: 'Remote access' });
+  await expect(panel).toBeVisible();
+  // Use the settings reached by the setup action instead of discarding it with a second cold navigation.
+  const computer = await signInFromPanel(page, panel);
   await expect(computer).toHaveAccessibleName('Computer: This computer');
   await computer.click();
   const menu = page.getByRole('menu', { name: 'Run on' });
@@ -101,8 +132,7 @@ test('the computer choice offers setup before sign-in and one row per computer a
   await expect(page.locator('#composer-area .composer-local')).toHaveText('Local');
 });
 
-test('a new task starts on another computer and is an ordinary task with a locked computer', async ({ page }) => {
-  await signedInNewTask(page);
+signedInTest('a new task starts on another computer and is an ordinary task with a locked computer', async ({ page }) => {
   await chooseStudio(page);
   await page.getByRole('textbox', { name: 'Message your coding agent' }).fill('Run the slow suite over there');
   await page.getByRole('button', { name: 'Send message' }).click();
@@ -127,9 +157,7 @@ test('a new task starts on another computer and is an ordinary task with a locke
   await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeVisible();
 });
 
-test('GitHub behind this computer asks first: Cancel keeps the draft, Continue starts', async ({ page }) => {
-  await page.addInitScript(() => { (window as any).__remoteBehind = { ahead: 2, dirty: true }; });
-  await signedInNewTask(page);
+behindTest('GitHub behind this computer asks first: Cancel keeps the draft, Continue starts', async ({ page }) => {
   await chooseStudio(page);
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent' });
   await prompt.fill('Ship the fix');
@@ -149,8 +177,7 @@ test('GitHub behind this computer asks first: Cancel keeps the draft, Continue s
   expect(await page.evaluate(() => (window as any).__remoteStarts.length)).toBe(1);
 });
 
-test('a project without a GitHub remote cannot start on another computer', async ({ page }) => {
-  await signedInNewTask(page);
+signedInTest('a project without a GitHub remote cannot start on another computer', async ({ page }) => {
   await page.locator('#welcome-project').click();
   await page.getByRole('dialog', { name: 'Choose project', exact: true }).getByRole('option', { name: /^pandacode — / }).click();
   await chooseStudio(page);
@@ -162,8 +189,7 @@ test('a project without a GitHub remote cannot start on another computer', async
   expect(await page.evaluate(() => (window as any).__remoteStarts)).toBeUndefined();
 });
 
-test('sign-in can be cancelled', async ({ page }) => {
-  await page.addInitScript(() => { (window as any).__signInDelay = 60_000; });
+delayedSignInTest('sign-in can be cancelled', async ({ page }) => {
   const panel = await openRemoteSettings(page);
   await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
   await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
@@ -190,8 +216,7 @@ async function openPicker(page: Page) {
   return harnesses(page);
 }
 
-test('picking another computer limits the picker to its catalog, and local is restored', async ({ page }) => {
-  await signedInNewTask(page);
+signedInTest('picking another computer limits the picker to its catalog, and local is restored', async ({ page }) => {
   await chooseStudio(page);
   const picker = await openPicker(page);
   const rail = picker.getByRole('tablist', { name: 'Harnesses' });
@@ -208,9 +233,7 @@ test('picking another computer limits the picker to its catalog, and local is re
   await expect(local.getByRole('tab', { name: 'Kimi Code', exact: true })).toBeVisible();
 });
 
-test('a model missing on the chosen computer is swapped, with a notice', async ({ page }) => {
-  await page.addInitScript(() => { localStorage.setItem('pandacode.defaultProvider', 'kimi'); localStorage.setItem('pandacode.provider', 'kimi'); });
-  await signedInNewTask(page);
+kimiTest('a model missing on the chosen computer is swapped, with a notice', async ({ page }) => {
   await chooseStudio(page);
   await expect(page.locator('#toast')).toContainText('Studio iMac doesn’t have Kimi Code. Using Claude Code.');
   let picker = await openPicker(page);
@@ -224,8 +247,7 @@ test('a model missing on the chosen computer is swapped, with a notice', async (
   await expect(picker.locator('[role="option"][aria-current="true"]')).toHaveCount(1);
 });
 
-test('a task running on another computer lists that computer’s catalog', async ({ page }) => {
-  await signedInNewTask(page);
+signedInTest('a task running on another computer lists that computer’s catalog', async ({ page }) => {
   await chooseStudio(page);
   await page.getByRole('textbox', { name: 'Message your coding agent' }).fill('Mirror task');
   await page.getByRole('button', { name: 'Send message' }).click();
@@ -234,3 +256,138 @@ test('a task running on another computer lists that computer’s catalog', async
   await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toBeVisible();
   await expect(picker.getByRole('tab', { name: 'Kimi Code', exact: true })).toHaveCount(0);
 });
+
+for (const name of ['Allow remote control of this computer', 'Notify my phone', 'Full access for remote tasks']) {
+  test('Connect notification/hosting settings: ' + name + ' ignores a reply from before pause/resume', async ({ page }) => {
+    const panel = await openRemoteSettings(page);
+    const connection = panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' });
+    await connection.check();
+    await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+    await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    const setting = panel.getByRole('checkbox', { name, exact: true });
+    await expect(setting).not.toBeChecked();
+    await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+    await setting.check();
+    await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+    await connection.uncheck();
+    await expect(panel.getByText('Connection paused. No remote devices are reachable.')).toBeVisible();
+    await connection.check();
+    await expect(setting).toBeChecked();
+    await setting.uncheck();
+    // Flush the immediate new command reply before releasing the captured old snapshot.
+    await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    await expect(setting).not.toBeChecked();
+    await page.evaluate(async () => {
+      (window as any).__remoteSettingReplyRelease();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await expect(connection).toBeChecked();
+    await expect(setting).not.toBeChecked();
+  });
+}
+test('Connect notification/hosting settings: overlapping replies preserve both current values', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+  await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  const hosting = panel.getByRole('checkbox', { name: 'Allow remote control of this computer' });
+  const notify = panel.getByRole('checkbox', { name: 'Notify my phone' });
+  await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+  await hosting.check();
+  await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+  await notify.check();
+  await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await expect(notify).toBeChecked();
+  await page.evaluate(async () => {
+    (window as any).__remoteSettingReplyRelease();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  await expect(hosting).toBeChecked();
+  await expect(notify).toBeChecked();
+});
+
+test('Connect pairing-code cancellation discards a delayed replacement reply', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
+  await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  await panel.getByRole('checkbox', { name: 'Allow remote control of this computer' }).check();
+  const show = panel.getByRole('button', { name: 'Show pairing code' });
+  const code = panel.getByLabel('Pairing code', { exact: true });
+  await show.click();
+  await expect(code).toHaveText('428 917');
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__pairCode = '123456';
+    w.__pairCodeReplyGate = new Promise<void>(resolve => { w.__releasePairCodeReply = resolve; });
+  });
+  await show.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pairCodeCalls?.length)).toBe(2);
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pairCodeCancelled)).toBe(1);
+  await page.evaluate(async () => {
+    const w = window as any;
+    w.__releasePairCodeReply();
+    delete w.__releasePairCodeReply;
+    // Let the resolved preview IPC promise and its microtasks complete before asserting.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  });
+  await expect(code).toHaveCount(0);
+  await page.evaluate(() => { (window as any).__pairCode = '654321'; });
+  await show.click();
+  await expect(code).toHaveText('654 321');
+});
+
+test('Connect sign-out ignores a delayed reply after signing in again', async ({ page }) => {
+  const panel = await openRemoteSettings(page);
+  await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+  const signIn = panel.getByRole('button', { name: 'Sign in with GitHub' });
+  const signOut = panel.getByRole('button', { name: 'Sign out' });
+  const studio = panel.locator('.remote-device[data-device="dev-studio"]');
+  await signIn.click();
+  await expect(studio).toBeVisible();
+  await page.evaluate(() => { (window as any).__remoteSettingReplyHold = true; });
+  await signOut.click();
+  await page.waitForFunction(() => typeof (window as any).__remoteSettingReplyRelease === 'function');
+  await expect(signIn).toBeVisible();
+  await signIn.click();
+  await expect(signOut).toBeVisible();
+  await expect(studio).toBeVisible();
+  await page.evaluate(async () => {
+    (window as any).__remoteSettingReplyRelease();
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  });
+  await expect(signOut).toBeVisible();
+  await expect(studio).toBeVisible();
+});
+
+for (const replacement of [false, true]) {
+  delayedSignInTest('Connect cancellation transport error ' + (replacement ? 'does not affect a replacement sign-in' : 'is reported for the current attempt'), async ({ page }) => {
+    const panel = await openRemoteSettings(page);
+    await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+    const signIn = panel.getByRole('button', { name: 'Sign in with GitHub' });
+    const cancel = panel.getByRole('button', { name: 'Cancel', exact: true });
+    const code = panel.getByLabel('Device code');
+    await signIn.click();
+    await expect(code).toHaveText('WDJB-MJHT');
+    await page.evaluate(() => { (window as any).__holdSignInCancelReply = true; });
+    await cancel.click();
+    await page.waitForFunction(() => typeof (window as any).__rejectSignInCancelReply === 'function');
+    await expect(signIn).toBeEnabled();
+    if (replacement) {
+      await signIn.click();
+      await expect(code).toHaveText('WDJB-MJHT');
+    }
+    await page.evaluate(async () => {
+      (window as any).__rejectSignInCancelReply();
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    });
+    if (replacement) {
+      await expect(panel.getByRole('alert')).toHaveCount(0);
+      await expect(code).toHaveText('WDJB-MJHT');
+      await cancel.click();
+    } else {
+      await expect(panel.getByRole('alert')).toHaveText('Sign-in cancellation transport failed');
+    }
+  });
+}

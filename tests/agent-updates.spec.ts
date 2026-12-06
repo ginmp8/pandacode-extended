@@ -1,29 +1,40 @@
 import { expect, test, type Page } from '@playwright/test';
+import { PREVIEW_BOOT_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
 
 const popup = (page: Page) => page.getByRole('region', { name: 'Agent updates', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent updates', exact: true });
 const calls = (page: Page, command: string) => page.evaluate(command => (window as any).__agentUpdates.calls.filter((entry: any) => entry.command === command), command);
-async function open(page: Page, autoCheck = true): Promise<void> {
+async function open(page: Page, autoCheck = true, holdFlags = false): Promise<void> {
   await page.clock.install();
-  await page.addInitScript((enabled: boolean) => {
+  await page.addInitScript(({ enabled, holdFlags }) => {
     const update = (provider: string, name: string, providers = [provider]) => ({ provider, name, providers, installedVersion: '1.0.0', latestVersion: '1.1.0', status: 'available', method: 'Native updater', canUpdate: true, message: null, checkedAt: Date.now(), docsUrl: null });
-    (window as any).__agentUpdates = { calls: [], hold: false, failure: '', checkFailure: false, autoCheck: enabled, results: [
+    (window as any).__agentUpdates = { calls: [], hold: false, failure: '', checkFailure: false, holdCheck: false, completedChecks: 0, autoCheck: enabled, holdFlags, flagReads: [], results: [
       update('claude', 'Claude Code', ['claude', 'glm', 'mimo']), update('codex', 'Codex'),
       { ...update('kimi', 'Kimi Code'), status: 'current', latestVersion: '1.0.0' },
       { ...update('opencode', 'OpenCode'), status: 'unsupported', canUpdate: false, latestVersion: null, method: null, message: 'Update this custom installation using its package manager.', docsUrl: 'https://opencode.ai/docs/cli/' },
       { ...update('kilo', 'Kilo Code'), status: 'unsupported', canUpdate: false, latestVersion: null, method: null, message: 'PandaCode cannot update this agent. Use its own updater or package manager.' },
     ] };
-  }, autoCheck);
+  }, { enabled: autoCheck, holdFlags });
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /switch\s*\(command\)\s*\{/;
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `
       const fixture = window.__agentUpdates;
-      if (command === 'feature_controls_get') return {agentUpdateChecks: fixture.autoCheck};
+      if (command === 'feature_controls_get') {
+        fixture.setAutoCheck = enabled => {
+          fixture.autoCheck = enabled;
+          emit('feature-controls-changed', {agentUpdateChecks: enabled});
+        };
+        const snapshot = {agentUpdateChecks: fixture.autoCheck};
+        if (fixture.holdFlags) await new Promise(resolve => fixture.flagReads.push(resolve));
+        return snapshot;
+      }
       if (['check_agent_updates', 'update_agent', 'list_providers'].includes(command)) fixture.calls.push({command, args: structuredClone(args)});
       if (command === 'check_agent_updates') {
         if (fixture.checkFailure) throw new Error('Update service unavailable.');
+        if (fixture.holdCheck) await new Promise(resolve => fixture.releaseCheck = resolve);
+        fixture.completedChecks++;
         return structuredClone(fixture.results);
       }
       if (command === 'update_agent') {
@@ -37,8 +48,10 @@ async function open(page: Page, autoCheck = true): Promise<void> {
       }
       switch (command) {`) });
   });
-  await page.goto('/');
-  await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled();
+  await withPreviewBootDiagnostics(page, async () => {
+    await page.goto('/');
+    await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled({ timeout: PREVIEW_BOOT_TIMEOUT_MS });
+  });
 }
 async function automatic(page: Page): Promise<void> {
   await page.clock.fastForward(9000);
@@ -59,6 +72,51 @@ test.describe('Agent updates', () => {
     await expect(popup(page)).toBeHidden();
     await manual(page);
     expect(await calls(page, 'check_agent_updates')).toHaveLength(1);
+  });
+
+  for (const initial of [true, false]) {
+    test(`a delayed initial ${initial ? 'On' : 'Off'} snapshot cannot override a newer feature control event`, async ({ page }) => {
+      await open(page, initial, true);
+      await expect.poll(() => page.evaluate(() => (window as any).__agentUpdates.flagReads.length)).toBeGreaterThan(0);
+      await expect.poll(() => page.evaluate(() => (window as any).__previewListenerCount('feature-controls-changed'))).toBeGreaterThan(0);
+      await page.evaluate(enabled => {
+        const fixture = (window as any).__agentUpdates;
+        fixture.setAutoCheck(enabled);
+        fixture.holdFlags = false;
+        for (const release of fixture.flagReads.splice(0)) release();
+      }, !initial);
+      // Give the delayed IPC result a chance to settle before advancing the automatic check.
+      await page.clock.runFor(100);
+      if (initial) {
+        await page.clock.fastForward(9000);
+        expect(await calls(page, 'check_agent_updates')).toEqual([]);
+        await expect(popup(page)).toBeHidden();
+        await manual(page);
+        expect(await calls(page, 'check_agent_updates')).toHaveLength(1);
+      } else {
+        await automatic(page);
+        expect(await calls(page, 'check_agent_updates')).toHaveLength(1);
+      }
+    });
+  }
+
+  test('disabling automatic checks while a request is in flight suppresses its popup', async ({ page }) => {
+    await open(page);
+    await page.evaluate(() => { (window as any).__agentUpdates.holdCheck = true; });
+    await page.clock.fastForward(9000);
+    await expect.poll(() => calls(page, 'check_agent_updates')).toHaveLength(1);
+    await page.evaluate(() => {
+      const fixture = (window as any).__agentUpdates;
+      fixture.setAutoCheck(false);
+      fixture.holdCheck = false;
+      fixture.releaseCheck();
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__agentUpdates.completedChecks)).toBe(1);
+    await page.clock.runFor(100);
+    await expect(popup(page)).toBeHidden();
+    await manual(page);
+    await expect(dialog(page).getByRole('button', { name: 'Update Codex', exact: true })).toBeEnabled();
+    expect(await calls(page, 'check_agent_updates')).toHaveLength(2);
   });
 
   test('checks after startup without stealing prompt focus and groups shared Claude installations', async ({ page }) => {
@@ -183,7 +241,7 @@ test.describe('Agent updates', () => {
       expect(await surface.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     };
     await check(popup(page));
-    await page.screenshot({path:`/private/tmp/pandacode-agent-updates-${testInfo.project.name || testInfo.project.use.browserName || 'chrome'}.png`, animations:'disabled'});
+    await page.screenshot({path:testInfo.outputPath('agent-updates.png'), animations:'disabled'});
     await popup(page).getByRole('button', {name:'Later',exact:true}).click();
     await manual(page); await check(dialog(page));
   });

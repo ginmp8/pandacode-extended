@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
 
 const PING: Duration = Duration::from_secs(25);
+/// How long opening the socket (connect and upgrade) may take.
+const CONNECT: Duration = Duration::from_secs(15);
 /// A ping must be answered (by anything from the relay) this soon, or the socket is dead.
 const PONG: Duration = Duration::from_secs(10);
 /// How often the socket checks for a missed pong and for the computer having slept.
@@ -34,7 +36,9 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A request that waited longer than this in its peer's queue is dropped unanswered by its
 /// work: its caller gave up ([`super::client::TIMEOUT`]) and may have sent it again.
-const EXPIRED: Duration = Duration::from_secs(super::client::TIMEOUT.as_secs() - 2);
+const EXPIRED: Duration = Duration::from_secs(super::client::TIMEOUT.as_secs() - EXPIRY_MARGIN.as_secs());
+/// How long before its caller's timeout a queued request stops being run (relay transit).
+const EXPIRY_MARGIN: Duration = Duration::from_secs(2);
 /// A socket must stay up this long before the backoff resets.
 const STABLE: Duration = Duration::from_secs(30);
 pub(super) const MAX_FRAME: usize = 256 * 1024;
@@ -49,11 +53,13 @@ const REPLACED: u16 = 4000;
 const REVOKED: u16 = 4001;
 
 #[derive(Debug, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Closed { up: Duration, code: Option<u16> },
     /// The computer slept: the socket is surely dead, so reconnect at once.
     Woke,
     Failed,
+    /// A Cloudflare challenge (`cf-mitigated`) refused the upgrade: retried like [`Outcome::Failed`].
+    Blocked,
     Unauthorized,
 }
 
@@ -68,6 +74,26 @@ fn backoff(delay: Duration, outcome: &Outcome) -> Option<(Duration, Duration)> {
     };
     let wait = if matches!(outcome, Outcome::Closed { code: Some(REPLACED), .. }) { base.max(MAX_BACKOFF) } else { base };
     Some((wait, (base * 2).clamp(FIRST_BACKOFF, MAX_BACKOFF)))
+}
+
+/// A refused upgrade. Only the relay's own 401 signs out: it never sends 403 here, and a
+/// Cloudflare challenge (`cf-mitigated`) is the edge blocking this network, so both retry.
+fn upgrade_refused(status: u16, challenged: bool) -> Outcome {
+    match status {
+        _ if challenged => Outcome::Blocked,
+        401 => Outcome::Unauthorized,
+        _ => Outcome::Failed,
+    }
+}
+
+/// How a failed connect ends; a challenged upgrade is logged as `socket.blocked`.
+fn connect_failed(error: tungstenite::Error) -> Outcome {
+    let tungstenite::Error::Http(response) = error else { return Outcome::Failed };
+    let (status, challenged) = (response.status().as_u16(), response.headers().contains_key("cf-mitigated"));
+    if challenged {
+        super::diagnostics::record("socket.blocked", format!("Cloudflare challenged the connection (HTTP {status})"));
+    }
+    upgrade_refused(status, challenged)
 }
 
 /// Spreads waits over 75–125 %, so computers that lost the relay together don't return together.
@@ -139,6 +165,7 @@ async fn run(app: tauri::AppHandle, generation: u64) {
                 inner.connected = false;
                 inner.outbox = None;
                 inner.presence = false;
+                inner.attested_key = None;
                 fail_relayed(&mut inner);
             }
             changed
@@ -159,14 +186,21 @@ async fn run(app: tauri::AppHandle, generation: u64) {
     }
 }
 
-/// Logs how a socket ended; returns the kind of the next attempt.
-fn record_outcome(outcome: &Outcome) -> &'static str {
-    let (kind, detail, next) = match outcome {
+/// The event for how a socket ended: (kind, detail, kind of the next attempt).
+fn outcome_event(outcome: &Outcome) -> (&'static str, String, &'static str) {
+    match outcome {
         Outcome::Closed { up, code } => ("socket.close", format!("Closed after {}s{}", up.as_secs(), code.map(|c| format!(" (code {c})")).unwrap_or_default()), "socket.reconnect"),
         Outcome::Woke => ("socket.close", "The computer slept".to_owned(), "socket.reconnect"),
         Outcome::Failed => ("socket.error", "Could not reach the relay".to_owned(), "socket.retry"),
+        // The relay summary's last error: say what blocked it and what to try.
+        Outcome::Blocked => ("socket.error", super::auth::BLOCKED.to_owned(), "socket.retry"),
         Outcome::Unauthorized => ("socket.error", "The relay refused the sign-in".to_owned(), "socket.retry"),
-    };
+    }
+}
+
+/// Logs how a socket ended; returns the kind of the next attempt.
+fn record_outcome(outcome: &Outcome) -> &'static str {
+    let (kind, detail, next) = outcome_event(outcome);
     super::diagnostics::record(kind, detail);
     next
 }
@@ -177,17 +211,102 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let hosting = remote(app).lock().settings.host_enabled;
-    let url = format!("wss://{}/v1/connect?host={}", build.relay.trim_start_matches("https://"), u8::from(hosting));
-    let Ok(mut request) = url.into_client_request() else { return Outcome::Failed };
-    let Ok(authorization) = format!("Bearer {token}").parse() else { return Outcome::Unauthorized };
-    request.headers_mut().insert("Authorization", authorization);
-    // Nothing legitimate is larger than the relay's frame limit.
-    let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 4096)).max_frame_size(Some(MAX_FRAME + 4096));
-    let stream = match tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(request, Some(limits), false, Some(tls()))).await {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(tungstenite::Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403) => return Outcome::Unauthorized,
-        _ => return Outcome::Failed,
+    // An SSH relay connects only through a live tunnel (started or restarted here), over its
+    // private Unix socket (on Windows a TCP end, re-checked first since the token goes through it);
+    // https relays use wss with WebPKI roots.
+    let route = match super::tunnel::secret_route(&build).await {
+        Ok(route) => route,
+        Err(error) => {
+            super::diagnostics::record("tunnel.error", error);
+            return Outcome::Failed;
+        }
     };
+    // The server's own host checks its relay before this socket's grant offers can count.
+    let attested = attest_connection(app, &build, token).await;
+    {
+        let state = remote(app);
+        let mut inner = state.lock();
+        if inner.generation != generation {
+            return Outcome::Failed;
+        }
+        inner.attested_key = attested;
+    }
+    let request = match connect_request(&route.base, hosting, token) {
+        Ok(request) => request,
+        Err(outcome) => return outcome,
+    };
+    #[cfg(unix)]
+    if let Some(socket) = &route.socket {
+        return match connect_unix(socket, request).await {
+            Ok(stream) => live(app, generation, hosting, stream).await,
+            Err(Some(error)) => connect_failed(error),
+            Err(None) => Outcome::Failed,
+        };
+    }
+    let stream = match tokio::time::timeout(CONNECT, tokio_tungstenite::connect_async_tls_with_config(request, Some(limits()), false, Some(tls()))).await {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(error)) => return connect_failed(error),
+        Err(_) => return Outcome::Failed,
+    };
+    live(app, generation, hosting, stream).await
+}
+
+/// The `proofKey` the relay behind `build` proved it holds (`attest.rs`), when this host was
+/// enrolled at it through its host socket and this connection goes there; otherwise none, and
+/// no grant offer counts on this socket. A failure is recorded, never fatal: the socket still
+/// connects for everything else.
+async fn attest_connection(app: &tauri::AppHandle, build: &config::Build, token: &str) -> Option<String> {
+    let (own, device_id) = {
+        let state = remote(app);
+        let inner = state.lock();
+        (inner.settings.own_relay.clone(), inner.settings.device_id.clone())
+    };
+    let own = own.filter(|own| super::attest::applies(Some(own), build))?;
+    let secret = remote(app).ensure_secret().ok()?;
+    match super::attest::attest(build, &own, token, &secret, &device_id).await {
+        Ok(()) => Some(own.proof_key),
+        Err(error) => {
+            super::diagnostics::record("relay.attest", error);
+            None
+        }
+    }
+}
+
+/// The `/v1/connect` upgrade for a relay base (`https://…`, or `http://127.0.0.1` over a tunnel),
+/// with the device token. A token that is not a valid header is [`Outcome::Unauthorized`].
+pub(super) fn connect_request(base: &str, hosting: bool, token: &str) -> std::result::Result<tungstenite::handshake::client::Request, Outcome> {
+    let ws = config::ws_url(base).ok_or(Outcome::Failed)?;
+    let mut request = format!("{ws}/v1/connect?host={}", u8::from(hosting)).into_client_request().map_err(|_| Outcome::Failed)?;
+    let authorization = format!("Bearer {token}").parse().map_err(|_| Outcome::Unauthorized)?;
+    request.headers_mut().insert("Authorization", authorization);
+    Ok(request)
+}
+
+/// Nothing legitimate is larger than the relay's frame limit.
+fn limits() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 4096)).max_frame_size(Some(MAX_FRAME + 4096))
+}
+
+/// The socket over an SSH tunnel's private Unix end (what `ssh -L` forwards to the relay's tunnel
+/// socket): plain WebSocket, as SSH protects the link. `Err(None)`: the Unix socket did not
+/// connect or the upgrade timed out; `Err(Some(_))`: the relay refused the upgrade.
+#[cfg(unix)]
+pub(super) async fn connect_unix(
+    socket: &std::path::Path,
+    request: tungstenite::handshake::client::Request,
+) -> std::result::Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, Option<tungstenite::Error>> {
+    let connected = tokio::time::timeout(CONNECT, async {
+        let io = tokio::net::UnixStream::connect(socket).await.map_err(|_| None)?;
+        tokio_tungstenite::client_async_with_config(request, io, Some(limits())).await.map(|(stream, _)| stream).map_err(Some)
+    });
+    connected.await.map_err(|_| None)?
+}
+
+/// One connected socket until it ends, over TCP/TLS or a tunnel's Unix socket.
+async fn live<S>(app: &tauri::AppHandle, generation: u64, hosting: bool, stream: tokio_tungstenite::WebSocketStream<S>) -> Outcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let opened = Instant::now();
     let (mut write, mut read) = stream.split();
     let (tx, mut rx) = mpsc::channel::<String>(OUTBOX);
@@ -326,17 +445,34 @@ enum Lane {
     Read,
     /// One at a time, in arrival order: everything that changes a task.
     Ordered,
-    /// Each `task.start` on its own (bounded by [`MAX_STARTS`]): a clone can take minutes,
-    /// and stops, answers and prompts must not wait behind it.
+    /// Each start (`task.start`, `github.startTask`, `chat.start`) on its own, holding one of
+    /// the computer's [`MAX_STARTS`] slots: a clone can take minutes, and stops, answers and
+    /// prompts must not wait behind it.
     Start,
+    /// Slow registry methods (`methods::lane_for`: a push, checks, a model call) beside the
+    /// ordered lane, up to [`BACKGROUND_PER_PEER`] at once.
+    Background,
+    /// Read-only methods the phone waits long for (`methods::slow_read_timeout`: `gh`, a usage
+    /// refresh, a design render), up to [`SLOW_READS_PER_PEER`] at once, so they never take the
+    /// read slots a reconnect's `subscribe`, `tasks.list` and `task.messages` need.
+    SlowRead,
 }
 
 fn lane(method: &str) -> Lane {
     match method {
         "task.start" => Lane::Start,
         "batch" | "task.cancelStart" => Lane::Read,
+        // Round 23: a merge waits on GitHub up to the phone's 60 s (`MERGE_TIMEOUT_MS`), so it
+        // runs beside the ordered lane instead of expiring there after 18 s; host.rs lets one
+        // merge per task run at a time (`claim_merge`).
+        "task.pullMerge" => Lane::Background,
+        method if super::methods::slow_read_timeout(method).is_some() && host::is_read_only_method(method) => Lane::SlowRead,
         method if host::is_read_only_method(method) => Lane::Read,
-        _ => Lane::Ordered,
+        method => match super::methods::lane_for(method) {
+            Some(super::methods::Lane::Start) => Lane::Start,
+            Some(super::methods::Lane::Background) => Lane::Background,
+            None => Lane::Ordered,
+        },
     }
 }
 
@@ -345,11 +481,13 @@ struct PendingRequests {
     reads: VecDeque<Request>,
     ordered: VecDeque<Request>,
     starts: VecDeque<Request>,
+    background: VecDeque<Request>,
+    slow_reads: VecDeque<Request>,
 }
 
 impl PendingRequests {
     fn len(&self) -> usize {
-        self.reads.len() + self.ordered.len() + self.starts.len()
+        self.reads.len() + self.ordered.len() + self.starts.len() + self.background.len() + self.slow_reads.len()
     }
 
     fn push(&mut self, request: Request) {
@@ -357,7 +495,39 @@ impl PendingRequests {
             Lane::Read => self.reads.push_back(request),
             Lane::Ordered => self.ordered.push_back(request),
             Lane::Start => self.starts.push_back(request),
+            Lane::Background => self.background.push_back(request),
+            Lane::SlowRead => self.slow_reads.push_back(request),
         }
+    }
+
+    /// The next ordinary read, while fewer than [`READS_PER_PEER`] run.
+    fn next_read(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= READS_PER_PEER {
+            return None;
+        }
+        let request = self.reads.pop_front()?;
+        *active += 1;
+        Some(request)
+    }
+
+    /// The next slow read, while fewer than [`SLOW_READS_PER_PEER`] run.
+    fn next_slow_read(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= SLOW_READS_PER_PEER {
+            return None;
+        }
+        let request = self.slow_reads.pop_front()?;
+        *active += 1;
+        Some(request)
+    }
+
+    /// The next slow call, while fewer than [`BACKGROUND_PER_PEER`] run.
+    fn next_background(&mut self, active: &mut usize) -> Option<Request> {
+        if *active >= BACKGROUND_PER_PEER {
+            return None;
+        }
+        let request = self.background.pop_front()?;
+        *active += 1;
+        Some(request)
     }
 
     fn next_ordered(&mut self, active: &mut bool) -> Option<Request> {
@@ -649,21 +819,43 @@ fn refuse(app: &tauri::AppHandle, from: &str, request: Request, error: &str) {
     let _ = send_reply(app, from, &request, &failure);
 }
 
+/// The refusal of a request that waited too long. It never ran, and neither did an earlier copy
+/// with its `sendId` (that one is answered instead), so the phone may drop its bubble. Hosts
+/// before this said "...and was dropped. Try again." even when an earlier copy had run.
+pub(crate) const NOT_RUN: &str = "This request waited too long on the other computer and did not run. Try again.";
+
 /// Whether a request waited so long that its caller gave up; running it now could run a
-/// retried prompt twice. A start is kept: `startId` makes a repeated one harmless.
-fn expired(method: &str, waited: Duration) -> bool {
-    method != "task.start" && waited >= EXPIRED
+/// retried prompt twice. A start is kept: `startId` makes a repeated one harmless. A background
+/// call gets the slow method's own, longer timeout the phone waits for it
+/// (`methods::background_timeout`: a `git.commit` queued behind `checks.run` and `git.push` is
+/// still wanted), less the same margin, so a call the phone gave up on never runs late and a
+/// manual retry never runs it twice. Only queued requests expire; a running one finishes.
+fn expired(message: &Value, waited: Duration) -> bool {
+    let method = message["method"].as_str().unwrap_or_default();
+    match lane(method) {
+        Lane::Start => false,
+        Lane::Background => waited >= super::methods::background_timeout(method, &message["params"]).saturating_sub(EXPIRY_MARGIN),
+        Lane::SlowRead => waited >= super::methods::slow_read_timeout(method).unwrap_or(super::client::TIMEOUT).saturating_sub(EXPIRY_MARGIN),
+        Lane::Read | Lane::Ordered => waited >= EXPIRED,
+    }
 }
 
 const READS_PER_PEER: usize = 4;
+/// Slow read-only methods one phone runs at once, beside its [`READS_PER_PEER`] ordinary reads.
+const SLOW_READS_PER_PEER: usize = 2;
+/// Slow registry methods one phone runs at once beside its ordered lane.
+const BACKGROUND_PER_PEER: usize = 2;
 
 /// Read-only requests overlap up to a small bound. State-changing requests share one FIFO
-/// lane; each `task.start` runs on its own. Response ids let replies return in any order.
+/// lane; each start runs on its own and slow registry methods run beside it, a few at a time.
+/// Response ids let replies return in any order.
 async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<Request>) {
     let mut pending = PendingRequests::default();
     let mut in_flight = FuturesUnordered::<BoxFuture<'static, Lane>>::new();
     let mut active_reads = 0usize;
     let mut active_starts = 0usize;
+    let mut active_background = 0usize;
+    let mut active_slow_reads = 0usize;
     let mut ordered_active = false;
     let mut input_open = true;
 
@@ -676,13 +868,25 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
                 Lane::Start
             }));
         }
-        while active_reads < READS_PER_PEER {
-            let Some(request) = pending.reads.pop_front() else { break };
-            active_reads += 1;
+        while let Some(request) = pending.next_read(&mut active_reads) {
             let (app, from) = (app.clone(), from.clone());
             in_flight.push(Box::pin(async move {
                 answer(&app, &from, request).await;
                 Lane::Read
+            }));
+        }
+        while let Some(request) = pending.next_slow_read(&mut active_slow_reads) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::SlowRead
+            }));
+        }
+        while let Some(request) = pending.next_background(&mut active_background) {
+            let (app, from) = (app.clone(), from.clone());
+            in_flight.push(Box::pin(async move {
+                answer(&app, &from, request).await;
+                Lane::Background
             }));
         }
         if let Some(request) = pending.next_ordered(&mut ordered_active) {
@@ -698,13 +902,15 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 
         tokio::select! {
             request = requests.recv(), if input_open => match request {
-                Some(request) if pending.len() + active_reads + active_starts + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
+                Some(request) if pending.len() + active_reads + active_slow_reads + active_starts + active_background + usize::from(ordered_active) < PEER_QUEUE => pending.push(request),
                 Some(request) => busy(&app, &from, request),
                 None => input_open = false,
             },
             completed = in_flight.next(), if !in_flight.is_empty() => match completed {
                 Some(Lane::Read) => active_reads -= 1,
                 Some(Lane::Start) => active_starts -= 1,
+                Some(Lane::Background) => active_background -= 1,
+                Some(Lane::SlowRead) => active_slow_reads -= 1,
                 Some(Lane::Ordered) => ordered_active = false,
                 None => {}
             },
@@ -715,17 +921,20 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 async fn answer(app: &tauri::AppHandle, from: &str, request: Request) {
     let method = request.message["method"].as_str().unwrap_or("unknown").to_owned();
     let queue_wait = request.queued_at.elapsed();
-    if expired(&method, queue_wait) {
-        return refuse(app, from, request, "This request waited too long on the other computer and was dropped. Try again.");
+    // A prompt or once-method whose `sendId` already ran (or runs now) still goes through: the
+    // host answers its first reply.
+    if expired(&request.message, queue_wait) && !host::already_sent(from, &request.message) {
+        return refuse(app, from, request, NOT_RUN);
     }
     let method = method.as_str();
+    let starts = lane(method) == Lane::Start;
     let start_waiting = Instant::now();
-    let _start_permit = if method == "task.start" {
+    let _start_permit = if starts {
         Some(STARTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_STARTS))).clone().acquire_owned().await.ok())
     } else {
         None
     };
-    let start_slot_wait = if method == "task.start" { start_waiting.elapsed() } else { Duration::ZERO };
+    let start_slot_wait = if starts { start_waiting.elapsed() } else { Duration::ZERO };
     let handling = Instant::now();
     let response = host::handle(app, from, &request.message).await;
     let handle_time = handling.elapsed();
@@ -802,8 +1011,12 @@ fn prune_packing(packing: &mut std::collections::HashSet<String>, devices: &[Dev
     packing.retain(|id| devices.iter().any(|d| &d.id == id));
 }
 
-fn parse_devices(list: &[Value]) -> Vec<Device> {
-    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(64).collect()
+/// Devices kept from one presence list; a list this long may have been cut (grants.rs then
+/// forgets no grant for a device missing from it).
+pub(crate) const MAX_PRESENCE_DEVICES: usize = 64;
+
+pub(super) fn parse_devices(list: &[Value]) -> Vec<Device> {
+    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(MAX_PRESENCE_DEVICES).collect()
 }
 
 /// Fetches the account's devices; used only before the socket's first presence frame.
@@ -812,7 +1025,12 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
         return Err("PandaCode Connect is disabled.".into());
     }
     let build = config::build().ok_or("Remote access is not configured in this build.")?;
-    let token = remote(app).lock().token.clone().ok_or("Sign in to PandaCode Connect first.")?;
+    let (token, generation) = {
+        let state = remote(app);
+        let inner = state.lock();
+        if !inner.settings.connection_enabled { return Err("PandaCode Connect is disabled.".into()); }
+        (inner.token.clone().ok_or("Sign in to PandaCode Connect first.")?, inner.generation)
+    };
     let reply = match auth::relay(&build, &token, reqwest::Method::GET, "/v1/devices").await {
         Err(error) if error == auth::SIGNED_OUT => {
             sign_out_local(app, Some(&token));
@@ -824,17 +1042,24 @@ pub(crate) async fn refresh_devices(app: &tauri::AppHandle) -> Result<()> {
     {
         let state = remote(app);
         let mut inner = state.lock();
-        // An in-flight HTTP request may finish after Connect was disabled.
-        if !inner.settings.connection_enabled { return Ok(()); }
-        // Presence that arrived meanwhile is newer.
-        if !inner.presence {
-            inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
-            super::remember_names(&devices);
-            inner.devices = devices;
-        }
+        if !apply_refreshed_devices(&mut inner, generation, &token, devices) { return Ok(()); }
     }
     emit_presence(app);
     Ok(())
+}
+
+/// Accepts a successful HTTP refresh only in the connection context that requested it.
+fn apply_refreshed_devices(inner: &mut Inner, generation: u64, token: &str, devices: Vec<Device>) -> bool {
+    if !inner.settings.connection_enabled || inner.generation != generation || inner.token.as_deref() != Some(token) {
+        return false;
+    }
+    // Presence that arrived meanwhile is newer.
+    if !inner.presence {
+        inner.subscribers.retain(|id, _| devices.iter().any(|d| &d.id == id));
+        super::remember_names(&devices);
+        inner.devices = devices;
+    }
+    true
 }
 
 /// The pair key with a device, derived from its current presence key. Keys are cached
@@ -1002,9 +1227,11 @@ mod tests {
     #[test]
     fn stops_and_answers_never_wait_behind_a_start() {
         assert_eq!(lane("task.start"), Lane::Start);
-        for method in ["task.stop", "approval.respond", "input.respond", "task.send", "task.pullMerge"] {
+        for method in ["task.stop", "approval.respond", "input.respond", "task.send"] {
             assert_eq!(lane(method), Lane::Ordered, "{method}");
         }
+        // Round 23: a merge never holds up a Stop, and waits as long as the phone does.
+        assert_eq!(lane("task.pullMerge"), Lane::Background);
         // Cancelling and asking about a start overlap with it.
         for method in ["task.cancelStart", "task.startStatus", "subscribe", "batch"] {
             assert_eq!(lane(method), Lane::Read, "{method}");
@@ -1013,11 +1240,104 @@ mod tests {
 
     #[test]
     fn a_request_its_caller_gave_up_on_is_dropped() {
+        let call = |method: &str| json!({"method": method, "params": {}});
+        let s = Duration::from_secs;
         assert!(EXPIRED < super::super::client::TIMEOUT);
-        assert!(!expired("task.send", Duration::from_secs(5)));
-        assert!(expired("task.send", EXPIRED));
-        assert!(expired("approval.respond", Duration::from_secs(60)));
-        assert!(!expired("task.start", Duration::from_secs(600)), "startId makes a repeated start harmless");
+        assert!(!expired(&call("task.send"), s(5)));
+        assert!(expired(&call("task.send"), EXPIRED));
+        assert!(expired(&call("approval.respond"), s(60)));
+        assert!(!expired(&call("task.start"), s(600)), "startId makes a repeated start harmless");
+        for method in ["github.startTask", "chat.start"] {
+            assert!(!expired(&call(method), s(600)), "{method}");
+        }
+        // The phone still waits for a queued slow call while its own, longer timeout runs...
+        for (method, waited) in [("checks.run", 140), ("git.push", 80), ("git.commit", 50), ("pull.create", 80), ("recipes.run", 40), ("btw.ask", 50), ("vm.start", 50)] {
+            assert!(!expired(&call(method), s(waited)), "the phone still waits for a queued {method}");
+        }
+        // ...but not past it: a btw.ask queued behind checks.run and git.push never runs late.
+        for (method, waited) in [("checks.run", 148), ("git.push", 88), ("git.commit", 58), ("btw.ask", 58), ("vm.stop", 58), ("recipes.run", 43), ("moodboards.add", 18), ("rewind.to", 18)] {
+            assert!(expired(&call(method), s(waited)), "{method} after {waited} s");
+        }
+        // Round 23: a queued merge is still wanted for the phone's 60 s, not refused after 18 s.
+        assert!(!expired(&call("task.pullMerge"), s(50)), "the phone still waits for a queued merge");
+        assert!(expired(&call("task.pullMerge"), s(58)));
+        let commit = |push: bool| json!({"method": "git.commit", "params": {"push": push}});
+        assert!(!expired(&commit(true), s(80)), "a commit with a push gets the push timeout");
+        assert!(expired(&commit(false), s(80)));
+    }
+
+    #[test]
+    fn registry_starts_take_the_start_lane_and_slow_methods_run_beside_the_ordered_one() {
+        for method in ["github.startTask", "chat.start"] {
+            assert_eq!(lane(method), Lane::Start, "{method}");
+        }
+        for method in ["checks.run", "git.push", "git.commit", "pull.create", "worktree.merge", "worktree.remove", "btw.ask", "recipes.run"] {
+            assert_eq!(lane(method), Lane::Background, "{method}");
+        }
+        assert_eq!(lane("thread.rename"), Lane::Ordered);
+        assert_eq!(lane("github.repos"), Lane::SlowRead);
+    }
+
+    #[test]
+    fn a_slow_method_never_delays_a_stop_and_slow_ones_are_bounded_per_phone() {
+        let mut pending = PendingRequests::default();
+        for method in ["checks.run", "git.push", "btw.ask", "task.stop", "chat.start"] {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+        }
+        assert_eq!(pending.starts.len(), 1);
+        let (mut background, mut ordered) = (0, false);
+        assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "checks.run");
+        assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "git.push");
+        assert!(pending.next_background(&mut background).is_none(), "at most {BACKGROUND_PER_PEER} at once");
+        // Both slow calls still run, and the stop goes at once.
+        assert_eq!(pending.next_ordered(&mut ordered).unwrap().message["method"], "task.stop");
+        background -= 1;
+        assert_eq!(pending.next_background(&mut background).unwrap().message["method"], "btw.ask");
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn slow_reads_never_take_the_read_slots_core_reads_catch_up_through() {
+        let mut pending = PendingRequests::default();
+        let slow = ["github.repos", "github.pulls", "usage.get", "usage.limits", "design.preview", "settings.providers", "projects.recentRepos"];
+        for method in slow.iter().chain(["subscribe", "tasks.list", "task.messages", "batch", "host.hello"].iter()) {
+            pending.push(Request { message: json!({"method": method}), key: [0; 32], queued_at: Instant::now() });
+        }
+        assert_eq!(pending.slow_reads.len(), slow.len());
+        let (mut reads, mut slow_reads) = (0, 0);
+        assert_eq!(pending.next_slow_read(&mut slow_reads).unwrap().message["method"], "github.repos");
+        assert_eq!(pending.next_slow_read(&mut slow_reads).unwrap().message["method"], "github.pulls");
+        assert!(pending.next_slow_read(&mut slow_reads).is_none(), "at most {SLOW_READS_PER_PEER} slow reads at once");
+        // With both slow slots busy, every core read still gets an ordinary read slot.
+        let core = std::iter::from_fn(|| pending.next_read(&mut reads)).map(|request| request.message["method"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(core, ["subscribe", "tasks.list", "task.messages", "batch"]);
+        assert!(pending.next_read(&mut reads).is_none(), "at most {READS_PER_PEER} reads at once");
+        reads -= 1;
+        assert_eq!(pending.next_read(&mut reads).unwrap().message["method"], "host.hello");
+        slow_reads -= 1;
+        assert_eq!(pending.next_slow_read(&mut slow_reads).unwrap().message["method"], "usage.get");
+        for method in ["subscribe", "tasks.list", "task.messages", "batch", "host.hello", "task.startStatus"] {
+            assert_eq!(lane(method), Lane::Read, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_slow_read_waits_for_its_own_phone_timeout_not_the_default() {
+        let call = |method: &str| json!({"method": method, "params": {}});
+        let s = Duration::from_secs;
+        // Queued past the default 18 s, but the phone still waits for these...
+        for (method, waited) in [("github.repos", 40), ("github.item", 40), ("usage.get", 55), ("usage.limits", 40), ("design.preview", 35), ("settings.providers", 25), ("projects.recentRepos", 25)] {
+            assert!(!expired(&call(method), s(waited)), "the phone still waits for a queued {method}");
+        }
+        // ...and not past their own timeout less the margin.
+        for (method, waited) in [("github.repos", 43), ("github.search", 43), ("usage.get", 58), ("usage.limits", 43), ("design.preview", 38), ("settings.providers", 28), ("projects.recentRepos", 28)] {
+            assert!(expired(&call(method), s(waited)), "{method} after {waited} s");
+        }
+        // Core reads keep the default.
+        for method in ["subscribe", "tasks.list", "task.messages"] {
+            assert!(expired(&call(method), EXPIRED), "{method}");
+            assert!(!expired(&call(method), s(10)), "{method}");
+        }
     }
 
     #[test]
@@ -1055,6 +1375,45 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a, &b));
     }
 
+    /// Answers one WebSocket upgrade on loopback with `head` (status line and headers).
+    async fn refusing_relay(head: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        });
+        format!("ws://127.0.0.1:{port}/v1/connect?host=0")
+    }
+
+    async fn refused_upgrade(head: &'static str) -> Outcome {
+        let url = refusing_relay(head).await;
+        let error = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.expect("upgrade answered").expect_err("upgrade refused");
+        connect_failed(error)
+    }
+
+    #[tokio::test]
+    async fn a_challenged_upgrade_retries_with_the_blocked_message() {
+        let blocked = refused_upgrade("HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge").await;
+        assert_eq!(blocked, Outcome::Blocked);
+        assert!(backoff(Duration::from_secs(1), &blocked).is_some(), "a challenge never signs out");
+        assert_eq!(outcome_event(&blocked), ("socket.error", super::super::auth::BLOCKED.to_owned(), "socket.retry"));
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized\r\ncf-mitigated: challenge").await, Outcome::Blocked);
+        // A plain 403 is not the relay's refusal: retry. Only its own 401 signs out.
+        assert_eq!(refused_upgrade("HTTP/1.1 403 Forbidden").await, Outcome::Failed);
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized").await, Outcome::Unauthorized);
+    }
+
     #[test]
     fn backoff_resets_only_after_a_stable_socket() {
         let s = Duration::from_secs;
@@ -1069,8 +1428,52 @@ mod tests {
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REPLACED) }), Some((s(60), s(1))));
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REVOKED) }), None);
         assert_eq!(backoff(s(1), &Outcome::Unauthorized), None);
+        // Only the relay's own 401 signs out; a Cloudflare challenge or a plain 403 retries.
+        assert_eq!(upgrade_refused(401, false), Outcome::Unauthorized);
+        assert_eq!(upgrade_refused(401, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, false), Outcome::Failed);
+        // A challenge backs off exactly like any failed connect.
+        for delay in [s(0), s(1), s(8), s(40), s(60)] {
+            assert_eq!(backoff(delay, &Outcome::Blocked), backoff(delay, &Outcome::Failed));
+        }
         assert_eq!(jitter(s(0), 0.7), s(0));
         assert_eq!((jitter(s(8), 0.0), jitter(s(8), 1.0)), (s(6), s(10)));
+    }
+
+    #[test]
+    fn http_device_refresh_rejects_retired_connection_contexts() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        inner.subscribers.insert("refresh-current".into(), super::super::Subscriber::default());
+        let stale = || parse_devices(&[json!({"id": "refresh-stale"})]);
+        // Off/on may retain the same account token but always retires the connection generation.
+        assert!(!apply_refreshed_devices(&mut inner, 7, "current", stale()));
+        assert!(!apply_refreshed_devices(&mut inner, 8, "previous", stale()));
+        inner.settings.connection_enabled = false;
+        assert!(!apply_refreshed_devices(&mut inner, 8, "current", stale()));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(inner.subscribers.contains_key("refresh-current"));
+    }
+
+    #[test]
+    fn current_http_device_refresh_applies_before_presence_only() {
+        let mut inner = Inner { token: Some("current".into()), generation: 8, ..Default::default() };
+        inner.settings.connection_enabled = true;
+        inner.devices = parse_devices(&[json!({"id": "refresh-previous"})]);
+        inner.subscribers.insert("refresh-previous".into(), super::super::Subscriber::default());
+        let devices = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", devices));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-current");
+        assert!(!inner.subscribers.contains_key("refresh-previous"));
+        apply_presence(&mut inner, &[json!({"id": "refresh-presence"})]);
+        let older_http = parse_devices(&[json!({"id": "refresh-current"})]);
+        assert!(apply_refreshed_devices(&mut inner, 8, "current", older_http));
+        assert_eq!(inner.devices.len(), 1);
+        assert_eq!(inner.devices[0].id, "refresh-presence");
     }
 
     #[test]
@@ -1120,7 +1523,7 @@ mod tests {
         let swapped = crypto::pair_key(&new, "viewer", &crypto::public_key(&host), "host").unwrap();
         let body = crypto::seal(&swapped, "viewer", "host", b"{}").unwrap();
         assert!(crypto::open(&previous, "viewer", "host", &body).is_err());
-        let view = Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: crypto::public_key(&new), host: false, online: true, last_seen: Value::Null }.view("host");
+        let view = Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: crypto::public_key(&new), host: false, online: true, last_seen: Value::Null, host_grant: None }.view("host");
         assert!(view.get("trusted").is_none());
     }
 }

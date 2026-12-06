@@ -27,6 +27,9 @@ const TEAM_STATUS_SAVE: &str =
 // These Extended SuperAgent tables postdate the v37 fixture. Their
 // dependency-ordered teardown and expected upgraded schemas are explicit.
 const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
+    ("sa_approved_work_item_reservations", &["ticket_id", "review_sha256", "reserved_at"]),
+    ("sa_approved_work_item_plans", &["ticket_id", "ticket_revision", "coordinator_assignment_id", "review_sha256", "plan_bytes", "item_count", "accepted_at"]),
+    ("sa_coordinator_continuations", &["ticket_id", "coordinator_assignment_id", "worker_bot_id", "mandate_digest", "state", "queued_revision", "advice_digest", "expires_at", "worker_assignment_id"]),
     ("sa_effect_receipts", &["ticket_id", "effect_key", "payload_sha256", "state", "created_at", "updated_at"]),
     ("sa_source_thread_links", &["source_id", "subject_key", "ticket_id", "created_at"]),
     ("sa_event_decisions", &["source_id", "delivery_id", "repository", "actor", "event_kind", "subject_key", "sequence", "decision", "policy_revision", "at"]),
@@ -362,8 +365,18 @@ fn expect_stopped_subagent(before: &mut Snapshot, db: &Connection, worker: &str,
 #[test]
 fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     let (fixture, db) = TestDatabase::v37();
-    // Recreate the historical layout, rather than labeling empty modern
-    // SuperAgent tables as historical user data. Children precede parents.
+    // Recreate the historical layout, rather than labeling modern
+    // SuperAgent and Council tables as historical user data.
+    // Drop cross-table triggers before the marker tables they refer to.
+    batch(&db,
+        "DROP TRIGGER extended_channel_council_required_request_insert;
+         DROP TRIGGER extended_channel_council_required_link_insert;
+         DROP TRIGGER extended_channel_council_required_delivery_insert;
+         DROP TABLE extended_channel_council_terminal_receipts;
+         DROP TABLE extended_channel_council_required_deliveries;
+         DROP TABLE extended_channel_council_required_posts;",
+    );
+    // Children precede parents.
     for (table, _) in POST_V37_SUPERAGENT_TABLES {
         batch(&db, &format!("DROP TABLE {table}"));
     }
@@ -452,6 +465,23 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
         assert!(before.insert((*table).into(), TableSnapshot {
             columns: expected_columns.iter().map(|column| (*column).to_owned()).collect(),
             rows: Vec::new(),
+        }).is_none(), "{table} existed before its migration");
+    }
+    // v48 receipts cannot be synthesized from a historical acceptance.
+    // v49 negative-authority markers, however, must be backfilled from
+    // the exact existing Council request and delivery in OTHER_USER_ROWS.
+    for (table, expected_columns, rows) in [
+        ("extended_channel_council_terminal_receipts",
+            &["delivery_id", "reply_message_id", "revision", "visible_sha256", "followup_sha256"][..],
+            Vec::<Vec<Value>>::new()),
+        ("extended_channel_council_required_posts", &["message_id"][..],
+            vec![vec![Value::Text("post".into())]]),
+        ("extended_channel_council_required_deliveries", &["delivery_id"][..],
+            vec![vec![Value::Text("delivery".into())]]),
+    ] {
+        assert!(before.insert(table.into(), TableSnapshot {
+            columns: expected_columns.iter().map(|column| (*column).to_owned()).collect(),
+            rows,
         }).is_none(), "{table} existed before its migration");
     }
     // Recovery initializes the new AUTOINCREMENT audit sequence even when

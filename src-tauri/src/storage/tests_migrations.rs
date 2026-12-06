@@ -818,6 +818,20 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
             store.db.execute_batch(&format!("DROP INDEX IF EXISTS {index}")).unwrap();
         }
         store.db.execute_batch("
+            DROP TRIGGER extended_channel_council_required_request_insert;
+            DROP TRIGGER extended_channel_council_required_link_insert;
+            DROP TRIGGER extended_channel_council_required_delivery_insert;
+            DROP TABLE extended_channel_council_terminal_receipts;
+            DROP TABLE extended_channel_council_required_deliveries;
+            DROP TABLE extended_channel_council_required_posts;
+            DROP TABLE extended_channel_council_followups;
+            DROP TABLE extended_channel_council_acceptances;
+            DROP TABLE extended_channel_council_deliveries;
+            DROP TABLE extended_channel_council_requests;
+            DROP TABLE extended_bot_channel_history_overrides;
+            DROP TABLE extended_bot_channel_results;
+            DROP TABLE extended_bot_direct_routes;
+            DROP TABLE extended_bot_channel_actions;
             DROP TABLE bot_shared_channel_deliveries;
             DROP TABLE bot_shared_channel_messages;
             DROP TABLE bot_shared_channel_members;

@@ -6233,11 +6233,29 @@ fn persisted_council_criterion_receipts_drive_the_gate_and_dispositions_project_
     let folder = std::env::temp_dir().join(format!("native-criterion-file-{}", storage::id()));
     std::fs::create_dir(&folder).unwrap();
     let directory = ScratchDirectory(folder);
-    let proof = directory.0.join("proof.txt");
+    // A linked Git worktree has a .git file, not a repository .git directory.
+    // Exercise the real checkout resolver rather than bypassing its guard.
+    let repo = directory.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let checkout = directory.0.join("checkout");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init"]);
+    git(&["-c", "user.name=PandaCode Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Fixture baseline"]);
+    git(&["worktree", "add", "--detach", checkout.to_str().unwrap(), "HEAD"]);
+    assert!(checkout.join(".git").is_file());
+    let proof = checkout.join("proof.txt");
     let reviewed = b"reviewed native criterion evidence\n";
     std::fs::write(&proof, reviewed).unwrap();
     store.db.execute("UPDATE sessions SET worktree_path=?2 WHERE id=?1",
-        params![&team.session_id, directory.0.to_string_lossy().as_ref()]).unwrap();
+        params![&team.session_id, checkout.to_string_lossy().as_ref()]).unwrap();
     let criterion = council::CouncilCriterion {
         id: "authorization".into(),
         lens: "authorization".into(),

@@ -3667,9 +3667,9 @@ const pageSignature = (messages: Message[]): string => messages.filter(message =
 // The menu bar item lists finished tasks until they are viewed.
 function markTraySeen(sessionId: string): void { void call('tray_seen', { sessionId }).catch(() => undefined); }
 function selectSession(id: string, focusComposer = false): Promise<void> {
+  state.drafts.flush();
   const task = state.sessions.find(item => item.id === id);
   if (task && unreadableFields(task).includes('id')) { notify('This task cannot be opened because its saved ID is unreadable.'); return Promise.resolve(); }
-  state.drafts.flush();
   if (id !== state.sessionId) voiceDictation.detach();
   return id === state.sessionId ? openThread(id, focusComposer) : snapDockDuring(() => openThread(id, focusComposer));
 }

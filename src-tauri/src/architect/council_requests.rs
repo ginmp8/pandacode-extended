@@ -29,6 +29,31 @@ pub(crate) const RECEIPT_SCHEMA: &str = "
     );
 ";
 
+/// Schema v46: remember that a delivery was admitted through the native
+/// request boundary independently of the request/receipt rows themselves.
+/// Only surviving v44/v45 requests can be backfilled; older unmarked
+/// deliveries retain their historical native verdict gate.
+pub(crate) const REQUEST_REQUIRED_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS extended_council_task_request_required(
+      delivery_id TEXT PRIMARY KEY REFERENCES extended_channel_council_deliveries(delivery_id) ON DELETE CASCADE
+    );
+    INSERT OR IGNORE INTO extended_council_task_request_required(delivery_id)
+      SELECT delivery_id FROM extended_council_task_requests;
+    CREATE TRIGGER IF NOT EXISTS extended_council_task_request_required_insert
+      AFTER INSERT ON extended_council_task_requests
+      BEGIN
+        INSERT OR IGNORE INTO extended_council_task_request_required(delivery_id) VALUES(NEW.delivery_id);
+      END;
+";
+
+pub(crate) fn channel_request_required(store: &Store, delivery_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM extended_council_task_request_required WHERE delivery_id=?1)
+            OR EXISTS(SELECT 1 FROM extended_council_task_requests WHERE delivery_id=?1)",
+        [delivery_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 /// Immutable per-delivery scope. The digest covers the admitted *objective*;
 /// it is not a verified source-code SHA or an approval token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +327,12 @@ pub(crate) fn record_terminal_channel(
         "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1",
         [delivery_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    let Some(request_id) = issued else { return Ok(None) };
+    let Some(request_id) = issued else {
+        if channel_request_required(store, delivery_id)? {
+            return Err("council_task_denied: admitted native request is missing.".into());
+        }
+        return Ok(None);
+    };
     let expected = current_terminal(store, &request_id, delivery_id, session_id)?;
     let raw = serde_json::to_string(&expected).map_err(|e| e.to_string())?;
     store.db.execute(

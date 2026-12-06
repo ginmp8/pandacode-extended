@@ -1333,6 +1333,21 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         params![delivery_id,cycle,crate::storage::now()],
     ).unwrap();
     assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved);
+    let original_request: (String, String, i64) = f.store.db.query_row(
+        "SELECT request_id,context_json,created_at FROM extended_council_task_requests WHERE delivery_id=?1",
+        [&delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).unwrap();
+    f.store.db.execute(
+        "DELETE FROM extended_council_task_requests WHERE delivery_id=?1", [&delivery_id],
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Denied(_)),
+        "losing a modern request cannot restore the legacy approval path");
+    f.store.db.execute(
+        "INSERT INTO extended_council_task_requests
+         (request_id,delivery_id,session_id,context_json,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![original_request.0,delivery_id,sid,original_request.1,original_request.2],
+    ).unwrap();
+    assert_eq!(channel_council_outcome(&f.store,&sid).unwrap(),ChannelCouncilOutcome::Approved);
     // Revocation of native root authority must invalidate even an attributed
     // exception. The persisted TeamSnapshot intentionally remains completed.
     let root_status = f.store.session(&sid).unwrap().status;
@@ -2095,6 +2110,13 @@ fn restarted_councils_recover_independent_live_and_approved_deliveries_once() {
             }
             deliveries.push((delivery_id,session_id,message_id));
         }
+        // Exercise upgrade from the actual v45 shape: requests already exist,
+        // but no independent marker has been created yet.
+        store.db.execute_batch(
+            "DROP TRIGGER extended_council_task_request_required_insert;
+             DROP TABLE extended_council_task_request_required;
+             PRAGMA user_version=45;"
+        ).unwrap();
         (channel.id, deliveries)
     };
     // Both the native Council and delivery records are genuinely reloaded
@@ -2185,6 +2207,35 @@ fn restarted_councils_recover_independent_live_and_approved_deliveries_once() {
     assert_ne!(correction.cycle_id, council.cycle_id);
     let resumed = crate::architect::load(&store,&deliveries[0].1).unwrap().unwrap();
     assert_eq!(resumed.council_since,1234);
+    let approved = &deliveries[1];
+    assert!(shared_channels::council_callback_allowed(&store, &approved.0).unwrap());
+    assert!(crate::architect::council_requests::channel_request_required(&store, &approved.0).unwrap());
+    let request_id: String = store.db.query_row(
+        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1",
+        [&approved.0], |row| row.get(0),
+    ).unwrap();
+    let receipt = crate::architect::council_requests::read_terminal_channel(
+        &store, &request_id, &approved.0, &approved.1,
+    ).unwrap();
+    drop(store);
+    let reopened = Store::open(&db_path).unwrap();
+    assert_eq!(crate::architect::council_requests::read_terminal_channel(
+        &reopened, &request_id, &approved.0, &approved.1,
+    ).unwrap(), receipt);
+    reopened.db.execute(
+        "DELETE FROM extended_council_task_requests WHERE delivery_id=?1", [&approved.0],
+    ).unwrap();
+    assert!(crate::architect::council_requests::channel_request_required(&reopened, &approved.0).unwrap());
+    assert!(!shared_channels::council_callback_allowed(&reopened, &approved.0).unwrap());
+    assert!(crate::architect::council_requests::read_terminal_channel(
+        &reopened, &request_id, &approved.0, &approved.1,
+    ).is_err());
+    for _ in 0..2 { shared_channels::reconcile_in_progress(&reopened).unwrap(); }
+    let reply_count: i64 = reopened.db.query_row(
+        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id=?1 AND kind='reply'",
+        [&channel_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(reply_count, 1, "missing request cannot replay the original final result");
 }
 
 #[test]

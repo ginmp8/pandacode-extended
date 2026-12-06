@@ -1141,6 +1141,10 @@ pub(crate) fn council_terminal_verdict_allowed(store: &Store, delivery_id: &str)
             Err(_) => return Ok(false),
         };
         if inspection.native.status.stale { return Ok(false); }
+    } else if crate::architect::council_requests::channel_request_required(store, delivery_id)? {
+        // Deleting an issued request (and its cascading receipt) must not
+        // turn a modern delivery into a legacy one after restart.
+        return Ok(false);
     }
     let Some(team) = crate::architect::load(store, &session_id)? else { return Ok(false) };
     if team.status != "completed" || team.config.council.is_none()

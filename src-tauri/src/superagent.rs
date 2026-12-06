@@ -4965,26 +4965,9 @@ pub async fn superagent_set_enabled(window: tauri::WebviewWindow,
     expected_revision: i64, enabled: bool,
 ) -> Result<Orchestration> {
     require_main_window(&window)?;
-    let (updated, sessions) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        // Capture only active attempts owned by this orchestration. Authority is
-        // revoked transactionally before any asynchronous provider cancellation.
-        let sessions = if enabled { Vec::new() } else {
-            let mut stmt = store.db.prepare(
-                "SELECT a.session_id FROM sa_assignments a
-                 JOIN sa_tickets t ON t.id=a.ticket_id
-                 WHERE t.orchestration_id=?1
-                   AND t.state IN ('queued','running','waiting_approval','waiting_review','blocked')
-                   AND a.state='running'"
-            ).map_err(|e| e.to_string())?;
-            let sessions = stmt.query_map([&orchestration_id], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            sessions
-        };
-        (change_enabled(&store, &orchestration_id, expected_revision, enabled)?, sessions)
-    };
+    let (updated, sessions) = desktop_change_enabled_with_lock_observer(
+        &state.store, &orchestration_id, expected_revision, enabled, || {},
+    )?;
     for session in sessions {
         // Even if the provider cannot be stopped, the native mandate and
         // assignment have already been revoked. Never restore authority on
@@ -4998,11 +4981,54 @@ pub async fn superagent_set_enabled(window: tauri::WebviewWindow,
     Ok(updated)
 }
 
+/// Wait for the shared dispatch fence before retaining Store. Capture the
+/// exact active sessions and revoke their authority under the same fence.
+fn desktop_change_enabled_with_lock_observer(
+    shared: &std::sync::Mutex<Store>,
+    orchestration_id: &str,
+    expected_revision: i64,
+    enabled: bool,
+    before_wait: impl FnOnce(),
+) -> Result<(Orchestration, Vec<String>)> {
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    // Capture only active attempts owned by this orchestration. Authority is
+    // revoked transactionally before any asynchronous provider cancellation.
+    let sessions = if enabled { Vec::new() } else {
+        let mut stmt = store.db.prepare(
+            "SELECT a.session_id FROM sa_assignments a
+             JOIN sa_tickets t ON t.id=a.ticket_id
+             WHERE t.orchestration_id=?1
+               AND t.state IN ('queued','running','waiting_approval','waiting_review','blocked')
+               AND a.state='running'"
+        ).map_err(|e| e.to_string())?;
+        let sessions = stmt.query_map([&orchestration_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        sessions
+    };
+    let updated = change_enabled_locked(
+        &store, orchestration_id, expected_revision, enabled, &fence,
+    )?;
+    Ok((updated, sessions))
+}
+
 /// A policy edit must not silently overwrite an authorization change from
 /// another window. Even enabling is Off-mode only; it does not infer work.
 fn change_enabled(
     store: &Store, orchestration_id: &str,
     expected_revision: i64, enabled: bool,
+) -> Result<Orchestration> {
+    let fence = effects::lock_dispatch(&store.path)?;
+    change_enabled_locked(store, orchestration_id, expected_revision, enabled, &fence)
+}
+
+fn change_enabled_locked(
+    store: &Store, orchestration_id: &str,
+    expected_revision: i64, enabled: bool,
+    _dispatch_fence: &effects::DispatchFence,
 ) -> Result<Orchestration> {
     let current=configuration(store,orchestration_id)?;
     if current.policy_revision != expected_revision {
@@ -5076,7 +5102,6 @@ fn change_enabled(
         ).map_err(|e| e.to_string())?;
         if !unsettled && !pending_effects { return Ok(current); }
     }
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let now = storage::now();
     let updated = tx.execute(
@@ -6445,6 +6470,46 @@ mod tests {
         assert!(council_can_lock_store, "Stop must not hold Store while waiting for the Council fence");
         assert_eq!(stopped.state, "stopped");
         assert_eq!(stopped.revision, ticket.revision + 1);
+        assert_eq!(sessions, vec![session.clone()]);
+        let store = shared.lock().unwrap();
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+    }
+
+    #[test]
+    fn desktop_disable_waits_for_dispatch_fence_without_holding_shared_store() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &team.id, "Disable while Council owns the dispatch fence",
+            "desktop-disable-fence-order", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let command_store = Arc::clone(&shared);
+        let team_id = team.id.clone();
+        let revision = team.policy_revision;
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let command = std::thread::spawn(move || {
+            desktop_change_enabled_with_lock_observer(
+                &command_store, &team_id, revision, false,
+                || { waiting_tx.send(()).unwrap(); },
+            )
+        });
+
+        let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let council_can_lock_store = observed_wait && shared.try_lock().is_ok();
+        drop(fence);
+        let (disabled, sessions) = command.join().unwrap().unwrap();
+        assert!(observed_wait, "Disable must serialize with the held dispatch fence");
+        assert!(council_can_lock_store, "Disable must not hold Store while waiting");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.policy_revision, revision + 1);
         assert_eq!(sessions, vec![session.clone()]);
         let store = shared.lock().unwrap();
         assert!(mandate(&store, &ticket.id).unwrap().revoked);

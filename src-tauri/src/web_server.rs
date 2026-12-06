@@ -1969,7 +1969,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 36] = [
+    const DESKTOP_ONLY: [&str; 37] = [
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -2007,6 +2007,7 @@ fn web_blocked_command(command: &str) -> bool {
         "open_support",
         "open_external_url",
         "save_debug_bundle",
+        "take_pending_deep_link",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
@@ -4377,7 +4378,7 @@ mod tests {
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
         // Spot checks on the review itself.
-        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle"] {
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "take_pending_deep_link"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(commands.iter().any(|command| command == "export_debug_bundle") && web_allowed_command("export_debug_bundle") && !web_blocked_command("export_debug_bundle"));

@@ -10144,7 +10144,9 @@ async function boot(): Promise<void> {
     if (staleHold || payload.held !== true) await dispatchQueue(id);
   })())));
   // The launcher and Agents dock open a task in the desktop window; connected browser tabs keep their own.
-  if (!webMode) listening.push(subscribe('overlay-open-task', event => run((async () => {
+  type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
+  let overlayReady = false, queuedOverlayTask: OverlayTask | undefined;
+  const openOverlayTask = async (event: OverlayTask): Promise<void> => {
     const request = ++overlayOpenRequest, initialGeneration = state.generation;
     await reloadSessions();
     if (request !== overlayOpenRequest || initialGeneration !== state.generation) return;
@@ -10160,7 +10162,16 @@ async function boot(): Promise<void> {
     } else if (event.subagentId) {
       await subagents.showAgent(event.subagentId);
     }
-  })())));
+  };
+  let pendingDeepLink: Promise<string | null> | undefined;
+  if (!webMode) {
+    const subscribed = subscribe('overlay-open-task', event => {
+      if (overlayReady) run(openOverlayTask(event));
+      else queuedOverlayTask = event;
+    });
+    listening.push(subscribed);
+    if (nativeDesktop) pendingDeepLink = subscribed.then(() => call<string | null>('take_pending_deep_link')).catch(() => null);
+  }
   // Agent UI actions drive the desktop window; a browser tab answering too would race it to resolve them.
   if (!webMode) listening.push(connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction));
   await Promise.all(listening);
@@ -10202,16 +10213,21 @@ async function boot(): Promise<void> {
   activateProject(reopened?.projectId ?? newTask ?? state.projects.find(p => p.id === savedProject)?.id ?? recent?.projectId ?? state.projects[0]?.id ?? '');
   // A remembered New task whose project is gone (removed elsewhere) falls back like any launch.
   const first = reopened ?? (fallback && !newTask ? candidates.find(s => s.projectId === state.projectId) : undefined);
+  const coldTask = await pendingDeepLink;
+  const startupTarget = queuedOverlayTask ?? (coldTask ? { sessionId: coldTask } : undefined);
+  queuedOverlayTask = undefined;
   // An explicit creation press is already waiting for boot. The saved text stays available to New task.
-  if (newTask && !pressInFlight) run(createTask(newTask));
+  if (!startupTarget && newTask && !pressInFlight) run(createTask(newTask));
   // selectSession bumps the generation before its first await; a later bump means the user picked a task meanwhile.
-  const selecting = first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
+  const selecting = startupTarget ? openOverlayTask(startupTarget) : first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
   showCrashNotice();
   // openThread marks the thread until it has painted and clears the mark when it fails.
   if (selecting) await selecting; else { render(); await refreshInspector(); }
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
+  overlayReady = true;
+  if (queuedOverlayTask) await openOverlayTask(queuedOverlayTask);
 }
 /* Harnesses: `list_providers` answers at once (install state from path lookups, each version the cached one or ''), then
  * probes versions in the background and reports them with the `provider-versions` event. Until the list answers,

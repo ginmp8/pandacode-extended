@@ -26,8 +26,7 @@ use tauri::{Manager, State};
 
 /// A desktop window is not itself a task mandate. It is nevertheless the
 /// trusted local-user entrypoint for issuing, revoking and inspecting manual
-/// tasks. Headless orchestration must use a separate authenticated native
-/// adapter, not an arbitrary Webview invoking these commands.
+/// tasks. SuperAgent execution is available only in the local desktop app.
 fn require_main_window_label(label: &str) -> Result<()> {
     if label == "main" {
         Ok(())
@@ -36,8 +35,62 @@ fn require_main_window_label(label: &str) -> Result<()> {
     }
 }
 
+fn require_desktop_execution() -> Result<()> {
+    if crate::headless::active() {
+        return Err("policy_unsupported: SuperAgent is desktop-only.".into());
+    }
+    Ok(())
+}
+
 fn require_main_window(window: &tauri::WebviewWindow) -> Result<()> {
+    require_desktop_execution()?;
     require_main_window_label(window.label())
+}
+
+/// Check active native assignments only while the desktop runtime owns providers.
+pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
+    if crate::headless::active() { return; }
+    let watchdog = app;
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let state = watchdog.state::<AppState>();
+            if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                break;
+            }
+            // Lock ordering matches admission: running agents first, then Store.
+            // Stop revoked or expired sessions on the next bounded tick.
+            let running_sessions = match state.agents.lock() {
+                Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
+                Err(error) => {
+                    eprintln!("desktop: SuperAgent running session inspection failed: {error}");
+                    continue;
+                }
+            };
+            let cancellations = match state.store.lock() {
+                Ok(store) => crate::superagent::watchdog_expired_assignments(
+                    &store, crate::storage::now(),
+                ).and_then(|expired| {
+                    let revoked = crate::superagent::headless_cancelled_assignments(
+                        &store, &running_sessions,
+                    )?;
+                    Ok(expired.into_iter().chain(revoked).collect::<std::collections::BTreeSet<_>>())
+                }),
+                Err(error) => Err(error.to_string()),
+            };
+            match cancellations {
+                Ok(sessions) => for session_id in sessions {
+                    println!("desktop: stopping revoked or expired SuperAgent assignment {session_id}");
+                    if let Err(error) = crate::stop_session(
+                        watchdog.clone(), watchdog.state::<AppState>(), session_id,
+                    ).await {
+                        eprintln!("desktop: SuperAgent session stop failed: {error}");
+                    }
+                },
+                Err(error) => eprintln!("desktop: SuperAgent watchdog failed: {error}"),
+            }
+        }
+    });
 }
 
 pub(crate) const CHANNEL: &str = "superagent";
@@ -4144,6 +4197,7 @@ pub(crate) fn guard_cloud_attach(store: &Store, session_id: &str) -> Result<()> 
 pub(crate) fn guard_gateway_inbound(
     store: &Store, bot_id: &str, external_id: &str, sender_id: &str, trusted: bool,
 ) -> Result<()> {
+    require_desktop_execution()?;
     if !trusted || sender_id != "local-user" {
         return Err("policy_unsupported: internal SuperAgent delivery requires local authority.".into());
     }
@@ -4195,6 +4249,9 @@ pub(crate) fn guard_run_admission(
     // while remaining a SuperAgent Ticket, with the same exclusive lease.
     let _ = read_only_policy(store, session_id)?;
     let superagent_run = has_task_assignment_history(store, session_id)?;
+    if superagent_run {
+        require_desktop_execution()?;
+    }
     // An existing native bot lease also fences stale sessions in other projects.
     let session_bot_id = bots::owner_of(store, session_id)?.map(|(bot, _)| bot.id);
     let leased_by_other: bool = store.db.query_row(
@@ -8105,6 +8162,7 @@ mod tests {
         let value:serde_json::Value=serde_json::from_str(&first).unwrap();
         assert_eq!(value["state"],"queued");
         assert_eq!(value["providerCompleted"],false);
+        assert_eq!(value["automaticReplayPermitted"],false);
         assert!(!first.contains("Private retry objective"));
         assert_eq!(first,headless_dispatch::request(&store.path,&ticket.id,ticket.revision).unwrap());
         assert_eq!(first,headless_dispatch::inspect(&store.path,&ticket.id,ticket.revision).unwrap());

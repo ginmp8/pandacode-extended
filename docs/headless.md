@@ -9,29 +9,18 @@ is no webview and no window: the desktop frontend never runs on a server.
 Nothing changes for the desktop app. `pandacode` with no arguments is the ordinary GUI;
 `pandacode serve …` is the host and explicitly enables Connect and hosting for that invocation, even when the desktop's saved Connect switch was off.
 
-## Native SuperAgent Demand continuation
+## SuperAgent is desktop-only
 
-After a configured local user explicitly starts a Demand in Bots → Orchestrations,
-the shared native scheduler wakes on startup, native Worker callbacks and bounded
-15-second checks in **both desktop and `pandacode serve`**. It inspects durable
-WorkItem dependencies, frozen Team policy, original local-user mandate and
-native Ticket results before admitting another existing Worker. It never infers
-a reviewed result from a provider reply or replays an uncertain external write.
-An interrupted Worker requiring fresh authorization remains blocked rather than
-being silently retried.
+SuperAgent runs locally while the PandaCode desktop application is open. Its
+native scheduler, Council start recovery, authenticated Auto polling and
+assignment watchdog are not started by `pandacode serve`. Ordinary PandaCode
+Connect hosting, bot management and generic task execution remain supported.
 
-Inspect an existing root plan without starting provider processes, opening a
-mutable database or running restart recovery:
-
-```sh
-pandacode serve --inspect-demand-plan ROOT_TICKET_ID
-```
-
-This returns a bounded JSON description of the saved WorkItems, predecessor
-keys, child Ticket statuses and requested/confirmed file scopes. It is a
-trusted local operator action; it is **not** a network API or a grant. Headless
-creation of a new scoped file-write permission remains unsupported: those
-grants require the native desktop confirmation dialog on a supported platform.
+Existing SuperAgent records are retained, but legacy headless commands are
+rejected before runtime setup. Historical command examples below describe
+earlier releases, not supported server workflows. Inspect and manage Demands
+from the local desktop; a historical queued retry is not a new authorization
+and is never automatically dispatched.
 
 ## What the server runs
 
@@ -68,7 +57,7 @@ effects, give serve mode a native twin in `headless.rs` — see the checklist at
 
 ### SuperAgent watchdog recovery boundaries
 
-The owning `serve` process checks a bounded batch of active native assignments
+The owning desktop process checks a bounded batch of active native assignments
 every 30 seconds. Besides the absolute attempt budget, it interrupts and revokes
 assignments whose recorded start clock is invalid or whose Team, mandate,
 coordinator, worker, or session is no longer authorized or available. The
@@ -351,7 +340,7 @@ native twin in serve mode (`headless.rs`), or server behavior silently diverges:
 - [ ] queue events (`queue-changed` emitters call `headless::queue_changed`)
 
 
-## Headless SuperAgent preset administration (Extended)
+## Historical headless SuperAgent preset administration (disabled)
 
 The local operator can explicitly export or import the same portable
 configuration-only companion manifest used by the desktop UI:
@@ -839,7 +828,7 @@ was created or authority granted. A stale check exits nonzero; neither result
 is a durable authorization for publication. Draft PR creation and effect
 reconciliation remain separate, unimplemented operations.
 
-## Explicit SuperAgent GitHub issue-comment effects (integrated)
+## Historical headless SuperAgent GitHub issue-comment effects (disabled)
 
 A local operator may request an exact GitHub issue comment only for a currently
 active, authorized Ticket and its native issue-comment effect policy. The

@@ -1148,11 +1148,12 @@ pub(crate) fn wake() {
     SCHEDULER_WAKE.notify_one();
 }
 
-/// Run native recovery and dependency progression in both the desktop app and
-/// \`pandacode serve\`. This does not introduce an autonomous source poll, new
+/// Run native recovery and dependency progression in the local desktop app.
+/// This does not introduce an autonomous source poll, new
 /// tool grant or external effect: only already-authorized local-user Demands
 /// with verifiable outstanding WorkItems are eligible.
 pub(crate) fn start_native(app:tauri::AppHandle) {
+    if crate::headless::active() { return; }
     tauri::async_runtime::spawn(async move {
         // AppState already exists before this service is installed. Allow
         // the native bot/gateway service to finish the rest of setup.

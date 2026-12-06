@@ -113,6 +113,16 @@ fn read_bounded_objective(path: &std::path::Path) -> Result<String, String> {
     Ok(objective.to_owned())
 }
 
+// Reject unsupported commands before storage or provider initialization.
+fn validate_host_command(command: &Command) -> Result<(), String> {
+    match command {
+        Command::Serve | Command::SignIn { .. } | Command::SignOut
+        | Command::FullAccess { .. } | Command::ExportBots { .. }
+        | Command::InspectBotCapabilities { .. } | Command::SyncBots { .. } => Ok(()),
+        _ => Err("SuperAgent is desktop-only. Open PandaCode to manage or run Demands.".into()),
+    }
+}
+
 /// `pandacode serve …`: true when the argument was handled; the process then serves until
 /// it is stopped (or exits after a settings command). Everything else is the desktop app.
 pub fn handle() -> bool {
@@ -122,6 +132,10 @@ pub fn handle() -> bool {
     }
     match parse(&args[1..]) {
         Ok((command, import)) => {
+            if let Err(error) = validate_host_command(&command) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
             SERVE.store(true, Ordering::Relaxed);
             // A server has no Secret Service agent: the 0600 file backend is serve's default.
             // Set PANDACODE_SECRETS_FILE=0 to use the OS store anyway.
@@ -957,60 +971,6 @@ fn start_services(app: tauri::AppHandle) {
             if line != last {
                 println!("{line}");
                 last = line;
-            }
-        }
-    });
-    let watchdog = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let state = watchdog.state::<AppState>();
-            if state.shutdown.load(Ordering::SeqCst) != 0 {
-                break;
-            }
-            // Lock ordering matches admission: running agents first, then Store.
-            // A separate one-shot CLI can revoke a Ticket in the same SQLite
-            // database but cannot reach this process's provider handle directly.
-            // Stop those still-running native sessions on the next bounded tick.
-            let running_sessions = match state.agents.lock() {
-                Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
-                Err(error) => {
-                    eprintln!("serve: SuperAgent running session inspection failed: {error}");
-                    continue;
-                }
-            };
-            let cancellations = match state.store.lock() {
-                Ok(store) => crate::superagent::watchdog_expired_assignments(
-                    &store, crate::storage::now(),
-                ).and_then(|expired| {
-                    let revoked = crate::superagent::headless_cancelled_assignments(
-                        &store, &running_sessions,
-                    )?;
-                    Ok(expired.into_iter().chain(revoked).collect::<BTreeSet<_>>())
-                }),
-                Err(error) => Err(error.to_string()),
-            };
-            match cancellations {
-                Ok(sessions) => for session_id in sessions {
-                    println!("serve: stopping revoked or expired SuperAgent assignment {session_id}");
-                    if let Err(error) = crate::stop_session(
-                        watchdog.clone(), watchdog.state::<AppState>(), session_id,
-                    ).await {
-                        eprintln!("serve: SuperAgent session stop failed: {error}");
-                    }
-                },
-                Err(error) => eprintln!("serve: SuperAgent watchdog failed: {error}"),
-            }
-        }
-    });
-    // Only live serve claims queued retry intents; CLI cannot start providers.
-    let retries=app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            if retries.state::<AppState>().shutdown.load(Ordering::SeqCst)!=0 {break;}
-            if let Err(error)=crate::superagent::headless_dispatch::drain_one(retries.clone()).await {
-                eprintln!("serve: headless retry inspection required: {error}");
             }
         }
     });
@@ -2089,7 +2049,7 @@ fn parse_confirmation_hash(value: &str) -> Result<String, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> | --export-orchestrations <file>] [--inspect-orchestrations | --inspect-team-strategy <id> | --list-tickets | --list-ticket-activity <id> [--before <audit-id>] | --list-review-inbox [--before <ms> <ticket-id>] | --list-recovery-inbox | --list-unresolved-effects [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --queue-demand <team-id> <request-key> <objective-file> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-delivery <id> | --inspect-demand-plan <root-ticket-id> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --create-orchestration <file> | --configure-team-roles <id> <revision> <file> | --enable-orchestration <id> <revision> | --retry-ticket <id> <revision> | --inspect-retry-request <id> <revision> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --disable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --verify-draft-pr-target <id> <revision> <owner/name> <head> <base> | --issue-comment <id> <revision> <owner/name> <issue> <effect-key> <body> [--confirm-issue-comment <sha256>]]
+Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -2110,127 +2070,8 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Return a read-only capability answer as JSON; no work runs.
   --sync-bots <file>     Fetch pinned GitHub manifests from a source registry, back up,
                          import once, report results and exit (does not start serving).
-  --preview-orchestrations <file>
-                         Validate and preview disabled presets without importing or backing up.
-  --import-orchestrations <file>
-                         Explicitly import disabled SuperAgent presets after native validation
-                         and a verified config-only backup; exit without starting tasks.
-  --export-orchestrations <file>
-                         Export portable SuperAgent presets without tickets or secrets; exit.
-  --inspect-orchestrations
-                         List native orchestration status without modifying live tasks; exit.
-  --inspect-team-strategy <id>
-                         Read immutable Team strategy and native capability limits.
-  --inspect-delivery <ticket-id>
-                         Inspect receipt-backed progress and sanitized local Git hashes;
-                         never claim actual delivery without test/CI/publication proof.
-  --list-tickets         List up to 200 redacted native SuperAgent tickets; exit.
-  --list-ticket-activity <id> [--before <audit-id>]
-                         Page up to 100 redacted audit event metadata rows by ID.
-                         No private details or provider/restart actions are exposed.
-  --list-review-inbox [--before <ms> <ticket-id>]
-                         Page pending human/Council decisions across Teams using
-                         nextCursor; redact objectives; never approve; exit.
-  --list-recovery-inbox  Prioritize up to 200 actual recovery/decision Tickets across Teams;
-                         identify stale native runs and uncertain remote effects, read-only; exit.
-  --list-unresolved-effects [--before <ms> <ticket-id> <effect-key>]
-                         Page pending/uncertain effect receipts across Tickets;
-                         no provider contact, replay or acknowledgment; exit.
-  --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>]
-                         Page the global native Demand queue across Teams, read-only and redacted.
-                         Search and admitted-project filters run before keyset pagination;
-  --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>]
-                         Page up to 200 native Demands for one Team and exact Ticket state
-                         (or all). Next page uses returned nextCursor; no private evidence
-                         or startup recovery; exit.
-  --inspect-team-roster <id>
-                         Inspect ordered native Team members, configured models, harnesses and
-                         assigned Skill IDs without provider admission or Library trust scanning.
-  --inspect-team-readiness <id>
-                         Inspect a Team's read-only native manual admission preflight;
-                         live sessions and policy must be rechecked on actual admission.
-  --preflight-demand <team-id> <direct|coordinated> <objective-file>
-                         Read-only check against bounded local objective; no Ticket or mandate
-                         is created, and any later admission rechecks native state.
-  --inspect-source-health <id>
-                         Inspect native source cursor, stored receipts and policy without
-                         GitHub access, writes or restart recovery; exit.
-  --inspect-source-decisions <id> [--page | --before <sequence> <delivery-id>]
-                         Read 50 source-scoped decisions. Legacy command returns an array;
-                         --page returns nextCursor, --before follows the exact keyset.
-                         No GitHub polling, startup recovery, worker admission or writes; exit.
-  --observe-source <id> Authenticated one-shot GitHub Observe poll for an activated source; exit.
-                         No Auto, inferred task, webhook or external write.
-  --observe-team-sources <team-id>
-                         Observe each enabled GitHub Events source of a Team once.
-                         Off and Checks-only sources make no requests; failure is nonzero.
-  --observe-check-run <id> <check-run-id>
-                         Verify one completed GitHub Checks API result for an Observe source;
-                         record a durable receipt, never approve a Ticket or invoke Auto.
-  --queue-demand <team-id> <request-key> <objective-file>
-                         Persist a blocked, read-only manual Ticket from a local UTF-8 file
-                         (max 16 KiB). Does not grant tools or dispatch a provider.
-  --inspect-ticket <id>  Inspect redacted native Ticket/mandate/attempt metadata; exit.
-  --inspect-ticket-graph <id>
-                         Inspect bounded native Ticket/attempt topology without task
-                         objectives, results, inferred subagents or Council verdicts; exit.
-  --inspect-ticket-effects <id>
-                         List up to 100 native effect receipt keys, payload digests and
-                         states; never replay or mark applied; exit.
-  --inspect-ticket-source <id>
-                          Read up to 50 verified linked source receipts without GitHub polling,
-                          task execution or startup recovery; exit.
-  --link-source-thread <source-id> <ticket-id> <issue:123|pull:123>
-                         Attach local Ticket context with native policy checks,
-                         without GitHub access, effect grant or provider execution.
-  --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123>
-                         Associate the explicitly linked Issue with a PR in the same
-                         Team/repository, without remote authentication or grants; exit.
-  --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123>
-                         Revoke only this explicit Ticket/GitHub context link, retain immutable
-                         receipts and audit, without starting a worker or provider; exit.
-  --accept-ticket <id> <revision>
-                         Accept current worker evidence at the expected Ticket revision; exit.
-  --reject-ticket <id> <revision> <reason>
-                         Reject current worker evidence with a required reason; quote it if it has spaces.
-  --create-orchestration <file>
-                         Create an Off Team from bounded local JSON.
-  --configure-team-roles <id> <revision> <file>
-                         Edit future-only role policy using revision CAS and native guards.
-  --enable-orchestration <id> <revision>
-                         Explicit Manual enable; never dispatch a provider.
-  --retry-ticket <id> <revision>
-                         Persist a read-only retry intent; live serve owns dispatch.
-  --inspect-retry-request <id> <revision>
-                         Inspect the native retry receipt without process recovery.
-  --stop-ticket <id>    Emergency revoke of a Ticket mandate without prior revision.
-  --stop-ticket-at-revision <id> <revision>
-                         Revoke only the observed Ticket revision; stale input cannot revoke.
-  --quarantine-detached-ticket <id> <revision>
-                         Revoke a running Ticket with one proven missing native session;
-                         mark pending effects uncertain without provider replay.
-  --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256>
-                         Mark one exact pending receipt uncertain with durable audit;
-                         no provider call, remote retry, or task completion.
-  --quarantine-terminal-orphan <id> <revision>
-                         Quarantine a running assignment on a terminal Ticket;
-                         revoke its mandate, preserve uncertain effects and never replay.
-  --disable-orchestration <id> <revision>
-                         Turn a Team Off and atomically revoke its mandates;
-                         live provider calls may finish but native authority stays revoked.
-  --verify-draft-pr-target <id> <revision> <owner/name> <head> <base>
-                         Read-only: verify the active Ticket worker checkout, clean local
-                         head, pushed remote SHA, repository and base branch. Never creates
-                         a PR, reserves an effect, or grants authorization.
-  --issue-comment <id> <revision> <owner/name> <issue> <key> <body>
-                         Prepare one exact scoped GitHub issue comment, then confirm
-                         its SHA-256 on a second invocation; uncertain effects are reconciled.
-  --confirm-issue-comment <sha256>
-                         Required for the first authorized issue-comment dispatch.
-  --rename-orchestration <id> <revision> <name>
-                         Explicit local, revision-guarded Team rename only while disabled
-                         and all Tickets/effects are settled; does not change bots, roles
-                         or task authorization. Quote names with spaces."
+
+SuperAgent is desktop-only. Open PandaCode to manage or run Demands."
         .into()
 }
 
@@ -2937,7 +2778,7 @@ mod tests {
     }
 
     #[test]
-    fn help_mentions_every_flag() {
+    fn help_mentions_every_supported_flag() {
         let text = help();
         let usage = text
             .lines()
@@ -2948,7 +2789,8 @@ mod tests {
             assert!(usage.contains(alias), "{alias} is in Usage");
             assert!(text.lines().any(|line| line.starts_with("  --help, -h") && line.contains(alias)), "{alias} has a help detail");
         }
-        assert!(usage.contains("--preview-orchestrations <file>"));
+        assert!(!usage.contains("--preview-orchestrations <file>"));
+        assert!(text.contains("SuperAgent is desktop-only."));
         for flag in [
             "--sign-in",
             "--sign-out",
@@ -2959,6 +2801,12 @@ mod tests {
             "--export-bots",
             "--inspect-bot-capabilities",
             "--ask-bot-capability",
+            "--sync-bots",
+            "xvfb-run",
+        ] {
+            assert!(text.contains(flag), "{flag}");
+        }
+        for flag in [
             "--preview-orchestrations",
             "--import-orchestrations",
             "--export-orchestrations",
@@ -2982,10 +2830,33 @@ mod tests {
             "--stop-ticket",
             "--disable-orchestration",
             "--rename-orchestration",
-            "--sync-bots",
-            "xvfb-run",
         ] {
-            assert!(text.contains(flag), "{flag}");
+            assert!(!text.contains(flag), "legacy SuperAgent flag must not be advertised: {flag}");
+        }
+    }
+
+    #[test]
+    fn serve_rejects_legacy_superagent_commands_before_runtime_setup() {
+        for command in [
+            Command::Serve,
+            Command::SignIn { name: None },
+            Command::SignOut,
+            Command::FullAccess { enabled: true },
+            Command::ExportBots { path: PathBuf::from("bots.json") },
+            Command::InspectBotCapabilities { bot_id: "bot".into(), question: None },
+            Command::SyncBots { path: PathBuf::from("bots.json") },
+        ] {
+            assert!(validate_host_command(&command).is_ok());
+        }
+        for command in [
+            Command::InspectOrchestrations,
+            Command::ListTickets,
+            Command::ObserveSource { source_id: "source".into() },
+            Command::QueueDemand { orchestration_id: "team".into(), request_key: "key".into(), objective_file: PathBuf::from("objective.txt") },
+            Command::RetryTicket { ticket_id: "ticket".into(), expected_revision: 1 },
+            Command::AcceptTicket { ticket_id: "ticket".into(), expected_revision: 1 },
+        ] {
+            assert!(validate_host_command(&command).unwrap_err().contains("desktop-only"));
         }
     }
 

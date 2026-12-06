@@ -4160,19 +4160,10 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     app.manage(architect::Runtime::default());
     architect::watchdog::watch(app.handle().clone());
     bots::start(app.handle());
-    // Fail closed on starts interrupted before their exact native session was
-    // linked. Startup recovery never replays reviewer dispatch.
-    superagent::council_adapter::recover_starting(app.handle());
     skills::begin_startup_sync(app.handle().clone());
     // Machine threads that settled while PandaCode was closed wake their idle tasks.
     remote::orchestrate::reconcile(app.handle());
     schedules::start(app.handle().clone());
-    // One native scheduler for desktop and serve. It resumes only already
-    // authorized Demand DAGs; no startup GitHub Auto or ambient grants.
-    superagent::scheduler::start_native(app.handle().clone());
-    // Authenticated GH source polling is inert until a local user explicitly
-    // issues an expiring exact-repository/event/actor Auto grant.
-    superagent::auto::start_native(app.handle().clone());
     Ok(dir)
 }
 
@@ -4292,6 +4283,11 @@ pub fn run() {
                 eprintln!("Menu bar item is unavailable: {error}");
             }
             if let Some(window) = app.get_webview_window("main") {
+                // SuperAgent belongs to the local desktop lifecycle, never Connect serve.
+                superagent::council_adapter::recover_starting(app.handle());
+                superagent::scheduler::start_native(app.handle().clone());
+                superagent::auto::start_native(app.handle().clone());
+                superagent::start_desktop_watchdog(app.handle().clone());
                 if let Err(error) = appearance::setup(&window) {
                     eprintln!("Native appearance setup failed: {error}");
                 }

@@ -222,10 +222,11 @@ pub(super) fn enqueue_authenticated(
     Ok(())
 }
 
-/// One native periodic authenticated Auto service for both desktop and
-/// serve. No GitHub request is made without a persisted, unexpired user grant.
+/// One native periodic authenticated Auto service for the local desktop.
+/// No GitHub request is made without a persisted, unexpired user grant.
 /// Source revocation and shutdown cancel future polling/admission.
 pub(crate) fn start_native(app:tauri::AppHandle) {
+    if crate::headless::active() { return; }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         let mut last_error=String::new();

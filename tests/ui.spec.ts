@@ -1157,21 +1157,29 @@ test('finds and selects projects beyond the first hundred filter options', async
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
-    const marker = /let sessions\s*=/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); let sessions =`);
+    const projectsMarker = /let sessions\s*=/;
+    const historyMarker = /case ["']get_messages["']\s*:\s*\{/;
+    expect(source).toMatch(projectsMarker);
+    expect(source).toMatch(historyMarker);
+    const body = source
+      .replace(projectsMarker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); $&`)
+      .replace(historyMarker, `$& if (args.sessionId === 'session-1' && !window.__releaseFilterHistory) await new Promise(resolve => { window.__releaseFilterHistory = resolve; });`);
     await route.fulfill({ response, body: previewBody(body) });
   });
   await page.reload();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseFilterHistory)).toBe('function');
   const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
   const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
-  // A redraw while the app starts cancels a menu just opened, so try again until one stays.
-  await expect(async () => {
-    if (!await menu.isVisible()) await projectFilter(page).click();
-    await expect(search).toBeFocused({ timeout: 1000 });
-  }).toPass();
+  await projectFilter(page).click();
+  await expect(search).toBeFocused();
   expect(await menu.getByRole('menuitemradio').count()).toBeLessThanOrEqual(100);
   await search.fill('Fixture project 119');
+  // Loading the restored transcript and composer must preserve the sidebar search and its focus.
+  await page.evaluate(() => (window as any).__releaseFilterHistory());
+  await expect(page.locator('.markdown pre code')).toContainText('createSearchIndex');
+  await expect(prompt(page)).toBeEnabled();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('Fixture project 119');
   await expect(menu.getByRole('menuitemradio')).toHaveCount(1);
   await expect(menu.getByRole('menuitemradio', { name: 'Fixture project 119', exact: true })).toBeVisible();
   await search.press('Enter');
@@ -2948,6 +2956,23 @@ for (const config of [
       await expect(trigger).toBeFocused();
     });
   }
+}
+
+for (const dismissal of ['Escape', 'outside pointer', 'same trigger']) {
+  test(`dismisses the project filter with ${dismissal} without stealing focus`, async ({ page }) => {
+    const trigger = projectFilter(page);
+    const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
+    const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
+    await trigger.click();
+    await expect(search).toBeFocused();
+    if (dismissal === 'outside pointer') await prompt(page).click();
+    else if (dismissal === 'same trigger') await trigger.click();
+    else await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(dismissal === 'outside pointer' ? prompt(page) : trigger).toBeFocused();
+    await trigger.click();
+    await expect(search).toBeFocused();
+  });
 }
 
 test('restores the last active project and creates new conversations there', async ({ page }) => {

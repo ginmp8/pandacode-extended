@@ -2646,6 +2646,29 @@ fn lead_guidance_joins_the_team_rules_and_is_reminded() {
 }
 
 #[test]
+fn architect_rules_require_hypotheses_verification_reports_and_explain_back() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.db.execute("UPDATE sessions SET resume_id='native-1' WHERE id=?1", [&sid]).unwrap();
+    let admission = Admission { parent: sid.clone(), generation: 1 };
+    let rules = prompt(&store, &sid, "Build the parser", Some(&admission)).unwrap();
+    for required in [
+        "observed symptom (not inference)",
+        "your own guess at the cause written before dispatch",
+        "the exact command or test that must pass",
+        "controls timing and order without sleeps",
+        "full output including pass/fail counts and exit status",
+        "which tests ran or were skipped/filtered",
+        "material gaps you cannot resolve from the request or checkout",
+        "Judge filtered or partial runs against the acceptance criteria",
+        "A filtered run can satisfy a criterion that names that exact test",
+        "what the change does—its mechanism, not a file list—as if from memory",
+    ] {
+        assert!(rules.contains(required), "missing architect rule: {required}");
+    }
+}
+
+#[test]
 fn empty_guidance_leaves_the_built_in_rules_alone() {
     let (state, sid) = state_fixture();
     let store = state.store.lock().unwrap();
@@ -3745,6 +3768,27 @@ fn a_fresh_worker_still_waits_for_another_teams_parked_files() {
         vec![worker("r", "parked", &["src"], &[]), sub_worker("r-sub", "r", "running", "elsewhere")],
     );
     assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none(), "r resumes into those files");
+}
+
+#[test]
+fn dispatch_accepts_objects_and_json_strings_and_validates_the_decoded_assignment() {
+    let (state, sid) = state_fixture();
+    let object = assignment("object", "fast", "src/object");
+    let encoded = assignment("encoded", "fast", "src/encoded");
+    let dispatch = |items: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":items}));
+    let result = dispatch(json!([object, encoded.to_string()])).unwrap();
+    assert_eq!(result["workerIds"].as_array().unwrap().len(), 2);
+    let retry = dispatch(json!([object.to_string(), encoded])).unwrap();
+    assert_eq!(retry["workerIds"], result["workerIds"]);
+
+    for (wire, message) in [
+        ("{", "invalid JSON"),
+        ("[]", "JSON object"),
+        (r#"{"key":"no-files","profileId":"fast","name":"No files","prompt":"Review"}"#, "explicit files array"),
+    ] {
+        let error = dispatch(json!([wire])).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
 }
 
 #[test]

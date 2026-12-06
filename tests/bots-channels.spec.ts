@@ -11,6 +11,70 @@ async function showBots(page: Page): Promise<void> {
 
 test.describe('shared bot channels', () => {
 
+  test('a completed post in a departed Channel cannot invalidate the active detail read', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.addInitScript(() => {
+      const w = window as any;
+      w.__previewSharedChannelGate = (operation: 'detail' | 'post', channelId: string) => {
+        if (operation === 'post' && channelId === 'sample-launch')
+          return new Promise<void>(resolve => { w.__releaseLaunchPost = resolve; });
+        if (operation === 'detail' && w.__otherChannelGate) {
+          if (channelId === 'sample-launch') w.__lateLaunchReads = (w.__lateLaunchReads ?? 0) + 1;
+          if (channelId === w.__followupChannelId) {
+            w.__otherChannelReadStarted = true;
+            return w.__otherChannelGate;
+          }
+        }
+      };
+    });
+    await showBots(page);
+    const launch = sidebar(page).getByRole('button', { name: '#launch' });
+    await expect(launch).toBeVisible();
+    await page.evaluate(async path => {
+      const { invoke } = await import(path);
+      const initial = await invoke('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const next = await invoke('bot_shared_channel_create', { name: 'followup', memberIds: initial.memberIds.slice(0, 1) });
+      (window as any).__followupChannelId = next.id;
+      await invoke('bot_shared_channel_post', { channelId: next.id, text: 'Current Channel detail' });
+    }, '/src/preview.ts');
+    await launch.click();
+    await page.getByRole('textbox', { name: 'Message channel' }).fill('Complete this post after navigation');
+    await page.locator('#shared-channel-composer button[type=submit]').click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseLaunchPost)).toBe('function');
+
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__otherChannelGate = new Promise<void>(resolve => { w.__releaseOtherChannel = resolve; });
+    });
+    await sidebar(page).getByRole('button', { name: '#followup' }).click();
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__otherChannelReadStarted))).toBe(true);
+
+    const lateReads = await page.evaluate(async path => {
+      const { listen } = await import(path);
+      const w = window as any;
+      const committed = new Promise<void>(resolve => {
+        const stop = listen('bot-shared-channel-changed', (event: { channelId: string }) => {
+          if (event.channelId !== 'sample-launch') return;
+          stop();
+          resolve();
+        });
+      });
+      w.__releaseLaunchPost();
+      await committed;
+      // The preview event confirms the post committed. Give its caller's
+      // promise continuations one task boundary before opening the detail gate.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const reads = w.__lateLaunchReads ?? 0;
+      w.__releaseOtherChannel();
+      return reads;
+    }, '/src/preview.ts');
+    expect.soft(lateReads, 'the departed Channel must not start another detail read').toBe(0);
+    await expect(page.locator('#breadcrumb')).toContainText('#followup');
+    await expect(page.locator('.bc-history')).toContainText('Current Channel detail');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toBeVisible();
+    await expect(page.locator('.bc-history')).not.toContainText('Complete this post after navigation');
+  });
+
   test('shared channel composition derives all seven A/D/N mode readouts', async ({ page }) => {
     test.setTimeout(120_000);
     await showBots(page);

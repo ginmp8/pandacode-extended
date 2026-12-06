@@ -7359,7 +7359,8 @@ function syncChannelWorkingLabel(): void {
 /** Channel history rows per page, as `HISTORY_PAGE` in `shared_channels.rs`. */
 const CHANNEL_PAGE = 100;
 async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<void> {
-  if (!channelId) return;
+  // A completed action in a departed Channel must not invalidate the active detail request.
+  if (!channelId || channelId !== state.sharedChannelId) return;
   const request = ++state.sharedChannelRequest;
   const history = document.querySelector<HTMLElement>('.bc-history');
   if (history) {

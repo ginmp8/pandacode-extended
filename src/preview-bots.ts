@@ -157,6 +157,14 @@ function stopChannelWork(channel: SharedChannelDetail, botIds?: string[]): void 
   if (latest && !channel.activeBotIds.length) latest.status = 'Stopped';
 }
 
+type SharedChannelPreviewOperation = 'detail' | 'post';
+
+// Browser tests can hold a real preview operation without rewriting Vite modules.
+function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
+  const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
+  return w.__previewSharedChannelGate?.(operation, channelId);
+}
+
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
@@ -169,7 +177,10 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
     case 'bot_shared_channels': await seedSamples(host); result = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel)); break;
     case 'bot_shared_channel_detail': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('detail', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel) throw new Error('This channel no longer exists.');
       // Like the native side: the latest `limit` rows, and whether older ones exist.
       const limit = Math.max(1, Number(args.limit) || 100);
@@ -207,7 +218,10 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       channel.archived = Boolean(args.archived); channel.updatedAt = Date.now(); result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_shared_channel_post': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('post', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel || channel.archived) throw new Error('This channel is deleted.');
       const text = String(args.text ?? '').trim(); if (!text) throw new Error('Send some text.');
       const requested = Array.isArray(args.recipients) ? args.recipients.map(String) : [];

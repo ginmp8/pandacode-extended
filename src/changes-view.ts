@@ -1,7 +1,7 @@
 import { copyToClipboard } from './clipboard.ts';
 import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
-import { escape, fileIcon, icon } from './dom';
+import { escape, fileIcon, icon, isImeKey } from './dom';
 import './changes-view.css';
 import { errorText } from './error-text';
 
@@ -661,9 +661,10 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   commitBar.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void submitCommit(); }, { signal: listeners.signal });
   commitInput.addEventListener('input', () => { resizeMessage(); totals(); }, { signal: listeners.signal });
   commitInput.addEventListener('keydown', event => {
-    if (event.isComposing) return;
+    if (isImeKey(event)) return;
+    // Enter is a newline (a message may have a body); the shortcut commits.
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeCommit(); }
-    else if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); void submitCommit(); }
+    else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.stopPropagation(); void submitCommit(); }
   }, { signal: listeners.signal });
 
   render();

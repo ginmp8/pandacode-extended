@@ -285,7 +285,7 @@ test('menus stage, unstage, open and copy without reaching the document', async 
   expect(await page.evaluate(() => (window as any).leaked)).toBeUndefined();
 });
 
-test('inline commit bar submits on Enter and cancels on Escape', async ({ page }) => {
+test('inline commit bar submits with the shortcut and cancels on Escape', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
@@ -296,9 +296,25 @@ test('inline commit bar submits on Enter and cancels on Escape', async ({ page }
   await input.fill('Tidy changes view');
   await expect(submit).toBeEnabled();
   await page.screenshot({ path: 'test-results/changes-view-commit.png', clip: { x: 0, y: 0, width: 470, height: 200 } });
+  // WKWebView can report the conversion key after compositionend (keyCode 229).
+  await input.evaluate(el => {
+    for (const key of ['Enter', 'Escape']) {
+      const event = new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'keyCode', { value: 229 });
+      el.dispatchEvent(event);
+    }
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  expect((await calls(page)).filter(c => c[0] === 'commit')).toEqual([]);
+  // Enter starts a body line; the shortcut commits.
   await input.press('Enter');
+  await input.press('Enter');
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  await input.pressSequentially('A body line.');
+  await input.press('Control+Enter');
   await expect(page.locator('.cv-commit')).toBeHidden();
-  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view']);
+  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view\n\nA body line.']);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
   await input.fill('discard');

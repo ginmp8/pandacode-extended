@@ -713,6 +713,23 @@ fn council_channel_retry_and_callback_reject_lost_opt_in_records() {
             ChannelCouncilOutcome::Denied(_)));
         assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
     }
+    // The ordinary delivery row survives the loss of all extension records
+    // and the isolated thread. Its durable marker must still fence admission.
+    f.store.db.execute("DELETE FROM bot_threads WHERE session_id=?1",
+        [&session_id]).unwrap();
+    assert!(crate::architect::council_requests::channel_request_required(&f.store, &delivery_id).unwrap());
+    assert!(shared_channels::channel_message_requires_council(&f.store, &message_id).unwrap());
+    assert!(shared_channels::validate_delivery_council(&f.store, &session_id, &council).is_err());
+    assert!(shared_channels::bind_delivery_cycle(&f.store, &session_id, 1234).is_err());
+    let remaining_threads = thread_count();
+    assert!(shared_channels::provision_channel_delivery(
+        &f.store,&channel.id,&message_id,&executor.id,"Review requested",admission(),
+        &crate::storage::id(),
+    ).is_err());
+    assert_eq!(thread_count(), remaining_threads);
+    assert!(matches!(channel_council_outcome(&f.store,&session_id).unwrap(),
+        ChannelCouncilOutcome::Denied(_)));
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
     assert_eq!(shared_channels::settle_channel_delivery(
         &f.store,&session_id,(&delivery_id,&channel.id,&message_id,&executor.id),
         true,"This unreviewed result must not be published.",
@@ -2266,6 +2283,16 @@ fn restarted_councils_recover_independent_live_and_approved_deliveries_once() {
         [&channel_id], |row| row.get(0),
     ).unwrap();
     assert_eq!(reply_count, 1, "missing request cannot replay the original final result");
+    // Loss of the Council-specific link must not cascade away the marker
+    // that distinguishes this completed delivery from Council-off work.
+    reopened.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [&approved.0]).unwrap();
+    reopened.db.execute("DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [&approved.2]).unwrap();
+    reopened.db.execute("DELETE FROM bot_threads WHERE session_id=?1",
+        [&approved.1]).unwrap();
+    assert!(crate::architect::council_requests::channel_request_required(&reopened, &approved.0).unwrap());
+    assert!(!shared_channels::council_callback_allowed(&reopened, &approved.0).unwrap());
 }
 
 #[test]

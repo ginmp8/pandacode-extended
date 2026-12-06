@@ -271,6 +271,7 @@ pub(super) fn channel_message_requires_council(store: &Store, message_id: &str) 
                  SELECT 1 FROM bot_shared_channel_deliveries d
                  WHERE d.message_id=?1 AND (
                      EXISTS(SELECT 1 FROM extended_channel_council_deliveries c WHERE c.delivery_id=d.id)
+                     OR EXISTS(SELECT 1 FROM extended_council_task_request_required r WHERE r.delivery_id=d.id)
                      OR EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=d.session_id
                                 AND t.external_id LIKE 'channel-council:%')
                  )
@@ -288,7 +289,18 @@ pub(crate) fn bind_delivery_cycle(store: &Store, session_id: &str, since: i64) -
          WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
         [session_id], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional().map_err(|e|e.to_string())?;
-    let Some((id,existing)) = linked else { return Ok(()) };
+    let Some((id,existing)) = linked else {
+        let required: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
+             JOIN extended_council_task_request_required r ON r.delivery_id=d.id
+             WHERE d.session_id=?1 AND d.status IN ('queued','in_progress'))",
+            [session_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if required {
+            return Err("channel_council_scope_missing: admitted delivery lost its native cycle.".into());
+        }
+        return Ok(());
+    };
     let frozen = format!("cycle:{since}");
     if existing == frozen { return Ok(()); }
     if existing != "0" {
@@ -331,6 +343,7 @@ fn validate_delivery_sources(
             "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
              WHERE d.session_id=?1 AND (
                  EXISTS(SELECT 1 FROM extended_channel_council_deliveries c WHERE c.delivery_id=d.id)
+                 OR EXISTS(SELECT 1 FROM extended_council_task_request_required r WHERE r.delivery_id=d.id)
                  OR EXISTS(SELECT 1 FROM extended_channel_council_requests r WHERE r.message_id=d.message_id)))",
             [session_id], |row| row.get(0),
         ).map_err(|e| e.to_string())?;

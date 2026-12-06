@@ -46,6 +46,25 @@ pub(crate) const REQUEST_REQUIRED_SCHEMA: &str = "
       END;
 ";
 
+/// Schema v47: bind the durable opt-in marker to the underlying delivery,
+/// not its optional Council metadata. The marker must survive loss of the
+/// Council link, request, receipt or isolated thread while that delivery exists.
+pub(crate) const REQUEST_REQUIRED_DELIVERY_SCHEMA: &str = "
+    DROP TRIGGER extended_council_task_request_required_insert;
+    CREATE TABLE extended_council_task_request_required_v47(
+      delivery_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_deliveries(id) ON DELETE CASCADE
+    );
+    INSERT INTO extended_council_task_request_required_v47(delivery_id)
+      SELECT delivery_id FROM extended_council_task_request_required;
+    DROP TABLE extended_council_task_request_required;
+    ALTER TABLE extended_council_task_request_required_v47 RENAME TO extended_council_task_request_required;
+    CREATE TRIGGER extended_council_task_request_required_insert
+      AFTER INSERT ON extended_council_task_requests
+      BEGIN
+        INSERT OR IGNORE INTO extended_council_task_request_required(delivery_id) VALUES(NEW.delivery_id);
+      END;
+";
+
 pub(crate) fn channel_request_required(store: &Store, delivery_id: &str) -> Result<bool> {
     store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM extended_council_task_request_required WHERE delivery_id=?1)

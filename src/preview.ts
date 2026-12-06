@@ -1527,9 +1527,11 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
 }
 
 /** Browser tests opt in before navigation to count real file reads made by the preview. */
-function recordPreviewFileRead(): void {
-  const browser = window as Window & { __filePolls?: number };
+function recordPreviewFileRead(rootList = false): void {
+  const browser = window as Window & { __filePolls?: number; __fileRootReadTimes?: number[] };
   if (typeof browser.__filePolls === 'number') browser.__filePolls++;
+  const times = browser.__fileRootReadTimes;
+  if (rootList && times && times.length < 3) times.push(performance.now());
 }
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
@@ -2496,7 +2498,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'simulator_input': result = previewSimulator.input(args.udid, args.input); break;
     case 'simulator_appearance': result = previewSimulator.appearance(args.mode); break;
     case 'simulator_capture': result = await previewSimulator.capture(args.udid); break;
-    case 'list_files': recordPreviewFileRead(); result = previewExplorer.list(args); break;
+    case 'list_files': recordPreviewFileRead(args.path === ''); result = previewExplorer.list(args); break;
     case 'search_files': {
       const query = String(args.query ?? '').trim().toLocaleLowerCase().replace(/\/$/, '');
       const files = previewWorkspaceFiles.map(path => ({ path, isDir: false }));

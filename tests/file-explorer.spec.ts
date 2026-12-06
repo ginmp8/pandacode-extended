@@ -175,14 +175,14 @@ async function countPolls(page: Page): Promise<() => Promise<number>> {
   await expect(item(page, 'README.md')).toBeVisible();
   return () => page.evaluate(() => (window as any).__filePolls as number);
 }
-/** ms between two consecutive poll reads, timed from one of the poll's own reads (never from a test step). */
-async function readGap(polls: () => Promise<number>, within: number, why: string): Promise<number> {
-  let from = await polls();
-  await expect.poll(polls, { timeout: within, intervals: [50], message: `${why} (first read)` }).toBeGreaterThan(from);
-  const readAt = Date.now();
-  from = await polls();
-  await expect.poll(polls, { timeout: within, intervals: [50], message: `${why} (next read)` }).toBeGreaterThan(from);
-  return Date.now() - readAt;
+/** Measure consecutive root reads in the preview, not when the test driver notices them. */
+async function readGap(page: Page, within: number, why: string): Promise<number> {
+  await page.evaluate(() => { (window as any).__fileRootReadTimes = []; });
+  const times = () => page.evaluate(() => (window as any).__fileRootReadTimes as number[]);
+  await expect.poll(times, { timeout: within * 3, intervals: [50], message: why }).toHaveLength(3);
+  // The first read may have been queued by a focus or mount transition.
+  const [, previous, latest] = await times();
+  return latest - previous;
 }
 /** No poll IPC across two and a bit quick poll intervals. */
 async function expectQuiet(page: Page, polls: () => Promise<number>, why: string): Promise<void> {
@@ -202,7 +202,7 @@ test('file explorer: the poll slows while the window is unfocused, pauses while 
   // within 3 s), every 3 s instead of 2.
   await page.evaluate(() => { document.hasFocus = () => false; dispatchEvent(new Event('blur')); });
   await expect.poll(periods, { timeout: 1000, message: 'an unfocused window polls every 3 s' }).toEqual([3000]);
-  const gap = await readGap(polls, 4500, 'an unfocused, visible window still polls');
+  const gap = await readGap(page, 4500, 'an unfocused, visible window still polls');
   expect(gap, `two unfocused reads came ${gap} ms apart`).toBeGreaterThan(2500);
   expect(gap).toBeLessThan(4000);
   from = await polls();
@@ -245,7 +245,7 @@ test('file explorer: a window that starts unfocused polls at the 3 s rate', asyn
   expect(await periods()).toEqual([3000]);
   // The interval starts with the explorer, early in boot, not when the tree first shows: a slow boot (WebKit) puts its
   // first tick at any point after the tree. Time the gap from one of the poll's own reads instead.
-  const gap = await readGap(polls, 4500, 'an unfocused, visible window polls');
+  const gap = await readGap(page, 4500, 'an unfocused, visible window polls');
   expect(gap, 'the gap between two reads of a window that started unfocused').toBeGreaterThan(2500);
   expect(gap).toBeLessThan(4000);
   // Focus arriving brings the 2 s poll back, refreshing at once.
@@ -299,7 +299,7 @@ test('file explorer: a focused poll backs off to 3 s after unchanged reads', asy
   expect(await periods()).toEqual([2000]);
   await settle(page, periods);
   // Settled: the reads come on the 3 s beat, not the 2 s one.
-  const gap = await readGap(polls, 4500, 'a settled poll still reads');
+  const gap = await readGap(page, 4500, 'a settled poll still reads');
   expect(gap, `two settled reads came ${gap} ms apart`).toBeGreaterThan(2500);
   expect(gap).toBeLessThan(4000);
   expect(await periods()).toEqual([3000]);
@@ -330,11 +330,17 @@ test('file explorer: visible Files and open tabs stay fresh after a long idle wi
   expect(await periods(), 'focus brings the 2 s rate back').toEqual([2000]);
 });
 
-test('file explorer: focus and activity never read while hidden or unmounted', async ({ page }) => {
-  await page.clock.install();
-  const periods = await trackPollTimer(page);
-  const polls = await countPolls(page);
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+const clockedPollTest = test.extend<{ clockedPolls: { periods: () => Promise<number[]>; polls: () => Promise<number> } }>({
+  clockedPolls: [async ({ page }, use) => {
+    await page.clock.install();
+    const periods = await trackPollTimer(page);
+    const polls = await countPolls(page);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    await use({ periods, polls });
+  }, { timeout: 30_000 }],
+});
+
+clockedPollTest('file explorer: focus and activity never read while hidden or unmounted', async ({ page, clockedPolls: { periods, polls } }) => {
   const hidden = await polls();
   await page.evaluate(async () => {
     const { noteFilePollActivity } = await import('/src/file-explorer.ts');

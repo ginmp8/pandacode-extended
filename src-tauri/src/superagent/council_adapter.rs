@@ -91,7 +91,7 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RequiredRequest {
     id: String,
     ticket_id: String,
@@ -331,6 +331,7 @@ struct WorkspaceSnapshot {
     sha256: String,
 }
 
+#[cfg(test)]
 fn snapshot_base(store: &Store) -> Result<PathBuf> {
     snapshot_base_for_database(&store.path)
 }
@@ -384,11 +385,11 @@ fn valid_snapshot_id(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn snapshot_path(store: &Store, id: &str) -> Result<PathBuf> {
+fn snapshot_path(database_path: &Path, id: &str) -> Result<PathBuf> {
     if !valid_snapshot_id(id) {
         return Err("Council review snapshot identity is invalid.".into());
     }
-    Ok(snapshot_base(store)?.join(id))
+    Ok(snapshot_base_for_database(database_path)?.join(id))
 }
 
 pub(crate) fn resolve_workspace_snapshot(store: &Store, id: &str) -> Result<PathBuf> {
@@ -659,7 +660,11 @@ fn remove_snapshot_path(path: &Path) -> Result<()> {
 }
 
 fn remove_workspace_snapshot(store: &Store, id: &str) -> Result<()> {
-    let path = snapshot_path(store,id)?;
+    remove_workspace_snapshot_for_database(&store.path,id)
+}
+
+fn remove_workspace_snapshot_for_database(database_path: &Path, id: &str) -> Result<()> {
+    let path = snapshot_path(database_path,id)?;
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("Council review snapshot cleanup failed.".into()),
@@ -671,11 +676,63 @@ fn remove_workspace_snapshot(store: &Store, id: &str) -> Result<()> {
     remove_snapshot_path(&path)
 }
 
+// A staged tree is not a reviewer grant. Discard it on every early return
+// until the exact request CAS transfers ownership to the durable request.
+// The guard is declared before the dispatch fence so cleanup never traverses
+// this tree while holding the shared Store or the fence.
+struct StagedWorkspaceSnapshot {
+    database_path: PathBuf,
+    snapshot: Option<WorkspaceSnapshot>,
+    committed: bool,
+}
+
+impl Drop for StagedWorkspaceSnapshot {
+    fn drop(&mut self) {
+        if self.committed { return; }
+        let Some(snapshot) = &self.snapshot else { return };
+        if let Err(error) = remove_workspace_snapshot_for_database(&self.database_path,&snapshot.id) {
+            eprintln!("Unbound Council snapshot cleanup failed: {error}");
+        }
+    }
+}
+
+// Prevent concurrent duplicate callbacks from building multiple large private
+// copies for the same bound request. This bookkeeping mutex is never held
+// during I/O, Store acquisition, or dispatch-fence waits.
+type StagingKey = (PathBuf, String);
+fn staging_reservations() -> &'static std::sync::Mutex<std::collections::HashSet<StagingKey>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<StagingKey>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+struct SnapshotStagingReservation(StagingKey);
+impl SnapshotStagingReservation {
+    fn acquire(database_path: &Path, request_id: &str) -> Result<Option<Self>> {
+        let key = (database_path.to_path_buf(), request_id.to_owned());
+        let mut active = staging_reservations().lock().map_err(|error| error.to_string())?;
+        if active.insert(key.clone()) { Ok(Some(Self(key))) } else { Ok(None) }
+    }
+}
+
+impl Drop for SnapshotStagingReservation {
+    fn drop(&mut self) {
+        if let Ok(mut active) = staging_reservations().lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 fn freeze_workspace_snapshot(store: &Store, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {
+    freeze_workspace_snapshot_for_database(&store.path,source_root,expected_identity)
+}
+
+fn freeze_workspace_snapshot_for_database(database_path: &Path, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {
     let source_root = fs::canonicalize(source_root)
         .map_err(|_| "Council workspace is unavailable before review snapshot creation.")?;
     let source_text = source_root.to_str().ok_or("Council workspace has a non-UTF-8 root path.")?;
-    let base = snapshot_base(store)?;
+    let base = snapshot_base_for_database(database_path)?;
     let id = storage::id();
     if !valid_snapshot_id(&id) { return Err("Council review snapshot identity could not be generated.".into()); }
     let staging = base.join(format!(".tmp-{id}"));
@@ -707,7 +764,7 @@ fn freeze_workspace_snapshot(store: &Store, source_root: &Path, expected_identit
         make_read_only(&staging)?;
         fs::rename(&staging,&destination)
             .map_err(|_| "Council review snapshot could not be finalized.")?;
-        let root = resolve_workspace_snapshot(store,&id)?;
+        let root = resolve_workspace_snapshot_for_database(database_path,&id)?;
         if workspace_snapshot_sha256(&root)? != snapshot_digest
             || started.elapsed() > SNAPSHOT_MAX_DURATION
         {
@@ -970,24 +1027,117 @@ fn block_request(store: &Store, request_id: &str, detail: &str) -> Result<()> {
 /// this request to the current artifact and Ticket revision.
 pub(crate) fn start_after_worker_completion(app: &tauri::AppHandle, worker_session_id: &str) -> Result<bool> {
     let state = app.state::<crate::AppState>();
-    start_after_worker_completion_inner(&state, worker_session_id, |launch| {
+    start_after_worker_completion_inner(&state, worker_session_id, || {}, |launch| {
         architect::start_superagent_review(app, launch)
     })
+}
+
+// All existing native authority checks except the filesystem identity are
+// evaluated before copying, then repeated under the final dispatch fence.
+fn bound_review_configuration(
+    store: &Store, request: &RequiredRequest, ticket: &Ticket,
+    worker_session_id: &str, evidence: &str,
+) -> Result<Option<architect::CouncilConfig>> {
+    let snapshot = super::ticket_team_snapshot(store,&ticket.id)?;
+    let mandate = super::mandate(store,&ticket.id)?;
+    let mut reviewer_profiles_current = true;
+    for (ordinal,reviewer_id) in snapshot.reviewer_bot_ids.iter().enumerate() {
+        reviewer_profiles_current &= super::snapshot_role_profile_matches(
+            &store.db,&snapshot,"reviewer",ordinal,reviewer_id,
+        )?;
+    }
+    let config_bytes = request.council_config_json.as_bytes();
+    let config: architect::CouncilConfig = serde_json::from_str(&request.council_config_json)
+        .map_err(|_| "Frozen Council configuration is malformed.")?;
+    let policy_ok = request.reviewer_policy_sha256 == sha256(request.reviewer_policy_json.as_bytes())
+        && request.council_config_sha256 == sha256(config_bytes)
+        && request.policy_revision == ticket_policy_revision(store, &ticket.id)?
+        && snapshot.policy.council_required
+        && snapshot.policy.policy_revision == request.policy_revision
+        && snapshot.reviewer_bot_ids == config.reviewer_bot_ids
+        && reviewer_profiles_current
+        && frozen_reviewer_policy(&snapshot).is_ok_and(|(json,hash)| {
+            json == request.reviewer_policy_json && hash == request.reviewer_policy_sha256
+        });
+    let artifact = sha256(evidence.as_bytes());
+    let assignment_current: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.id=?1 AND a.ticket_id=?2
+           AND a.session_id=?3 AND a.state='finished' AND a.result=?4
+           AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?2))",
+        params![request.assignment_id,ticket.id,request.worker_session_id,evidence],|row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let valid = request.state == "bound"
+        && ticket.state == "waiting_review"
+        && ticket.revision == request.ticket_revision
+        && request.worker_session_id == worker_session_id
+        && request.artifact_sha256.as_deref() == Some(artifact.as_str())
+        && request.bound_at.is_some()
+        && request.workspace_snapshot_id.is_none()
+        && request.workspace_snapshot_sha256.is_none()
+        && mandate.policy_revision == request.policy_revision && !mandate.revoked
+        && mandate.expires_at > storage::now()
+        && assignment_current
+        && super::assignment_thread_current(store,worker_session_id,&ticket.id)?
+        && policy_ok;
+    Ok(valid.then_some(config))
 }
 
 fn start_after_worker_completion_inner(
     state: &crate::AppState,
     worker_session_id: &str,
+    after_snapshot_staged: impl FnOnce(),
     start_review: impl FnOnce(architect::SuperAgentCouncilLaunch) -> Result<String>,
 ) -> Result<bool> {
-    // Serialize reviewer launch with Ticket Stop/restart recovery so a stop
-    // cannot win the Ticket CAS while a native review team is being created.
-    let database_path = state.store.lock().map_err(|error| error.to_string())?.path.clone();
-    let _dispatch_fence = super::effects::lock_dispatch(&database_path)?;
-    let launch = {
+    // Capture identity only. Create/validate the private base once under the
+    // Store to serialize its first creation, not the bounded tree traversal.
+    let (database_path, staged_request, staged_root, base_ready, _reservation) = {
         let store = state.store.lock().map_err(|error| error.to_string())?;
         let Some(request) = request_for_worker(&store,worker_session_id)? else { return Ok(false) };
         if request.state != "bound" { return Ok(false) }
+        let Some(reservation) = SnapshotStagingReservation::acquire(&store.path,&request.id)? else {
+            return Ok(false);
+        };
+        let ticket = super::get_ticket(&store,&request.ticket_id)?;
+        let authorized = match ticket.evidence.as_deref().filter(|text| !text.trim().is_empty()) {
+            Some(evidence) => bound_review_configuration(&store,&request,&ticket,worker_session_id,evidence)?.is_some(),
+            None => false,
+        };
+        let root = assignment_workspace_root(&store,worker_session_id);
+        let base_ready = authorized && snapshot_base_for_database(&store.path).is_ok();
+        (store.path.clone(),request,root,base_ready,reservation)
+    };
+    // Stop and unrelated Store users must not wait for hashing, copying,
+    // freezing or verifying the private tree (potentially 1.5 GiB).
+    let mut staged = StagedWorkspaceSnapshot {
+        database_path: database_path.clone(),
+        snapshot: if base_ready {
+            staged_root.as_ref().ok().and_then(|root| {
+                staged_request.workspace_sha256.as_deref().and_then(|expected| {
+                    freeze_workspace_snapshot_for_database(&database_path,root,expected).ok()
+                })
+            })
+        } else { None },
+        committed: false,
+    };
+    after_snapshot_staged();
+    // Serialize the final authority check and launch with Stop/recovery.
+    let _dispatch_fence = super::effects::lock_dispatch(&database_path)?;
+    {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        if request_for_worker(&store,worker_session_id)?.as_ref() != Some(&staged_request) {
+            return Ok(false);
+        }
+    }
+    // A cooperating writer could have changed the live workspace before the
+    // fence was acquired, even without observed contention. Keep the final
+    // source digest check under the fence, but outside the shared Store.
+    let workspace = staged.snapshot.as_ref().and_then(|_| {
+        staged_root.as_ref().ok().and_then(|root| workspace_identity_sha256(root).ok())
+    });
+    let launch = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let Some(request) = request_for_worker(&store,worker_session_id)? else { return Ok(false) };
+        if request != staged_request || request.state != "bound" { return Ok(false) }
         let ticket = super::get_ticket(&store,&request.ticket_id)?;
         let evidence = ticket.evidence.clone().filter(|text| !text.trim().is_empty());
         let Some(evidence) = evidence else {
@@ -1001,65 +1151,28 @@ fn start_after_worker_completion_inner(
                 return Ok(false);
             }
         };
-        let workspace = match workspace_identity_sha256(&workspace_root) {
-            Ok(identity) => identity,
-            Err(_) => {
-                block_request(&store,&request.id,"Required Council workspace could not be read before dispatch.")?;
-                return Ok(false);
-            }
-        };
-        let snapshot = super::ticket_team_snapshot(&store,&ticket.id)?;
-        let mandate = super::mandate(&store,&ticket.id)?;
-        let mut reviewer_profiles_current = true;
-        for (ordinal,reviewer_id) in snapshot.reviewer_bot_ids.iter().enumerate() {
-            reviewer_profiles_current &= super::snapshot_role_profile_matches(
-                &store.db,&snapshot,"reviewer",ordinal,reviewer_id,
-            )?;
+        if staged_root.as_ref().ok() != Some(&workspace_root) {
+            block_request(&store,&request.id,"Required Council workspace changed before dispatch.")?;
+            return Ok(false);
         }
-        let config_bytes = request.council_config_json.as_bytes();
-        let config: architect::CouncilConfig = serde_json::from_str(&request.council_config_json)
-            .map_err(|_| "Frozen Council configuration is malformed.")?;
-        let policy_ok = request.reviewer_policy_sha256 == sha256(request.reviewer_policy_json.as_bytes())
-            && request.council_config_sha256 == sha256(config_bytes)
-            && request.policy_revision == ticket_policy_revision(&store, &ticket.id)?
-            && snapshot.policy.council_required
-            && snapshot.policy.policy_revision == request.policy_revision
-            && snapshot.reviewer_bot_ids == config.reviewer_bot_ids
-            && reviewer_profiles_current
-            && frozen_reviewer_policy(&snapshot).is_ok_and(|(json,hash)| {
-                json == request.reviewer_policy_json && hash == request.reviewer_policy_sha256
-            });
+        let Some(workspace) = workspace else {
+            block_request(&store,&request.id,"Required Council workspace could not be frozen or read before dispatch.")?;
+            return Ok(false);
+        };
         let artifact = sha256(evidence.as_bytes());
-        let assignment_current: bool = store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.id=?1 AND a.ticket_id=?2
-               AND a.session_id=?3 AND a.state='finished' AND a.result=?4
-               AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?2))",
-            params![request.assignment_id,ticket.id,request.worker_session_id,evidence],|row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        let valid = request.state == "bound"
-            && ticket.state == "waiting_review"
-            && ticket.revision == request.ticket_revision
-            && request.worker_session_id == worker_session_id
-            && request.artifact_sha256.as_deref() == Some(artifact.as_str())
-            && request.workspace_sha256.as_deref() == Some(workspace.as_str())
-            && request.bound_at.is_some()
-            && mandate.policy_revision == request.policy_revision && !mandate.revoked
-            && mandate.expires_at > storage::now()
-            && assignment_current
-            && super::assignment_thread_current(&store,worker_session_id,&ticket.id)?
-            && policy_ok;
-        if !valid {
+        let Some(config) = bound_review_configuration(&store,&request,&ticket,worker_session_id,&evidence)? else {
             block_request(&store,&request.id,"Required Council binding became stale or mismatched before dispatch.")?;
+            return Ok(false);
+        };
+        if request.workspace_sha256.as_deref() != Some(workspace.as_str()) {
+            block_request(&store,&request.id,"Required Council workspace changed before dispatch.")?;
             return Ok(false);
         }
         let config_sha = sha256(serde_json::to_vec(&config).map_err(|error| error.to_string())?.as_slice());
         let worker = store.session(worker_session_id)?;
-        let frozen = match freeze_workspace_snapshot(&store,&workspace_root,&workspace) {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                block_request(&store,&request.id,"Required Council workspace could not be frozen for review.")?;
-                return Ok(false);
-            }
+        let Some(frozen) = staged.snapshot.as_ref() else {
+            block_request(&store,&request.id,"Required Council workspace could not be frozen for review.")?;
+            return Ok(false);
         };
         let binding = architect::SuperAgentCouncilBinding {
             ticket_id: ticket.id.clone(),
@@ -1093,15 +1206,9 @@ fn start_after_worker_completion_inner(
             Ok(true)
         })();
         match bind_snapshot {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = remove_workspace_snapshot(&store,&frozen.id);
-                return Ok(false);
-            }
-            Err(error) => {
-                let _ = remove_workspace_snapshot(&store,&frozen.id);
-                return Err(error);
-            }
+            Ok(true) => staged.committed = true,
+            Ok(false) => return Ok(false),
+            Err(error) => return Err(error),
         }
         architect::SuperAgentCouncilLaunch {
             binding, config, project_id: worker.project_id, provider: worker.provider,
@@ -1160,7 +1267,7 @@ fn start_after_worker_completion_inner(
 pub(crate) fn start_after_worker_completion_for_test(
     state: &crate::AppState, worker_session_id: &str,
 ) -> Result<bool> {
-    start_after_worker_completion_inner(state,worker_session_id,|launch| {
+    start_after_worker_completion_inner(state,worker_session_id,|| {},|launch| {
         architect::start_superagent_review_for_test(state,launch)
     })
 }
@@ -2333,6 +2440,84 @@ mod tests {
             assert_eq!(request.state,"blocked");
             assert!(request.native_session_id.is_none());
         }
+    }
+
+    #[test]
+    fn staged_council_snapshot_does_not_hold_locks_and_stop_wins_before_dispatch() {
+        let mut store=fixture();
+        let (ticket,worker_session_id,assignment_id)=required_worker(&mut store,"stop-staged-review");
+        assert!(superagent::on_run_finished(&store,&worker_session_id,true,"Worker artifact").unwrap());
+        let revision=superagent::get_ticket(&store,&ticket.id).unwrap().revision;
+        let base=snapshot_base(&store).unwrap();
+        let path=store.path.clone();
+        let state=architect::test_app_state(store);
+        let launched=start_after_worker_completion_inner(&state,&worker_session_id,|| {
+            assert!(base.read_dir().unwrap().next().is_some(),"the private tree must actually be staged");
+            assert!(state.store.try_lock().is_ok(),"snapshot staging must release the shared Store");
+            assert!(!start_after_worker_completion_inner(&state,&worker_session_id,|| {
+                panic!("duplicate callback must not create a second snapshot");
+            },|_| panic!("duplicate callback must not launch reviewers")).unwrap());
+            assert_eq!(base.read_dir().unwrap().count(),1);
+            // Probe the same real file lock before invoking Stop. A failed
+            // lock assertion terminates rather than hanging the test.
+            let fence_file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+                .open(path.with_extension("superagent-effect-dispatch.lock")).unwrap();
+            fence_file.try_lock().expect("snapshot staging must not hold the dispatch fence");
+            drop(fence_file);
+            let (stopped,_)=superagent::stop_desktop_with_lock_observer(&state.store,&ticket.id,Some(revision),|| {}).unwrap();
+            assert_eq!(stopped.state,"stopped");
+        },|_| panic!("a revoked request must never launch reviewers")).unwrap();
+        assert!(!launched);
+        let store=state.store.lock().unwrap();
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().state,"stopped");
+        assert!(superagent::mandate(&store,&ticket.id).unwrap().revoked);
+        let request=request_for_assignment(&store,&ticket.id,&assignment_id).unwrap().unwrap();
+        assert_eq!(request.state,"blocked");
+        assert!(request.native_session_id.is_none());
+        assert!(request.workspace_snapshot_id.is_none());
+        assert!(base.read_dir().unwrap().next().is_none(),"unbound snapshot must be discarded");
+    }
+
+    #[test]
+    fn revoked_bound_council_request_never_copies_workspace() {
+        let mut store=fixture();
+        let (ticket,worker_session_id,assignment_id)=required_worker(&mut store,"revoked-staged-review");
+        assert!(superagent::on_run_finished(&store,&worker_session_id,true,"Worker artifact").unwrap());
+        let base=snapshot_base(&store).unwrap();
+        store.db.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",[&ticket.id]).unwrap();
+        let state=architect::test_app_state(store);
+        let launched=start_after_worker_completion_inner(&state,&worker_session_id,|| {
+            assert!(base.read_dir().unwrap().next().is_none(),"revoked authority must not stage a private copy");
+        },|_| panic!("revoked authority must not launch reviewers")).unwrap();
+        assert!(!launched);
+        let store=state.store.lock().unwrap();
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().state,"blocked");
+        let request=request_for_assignment(&store,&ticket.id,&assignment_id).unwrap().unwrap();
+        assert_eq!(request.state,"blocked");
+        assert!(request.workspace_snapshot_id.is_none());
+        assert!(request.native_session_id.is_none());
+    }
+
+    #[test]
+    fn workspace_edit_after_staging_blocks_and_discards_snapshot() {
+        let mut store=fixture();
+        let root=workspace(&store);
+        let (ticket,worker_session_id,assignment_id)=required_worker(&mut store,"edit-staged-review");
+        assert!(superagent::on_run_finished(&store,&worker_session_id,true,"Worker artifact").unwrap());
+        let base=snapshot_base(&store).unwrap();
+        let state=architect::test_app_state(store);
+        let launched=start_after_worker_completion_inner(&state,&worker_session_id,|| {
+            assert!(base.read_dir().unwrap().next().is_some());
+            std::fs::write(root.join("changed-after-staging.md"),"drift").unwrap();
+        },|_| panic!("a mismatched workspace must never launch reviewers")).unwrap();
+        assert!(!launched);
+        let store=state.store.lock().unwrap();
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().state,"blocked");
+        let request=request_for_assignment(&store,&ticket.id,&assignment_id).unwrap().unwrap();
+        assert_eq!(request.state,"blocked");
+        assert!(request.native_session_id.is_none());
+        assert!(request.workspace_snapshot_id.is_none());
+        assert!(base.read_dir().unwrap().next().is_none());
     }
 
     #[test]

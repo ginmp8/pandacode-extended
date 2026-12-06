@@ -1880,6 +1880,15 @@ fn bind_s2_trigger_reports(
     child: &TeamSnapshot, choice: &CouncilNestedReviewer, allow_create: bool,
 ) -> Result<()> {
     let key = format!("native-council-child-s2-trigger:{}:{}", root.council_since, record.bot_id);
+    // A revoked native completion is not merely a changed transcript. Reject
+    // it before deriving callback-bound pins, preserving the revocation reason.
+    // Settled leaves must still pass all original report and authority checks.
+    if child.workers.iter().any(|leaf|
+        leaf.council.as_ref().is_some_and(|seat| seat.round == 1)
+            && leaf.status != "completed"
+    ) {
+        return Err("child_council_revoked: native S2 escalation trigger was revoked.".into());
+    }
     let pins = first_wave_report_pins(store, child)?;
     let existing = read_bound_receipt(store, root, &key, "council_child_s2_trigger", &record.child_session_id)?;
     // Old report-only receipts cannot prove the original trigger. Fail closed

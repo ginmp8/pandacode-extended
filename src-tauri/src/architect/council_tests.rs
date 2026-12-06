@@ -19111,6 +19111,16 @@ fn nested_m4_triggered_s2_requires_authenticated_evidence_before_terminal_pass()
                 .unwrap().status = "completed".into();
             save(&store, &mut revoked).unwrap();
 
+            // A settled status alone is also insufficient when the original
+            // callback identity was lost. Do not reconstruct it from the transcript.
+            let mut missing_pin = revoked.clone();
+            assert!(missing_pin.native_m2_report_pins.remove(&first_id).is_some());
+            save(&store, &mut missing_pin).unwrap();
+            let denial = child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+                .expect_err("missing original callback identity must revoke the second wave");
+            assert!(denial.contains("trigger report pin"), "{denial}");
+            save(&store, &mut revoked).unwrap();
+
             child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
             store.message(&launch.sid, "assistant",
                 "Native fresh S2 callback.\nCouncil score: 9.8/10").unwrap();

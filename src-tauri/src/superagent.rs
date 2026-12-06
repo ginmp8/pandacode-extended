@@ -6440,6 +6440,12 @@ fn stop_with_origin(
 
 
 fn change_demand_archive(store: &Store, id: &str, revision: i64, archived: bool) -> Result<Ticket> {
+    change_demand_archive_with_live_sessions(store, id, revision, archived, &[])
+}
+
+fn change_demand_archive_with_live_sessions(
+    store: &Store, id: &str, revision: i64, archived: bool, live_sessions: &[String],
+) -> Result<Ticket> {
     // This is a reversible visibility change, never a destructive SQL DELETE.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let current = get_ticket(store,id)?;
@@ -6459,6 +6465,29 @@ fn change_demand_archive(store: &Store, id: &str, revision: i64, archived: bool)
         [id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if active { return Err("Demand has an active Assignment; settle it before archiving.".into()); }
+    if archived {
+        // Stop revokes a Ticket and marks its Assignments stopped before
+        // the asynchronous native provider actually exits. Do not hide
+        // that work just because its active Assignment pointer was cleared.
+        let provider_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_assignments a
+               JOIN sessions s ON s.id=a.session_id
+               WHERE a.ticket_id=?1 AND s.status IN ('running','waiting'))",
+            [id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if provider_active {
+            return Err("Demand provider has not settled; wait for native Stop to finish before archiving.".into());
+        }
+        for session in live_sessions {
+            let owned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_assignments WHERE ticket_id=?1 AND session_id=?2)",
+                params![id,session], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if owned {
+                return Err("Demand provider has not settled; wait for native Stop to finish before archiving.".into());
+            }
+        }
+    }
     let unresolved: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_effect_receipts WHERE ticket_id=?1
             AND state IN ('pending','uncertain'))",
@@ -9052,8 +9081,12 @@ pub async fn superagent_archive_demand(
     expected_revision: i64,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    // Match native admission and provider completion lock ordering. Holding
+    // the registry through the transaction closes the live-handle race.
+    let agents=state.agents.lock().map_err(|e| e.to_string())?;
+    let live_sessions=agents.keys().cloned().collect::<Vec<_>>();
     let store=state.store.lock().map_err(|e| e.to_string())?;
-    change_demand_archive(&store,&ticket_id,expected_revision,true)
+    change_demand_archive_with_live_sessions(&store,&ticket_id,expected_revision,true,&live_sessions)
 }
 
 #[tauri::command]
@@ -9410,6 +9443,36 @@ mod tests {
         assert_eq!(list_tickets(&store,&team.id,20).unwrap().len(),1);
     }
 
+
+    #[test]
+    fn archive_waits_for_native_provider_exit_even_after_stop_revokes_assignment() {
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (ticket, _) = admit(&mut store, &team.id, "Wait for provider exit",
+            "archive-live-provider", false).unwrap();
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        store.status(&session, "running").unwrap();
+        let (stopped, _) = stop(&store, &ticket.id).unwrap();
+        let audit_count = history(&store, &ticket.id, 200).unwrap().len();
+        assert!(change_demand_archive(&store, &ticket.id, stopped.revision, true)
+            .unwrap_err().contains("provider has not settled"));
+        store.status(&session, "waiting").unwrap();
+        assert!(change_demand_archive(&store, &ticket.id, stopped.revision, true)
+            .unwrap_err().contains("provider has not settled"));
+        store.status(&session, "interrupted").unwrap();
+        assert!(change_demand_archive_with_live_sessions(
+            &store, &ticket.id, stopped.revision, true, std::slice::from_ref(&session),
+        ).unwrap_err().contains("provider has not settled"));
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, stopped.revision);
+        assert_eq!(history(&store, &ticket.id, 200).unwrap().len(), audit_count);
+        assert!(!ticket_snapshot(&store, &ticket.id, 20).unwrap().archived);
+        let archived = change_demand_archive_with_live_sessions(
+            &store, &ticket.id, stopped.revision, true, &["unrelated-session".into()],
+        ).unwrap();
+        assert_eq!(archived.revision, stopped.revision + 1);
+        assert!(ticket_snapshot(&store, &ticket.id, 20).unwrap().archived);
+        assert!(!assignments(&store, &ticket.id, 20).unwrap().is_empty());
+    }
 
     #[test]
     fn headless_demand_archive_reuses_native_cas_without_erasing_history() {

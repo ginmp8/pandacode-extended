@@ -527,3 +527,261 @@ pub(crate) async fn task_usage(dir: PathBuf, links: Vec<String>, since_ms: Optio
     })
     .await
 }
+
+/// An isolated, single-harness native reviewer session. Never serialized to the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CouncilLogScope {
+    pub worker_id: String,
+    pub session_id: String,
+    pub agent: Agent,
+    pub link: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+}
+
+/// Observed local log tokens, not an authenticated provider receipt or billing total.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CouncilLogObservation {
+    pub worker_id: String,
+    pub provider: Agent,
+    pub token_count: u64,
+    pub source: &'static str,
+    /// Standard API-rate estimate for all observed records, never actual billing.
+    pub estimated_api_cost_usd: Option<f64>,
+    pub price_source: Option<&'static str>,
+}
+
+fn council_log_sample(scope: &CouncilLogScope, records: &[Record], book: &pricing::PriceBook) -> Option<(CouncilLogObservation, HashSet<u64>)> {
+    if records.is_empty() || records.len() > 16_384 { return None; }
+    let mut replies = HashMap::new();
+    let mut total = 0u64;
+    let mut estimated_cost = Some(0.0_f64);
+    for record in records {
+        // The shared parser retains hourly buckets. Omit the whole session when
+        // any recorded usage is outside the native attempt's hours.
+        if record.hour < scope.started_at.div_euclid(3_600_000)
+            || record.hour > scope.ended_at.div_euclid(3_600_000) { return None; }
+        if scope.agent == Agent::Claude {
+            let key = record.key?;
+            if let Some(previous) = replies.insert(key, record) {
+                if previous != record { return None; }
+                continue;
+            }
+        }
+        total = total.checked_add(record.checked_tokens()?)?;
+        // Never report a partially priced reviewer as fully priced. The same
+        // deduplicated records drive tokens and estimated cost.
+        estimated_cost = estimated_cost.zip(book.cost(record))
+            .map(|(sum, (cost, _))| sum + cost)
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
+    }
+    if total == 0 || total > 9_007_199_254_740_991 { return None; }
+    Some((CouncilLogObservation {
+        worker_id: scope.worker_id.clone(), provider: scope.agent,
+        token_count: total, source: "local_harness_log",
+        estimated_api_cost_usd: estimated_cost,
+        price_source: estimated_cost.map(|_| "bundled_litellm"),
+    }, replies.into_keys().collect()))
+}
+
+// Optional counters may be absent in older log formats, but malformed
+// values must not be coerced to zero in a Council-specific observation.
+fn council_optional_counter(value: &serde_json::Value, key: &str) -> Option<u64> {
+    match value.get(key) {
+        None => Some(0),
+        Some(counter) => counter.as_u64(),
+    }
+}
+
+// Filename correlation is only a discovery hint. Validate the embedded
+// session identity and the exact native attempt window before attribution.
+// The general usage ledger still uses hourly records; Council observations
+// must not import earlier/later turns in the same hour.
+fn council_log_records(scope: &CouncilLogScope, content: &str) -> Option<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut codex = CodexState::default();
+    let mut codex_identity = false;
+    let mut previous_codex_usage: Option<serde_json::Value> = None;
+    let in_window = |entry: &serde_json::Value| {
+        entry["timestamp"].as_str()
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_some_and(|timestamp| {
+                let ms = timestamp.timestamp_millis();
+                ms >= scope.started_at && ms <= scope.ended_at
+            })
+    };
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+        if scope.agent == Agent::Codex {
+            if entry["type"] == "session_meta" {
+                if codex_identity || entry["payload"]["id"].as_str() != Some(scope.link.as_str()) {
+                    return None;
+                }
+                codex_identity = true;
+                continue;
+            }
+            if !codex_identity { return None; }
+            let payload = &entry["payload"];
+            if payload["type"] == "token_count" && !payload["info"].is_null() {
+                // Validate before the shared parser can discard repeated totals.
+                // A gap, reset or conflicting replay cannot establish a complete
+                // isolated attempt observation. The general ledger is unchanged.
+                if entry["type"] != "event_msg" || !in_window(&entry) { return None; }
+                let info = &payload["info"];
+                let total = info["total_token_usage"]["total_tokens"].as_u64()?;
+                let last = &info["last_token_usage"];
+                let input = last["input_tokens"].as_u64()?;
+                let output = last["output_tokens"].as_u64()?;
+                let count = input.checked_add(output)?;
+                if last["total_tokens"].as_u64() != Some(count) { return None; }
+                let cached = council_optional_counter(last, "cached_input_tokens")?;
+                let written = council_optional_counter(last, "cache_write_input_tokens")?;
+                let reasoning = council_optional_counter(last, "reasoning_output_tokens")?;
+                // The shared parser clamps these values for general usage.
+                // Reject inconsistent billing buckets rather than pricing a
+                // different set of counters from the observed reviewer turn.
+                if cached.checked_add(written)? > input || reasoning > output {
+                    return None;
+                }
+                let previous = codex.total.unwrap_or(0);
+                if codex.total == Some(total) {
+                    if previous_codex_usage.as_ref() != Some(last) { return None; }
+                    continue;
+                }
+                if total.checked_sub(previous) != Some(count) || count == 0 {
+                    return None;
+                }
+                previous_codex_usage = Some(last.clone());
+                let record = parse::codex_line(line, &mut codex)?;
+                if codex.total != Some(total) || record.checked_tokens() != Some(count) {
+                    return None;
+                }
+                records.push(record);
+                if records.len() > 16_384 { return None; }
+                continue;
+            }
+        } else if entry["type"] == "assistant" && !entry["message"]["usage"].is_null() {
+            // Even a zero-token or otherwise discarded assistant record must
+            // not allow foreign or out-of-window usage into this observation.
+            if entry["sessionId"].as_str() != Some(scope.link.as_str()) || !in_window(&entry) {
+                return None;
+            }
+            let usage = &entry["message"]["usage"];
+            let input = usage["input_tokens"].as_u64()?;
+            let output = usage["output_tokens"].as_u64()?;
+            let cached = council_optional_counter(usage, "cache_read_input_tokens")?;
+            let written = council_optional_counter(usage, "cache_creation_input_tokens")?;
+            if let Some(split) = usage.get("cache_creation").filter(|value| !value.is_null()) {
+                if !split.is_object() { return None; }
+                let hour = council_optional_counter(split, "ephemeral_1h_input_tokens")?;
+                let short = council_optional_counter(split, "ephemeral_5m_input_tokens")?;
+                let split_total = hour.checked_add(short)?;
+                if split_total > written || (split.get("ephemeral_1h_input_tokens").is_some()
+                    && split.get("ephemeral_5m_input_tokens").is_some() && split_total != written) {
+                    return None;
+                }
+            }
+            let count = input.checked_add(output)?.checked_add(cached)?.checked_add(written)?;
+            if count == 0 { continue; }
+            // A nonzero record dropped by the tolerant general parser cannot
+            // silently leave an apparently complete reviewer observation.
+            let record = parse::claude_line(line)?;
+            if record.checked_tokens() != Some(count) || record.key.is_none() {
+                return None;
+            }
+            records.push(record);
+            if records.len() > 16_384 { return None; }
+            continue;
+        }
+        let record = match scope.agent {
+            Agent::Claude => parse::claude_line(line),
+            Agent::Codex => parse::codex_line(line, &mut codex),
+        };
+        if let Some(record) = record {
+            if scope.agent == Agent::Claude
+                && entry["sessionId"].as_str() != Some(scope.link.as_str())
+            {
+                return None;
+            }
+            let timestamp = chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str()?)
+                .ok()?.timestamp_millis();
+            if timestamp < scope.started_at || timestamp > scope.ended_at {
+                return None;
+            }
+            records.push(record);
+            if records.len() > 16_384 { return None; }
+        }
+    }
+    if scope.agent == Agent::Codex && !codex_identity { return None; }
+    Some(records)
+}
+
+// Explicit inspector refresh only. Reuse provider log discovery and parsers
+// without reading unrelated sessions or publishing paths or text.
+pub(crate) async fn council_log_usage(scopes: Vec<CouncilLogScope>) -> crate::Result<Vec<CouncilLogObservation>> {
+    if scopes.is_empty() || scopes.len() > 128
+        || scopes.iter().map(|s| s.session_id.as_str()).collect::<HashSet<_>>().len() != scopes.len() {
+        return Ok(Vec::new());
+    }
+    // A timed-out blocking scan can continue until its filesystem work ends.
+    // Keep the permit in that worker, not in the cancellable UI future.
+    static SCAN: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(permit) = SCAN.get_or_init(|| tokio::sync::Semaphore::new(1)).try_acquire() else {
+        return Ok(Vec::new());
+    };
+    tokio::time::timeout(Duration::from_secs(30), tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        const MAX_FILE: u64 = 4 * 1024 * 1024;
+        const MAX_TOTAL: u64 = 32 * 1024 * 1024;
+        let mut matching = Vec::new();
+        let since = crate::storage::now() - HISTORY_DAYS * 86_400_000;
+        for (agent, roots) in agent_roots() {
+            for root in roots {
+                let mut files = Vec::new();
+                log_files(&root, since, &|path| scopes.iter().any(|s|
+                    s.agent == agent && file_belongs_to(&s.link, agent, path)
+                    && !path.components().any(|p| p.as_os_str() == "subagents")), &mut files);
+                matching.extend(files.into_iter().map(|(path, metadata)| (agent, path, metadata)));
+            }
+        }
+        let mut remaining = MAX_TOTAL;
+        let mut samples = Vec::new();
+        // Inspector refresh is read-only and offline. Use the bundled rate
+        // snapshot, not a new external request or an account-specific price.
+        let book = pricing::PriceBook::bundled();
+        for scope in &scopes {
+            let mut files = matching.iter().filter(|(agent, path, _)|
+                *agent == scope.agent && file_belongs_to(&scope.link, *agent, path));
+            let Some((_, path, metadata)) = files.next() else { continue };
+            if files.next().is_some() || metadata.len() > MAX_FILE || metadata.len() > remaining { continue; }
+            remaining -= metadata.len();
+            // Fresh bounded read; ambiguous or changed files are unavailable.
+            let Ok(before) = std::fs::symlink_metadata(path) else { continue };
+            if !before.is_file() || before.len() != metadata.len()
+                || modified_ms(&before) != modified_ms(metadata) { continue; }
+            let Ok(file) = File::open(path) else { continue };
+            let Ok(opened) = file.metadata() else { continue };
+            if !opened.is_file() || opened.len() != metadata.len()
+                || modified_ms(&opened) != modified_ms(metadata) { continue; }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if file.take(MAX_FILE + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 != metadata.len() || bytes.last() != Some(&b'\n') { continue; }
+            let Ok(after) = std::fs::symlink_metadata(path) else { continue };
+            if !after.is_file() || after.len() != metadata.len()
+                || modified_ms(&after) != modified_ms(metadata) { continue; }
+            let Ok(content) = std::str::from_utf8(&bytes) else { continue };
+            let Some(records) = council_log_records(scope, content) else { continue };
+            if let Some(sample) = council_log_sample(scope, &records, &book) { samples.push(sample); }
+        }
+        // A copied Claude reply shared by two reviewers is ambiguous.
+        let mut counts = HashMap::new();
+        for (_, keys) in &samples {
+            for key in keys { *counts.entry(*key).or_insert(0usize) += 1; }
+        }
+        samples.into_iter().filter(|(_, keys)| keys.iter().all(|key| counts.get(key) == Some(&1)))
+            .map(|(sample, _)| sample).collect::<Vec<_>>()
+    })).await.map_err(|_| "Reading Council usage logs took too long.".to_string())?
+        .map_err(|_| "Reading Council usage logs failed.".to_string())
+}

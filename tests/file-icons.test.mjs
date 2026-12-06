@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fileIconId, fileIconUrl } from '../src/file-icons.ts';
+import { iconAssetUrl as devIconAssetUrl } from '../src/file-icon-asset.dev.ts';
 
 test('files and folders get the Material Icon Theme icon VS Code would show', () => {
   for (const [name, isDir, expected] of [
@@ -37,4 +38,18 @@ test('README files take their extension icon, never the info circle that reads a
   assert.equal(fileIconId('README.md', false), 'markdown');
   assert.equal(fileIconId('readme.md', false, true), 'markdown');
   assert.equal(fileIconId('README', false), 'file');
+});
+
+// Both resolvers must address the same shipped package assets in Node; the
+// Channel browser regression independently checks the Vite dev request graph.
+test('development resolver keeps the same shipped SVG paths as production', () => {
+  for (const [name, isDir, isLight] of [
+    ['README.md', false, false], ['example.unknown', false, false],
+    ['src', true, false], ['page.jinja', false, true],
+  ]) {
+    const expected = fileIconUrl(name, isDir, isLight);
+    const file = new URL(expected).pathname.split('/').at(-1);
+    assert.equal(devIconAssetUrl(file), expected);
+    assert.ok(existsSync(fileURLToPath(expected)));
+  }
 });

@@ -2,6 +2,7 @@
 // VS Code does: exact file name, then the longest extension, then the default icon.
 import manifest from 'material-icon-theme/dist/material-icons.json' with { type: 'json' };
 import { escape } from './dom.ts';
+import { iconAssetUrl } from './file-icon-asset.ts';
 
 type Names = { fileNames: Record<string, string>; fileExtensions: Record<string, string>; folderNames: Record<string, string> };
 const { iconDefinitions, light, ...dark } = manifest as unknown as Names & { iconDefinitions: Record<string, { iconPath: string }>; light: Names };
@@ -26,8 +27,8 @@ export function fileIconId(name: string, isDir: boolean, isLight = false): strin
 }
 
 export function fileIconUrl(name: string, isDir: boolean, isLight = false): string {
-  const file = iconDefinitions[fileIconId(name, isDir, isLight)].iconPath.split('/').pop();
-  return new URL(`../node_modules/material-icon-theme/icons/${file}`, import.meta.url).href;
+  const file = iconDefinitions[fileIconId(name, isDir, isLight)].iconPath.split('/').pop()!;
+  return iconAssetUrl(file);
 }
 
 export function fileIcon(name: string, isDir: boolean, isLight = false): string {

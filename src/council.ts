@@ -11,6 +11,22 @@ export const COUNCIL_ROUNDS = [3, 5, 10, 25] as const;
 export const COUNCIL_REVIEWERS = [0, 2, 3, 4, 5] as const;
 const DEFAULTS: CouncilConfig = { target: 9, maxRounds: 10, reviewers: 0 };
 
+/** Original automatic/selected-bot parallel Council keeps its legacy acceptance path. */
+export function councilAcceptanceNeedsRevision(council: CouncilConfig): boolean {
+  return (council.strategy ?? 'parallel') !== 'parallel'
+    || (council.criteriaSource ?? 'architect') !== 'architect'
+    || Boolean(council.nestedBotReviewers?.length)
+    || (council.automaticReviewers ?? 0) > 0;
+}
+/** Bind acceptance to the rendered review, never to a freshly fetched replacement. */
+export function councilAcceptanceArgs(sessionId: string, rawRevision: string | undefined, reason?: string): { sessionId: string; expectedRevision?: number; reason?: string } {
+  const expectedRevision = rawRevision === undefined ? undefined : Number(rawRevision);
+  if (rawRevision !== undefined && (!/^\d+$/.test(rawRevision) || !Number.isSafeInteger(expectedRevision))) {
+    throw new Error('Invalid Council review revision. Inspect the current review before accepting.');
+  }
+  return { sessionId, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(reason === undefined ? {} : { reason }) };
+}
+
 export type CouncilSeatWorker = TeamWorker & { council: NonNullable<TeamWorker['council']> };
 /** A round as shown: its seats and their lowest score. Whether it is done is native's to say (`councilStatus`). */
 export interface CouncilRound { number: number; seats: CouncilSeatWorker[]; lowest: number | null }
@@ -101,6 +117,8 @@ export function councilStateText({ council, status, rounds: cycle }: CouncilProg
     // Accepted while the latest round has no score: the last complete round's lowest, else just "Accepted".
     case 'accepted': { const last = status.lowest ?? [...cycle].reverse().find(round => round.lowest !== null)?.lowest; return last === undefined || last === null ? 'Accepted' : `Accepted at ${formatScore(last)}`; }
     case 'limit': return `${changedAfterPass ? `Stopped at round limit: changed after passing at ${lowest}` : 'Stopped at round limit'} (${status.round}${rounds})`;
+    // An unavailable native child Council is never an inferred pass or a finished review.
+    case 'blocked': return 'Council blocked · ' + (status.notice ?? 'Required native review is unavailable');
   }
 }
 

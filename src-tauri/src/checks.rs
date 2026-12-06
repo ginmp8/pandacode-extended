@@ -4,7 +4,8 @@
 //! external tool; a failure goes back to the agent through the ordinary
 //! message queue, where the user can edit or cancel the repair request.
 use serde_json::{json, Value};
-use std::{path::Path, process::Command, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{io::Read, path::{Path, PathBuf}, process::Command, time::Duration};
 
 use crate::workspace::run_process;
 
@@ -15,7 +16,201 @@ const TAIL_BYTES: usize = 4000;
 
 const NO_PLAN: &str = "This project declares no fast check (no npm test script and no Cargo.toml).";
 
+/// A bounded, deterministic snapshot of regular workspace files, excluding
+/// root output directories, dependency/cache directories and Git metadata.
+/// Ambiguous nested output names are included. Only the aggregate
+/// digest is retained; this is not an immutable or full artifact snapshot.
+const MAX_SOURCE_ENTRIES: usize = 20_000;
+const MAX_SOURCE_FILES: usize = 8_192;
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SOURCE_DEPTH: usize = 16;
+
+// File mode and directory presence can change the behavior of a declared
+// test without changing any regular file bytes (for example, an executable
+// fixture becoming non-executable or an expected empty directory vanishing).
+fn source_mode(metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        u32::from(metadata.permissions().readonly())
+    }
+}
+
+struct SourceEntry {
+    path: PathBuf,
+    size: Option<u64>, // None is a directory, including an empty directory.
+    mode: u32,
+}
+
+pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
+    fn collect(
+        dir: &Path, snapshot: &mut Vec<SourceEntry>, entries_seen: &mut usize,
+        file_count: &mut usize, bytes: &mut u64, depth: usize,
+    ) -> Option<()> {
+        if depth > MAX_SOURCE_DEPTH { return None; }
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            // Enforce the entry budget before collecting/sorting a directory,
+            // not after allocating for an arbitrarily large directory.
+            *entries_seen = entries_seen.checked_add(1)?;
+            if *entries_seen > MAX_SOURCE_ENTRIES { return None; }
+            entries.push(entry.ok()?);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            // Only the workspace's own Git metadata is excluded. A nested
+            // repository or a linked metadata entry has ambiguous source
+            // ownership; do not inspect its private metadata or attest it.
+            if name == ".git" {
+                if depth == 0 && (metadata.is_dir() || metadata.is_file()) { continue; }
+                return None;
+            }
+            // Never intentionally traverse symbolic links.
+            if metadata.file_type().is_symlink() { return None; }
+            if metadata.is_dir() {
+                // Dependency/cache directories retain the existing bounded
+                // exclusion. Generic output names are ambiguous under source
+                // trees (for example src/build or src/vendor); only exclude
+                // them at the workspace root. Nested generated output can
+                // exhaust the budget or invalidate a receipt, never certify
+                // an unobserved source mutation.
+                if matches!(name,
+                    "node_modules" | ".venv" | ".next" | ".turbo" |
+                    ".cache" | ".vite-cache"
+                ) || (depth == 0 && matches!(name,
+                    "target" | "dist" | "build" | "coverage" | "vendor" | "out"
+                )) { continue; }
+                snapshot.push(SourceEntry { path: path.clone(), size: None, mode: source_mode(&metadata) });
+                collect(&path, snapshot, entries_seen, file_count, bytes, depth + 1)?;
+            } else if metadata.is_file() {
+                *bytes = bytes.checked_add(metadata.len())?;
+                *file_count = file_count.checked_add(1)?;
+                if *bytes > MAX_SOURCE_BYTES || *file_count > MAX_SOURCE_FILES {
+                    return None;
+                }
+                snapshot.push(SourceEntry { path, size: Some(metadata.len()), mode: source_mode(&metadata) });
+            } else {
+                // Devices, sockets and other non-regular files cannot be evidence.
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let root_metadata = std::fs::symlink_metadata(root).ok()?;
+    if !root_metadata.is_dir() { return None; }
+    let (mut snapshot, mut count, mut file_count, mut bytes) = (Vec::new(), 0, 0, 0);
+    collect(root, &mut snapshot, &mut count, &mut file_count, &mut bytes, 0)?;
+    if file_count == 0 { return None; }
+    let mut sha = Sha256::new();
+    // Older observations remain historical, but cannot attest the expanded scope.
+    sha.update(b"pandacode:bounded-source-snapshot:v4");
+    sha.update(source_mode(&root_metadata).to_le_bytes());
+    for entry in snapshot {
+        let relative = entry.path.strip_prefix(root).ok()?.to_str()?;
+        let metadata = std::fs::symlink_metadata(&entry.path).ok()?;
+        if source_mode(&metadata) != entry.mode { return None; }
+        sha.update((relative.len() as u64).to_le_bytes());
+        sha.update(relative.as_bytes());
+        sha.update(entry.mode.to_le_bytes());
+        let Some(original_size) = entry.size else {
+            if !metadata.is_dir() { return None; }
+            sha.update(b"D");
+            continue;
+        };
+        // A file that grows after collection must not defeat the byte budget.
+        if !metadata.is_file() || metadata.len() != original_size { return None; }
+        let file = std::fs::File::open(&entry.path).ok()?;
+        let opened = file.metadata().ok()?;
+        if !opened.is_file() || opened.len() != original_size
+            || source_mode(&opened) != entry.mode { return None; }
+        let mut data = Vec::new();
+        (&file).take(original_size.checked_add(1)?).read_to_end(&mut data).ok()?;
+        let after = file.metadata().ok()?;
+        if data.len() as u64 != original_size || after.len() != original_size
+            || source_mode(&after) != entry.mode { return None; }
+        sha.update(b"F");
+        sha.update(original_size.to_le_bytes());
+        sha.update(&data);
+    }
+    Some(format!("{:x}", sha.finalize()))
+}
+
+/// User-enabled project checks must not run in task-owned Architect workers
+/// or Council child/reviewer sessions. No reviewer is granted shell tools.
+pub(crate) fn eligible_turn_check_project(
+    store: &crate::storage::Store, session_id: &str,
+) -> crate::Result<String> {
+    let session = store.session(session_id)?;
+    if crate::architect::parent_of(store, session_id)?.is_some() {
+        return Err("reviewer_policy_denied: task-owned Architect workers cannot run project checks.".into());
+    }
+    // Recovery detaches retired child reviewer grants from architect_workers.
+    // The session survives for audit and must never become a normal task with
+    // project-level execution rights. Also recognize pre-marker retired leaves
+    // through their original child TeamSnapshot. A durable child reservation
+    // also restricts its coordinator if the scheduler ownership row is missing.
+    let restricted: i64 = store.db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM architect_requests
+            WHERE parent_session_id=?1 AND key='native-council-revoked-leaf'
+              AND kind='council_revoked_leaf' AND worker_id=?1
+         ) OR EXISTS(
+            SELECT 1 FROM architect_requests
+            WHERE kind='council_child' AND worker_id=?1
+         ) OR EXISTS(
+            SELECT 1 FROM architect_teams AS team,
+                 json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
+            WHERE json_extract(worker.value, '$.sessionId')=?1
+         )",
+        [session_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if restricted != 0 {
+        return Err("reviewer_policy_denied: task-owned or retired reviewers cannot run project checks.".into());
+    }
+    Ok(session.project_id)
+}
+
+/// Revalidate the exact workspace that the host actually checked. A project
+/// can be relinked without changing its ID or the session's Council pins.
+/// This is a pre/post execution guard, not an immutable artifact snapshot.
+pub(crate) fn validate_native_check_workspace(
+    store: &crate::storage::Store, session_id: &str, project_id: &str,
+    expected_root: &Path,
+) -> crate::Result<()> {
+    if eligible_turn_check_project(store, session_id)? != project_id
+        || store.workspace_root(project_id, Some(session_id))?.as_path() != expected_root
+    {
+        return Err("council_task_stale: host check workspace changed during execution.".into());
+    }
+    Ok(())
+}
+
+/// A queued ordinary check must not become a task-owned reviewer command or
+/// silently run against a newly admitted native Council task. Revalidate the
+/// same session and checkout immediately before launch and before returning
+/// the ordinary observation. Native task checks have their own stricter pin.
+pub(crate) fn validate_ordinary_turn_check_scope(
+    store: &crate::storage::Store, session_id: &str, project_id: &str,
+    expected_root: &Path,
+) -> crate::Result<()> {
+    validate_native_check_workspace(store, session_id, project_id, expected_root)?;
+    if crate::architect::council_requests::active_native_task_for_checks(store, session_id)?.is_some() {
+        return Err("council_task_stale: a native Council task was admitted after ordinary check preparation.".into());
+    }
+    Ok(())
+}
+
 /// One fast check a checkout declares through its own manifests.
+#[derive(Clone)]
 pub(crate) struct Plan {
     pub name: String,
     program: String,
@@ -46,14 +241,169 @@ pub(crate) fn plan(root: &Path) -> Option<Plan> {
 
 /// Runs the checkout's declared check and reports the outcome as data for the
 /// composer queue. A missing plan is a result, not an error.
+/// A host-executed observation only: never a reviewer score, Council pass,
+/// or proof that the whole source tree was reviewed. The SHA-256 covers
+/// just the manifest declaring this bounded, user-enabled check.
+fn manifest_sha256(root: &Path, plan: &Plan) -> Option<String> {
+    let name = match plan.name.as_str() {
+        "npm test" => "package.json",
+        "cargo check" => "Cargo.toml",
+        _ => return None,
+    };
+    std::fs::read(root.join(name))
+        .ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Read-only identity of the currently declared native check and bounded source.
+/// This observes bytes without running a command or establishing artifact approval.
+pub(crate) struct NativeCheckIdentity {
+    pub name: String,
+    pub manifest_sha256: String,
+    pub source_snapshot_sha256: String,
+}
+
+pub(crate) fn current_native_check_identity(root: &Path) -> Option<NativeCheckIdentity> {
+    let source_snapshot_sha256 = source_snapshot_sha256(root)?;
+    let declared = plan(root)?;
+    let manifest_sha256 = manifest_sha256(root, &declared)?;
+    Some(NativeCheckIdentity {
+        name: declared.name,
+        manifest_sha256,
+        source_snapshot_sha256,
+    })
+}
+
+/// Recheck the observed bounded checkout immediately before admitting a new
+/// native task receipt. The execution report and its persistence are separate
+/// operations; neither a prior passing process nor a new observation ID can
+/// attest bytes changed in between. This is not a full immutable artifact.
+pub(crate) fn validate_native_check_observation(
+    root: &Path, check_name: &str, manifest_hash: &str, source_hash: &str,
+) -> crate::Result<()> {
+    let matches = source_snapshot_sha256(root).as_deref() == Some(source_hash)
+        && plan(root).is_some_and(|current| {
+            current.name == check_name
+                && manifest_sha256(root, &current).as_deref() == Some(manifest_hash)
+        });
+    if !matches {
+        return Err("council_task_stale: host check source or manifest changed before receipt persistence.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn turn_report(root: &Path) -> Value {
     let Some(plan) = plan(root) else {
         return json!({"checked": false, "reason": NO_PLAN});
     };
-    match run(root, &plan) {
-        Ok(report) => report,
-        // A check that cannot start (say, npm is missing) or finish in time is
-        // not the agent's doing: it is skipped, never reported as a failure.
+    report_for_plan(root, &plan)
+}
+
+/// In-process evidence from the host runner. The private fields prevent other
+/// production modules from manufacturing this authority out of client JSON.
+/// The exact checkout is carried with the execution, not supplied at receipt time.
+pub(crate) struct NativeTaskCheckReport {
+    workspace: PathBuf,
+    report: Value,
+    binding: crate::architect::council_requests::NativeHostCheckBinding,
+}
+
+impl NativeTaskCheckReport {
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub(crate) fn as_json(&self) -> &Value {
+        &self.report
+    }
+
+    pub(crate) fn binding(&self) -> &crate::architect::council_requests::NativeHostCheckBinding {
+        &self.binding
+    }
+}
+
+/// Only admitted native Council tasks pay for a bounded source snapshot.
+/// Ordinary turn checks retain their existing manifest-only behavior.
+pub(crate) fn turn_report_for_native_task(
+    root: &Path, binding: crate::architect::council_requests::NativeHostCheckBinding,
+) -> NativeTaskCheckReport {
+    let mut report = if root != binding.workspace()
+        || root.canonicalize().ok().as_deref() != Some(binding.workspace())
+    {
+        json!({"checked": false, "reason": "council_task_stale: host check workspace changed before execution."})
+    } else {
+        native_task_report(root, plan)
+    };
+    if let Some(observation) = report.get_mut("hostObservation") {
+        observation["nativeRequestId"] = json!(binding.request_id);
+    }
+    NativeTaskCheckReport { workspace: root.to_path_buf(), report, binding }
+}
+
+/// Only the existing, explicitly enabled host path invokes this runner.
+/// A missing or changed check manifest cannot produce an execution receipt;
+/// failures are observed failures, not passing evidence.
+fn report_for_plan(root: &Path, plan: &Plan) -> Value {
+    report_for_plan_inner(root, plan, None)
+}
+
+/// Establish the bounded source scope before reading a check manifest or
+/// starting its process. An unsupported native evidence scope must not
+/// execute a command that cannot produce a task-bound observation.
+fn native_task_report(root: &Path, select_plan: impl FnOnce(&Path) -> Option<Plan>) -> Value {
+    let Some(source_before) = source_snapshot_sha256(root) else {
+        return json!({"checked": false, "reason": "council_task_denied: native check source scope is unavailable or exceeds its bounds."});
+    };
+    let Some(plan) = select_plan(root) else {
+        return json!({"checked": false, "reason": NO_PLAN});
+    };
+    report_for_plan_inner(root, &plan, Some(source_before))
+}
+
+fn report_for_plan_inner(root: &Path, plan: &Plan, source_before: Option<String>) -> Value {
+    let snapshot_sources = source_before.is_some();
+    let before = manifest_sha256(root, plan);
+    if snapshot_sources && before.is_none() {
+        return json!({"checked": false, "reason": "council_task_stale: native check manifest is unavailable before execution."});
+    }
+    match run(root, plan) {
+        Ok(mut report) => {
+            if let (Some(a), Some(b)) = (before, manifest_sha256(root, plan)) {
+                if a == b {
+                    // A missing, oversized, linked or concurrently mutated source
+                    // snapshot is explicitly NOT a verified native task receipt.
+                    let source = if snapshot_sources {
+                        match (source_before, source_snapshot_sha256(root)) {
+                            (Some(before), Some(after)) if before == after => Some(before),
+                            _ => return report,
+                        }
+                    } else {
+                        None
+                    };
+                    let scope = if snapshot_sources {
+                        "bounded_source_snapshot_not_full_artifact_verification"
+                    } else {
+                        "manifest_only_not_artifact_verification"
+                    };
+                    report["hostObservation"] = json!({
+                        "kind": "manifest_declared_check",
+                        "name": plan.name,
+                        "manifestSha256": a,
+                        "observedAt": crate::storage::now(),
+                        "passed": report["ok"] == true,
+                        "outputTruncated": report["truncated"] == true,
+                        "provenance": "native_host",
+                        "scope": scope,
+                    });
+                    if let Some(source) = source {
+                        report["hostObservation"]["sourceSnapshotSha256"] = json!(source);
+                        // Identity belongs to the completed execution, not a later persistence attempt.
+                        report["hostObservation"]["observationId"] = json!(crate::storage::id());
+                    }
+                }
+            }
+            report
+        }
+        // No started/completed process: no observed test/build evidence.
         Err(error) => json!({"checked": false, "reason": error}),
     }
 }
@@ -184,6 +534,420 @@ mod tests {
         let plan = Plan { name: "npm test".into(), program: "/nonexistent/pandacode-npm".into(), args: vec![] };
         let report = run(temp.path(), &plan).unwrap_err();
         assert!(report.contains("Could not start"), "{report}");
+    }
+
+    #[test]
+    fn native_host_evidence_requires_real_execution_and_unchanged_manifest() {
+        let temp = Scratch::new("native-host-evidence");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        let runner = root.join("fake-npm");
+        let plan = Plan {
+            name: "npm test".into(),
+            program: runner.to_str().unwrap().into(),
+            args: vec![],
+        };
+        fake(&runner, "echo tests passed\nexit 0");
+        let passed = report_for_plan(root, &plan);
+        assert_eq!(passed["checked"], true);
+        assert_eq!(passed["hostObservation"]["passed"], true);
+        assert_eq!(passed["hostObservation"]["provenance"], "native_host");
+        assert_eq!(passed["hostObservation"]["manifestSha256"].as_str().unwrap().len(), 64);
+        assert_eq!(passed["hostObservation"]["scope"], "manifest_only_not_artifact_verification");
+
+        fake(&runner, "echo tests failed >&2\nexit 1");
+        let failed = report_for_plan(root, &plan);
+        assert_eq!(failed["checked"], true);
+        assert_eq!(failed["hostObservation"]["passed"], false);
+        assert_eq!(failed["ok"], false);
+
+        // A script that edits the manifest after starting is not proof that
+        // its original immutable input still identifies the finished check.
+        fake(&runner, "echo 'changed' > package.json\nexit 0");
+        let mutated = report_for_plan(root, &plan);
+        assert_eq!(mutated["checked"], true);
+        assert!(mutated.get("hostObservation").is_none());
+
+        // An executable that cannot even start never receives a receipt.
+        let unavailable = Plan {
+            name: "cargo check".into(), program: "/nonexistent/pandacode-cargo".into(),
+            args: vec![],
+        };
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"example\"").unwrap();
+        let missing = report_for_plan(root, &unavailable);
+        assert_eq!(missing["checked"], false);
+        assert!(missing.get("hostObservation").is_none());
+    }
+
+    #[test]
+    fn native_task_check_requires_a_stable_bounded_source_snapshot() {
+        let temp = Scratch::new("native-task-source");
+        let root = temp.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::write(root.join("src/app.ts"), "export const value = 1;").unwrap();
+        let runner = root.join("fake-npm");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        fake(&runner,
+            "if [ -f mutate-source ]; then echo 'export const value = 2;' > src/app.ts; fi\necho tests passed\nexit 0");
+        let first = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(first["checked"], true);
+        assert_eq!(first["hostObservation"]["passed"], true);
+        assert_eq!(first["hostObservation"]["scope"],
+            "bounded_source_snapshot_not_full_artifact_verification");
+        let original = first["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap().to_owned();
+        assert_eq!(original.len(), 64);
+        let repeated = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(repeated["hostObservation"]["sourceSnapshotSha256"], original);
+        assert!(first["hostObservation"]["observationId"].as_str().is_some());
+        assert!(repeated["hostObservation"]["observationId"].as_str().is_some());
+        assert_ne!(first["hostObservation"]["observationId"], repeated["hostObservation"]["observationId"],
+            "separate native executions must have distinct observation identities");
+
+        let manifest = first["hostObservation"]["manifestSha256"].as_str().unwrap();
+        validate_native_check_observation(root, "npm test", manifest, &original).unwrap();
+        assert!(validate_native_check_observation(root, "cargo check", manifest, &original).is_err());
+        assert!(validate_native_check_observation(root, "npm test", &"a".repeat(64), &original).is_err());
+        // The completed execution cannot attest a later checkout edit.
+        fs::write(root.join("src/app.ts"), "export const value = 9;").unwrap();
+        assert!(validate_native_check_observation(root, "npm test", manifest, &original).is_err());
+        fs::write(root.join("src/app.ts"), "export const value = 1;").unwrap();
+        validate_native_check_observation(root, "npm test", manifest, &original).unwrap();
+
+        // The process completed, but it changed what was under review.
+        fs::write(root.join("mutate-source"), "yes").unwrap();
+        let mutated = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(mutated["checked"], true, "{mutated}");
+        assert!(mutated.get("hostObservation").is_none(),
+            "a passing process cannot certify a changed source snapshot");
+        fs::remove_file(root.join("mutate-source")).unwrap();
+        let after_change = native_task_report(root, |_| Some(plan.clone()));
+        assert_ne!(after_change["hostObservation"]["sourceSnapshotSha256"], original);
+
+        // A symlink makes the source scope ambiguous. Reject the native
+        // check before even selecting its command, without breaking the
+        // ordinary manifest-declared check.
+        std::os::unix::fs::symlink(root.join("src/app.ts"), root.join("src/alias.ts")).unwrap();
+        let linked = native_task_report(root, |_| panic!("invalid native scope must not select a command"));
+        assert_eq!(linked["checked"], false);
+        assert!(linked["reason"].as_str().unwrap().contains("source scope"));
+        assert!(linked.get("hostObservation").is_none());
+        assert_eq!(report_for_plan(root, &plan)["hostObservation"]["scope"],
+            "manifest_only_not_artifact_verification");
+    }
+
+    #[test]
+    fn native_task_check_rejects_ambiguous_git_metadata_before_planning() {
+        let temp = Scratch::new("native-git-scope");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
+        assert!(source_snapshot_sha256(root).is_some(), "linked worktree metadata is excluded");
+        fs::create_dir(root.join("nested")).unwrap();
+        let nested_git = root.join("nested/.git");
+        for directory in [false, true] {
+            if directory {
+                fs::create_dir(&nested_git).unwrap();
+            } else {
+                fs::write(&nested_git, "gitdir: elsewhere").unwrap();
+            }
+            assert!(source_snapshot_sha256(root).is_none());
+            let denied = native_task_report(root, |_| panic!("nested Git scope must not select a command"));
+            assert_eq!(denied["checked"], false);
+            assert!(denied.get("hostObservation").is_none());
+            if directory {
+                fs::remove_dir(&nested_git).unwrap();
+            } else {
+                fs::remove_file(&nested_git).unwrap();
+            }
+        }
+        assert!(source_snapshot_sha256(root).is_some());
+        fs::remove_file(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(root.join("nested"), root.join(".git")).unwrap();
+        assert!(source_snapshot_sha256(root).is_none());
+        let denied = native_task_report(root, |_| panic!("linked Git metadata must not select a command"));
+        assert_eq!(denied["checked"], false);
+        assert!(denied.get("hostObservation").is_none());
+    }
+
+    #[test]
+    fn native_task_check_rejects_oversized_source_before_planning() {
+        let temp = Scratch::new("native-source-preflight-limit");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::File::create(root.join("oversized.bin")).unwrap()
+            .set_len(MAX_SOURCE_BYTES + 1).unwrap();
+        let denied = native_task_report(root, |_| panic!("oversized scope must not select a command"));
+        assert_eq!(denied["checked"], false);
+        assert!(denied.get("hostObservation").is_none());
+        fs::remove_file(root.join("oversized.bin")).unwrap();
+        let runner = root.join("fake-npm");
+        fake(&runner, "echo checked\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let observed = native_task_report(root, |_| Some(plan));
+        assert_eq!(observed["hostObservation"]["passed"], true);
+    }
+
+    #[test]
+    fn native_task_check_never_certifies_changed_review_documentation() {
+        let temp = Scratch::new("native-document-snapshot");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::write(root.join("README.md"), "Original requirements").unwrap();
+        let runner = root.join("fake-npm");
+        fake(&runner,
+            "if [ -f mutate-document ]; then echo 'Replaced requirements' > README.md; fi\necho checked\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let original = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(original["hostObservation"]["passed"], true);
+        let original_hash = original["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        fs::write(root.join("mutate-document"), "yes").unwrap();
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true, "{changed}");
+        assert!(changed.get("hostObservation").is_none(),
+            "a changed review document must invalidate the host's bounded source receipt");
+        fs::remove_file(root.join("mutate-document")).unwrap();
+        let refreshed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(refreshed["hostObservation"]["passed"], true);
+        assert_ne!(refreshed["hostObservation"]["sourceSnapshotSha256"], original_hash);
+    }
+
+    #[test]
+    fn native_task_check_covers_binary_and_extensionless_workspace_artifacts() {
+        let temp = Scratch::new("native-artifact-snapshot");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::write(root.join("LICENSE"), "original license").unwrap();
+        fs::write(root.join("logo.bin"), [0_u8, 1, 2]).unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/generated.bin"), [0_u8]).unwrap();
+        let runner = root.join("fake-npm");
+        fake(&runner,
+            "if [ -f mutate-asset ]; then printf changed > logo.bin; fi\nif [ -f mutate-license ]; then echo changed > LICENSE; fi\necho generated > build/generated.bin\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let original = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(original["hostObservation"]["passed"], true);
+        let repeated = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(repeated["hostObservation"]["sourceSnapshotSha256"],
+            original["hostObservation"]["sourceSnapshotSha256"]);
+        fs::write(root.join("mutate-asset"), "yes").unwrap();
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true);
+        assert!(changed.get("hostObservation").is_none());
+        fs::remove_file(root.join("mutate-asset")).unwrap();
+        fs::write(root.join("mutate-license"), "yes").unwrap();
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true);
+        assert!(changed.get("hostObservation").is_none());
+        fs::remove_file(root.join("mutate-license")).unwrap();
+        let refreshed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(refreshed["hostObservation"]["passed"], true);
+        assert_ne!(refreshed["hostObservation"]["sourceSnapshotSha256"],
+            original["hostObservation"]["sourceSnapshotSha256"]);
+        let oversized = fs::File::create(root.join("oversized.bin")).unwrap();
+        oversized.set_len(MAX_SOURCE_BYTES + 1).unwrap();
+        assert!(source_snapshot_sha256(root).is_none());
+    }
+
+    #[test]
+    fn native_task_check_covers_nested_source_directories_named_like_outputs() {
+        let temp = Scratch::new("native-nested-source-snapshot");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/generated.txt"), "before").unwrap();
+        let nested = ["build", "dist", "target", "vendor", "coverage", "out"];
+        for name in nested {
+            let directory = root.join("src").join(name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("fixture.txt"), "original").unwrap();
+        }
+        let runner = root.join("fake-npm");
+        fake(&runner, "echo generated > build/generated.txt\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let first = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(first["hostObservation"]["passed"], true);
+        let digest = first["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        let manifest = first["hostObservation"]["manifestSha256"].as_str().unwrap();
+        for name in nested {
+            let fixture = root.join("src").join(name).join("fixture.txt");
+            fs::write(&fixture, "modified").unwrap();
+            assert!(validate_native_check_observation(root, "npm test", manifest, digest).is_err(),
+                "nested source under {name} must invalidate a previous receipt");
+            fs::write(&fixture, "original").unwrap();
+            validate_native_check_observation(root, "npm test", manifest, digest).unwrap();
+        }
+        // A passing process that changes a nested source file must not
+        // produce a receipt, even if the directory name resembles output.
+        fake(&runner, "echo changed > src/build/fixture.txt\necho generated > build/generated.txt\nexit 0");
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true);
+        assert_eq!(changed["ok"], true);
+        assert!(changed.get("hostObservation").is_none());
+    }
+
+    #[test]
+    fn native_task_check_covers_file_modes_and_empty_directories() {
+        let temp = Scratch::new("native-source-metadata");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        let fixture = root.join("fixture.sh");
+        fake(&fixture, "exit 0");
+        fs::create_dir(root.join("empty-fixture")).unwrap();
+        let runner = root.join("fake-npm");
+        fake(&runner, "echo checked\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(), program: runner.to_str().unwrap().into(), args: vec![],
+        };
+        let original = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(original["hostObservation"]["passed"], true);
+        let digest = original["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        let manifest = original["hostObservation"]["manifestSha256"].as_str().unwrap();
+
+        // A chmod alone must invalidate a delayed receipt, even with identical bytes.
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_native_check_observation(root, "npm test", manifest, digest).is_err());
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).unwrap();
+        validate_native_check_observation(root, "npm test", manifest, digest).unwrap();
+
+        fs::remove_dir(root.join("empty-fixture")).unwrap();
+        assert!(validate_native_check_observation(root, "npm test", manifest, digest).is_err());
+        fs::create_dir(root.join("empty-fixture")).unwrap();
+        validate_native_check_observation(root, "npm test", manifest, digest).unwrap();
+
+        // A successful process that changes only metadata is not a valid new observation.
+        fake(&runner, "chmod 600 fixture.sh\nexit 0");
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true);
+        assert_eq!(changed["ok"], true);
+        assert!(changed.get("hostObservation").is_none());
+
+        fake(&runner, "rmdir empty-fixture\nexit 0");
+        let changed = native_task_report(root, |_| Some(plan.clone()));
+        assert_eq!(changed["checked"], true);
+        assert_eq!(changed["ok"], true);
+        assert!(changed.get("hostObservation").is_none());
+    }
+
+    #[test]
+    fn native_turn_checks_deny_task_owned_child_and_leaf_sessions() {
+        let temp = Scratch::new("task-owned-check-denial");
+        let store = crate::storage::Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(temp.path()).unwrap();
+        let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let leaf = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+        for (parent, worker, session) in [
+            (&root.id, "child-coordinator", &child.id),
+            (&child.id, "read-only-leaf", &leaf.id),
+        ] {
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",
+                rusqlite::params![parent, worker, session],
+            ).unwrap();
+        }
+        for session in [&child.id, &leaf.id] {
+            let denied = eligible_turn_check_project(&store, session).unwrap_err();
+            assert!(denied.contains("reviewer_policy_denied"), "{denied}");
+        }
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id,
+            "ordinary user-owned tasks retain their existing check behavior");
+
+        // A recovered leaf loses its scheduler owner but not its historical
+        // task-only identity. This durable marker must survive detachment.
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-revoked-leaf','council_revoked_leaf','{}',?1)",
+            [&leaf.id],
+        ).unwrap();
+        store.db.execute("DELETE FROM architect_workers WHERE session_id=?1", [&leaf.id]).unwrap();
+        assert!(crate::architect::parent_of(&store, &leaf.id).unwrap().is_none());
+        let denied = eligible_turn_check_project(&store, &leaf.id).unwrap_err();
+        assert!(denied.contains("reviewer_policy_denied"), "{denied}");
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+    }
+
+    #[test]
+    fn native_turn_checks_deny_reserved_child_without_scheduler_owner() {
+        let temp = Scratch::new("reserved-child-check-denial");
+        let store = crate::storage::Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(temp.path()).unwrap();
+        let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let child = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let ordinary = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let queued_root = store.workspace_root(&project.id, Some(&child.id)).unwrap();
+        validate_ordinary_turn_check_scope(&store, &child.id, &project.id, &queued_root).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-child:123:bot','council_child','{}',?2)",
+            rusqlite::params![&root.id, &child.id],
+        ).unwrap();
+        // A missing scheduler owner cannot make a reserved child a user task.
+        assert!(crate::architect::parent_of(&store, &child.id).unwrap().is_none());
+        assert!(validate_ordinary_turn_check_scope(&store, &child.id, &project.id, &queued_root)
+            .unwrap_err().contains("reviewer_policy_denied"));
+        let denied = eligible_turn_check_project(&store, &child.id).unwrap_err();
+        assert!(denied.contains("reviewer_policy_denied"), "{denied}");
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'ordinary-dispatch','dispatch','{}',?2)",
+            rusqlite::params![&root.id, &ordinary.id],
+        ).unwrap();
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+        assert_eq!(eligible_turn_check_project(&store, &ordinary.id).unwrap(), project.id);
+    }
+
+    #[test]
+    fn native_host_check_rejects_relinked_workspace_even_with_same_project_id() {
+        let temp = Scratch::new("native-check-relink");
+        let original = temp.path().join("original");
+        let replacement = temp.path().join("replacement");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let store = crate::storage::Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(&original).unwrap();
+        let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let checked_root = store.workspace_root(&project.id, Some(&root.id)).unwrap();
+        validate_native_check_workspace(&store, &root.id, &project.id, &checked_root).unwrap();
+
+        fs::write(original.join("package.json"), r#"{"scripts":{"test":"echo ok"}}"#).unwrap();
+        let runner = original.join("fake-npm");
+        fake(&runner, "echo checked\nexit 0");
+        let plan = Plan {
+            name: "npm test".into(),
+            program: runner.to_str().unwrap().into(),
+            args: vec![],
+        };
+        let report = native_task_report(&checked_root, |_| Some(plan));
+        assert_eq!(report["hostObservation"]["passed"], true);
+        assert_eq!(report["hostObservation"]["scope"],
+            "bounded_source_snapshot_not_full_artifact_verification");
+        let manifest = report["hostObservation"]["manifestSha256"].as_str().unwrap();
+        let source = report["hostObservation"]["sourceSnapshotSha256"].as_str().unwrap();
+        validate_native_check_observation(&checked_root, "npm test", manifest, source).unwrap();
+
+        store.relink_project(&project.id, &replacement).unwrap();
+        assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+        let error = validate_native_check_workspace(&store, &root.id, &project.id, &checked_root)
+            .unwrap_err();
+        assert!(error.contains("council_task_stale"), "{error}");
+        assert!(validate_ordinary_turn_check_scope(&store, &root.id, &project.id, &checked_root)
+            .unwrap_err().contains("council_task_stale"));
+
+        // A fresh observation can still target the newly resolved workspace.
+        let fresh = store.workspace_root(&project.id, Some(&root.id)).unwrap();
+        validate_native_check_workspace(&store, &root.id, &project.id, &fresh).unwrap();
     }
 
     #[test]

@@ -8772,6 +8772,13 @@ fn prepare_initial_coordinator_at_revision(
         headless_dispatch::consume(&tx,request,&ticket,&assignment_id,now)?;
     } else {
         headless_dispatch::reject_stale_pending(&tx,id,now)?;
+        if attempt == 2 {
+            // The trusted Desktop retry action may recover the original
+            // opt-in only for an unclaimed launch, with its own exact receipt.
+            headless_dispatch::authorize_desktop_coordinator_retry(
+                &tx,&ticket,&assignment_id,now,
+            )?;
+        }
     }
     if read_only_policy(store,&session_id)?.is_none() {
         return Err("Initial Coordinator has no native read-only admission.".into());
@@ -10359,6 +10366,73 @@ mod tests {
         let waiting = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(waiting.state, "waiting_approval");
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn desktop_coordinator_unclaimed_launch_retry_recovers_original_continuation_once() {
+        for (opt_in, claimed) in [(true, false), (true, true), (false, false)] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let input = QueuedManualDemandInput {
+                orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+                request_key: "retry-continuation".into(), expected_team_revision: cfg.policy_revision,
+                worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+                max_duration_minutes: None, continue_after_coordinator: opt_in,
+            };
+            let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+            let id = &ticket.id;
+            let initial = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+            let (running, _, _) = prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+            let first = assignment_session(&store, id).unwrap().unwrap();
+            if claimed {
+                store.message(&first, "user", "Native delivery already claimed").unwrap();
+            }
+            fail_launch(&store, &running, "Gateway launch failed").unwrap();
+            let blocked = get_ticket(&store, id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            let path = store.path.clone();
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            let (retry, _, _) = prepare_initial_coordinator_at_revision(
+                &mut store, id, blocked.revision, false, None,
+            ).unwrap();
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert_ne!(session, first);
+            assert!(!on_run_finished(&store, &first, true, "Late first plan").unwrap());
+            assert!(on_run_finished(&store, &session, true, "Inspect the tests").unwrap());
+            let queued = get_ticket(&store, id).unwrap();
+            assert_eq!(queued.state, "queued");
+            assert_eq!(queued.revision, retry.revision+1);
+            let pending = headless_dispatch::pending_for_host(&store, true).unwrap();
+            if !opt_in || claimed {
+                assert!(pending.is_empty());
+                assert_eq!(assignments(&store,id,10).unwrap().len(),2);
+                continue;
+            }
+            assert_eq!(pending.len(),1);
+            let request = pending[0].clone();
+            assert_eq!(request.expected_revision,queued.revision);
+            assert!(request.request_key.starts_with("coordinator-next."));
+            assert!(!on_run_finished(&store,&session,true,"Duplicate retry plan").unwrap());
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(headless_dispatch::pending_for_host(&store,true).unwrap()[0].id,request.id);
+            let (_,_,recipient,_) = prepare_coordinated_worker_with_request(
+                &mut store,id,queued.revision,false,Some(&request),
+            ).unwrap();
+            assert_eq!(recipient,"worker");
+            assert!(assignments(&store,id,10).unwrap().iter().any(|a| a.attempt==3 && a.bot_id=="worker"));
+            assert!(prepare_coordinated_worker_with_request(
+                &mut store,id,queued.revision,false,Some(&request),
+            ).is_err());
+            assert!(headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
+            assert!(!mandate(&store,id).unwrap().allowed_side_effects);
+            let worker = assignment_session(&store,id).unwrap().unwrap();
+            assert!(on_run_finished(&store,&worker,true,"Worker evidence").unwrap());
+            let waiting = get_ticket(&store,id).unwrap();
+            assert_eq!(waiting.state,"waiting_approval");
+            assert_eq!(accept(&store,id,waiting.revision).unwrap().state,"completed");
+        }
     }
 
     #[test]

@@ -183,9 +183,60 @@ pub(super) fn authorize_coordinator_continuation(
     Ok(())
 }
 
-/// Derive a single deterministic intent from the original admitted Coordinator
-/// Assignment and its exact settled evidence. A subsequent Worker reservation is
-/// visible during consume, but no other attempt or WorkItem may exist.
+/// Preserve the original Desktop opt-in across its single explicit native
+/// Coordinator launch retry, but only when the failed launch was never
+/// claimed. This is not retry authority: the caller has already admitted
+/// that exact retry under the existing native policy in an immediate
+/// transaction. Reserve its continuation slot before committing admission.
+pub(super) fn authorize_desktop_coordinator_retry(
+    tx: &Transaction<'_>, ticket: &Ticket, assignment_id: &str, now: i64,
+) -> Result<()> {
+    let eligible: bool = tx.query_row(
+        "SELECT EXISTS(
+         SELECT 1 FROM sa_native_coordinator_continuation opt
+         JOIN sa_tickets t ON t.id=opt.ticket_id AND t.worker_bot_id=opt.worker_bot_id
+         JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
+         JOIN sa_orchestrations o ON o.id=t.orchestration_id
+         JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
+         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         JOIN sa_assignments original ON original.id=initial.assignment_id AND original.ticket_id=t.id
+         JOIN sa_assignments retry ON retry.id=t.active_assignment_id AND retry.ticket_id=t.id
+         WHERE t.id=?1 AND opt.desktop_allowed=1 AND t.state='running' AND t.revision=?2+1
+           AND initial.request_key='manual-create.initial' AND initial.kind='retry'
+           AND initial.state='admitted' AND initial.expected_revision+2=?2
+           AND original.attempt=1 AND original.bot_id=o.coordinator_bot_id AND original.state='failed'
+           AND retry.id=?3 AND retry.attempt=2 AND retry.bot_id=original.bot_id AND retry.state='running'
+           AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0 AND m.expires_at>?4
+           AND m.allowed_tools='[]' AND m.allowed_side_effects=0 AND o.enabled=1
+           AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
+           AND t.project_id=m.project_id AND m.project_id=o.project_id
+           AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
+                      AND marker.kind='manual_dispatch_authorized' AND marker.detail=initial.id)
+           AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
+                      AND proof.kind='coordinator_retry_admitted' AND proof.detail=retry.id)
+           AND EXISTS(SELECT 1 FROM sa_audit failure WHERE failure.ticket_id=t.id
+                      AND failure.kind='launch_failed' AND failure.detail=original.result)
+           AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=original.session_id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
+                          AND other.id<>original.id AND other.id<>retry.id))",
+        params![ticket.id,ticket.revision,assignment_id,now], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !eligible { return Ok(()); }
+    if dispatch_slots_used(tx, now)? >= MAX_DISPATCH_SLOTS {
+        return Err("Native dispatch capacity is reserved; retry the Coordinator when a continuation slot is free.".into());
+    }
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         VALUES(?1,'coordinator_continuation_retry_authorized',?2,?3)",
+        params![ticket.id,assignment_id,now],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Derive one deterministic intent from the successful original Coordinator
+/// or its explicitly admitted Desktop launch retry. The first launch must
+/// remain attributable, and no Worker or WorkItem may have intervened.
 fn coordinator_continuation_key(
     db: &rusqlite::Connection, ticket: &Ticket, new_assignment: Option<&str>,
 ) -> Result<String> {
@@ -197,11 +248,19 @@ fn coordinator_continuation_key(
          JOIN sa_orchestrations o ON o.id=t.orchestration_id
          JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
          JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
-         JOIN sa_assignments a ON a.id=initial.assignment_id AND a.ticket_id=t.id
+         JOIN sa_assignments original ON original.id=initial.assignment_id AND original.ticket_id=t.id
+         JOIN sa_assignments a ON a.ticket_id=t.id AND a.bot_id=o.coordinator_bot_id
          WHERE t.id=?1 AND opt.desktop_allowed=1
-           AND initial.request_key='manual-create.initial' AND initial.state='admitted'
-           AND initial.expected_revision+2=?2 AND a.bot_id=o.coordinator_bot_id
-           AND a.attempt=1 AND a.state='finished' AND length(trim(a.result))>0
+           AND initial.request_key='manual-create.initial' AND initial.kind='retry' AND initial.state='admitted'
+           AND original.bot_id=o.coordinator_bot_id AND original.attempt=1
+           AND a.state='finished' AND length(trim(a.result))>0
+           AND ((a.id=original.id AND initial.expected_revision+2=?2)
+             OR (a.attempt=2 AND original.state='failed' AND initial.expected_revision+4=?2
+               AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
+                          AND proof.kind='coordinator_continuation_retry_authorized' AND proof.detail=a.id)
+               AND EXISTS(SELECT 1 FROM sa_audit failure WHERE failure.ticket_id=t.id
+                          AND failure.kind='launch_failed' AND failure.detail=original.result)
+               AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=original.session_id)))
            AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0
            AND m.allowed_tools='[]' AND m.allowed_side_effects=0
            AND t.policy_revision=m.policy_revision AND m.policy_revision=o.policy_revision
@@ -212,10 +271,10 @@ fn coordinator_continuation_key(
                       AND marker.kind='manual_dispatch_authorized' AND marker.detail=initial.id)
            AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
-                 AND other.id<>a.id AND (?3 IS NULL OR other.id<>?3))
+                 AND other.id<>a.id AND other.id<>original.id AND (?3 IS NULL OR other.id<>?3))
            AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sa_assignments worker
                  WHERE worker.id=?3 AND worker.ticket_id=t.id AND worker.bot_id=opt.worker_bot_id
-                   AND worker.attempt=2 AND worker.state='running'))",
+                   AND worker.attempt=a.attempt+1 AND worker.state='running'))",
         params![ticket.id,ticket.revision,new_assignment], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional().map_err(|e| e.to_string())?;
     let (assignment, evidence) = origin.ok_or("Original Coordinator continuation authority changed.")?;
@@ -1169,12 +1228,20 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
           JOIN sa_orchestrations o ON o.id=t.orchestration_id
           JOIN sa_headless_dispatch_requests r ON r.id=opt.initial_request_id AND r.ticket_id=t.id
           JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
-          JOIN sa_assignments a ON a.id=r.assignment_id AND a.ticket_id=t.id
+          JOIN sa_assignments original ON original.id=r.assignment_id AND original.ticket_id=t.id
+          JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
           JOIN sa_ticket_attempt_limits budget ON budget.ticket_id=t.id
           WHERE opt.desktop_allowed=1 AND r.request_key='manual-create.initial'
             AND r.kind='retry' AND r.state='admitted'
-            AND t.state='running' AND t.active_assignment_id=a.id AND t.revision=r.expected_revision+1
-            AND a.bot_id=o.coordinator_bot_id AND a.attempt=1 AND a.state='running'
+            AND t.state='running' AND a.bot_id=o.coordinator_bot_id AND a.state='running'
+            AND original.bot_id=o.coordinator_bot_id AND original.attempt=1
+            AND ((a.id=original.id AND t.revision=r.expected_revision+1)
+              OR (a.attempt=2 AND original.state='failed' AND t.revision=r.expected_revision+3
+                AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
+                           AND proof.kind='coordinator_continuation_retry_authorized' AND proof.detail=a.id)
+                AND EXISTS(SELECT 1 FROM sa_audit failure WHERE failure.ticket_id=t.id
+                           AND failure.kind='launch_failed' AND failure.detail=original.result)
+                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=original.session_id)))
             AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0 AND m.expires_at>?1
             AND m.allowed_side_effects=0 AND m.allowed_tools='[]' AND o.enabled=1
             AND t.project_id=m.project_id AND m.project_id=o.project_id
@@ -1183,7 +1250,8 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
             AND budget.max_worker_attempts BETWEEN 1 AND 4
             AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
                        AND marker.kind='manual_dispatch_authorized' AND marker.detail=r.id)
-            AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id AND other.id<>a.id)
+            AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
+                           AND other.id<>a.id AND other.id<>original.id)
             AND NOT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests n WHERE n.ticket_id=t.id AND n.state='pending')
             AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
             AND NOT EXISTS(SELECT 1 FROM sa_demand_archives d WHERE d.ticket_id=t.id)

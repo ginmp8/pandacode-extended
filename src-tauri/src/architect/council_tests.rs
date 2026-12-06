@@ -19359,6 +19359,37 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                         ).unwrap(), receipt, "{mode}/{strategy:?}: receipt must be idempotent");
 
 
+                        if mode == "m2" {
+                            // The same numeric score and severity flags do not
+                            // prove this is the report that originally settled.
+                            let reviewer = reviewer_sessions.iter().next().unwrap();
+                            let (message, original): (i64, String) = store.db.query_row(
+                                "SELECT id,content FROM messages WHERE session_id=?1
+                                 AND role='assistant' ORDER BY id DESC LIMIT 1",
+                                [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
+                            ).unwrap();
+                            store.db.execute(
+                                "UPDATE messages SET content=?2 WHERE id=?1",
+                                rusqlite::params![message, "Substituted native report.\nCouncil score: 9.7/10"],
+                            ).unwrap();
+                            assert!(council_requests::read_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).is_err(), "same-score report substitution cannot replay the original receipt");
+                            assert!(council_requests::record_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).is_err(), "same-score substitution cannot mint another terminal receipt");
+                            store.db.execute(
+                                "UPDATE messages SET content=?2 WHERE id=?1",
+                                rusqlite::params![message, original],
+                            ).unwrap();
+                            assert_eq!(council_requests::read_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).unwrap(), receipt, "restoring the original report restores the exact receipt");
+                        }
+
                         // A selected bot's live identity is part of the native
                         // authority, not just its persistent ID or cached score.
                         assert!(council_requests::read_native_terminal(

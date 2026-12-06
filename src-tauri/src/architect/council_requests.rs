@@ -294,6 +294,60 @@ pub(crate) struct CouncilTaskTerminalReceipt {
     pub evidence_sha256: String,
 }
 
+/// The scalar verdict alone cannot distinguish two different native M2 reports
+/// with the same score. Bind the exact terminal review waves to the receipt,
+/// including message identity and full report bytes. Never expose report text.
+/// Historical scalar-only M2 receipts cannot prove their original reports;
+/// they remain stored but must not authorize a new effect.
+fn terminal_evidence_digest(
+    store: &Store, native: &council::CouncilInspection, evidence: &[u8],
+) -> Result<String> {
+    if native.mode != "m2" || !native.verified_pass {
+        return Ok(digest(evidence));
+    }
+    let team = super::load(store, &native.session_id)?
+        .ok_or("council_task_stale: native M2 team disappeared.")?;
+    let config = team.config.council.as_ref()
+        .ok_or("council_task_stale: native M2 policy disappeared.")?;
+    if team.council_since != native.cycle_started_at
+        || team.revision != native.team_revision || config.mode() != "m2"
+    {
+        return Err("council_task_stale: native M2 cycle changed.".into());
+    }
+    let rounds = super::native_reviewer_authority_rounds(config.strategy, native.status.round);
+    let mut pins = Vec::new();
+    for worker in &team.workers {
+        let Some(seat) = worker.council.as_ref() else { continue };
+        if worker.created_at < team.council_since || worker.abandoned
+            || seat.score.is_none() || !rounds.contains(&seat.round)
+        {
+            continue;
+        }
+        if !council::scored_report_is_current_for_boundary(
+            store, &worker.session_id, seat, config.requires_bounded_report(),
+        ) {
+            return Err("council_task_stale: native M2 reviewer report changed.".into());
+        }
+        let (message_id, report): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant'
+             AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1
+                      AND (role IN ('user','coordination') OR (?2 AND role='tool')))
+             ORDER BY id DESC LIMIT 1",
+            params![worker.session_id, config.requires_bounded_report()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| e.to_string())?;
+        pins.push((seat.round, worker.id.clone(), worker.session_id.clone(),
+            message_id, digest(report.as_bytes())));
+    }
+    if pins.len() != rounds.len() * config.reviewer_bot_ids.len() {
+        return Err("council_task_stale: native M2 reviewer proof is incomplete.".into());
+    }
+    pins.sort_unstable();
+    let bound = serde_json::to_vec(&("native-m2-terminal-reports-v1", digest(evidence), pins))
+        .map_err(|e| e.to_string())?;
+    Ok(digest(&bound))
+}
+
 fn current_terminal(
     store: &Store, request_id: &str, delivery_id: &str, session_id: &str,
 ) -> Result<CouncilTaskTerminalReceipt> {
@@ -336,7 +390,7 @@ fn current_terminal(
         team_revision: native.team_revision,
         outcome: outcome.to_owned(),
         lowest_verified_score: lowest,
-        evidence_sha256: digest(&evidence),
+        evidence_sha256: terminal_evidence_digest(store, native, &evidence)?,
     })
 }
 
@@ -372,6 +426,14 @@ pub(crate) fn record_terminal_channel(
 /// Task-scoped read-only terminal receipt. Revalidates live native authority;
 /// a stale request or altered proof cannot become an approval by replay.
 pub(crate) fn read_terminal_channel(
+    store: &Store, request_id: &str, delivery_id: &str, session_id: &str,
+) -> Result<CouncilTaskTerminalReceipt> {
+    native_task_snapshot(store, || read_terminal_channel_in_snapshot(
+        store, request_id, delivery_id, session_id,
+    ))
+}
+
+fn read_terminal_channel_in_snapshot(
     store: &Store, request_id: &str, delivery_id: &str, session_id: &str,
 ) -> Result<CouncilTaskTerminalReceipt> {
     let raw: String = store.db.query_row(
@@ -1521,7 +1583,8 @@ fn native_terminal_expected(
         schema_version: 2, request_id: request_id.to_owned(),
         session_id: session_id.to_owned(), cycle_id: proof.cycle_id.clone(),
         team_revision: proof.team_revision, outcome: "passed".into(),
-        lowest_verified_score: proof.lowest, evidence_sha256: digest(&evidence),
+        lowest_verified_score: proof.lowest,
+        evidence_sha256: terminal_evidence_digest(store, native, &evidence)?,
         project_id: inspected.request.project_id.clone(),
         assignment_key: inspected.request.assignment_key.clone(),
         artifact_sha256: inspected.request.artifact_sha256.clone(),

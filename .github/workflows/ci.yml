@@ -138,6 +138,53 @@ jobs:
           esac
           PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 
+  pandaos-relay-drift:
+    name: PandaOS external relay vendor integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - name: Build the PandaOS relay bundle
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build:selfhost
+      # PandaOS vendors this relay (components/pandacode-host/pandaos-relay.mjs, sha256-pinned in relay.nix). Its own
+      # drift guard, tests/panda-relay/drift.test.mjs, run with PANDACODE_CHECKOUT pointing here, catches this branch's
+      # relay source or bundle drifting from what PandaOS vendors: the bundle built above must be byte-identical, and the
+      # serve flags, admin commands and tunnel paths PandaOS uses must still exist here. The PandaOS revision is pinned
+      # in .github/pandaos-relay-ref (one 40-hex commit, committed here, so the guard always runs); the repository
+      # variable PANDAOS_RELAY_REF overrides it (to check a PandaOS branch before the pin moves). The step never skips:
+      # a missing or malformed pin, a fetch failure or a revision without the drift test fails it.
+      - name: PandaOS relay drift guard (PandaOS tests/panda-relay/drift.test.mjs)
+        id: pandaos_relay_drift
+        env:
+          PANDACODE_REQUIRE_BUNDLE: '1'
+          PANDACODE_CHECKOUT: ${{ github.workspace }}
+          PANDAOS_RELAY_REF: ${{ vars.PANDAOS_RELAY_REF }}
+        run: |
+          set -euo pipefail
+          pin_file=.github/pandaos-relay-ref
+          ref="${PANDAOS_RELAY_REF:-}"
+          if [ -z "$ref" ]; then
+            test -f "$pin_file" || { echo "::error title=PandaOS relay drift guard::$pin_file is missing: commit the PandaOS revision to check against."; exit 1; }
+            ref=$(tr -d '[:space:]' < "$pin_file")
+            printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error title=PandaOS relay drift guard::$pin_file must hold one 40-hex PandaOS commit, got '$ref'."; exit 1; }
+          fi
+          echo "Checking against PandaOS $ref"
+          git init -q "$RUNNER_TEMP/pandaos-relay"
+          cd "$RUNNER_TEMP/pandaos-relay"
+          git remote add origin https://github.com/AICodeKing/pandaos.git
+          git fetch --depth=1 origin "$ref" || { echo "::error title=PandaOS relay drift guard::Could not fetch PandaOS $ref."; exit 1; }
+          git checkout -q FETCH_HEAD
+          test -f tests/panda-relay/drift.test.mjs || { echo "::error title=PandaOS relay drift guard::PandaOS $ref has no tests/panda-relay/drift.test.mjs: move $pin_file to a PandaOS commit that vendors the relay."; exit 1; }
+          node --test tests/panda-relay/drift.test.mjs
+
   pandaos-e2e:
     name: PandaOS Playwright E2E & a11y (${{ matrix.browser }})
     runs-on: ubuntu-latest
@@ -160,40 +207,9 @@ jobs:
         run: |
           npm ci
           npm run build:selfhost
-      # PandaOS vendors this relay (components/pandacode-host/pandaos-relay.mjs, sha256-pinned in relay.nix). Its own
-      # drift guard, tests/panda-relay/drift.test.mjs, run with PANDACODE_CHECKOUT pointing here, catches this branch's
-      # relay source or bundle drifting from what PandaOS vendors: the bundle built above must be byte-identical, and the
-      # serve flags, admin commands and tunnel paths PandaOS uses must still exist here. The PandaOS revision is pinned
-      # in .github/pandaos-relay-ref (one 40-hex commit, committed here, so the guard always runs); the repository
-      # variable PANDAOS_RELAY_REF overrides it (to check a PandaOS branch before the pin moves). The step never skips:
-      # a missing or malformed pin, a fetch failure or a revision without the drift test fails it.
-      - name: PandaOS relay drift guard (PandaOS tests/panda-relay/drift.test.mjs)
-        id: pandaos_relay_drift
-        env:
-          PANDACODE_CHECKOUT: ${{ github.workspace }}
-          PANDAOS_RELAY_REF: ${{ vars.PANDAOS_RELAY_REF }}
-        run: |
-          set -euo pipefail
-          pin_file=.github/pandaos-relay-ref
-          ref="${PANDAOS_RELAY_REF:-}"
-          if [ -z "$ref" ]; then
-            test -f "$pin_file" || { echo "::error title=PandaOS relay drift guard::$pin_file is missing: commit the PandaOS revision to check against."; exit 1; }
-            ref=$(tr -d '[:space:]' < "$pin_file")
-            printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error title=PandaOS relay drift guard::$pin_file must hold one 40-hex PandaOS commit, got '$ref'."; exit 1; }
-          fi
-          echo "Checking against PandaOS $ref"
-          git init -q "$RUNNER_TEMP/pandaos-relay"
-          cd "$RUNNER_TEMP/pandaos-relay"
-          git remote add origin https://github.com/AICodeKing/pandaos.git
-          git fetch --depth=1 origin "$ref" || { echo "::error title=PandaOS relay drift guard::Could not fetch PandaOS $ref."; exit 1; }
-          git checkout -q FETCH_HEAD
-          test -f tests/panda-relay/drift.test.mjs || { echo "::error title=PandaOS relay drift guard::PandaOS $ref has no tests/panda-relay/drift.test.mjs: move $pin_file to a PandaOS commit that vendors the relay."; exit 1; }
-          node --test tests/panda-relay/drift.test.mjs
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
       - name: PandaOS specs (${{ matrix.browser }})
-        # A failed drift guard still fails the job; collect independent browser evidence.
-        if: ${{ !cancelled() && (success() || steps.pandaos_relay_drift.outcome == 'failure') }}
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
         run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1

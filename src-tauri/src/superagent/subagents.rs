@@ -175,7 +175,8 @@ fn node_input_digest(key:&str,worker:&str,objective:&str)->String {
 }
 
 fn stage_spawn(
-    store:&Store,session_id:&str,key:&str,worker_id:&str,objective:&str,
+    store:&Store,session_id:&str,requested_lineage:(&str,&str),
+    key:&str,worker_id:&str,objective:&str,
 )->Result<SubagentNode> {
     let objective=objective.trim();
     if !valid_key(key) || objective.is_empty() ||
@@ -200,6 +201,9 @@ fn stage_spawn(
     };
     let (root,previous_depth)=root_for_parent(store,&parent_ticket_id)?
         .ok_or("Only WorkItem Workers and their authorized descendants may spawn subagents.")?;
+    if parent_ticket_id.as_str()!=requested_lineage.0 || root.as_str()!=requested_lineage.1 {
+        return Err("Subagent request is not bound to the native parent Demand.".into());
+    }
     let settings=policy(store,&root)?.ok_or("Subagent spawning is not authorized for this Demand.")?;
     if settings.revoked || previous_depth>=settings.max_depth {
         return Err("Subagent depth limit reached or root authorization revoked.".into());
@@ -336,18 +340,17 @@ pub(crate) fn host(
             let worker=read("workerBotId")?;
             let key=read("key")?;
             let objective=read("objective")?;
-            let result={
+            let node={
                 let state=app.state::<AppState>();
+                // Match Stop and Council: wait on the fence without shared Store.
+                let _fence=super::effects::lock_shared_dispatch(&state.store)?;
                 let store=state.store.lock().map_err(|e|e.to_string())?;
-                let parent_link=root_for_parent(&store,&parent)?;
-                if parent_link.as_ref().is_none_or(|(actual,_)|actual!=&root) {
-                    return Err("Subagent request is not bound to the native parent Demand.".into());
+                if stopped.load(Ordering::SeqCst) {
+                    return Err("Parent Worker has stopped; subagent admission denied.".into());
                 }
-                let _fence=super::effects::lock_dispatch(&store.path)?;
-                let node=stage_spawn(&store,&session_id,&key,&worker,&objective)?;
-                serde_json::to_value(node).map_err(|e|e.to_string())?
+                stage_spawn(&store,&session_id,(&parent,&root),&key,&worker,&objective)?
             };
-            Ok(result)
+            serde_json::to_value(node).map_err(|e|e.to_string())
         })
     });
     Ok(Some(ToolHost {tools:vec![spec],handler,approval_tools:HashSet::new()}))

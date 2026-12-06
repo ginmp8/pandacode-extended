@@ -223,10 +223,10 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
     };
     let admitted={
         let state=app.state::<AppState>();
+        let _fence=superagent::effects::lock_shared_dispatch(&state.store)?;
         let agents=state.agents.lock().map_err(|e|e.to_string())?;
         let active=agents.keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
-        let _fence=superagent::effects::lock_dispatch(&store.path)?;
         let src=events::source(&store,&item.source_id)?;
         if src.policy_revision!=item.source_revision || src.repository!=item.repository ||
             active_grant(&store,&src,storage::now())?.is_none() ||

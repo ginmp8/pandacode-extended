@@ -147,6 +147,13 @@ pub(crate) fn lock_dispatch(database_path: &Path) -> Result<DispatchFence> {
     lock_dispatch_before_wait(database_path, || {})
 }
 
+/// Acquire the dispatch fence without retaining the shared Store while waiting.
+/// Call before taking agents or Store guards; callers must revalidate after acquisition.
+pub(crate) fn lock_shared_dispatch(shared: &std::sync::Mutex<Store>) -> Result<DispatchFence> {
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    lock_dispatch(&path)
+}
+
 pub(crate) fn lock_dispatch_before_wait(
     database_path: &Path,
     before_wait: impl FnOnce(),
@@ -1633,6 +1640,28 @@ mod tests {
             "The Ticket, revision, mandate, or active worker no longer permits this effect."
         );
         assert!(!has_exact_grant(&store, &intent).unwrap());
+    }
+
+    #[test]
+    fn shared_dispatch_wait_does_not_hold_store() {
+        let (store, _) = fixture();
+        let fence = lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(std::sync::Mutex::new(store));
+        let worker_store = Arc::clone(&shared);
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            observe_next_dispatch_fence_waiting(move || {
+                waiting_tx.send(()).unwrap();
+            });
+            let _fence = lock_shared_dispatch(&worker_store).unwrap();
+            let _store = worker_store.lock().unwrap();
+        });
+        let waiting = waiting_rx.recv_timeout(Duration::from_secs(5));
+        let store_available = shared.try_lock().is_ok();
+        drop(fence);
+        worker.join().unwrap();
+        waiting.expect("scheduler did not wait behind the dispatch fence");
+        assert!(store_available, "scheduler retained Store while waiting for the fence");
     }
 
     #[test]

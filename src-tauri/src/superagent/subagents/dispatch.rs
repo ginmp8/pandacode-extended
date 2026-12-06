@@ -217,8 +217,8 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     if crate::feature_controls::get().bots_paused{return Ok(0)}
     let candidates={
         let state=app.state::<AppState>();
+        let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        let _fence=super::super::effects::lock_dispatch(&store.path)?;
         reconcile(&store)?;
         ready(&store)?
     };
@@ -226,10 +226,10 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     for item in candidates.into_iter().take(8) {
         let candidate={
             let state=app.state::<AppState>();
+            let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
             let agents=state.agents.lock().map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
-            let _fence=super::super::effects::lock_dispatch(&store.path)?;
             let pending:bool=store.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sa_subagent_nodes
                  WHERE id=?1 AND state='pending' AND child_ticket_id IS NULL)",

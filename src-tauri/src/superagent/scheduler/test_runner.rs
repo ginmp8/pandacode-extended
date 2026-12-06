@@ -1111,7 +1111,7 @@ fn execute(job:&Reserved)->Outcome {
             diagnostic:failure_diagnostic(&output.stdout.bytes,&output.stderr.bytes),
         },
         Err(_)=>Outcome{state:"uncertain",code:None,stdout:blank.clone(),stderr:blank,
-            category:"process_cancelled_or_uncertain",diagnostic:"not_executed".into()},
+            category:"process_cancelled_or_uncertain",diagnostic:"execution_uncertain".into()},
     }
 }
 
@@ -1450,8 +1450,8 @@ fn settle(store:&Store,job:&Reserved,result:Outcome)->Result<()> {
 pub(super) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     let reserved={
         let state=app.state::<AppState>();
+        let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        let _fence=super::super::effects::lock_dispatch(&store.path)?;
         reserve(&store)?
     };
     let Some(job)=reserved else {return Ok(0)};
@@ -1462,11 +1462,11 @@ pub(super) async fn advance(app:&tauri::AppHandle)->Result<usize> {
             // Settle as uncertain under the native fence; no process replay.
             let blank=digest(b"");
             Outcome {state:"uncertain",code:None,stdout:blank.clone(),stderr:blank,
-                category:"native_test_join_failed",diagnostic:"not_executed".into()}
+                category:"native_test_join_failed",diagnostic:"execution_uncertain".into()}
         });
     let state=app.state::<AppState>();
+    let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    let _fence=super::super::effects::lock_dispatch(&store.path)?;
     settle(&store,&job,outcome)?;
     Ok(1)
 }

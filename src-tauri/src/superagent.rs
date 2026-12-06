@@ -58,8 +58,7 @@ pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
             if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 break;
             }
-            // Lock ordering matches admission: running agents first, then Store.
-            // Stop revoked or expired sessions on the next bounded tick.
+            // Snapshot running IDs and release Agents before the dispatch fence.
             let running_sessions = match state.agents.lock() {
                 Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
                 Err(error) => {
@@ -67,17 +66,9 @@ pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
                     continue;
                 }
             };
-            let cancellations = match state.store.lock() {
-                Ok(store) => crate::superagent::watchdog_expired_assignments(
-                    &store, crate::storage::now(),
-                ).and_then(|expired| {
-                    let revoked = crate::superagent::headless_cancelled_assignments(
-                        &store, &running_sessions,
-                    )?;
-                    Ok(expired.into_iter().chain(revoked).collect::<std::collections::BTreeSet<_>>())
-                }),
-                Err(error) => Err(error.to_string()),
-            };
+            let cancellations = desktop_watchdog_cancellations(
+                &state.store, &running_sessions, storage::now(), || {},
+            );
             match cancellations {
                 Ok(sessions) => for session_id in sessions {
                     println!("desktop: stopping revoked or expired SuperAgent assignment {session_id}");
@@ -91,6 +82,21 @@ pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
             }
         }
     });
+}
+
+/// Match desktop Stop and Council: wait for the native fence without the shared Store.
+fn desktop_watchdog_cancellations(
+    shared: &std::sync::Mutex<Store>,
+    running_sessions: &[String],
+    now: i64,
+    before_wait: impl FnOnce(),
+) -> Result<std::collections::BTreeSet<String>> {
+    let path = shared.lock().map_err(|error| error.to_string())?.path.clone();
+    let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+    let store = shared.lock().map_err(|error| error.to_string())?;
+    let expired = watchdog_expired_assignments_locked(&store, now, &fence)?;
+    let revoked = headless_cancelled_assignments(&store, running_sessions)?;
+    Ok(expired.into_iter().chain(revoked).collect())
 }
 
 pub(crate) const CHANNEL: &str = "superagent";
@@ -3041,8 +3047,15 @@ pub(crate) fn headless_cancelled_assignments(
     Ok(cancelled)
 }
 
-pub(crate) fn watchdog_expired_assignments(store: &Store, now: i64) -> Result<Vec<String>> {
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
+#[cfg(test)]
+fn watchdog_expired_assignments(store: &Store, now: i64) -> Result<Vec<String>> {
+    let fence = effects::lock_dispatch(&store.path)?;
+    watchdog_expired_assignments_locked(store, now, &fence)
+}
+
+fn watchdog_expired_assignments_locked(
+    store: &Store, now: i64, _fence: &effects::DispatchFence,
+) -> Result<Vec<String>> {
     let expired = {
         let mut stmt = store.db.prepare(
             "SELECT a.id,a.ticket_id,a.session_id,t.revision,
@@ -8418,6 +8431,55 @@ mod tests {
         assert!(!listed.contains("Private task objective"));
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, before.revision);
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+    }
+
+    #[test]
+    fn desktop_watchdog_waits_for_dispatch_fence_without_holding_shared_store() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Expire a desktop assignment while Council owns the fence",
+            "desktop-watchdog-fence-order", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let started_at = 10_000_i64;
+        store.db.execute(
+            "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+            params![ticket.id, started_at],
+        ).unwrap();
+        let now = started_at + MAX_ASSIGNMENT_RUN_MS;
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let watchdog_store = Arc::clone(&shared);
+        let running = [session.clone()];
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let watchdog = std::thread::spawn(move || {
+            desktop_watchdog_cancellations(&watchdog_store, &running, now, || {
+                waiting_tx.send(()).unwrap();
+            })
+        });
+
+        let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let store_available = observed_wait && shared.try_lock().is_ok();
+        // Unblock the waiter before asserting, including on the old lock order.
+        drop(fence);
+        let cancelled = watchdog.join().unwrap().unwrap();
+        assert!(observed_wait, "watchdog must wait on the actual dispatch fence");
+        assert!(store_available, "watchdog must not hold Store while waiting for the fence");
+        assert_eq!(cancelled, std::collections::BTreeSet::from([session]));
+        assert!(desktop_watchdog_cancellations(&shared, &[], now + 1, || {}).unwrap().is_empty());
+        let store = shared.lock().unwrap();
+        let interrupted = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(interrupted.state, "interrupted");
+        assert_eq!(interrupted.revision, ticket.revision + 1);
+        assert!(interrupted.active_assignment_id.is_none());
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(history(&store, &ticket.id, 10).unwrap()
+            .iter().filter(|entry| entry.kind == "watchdog_interrupted").count(), 1);
     }
 
     #[test]

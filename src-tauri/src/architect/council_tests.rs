@@ -2127,13 +2127,14 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
 fn selected_parallel_native_file_receipts_gate_finish_and_terminal_replay() {
     crate::providers::with_test_executable_override("codex", || {
         let (state, sid) = state_fixture();
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("proof.json");
+        let directory = std::env::temp_dir().join(format!("native-council-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("proof.json");
         let original = b"{\"feature\":\"enabled\"}\n";
         let changed = b"{\"feature\":\"enabled\",\"extra\":true}\n";
         std::fs::write(&file, original).unwrap();
         let artifact = format!("{:x}", sha2::Sha256::digest(original));
-        let checkout = directory.path().to_string_lossy().into_owned();
+        let checkout = directory.to_string_lossy().into_owned();
         let criteria = [
             ("text-proof", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string())),
             ("json-proof", "File valid JSON: proof.json", "reviewed_file_json_valid", None),
@@ -2243,6 +2244,9 @@ fn selected_parallel_native_file_receipts_gate_finish_and_terminal_replay() {
         std::fs::write(&file, original).unwrap();
         assert_eq!(council_requests::read_native_terminal(&store, &sid, &project,
             "file-task", &artifact, &request.request_id).unwrap(), receipt);
+        drop(store);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
     });
 }
 

@@ -208,7 +208,7 @@ interface TicketDetails {
   coordinatorPlanProposal?: {assignmentId:string;ticketRevision:number;planJson:string;proposalSha256:string};
   coordinatorPlanReviewRequired?: boolean | null;
   council?: CouncilObservation | null;
-  finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent';
+  finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent' | 'read_only_change_observed';
   unresolvedExternalEffects?: number;
 }
 function multiWorkerPlan(detail: TicketDetails | null): boolean {
@@ -901,7 +901,9 @@ let demandArchived = false;
         ' · Tools: ' + safe(ticketDetails.mandate.allowedTools.join(', ') || 'none') + '</dd>' +
         '<dt>Expires</dt><dd>' + safe(new Date(ticketDetails.mandate.expiresAt).toLocaleString()) + '</dd>' +
         '<dt>Finalization</dt><dd id="sa-finalization-blocked">' +
-        (ticketDetails.finalizationGate === 'council_required'
+        (ticketDetails.finalizationGate === 'read_only_change_observed'
+          ? 'Blocked: native file change observed in a read-only Assignment; inspect the original task chat.'
+          : ticketDetails.finalizationGate === 'council_required'
           ? 'Blocked: native Council task review required; no verified task-bound approval.'
           : ticketDetails.finalizationGate === 'assignment_inconsistent'
             ? 'Blocked: native Assignment is unsettled; recover it before accepting.'
@@ -1532,7 +1534,8 @@ let demandArchived = false;
             (ticketDetails?.ticket.id === ticket.id &&
             (ticketDetails.finalizationGate === 'council_required' ||
              ticketDetails.finalizationGate === 'effects_unresolved' ||
-             ticketDetails.finalizationGate === 'assignment_inconsistent')
+             ticketDetails.finalizationGate === 'assignment_inconsistent' ||
+             ticketDetails.finalizationGate === 'read_only_change_observed')
               ? ' disabled aria-describedby="sa-finalization-blocked"' : '') +
             '>Accept evidence</button>' +
             '<button type="button" data-sa-reject="' + safe(ticket.id) + '">Reject evidence</button>' : '') +
@@ -1814,7 +1817,8 @@ let demandArchived = false;
             (ticketDetails?.ticket.id === ticket.id &&
             (ticketDetails.finalizationGate === 'council_required' ||
              ticketDetails.finalizationGate === 'effects_unresolved' ||
-             ticketDetails.finalizationGate === 'assignment_inconsistent')
+             ticketDetails.finalizationGate === 'assignment_inconsistent' ||
+             ticketDetails.finalizationGate === 'read_only_change_observed')
               ? ' disabled aria-describedby="sa-finalization-blocked"' : '') +
             '>Accept evidence</button>' +
           '<button type="button" data-sa-reject="' + safe(ticket.id) + '">Reject evidence</button></li>'
@@ -2998,6 +3002,7 @@ let demandArchived = false;
         if (snapshot.finalizationGate === 'council_required' ||
             snapshot.finalizationGate === 'effects_unresolved' ||
             snapshot.finalizationGate === 'assignment_inconsistent' ||
+            snapshot.finalizationGate === 'read_only_change_observed' ||
             snapshot.finalizationGate === 'not_pending') {
           throw new Error('Native finalization gate blocks human acceptance; inspect the Demand.');
         }
@@ -4260,6 +4265,7 @@ let demandArchived = false;
         if (fresh.finalizationGate === 'council_required' ||
             fresh.finalizationGate === 'effects_unresolved' ||
             fresh.finalizationGate === 'assignment_inconsistent' ||
+            fresh.finalizationGate === 'read_only_change_observed' ||
             fresh.finalizationGate === 'not_pending') {
           throw new Error('Native finalization gate changed; acceptance denied.');
         }

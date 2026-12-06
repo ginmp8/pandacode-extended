@@ -1230,7 +1230,9 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         .find(|attempt| attempt.state == "finished"
             && attempt.result == ticket.evidence)
         .map(|attempt| attempt.session_id.as_str()).unwrap_or_default();
-    let finalization_gate = if !matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review") {
+    let finalization_gate = if has_native_read_only_changes(store, ticket_id)? {
+        "read_only_change_observed"
+    } else if !matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review") {
         "not_pending"
     } else if has_unsettled_assignment(store, &ticket)? {
         "assignment_inconsistent"
@@ -5779,10 +5781,24 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
         tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&task_id])
             .map_err(|e| e.to_string())?;
     }
+    let observed_read_only_change = has_native_read_only_changes(store, &task_id)?;
+    if observed_read_only_change {
+        // Preserve the original native change capture in its task session.
+        // Never promote it into an authorized edit, or let a subsequent
+        // retry inherit the read-only Mandate after an unexpected change.
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&task_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'read_only_change_observed',
+               'Native turn tracker observed a file change in a read-only Assignment; Mandate revoked; inspect the original task chat',?2)",
+            params![task_id,now],
+        ).map_err(|e| e.to_string())?;
+    }
     let unresolved_effects = quarantine_assignment_effects(&tx, &task_id, now)?;
     // A provider response is not remote reconciliation. Do not stage its
     // result for approval or Coordinator dispatch while any effect is unknown.
-    let authorized = authorized && unique_running && !unresolved_effects;
+    let authorized = authorized && unique_running && !unresolved_effects && !observed_read_only_change;
     // A Worker can lose its immutable budget between admission and callback.
     // Check even successful or ordinary (non-plan) responses; they must not
     // become trusted evidence or a final human-accepted result.
@@ -5945,6 +5961,9 @@ fn accept_with_pause(
     }
     if has_unsettled_assignment(store, &ticket)? {
         return Err("SuperAgent has an unsettled native Assignment; recover it before accepting.".into());
+    }
+    if has_native_read_only_changes(store, ticket_id)? {
+        return Err("Native file change observed in a read-only Assignment; acceptance denied.".into());
     }
     if !read_only_mandate_scope_current(store, ticket_id, storage::now())? {
         return Err("Mandate expired, was revoked or revised; acceptance denied.".into());
@@ -8091,6 +8110,21 @@ fn retry_blocked_with_request(
 /// Common immutable read-only scope fence for admission, provider settlement,
 /// human acceptance and recovery inspection. It does not grant tools, attest
 /// evidence or replace phase-specific session, role, lease and revision checks.
+/// Native change captures are persisted by the existing turn tracker, not
+/// inferred from a Worker response or a dirty checkout. A confirmed change
+/// in a read-only task is a policy incident, not a successful deliverable.
+/// No capture does not prove that the provider made no other changes.
+fn has_native_read_only_changes(store: &Store, ticket_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a
+         JOIN turn_changes c ON c.session_id=a.session_id AND c.created_at>=a.created_at
+         WHERE a.ticket_id=?1 AND json_extract(c.summary,'$.attributed')=1
+           AND json_type(c.summary,'$.files')='array'
+           AND json_array_length(c.summary,'$.files')>0)",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 fn read_only_mandate_scope_current(store: &Store, ticket_id: &str, now: i64) -> Result<bool> {
     let issuer: Option<String> = store.db.query_row(
         "SELECT m.authorization_id FROM sa_mandates m
@@ -8112,7 +8146,8 @@ fn read_only_mandate_scope_current(store: &Store, ticket_id: &str, now: i64) -> 
     // historical read-only Ticket eligible for the compatibility fallback.
     // SQLite trim() defaults to ASCII spaces. Match the native provider's
     // Rust whitespace semantics at every boundary, including late callbacks.
-    Ok(issuer.is_some_and(|value| !value.trim().is_empty()))
+    Ok(issuer.is_some_and(|value| !value.trim().is_empty())
+        && !has_native_read_only_changes(store, ticket_id)?)
 }
 
 fn manual_dispatch_mandate_current(
@@ -20096,6 +20131,112 @@ mod tests {
             assert_eq!(assignments(&store, &task.id, 20).unwrap()[0].state, "finished");
             assert!(!on_run_finished(&store, &sid, true, "Late result").unwrap());
         }
+    }
+
+    // Use the actual filesystem tracker and native persistence, not model
+    // text or synthetic SQL pretending that a provider modified a file.
+    fn record_observed_fixture_write(store: &Store, session: &str, root: &std::path::Path) {
+        let cache = root.parent().unwrap().join("captures");
+        let file = root.join("proof.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        let mut tracker = crate::turn_changes::Tracker::start(root.to_path_buf(), cache);
+        let tool_event = |status: &str| crate::providers::AgentEvent {
+            session_id: session.into(), kind: "tool".into(), text: String::new(),
+            request_id: None, data: None,
+            tool: Some(crate::providers::ToolActivity {
+                id: "fixture-write".into(), name: "Write".into(), status: status.into(),
+                input: String::new(), output: String::new(),
+                write_paths: Some(vec!["proof.txt".into()]),
+            }),
+        };
+        tracker.observe(&tool_event("running"));
+        std::fs::write(&file, "after\n").unwrap();
+        tracker.observe(&tool_event("completed"));
+        let capture = tracker.finish().unwrap();
+        assert!(capture.summary.attributed);
+        assert_eq!(capture.summary.files.len(), 1);
+        assert_eq!(capture.summary.files[0].path, "proof.txt");
+        assert!(capture.details[0].patch.contains("+after"));
+        crate::turn_changes::persist(store, session, capture).unwrap();
+    }
+
+    #[test]
+    fn native_read_only_change_capture_fences_settlement_and_late_acceptance() {
+        for late in [false, true] {
+            let mut store = fixture();
+            let base = std::env::temp_dir().join(format!("sa-change-proof-{}", storage::id()));
+            let root = base.join("checkout");
+            std::fs::create_dir_all(&root).unwrap();
+            store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+                [root.to_string_lossy().as_ref()]).unwrap();
+            let cfg = enabled(&store);
+            let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
+            record_observed_fixture_write(&store, &ordinary.id, &root);
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Inspect scoped checkout", "observed-change", false,
+            ).unwrap();
+            assert!(started);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(!has_native_read_only_changes(&store, &ticket.id).unwrap());
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            if late {
+                assert!(on_run_finished(&store, &session, true, "Advisory result").unwrap());
+                assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+            }
+            record_observed_fixture_write(&store, &session, &root);
+            assert!(has_native_read_only_changes(&store, &ticket.id).unwrap());
+            if !late {
+                assert!(read_only_policy(&store, &session).is_err());
+                assert!(on_run_finished(&store, &session, true, "Claimed success").unwrap());
+                assert!(!on_run_finished(&store, &session, true, "Duplicate").unwrap());
+                let blocked = get_ticket(&store, &ticket.id).unwrap();
+                assert_eq!(blocked.state, "blocked");
+                assert!(blocked.evidence.is_none());
+                assert!(mandate(&store, &ticket.id).unwrap().revoked);
+                assert_eq!(history(&store, &ticket.id, 20).unwrap().iter()
+                    .filter(|entry| entry.kind == "read_only_change_observed").count(), 1);
+            }
+            let current = get_ticket(&store, &ticket.id).unwrap();
+            assert!(accept(&store, &ticket.id, current.revision).is_err());
+            assert_eq!(ticket_snapshot(&store, &ticket.id, 20).unwrap().finalization_gate,
+                "read_only_change_observed");
+            let path = store.path.clone();
+            drop(store);
+            let reopened = Store::open_read_only(&path).unwrap();
+            assert!(has_native_read_only_changes(&reopened, &ticket.id).unwrap());
+            assert_eq!(ticket_snapshot(&reopened, &ticket.id, 20).unwrap().finalization_gate,
+                "read_only_change_observed");
+            drop(reopened);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_coordinator_observed_change_cannot_queue_worker_continuation() {
+        let mut store = fixture();
+        let base = std::env::temp_dir().join(format!("sa-coordinator-change-{}", storage::id()));
+        let root = base.join("checkout");
+        std::fs::create_dir_all(&root).unwrap();
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [root.to_string_lossy().as_ref()]).unwrap();
+        let cfg = enabled(&store);
+        let input = QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+            request_key: "coordinator-change-proof".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+            max_duration_minutes: None, continue_after_coordinator: true,
+        };
+        let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+        let initial = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+        prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        record_observed_fixture_write(&store, &session, &root);
+        assert!(on_run_finished(&store, &session, true, "Dispatch worker").unwrap());
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "blocked");
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

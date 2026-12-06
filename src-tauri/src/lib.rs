@@ -1091,7 +1091,7 @@ fn persist_turn_changes(
     sid: &str,
     capture: turn_changes::Captured,
     last_write: i64,
-) {
+) -> Result<()> {
     let change_id = capture.summary.id.clone();
     match store
         .lock()
@@ -1105,6 +1105,7 @@ fn persist_turn_changes(
             let mut e = event(sid, "turn_changes", "");
             e.data = Some(serde_json::json!({"messageId":message_id,"turnChanges":summary}));
             let _ = app.emit("agent-event", e);
+            Ok(())
         }
         Err(error) => {
             let _ = app.emit(
@@ -1115,6 +1116,7 @@ fn persist_turn_changes(
                     &format!("Changes could not be saved: {error}"),
                 ),
             );
+            Err(error)
         }
     }
 }
@@ -2453,7 +2455,11 @@ async fn launch_operation_admitted(
                             })
                     });
                     if let Some((capture, last_write)) = capture {
-                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write);
+                        if let Err(error) = persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write) {
+                            if superagent_session {
+                                if let Ok(mut slot) = errors_sink.lock() { *slot = Some(error); }
+                            }
+                        }
                     }
                 }
             }
@@ -2625,7 +2631,11 @@ async fn launch_operation_admitted(
             })
             .await
             {
-                persist_turn_changes(&app, &store, &session_id, capture, last_write);
+                if let Err(error) = persist_turn_changes(&app, &store, &session_id, capture, last_write) {
+                    if superagent_session {
+                        if let Ok(mut slot) = persistence_error.lock() { *slot = Some(error); }
+                    }
+                }
             }
         }
         if cloud {

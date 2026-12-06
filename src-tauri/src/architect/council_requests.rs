@@ -127,15 +127,18 @@ fn request_for(scope: &ChannelScope, delivery_id: &str, config: &CouncilConfig, 
 pub(crate) fn admit_channel(store: &Store, delivery_id: &str) -> Result<CouncilTaskReviewRequest> {
     let scope = channel_scope(store, delivery_id)?;
     let (config, fresh, _) = frozen_config(store, &scope.session_id)?;
-    let existing: Option<String> = store.db.query_row(
-        "SELECT context_json FROM extended_council_task_requests WHERE delivery_id=?1",
-        [delivery_id], |row| row.get(0),
+    let existing: Option<(String, String, String)> = store.db.query_row(
+        "SELECT request_id,session_id,context_json FROM extended_council_task_requests WHERE delivery_id=?1",
+        [delivery_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(|e| e.to_string())?;
     let candidate = request_for(&scope, delivery_id, &config, storage::id())?;
-    if let Some(raw) = existing {
+    if let Some((issued_id, issued_session, raw)) = existing {
         let previous: CouncilTaskReviewRequest = serde_json::from_str(&raw)
             .map_err(|_| "council_task_denied: stored request is invalid.")?;
-        let same = previous == CouncilTaskReviewRequest { request_id: previous.request_id.clone(), ..candidate };
+        // Idempotent admission must also authenticate the indexed ownership,
+        // not just a matching JSON copy of the original request.
+        let same = issued_id == previous.request_id && issued_session == scope.session_id
+            && previous == CouncilTaskReviewRequest { request_id: issued_id, ..candidate };
         return if same { Ok(previous) } else {
             Err("council_task_conflict: this delivery was already admitted with different authority or evidence.".into())
         };

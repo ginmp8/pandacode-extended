@@ -19316,6 +19316,37 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                         json!({"summary":"Native independent reviewer callbacks finished"}),
                         &std::sync::atomic::AtomicBool::new(false),
                     );
+                    // A terminal receipt must authenticate the report that
+                    // settled the native callback, not whichever report happens
+                    // to have the same score at first receipt issuance.
+                    if mode == "m2" && round == waves {
+                        assert_eq!(settlement.as_ref().unwrap().0["completed"], true);
+                        let store = state.store.lock().unwrap();
+                        let reviewer = reviewer_sessions.iter().next().unwrap();
+                        let (message, original): (i64, String) = store.db.query_row(
+                            "SELECT id,content FROM messages WHERE session_id=?1
+                             AND role='assistant' ORDER BY id DESC LIMIT 1",
+                            [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
+                        ).unwrap();
+                        store.db.execute(
+                            "UPDATE messages SET content=?2 WHERE id=?1",
+                            rusqlite::params![message, "Replacement before first receipt.\nCouncil score: 9.7/10"],
+                        ).unwrap();
+                        let substituted = council_requests::record_native_terminal(
+                            &store, &sid, &project, "root-matrix-task",
+                            &artifact, &request.request_id,
+                        );
+                        store.db.execute(
+                            "UPDATE messages SET content=?2 WHERE id=?1",
+                            rusqlite::params![message, original],
+                        ).unwrap();
+                        assert!(substituted.is_err(),
+                            "{mode}/{strategy:?}: a same-score replacement after callback cannot mint the first receipt");
+                        assert!(council_requests::read_native_terminal(
+                            &store, &sid, &project, "root-matrix-task",
+                            &artifact, &request.request_id,
+                        ).is_err(), "a rejected replacement must not persist terminal authority");
+                    }
                     let terminal = {
                         let store = state.store.lock().unwrap();
                         council_requests::record_native_terminal(

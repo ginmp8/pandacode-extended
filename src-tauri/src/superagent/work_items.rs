@@ -1582,8 +1582,10 @@ mod headless_tests {
         // The accepted bytes are still present, but a restored Assignment
         // now claims another bot. Historical evidence must retain its
         // immutable Worker authority even when the final item is independent.
+        // Use a non-Coordinator identity to exercise the WorkItem fence, not
+        // the earlier Coordinator provenance guard.
         store.db.execute(
-            "UPDATE sa_assignments SET bot_id='router' WHERE session_id=?1", [&first_session],
+            "UPDATE sa_assignments SET bot_id='unselected' WHERE session_id=?1", [&first_session],
         ).unwrap();
         assert!(superagent::accepted_work_item_evidence(&store, &ticket.id, &accepted_item.id)
             .unwrap().is_none());
@@ -1814,7 +1816,7 @@ mod headless_tests {
 
         // A matching digest cannot authorize an Assignment whose historical
         // Worker identity no longer matches the immutable native receipt.
-        store.db.execute("UPDATE sa_assignments SET bot_id='router' WHERE id=?1", [root_attempt]).unwrap();
+        store.db.execute("UPDATE sa_assignments SET bot_id='unselected' WHERE id=?1", [root_attempt]).unwrap();
         assert!(superagent::next_work_item(&store, &ticket.id).is_err());
         assert!(superagent::retry_blocked_at_revision(
             &mut store, &ticket.id, blocked.revision, false,
@@ -1829,7 +1831,7 @@ mod headless_tests {
         let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
         assert!(superagent::on_run_finished(&store, &session, true, "Verification evidence").unwrap());
         let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
-        store.db.execute("UPDATE sa_assignments SET bot_id='router' WHERE id=?1", [root_attempt]).unwrap();
+        store.db.execute("UPDATE sa_assignments SET bot_id='unselected' WHERE id=?1", [root_attempt]).unwrap();
         assert!(superagent::accept(&store, &ticket.id, waiting.revision).unwrap_err()
             .contains("WorkItem dependency has no correlated native evidence"));
         assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);

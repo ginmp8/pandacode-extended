@@ -329,8 +329,9 @@ pub struct TeamSnapshot {
     /// reviewers and writers before it belong to an earlier cycle and do not count.
     #[serde(default)]
     pub council_since: i64,
-    /// Host-owned report identity captured by the original M2 native callback.
+    /// Host-owned report identity captured by the original M2 or nested leaf callback.
     /// Persisted with the score, never reconstructed from later transcript text.
+    /// Retain the existing serialized field name for compatibility.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     native_m2_report_pins: std::collections::BTreeMap<String, council_requests::NativeM2ReportPin>,
     /// The newest changed-file record of any team conversation this cycle (`council::changed_at`),
@@ -4531,13 +4532,13 @@ fn completed_with_agents(
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
-                        let pin_m2_report = root_report_boundary.is_none()
-                            && team.config.council.as_ref().is_some_and(|config| config.mode() == "m2")
-                            && team.workers[index].council.is_some();
-                        // A settled M2 callback has one immutable report identity.
+                        let pin_native_report = team.workers[index].council.is_some()
+                            && (root_report_boundary.is_some()
+                                || team.config.council.as_ref().is_some_and(|config| config.mode() == "m2"));
+                        // A settled selected or nested leaf callback has one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
-                        if pin_m2_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)
+                        if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)
                             || !unsettled(&team.workers[index].status)
                             || team.workers[index].created_at < team.council_since)
                         {
@@ -4624,7 +4625,7 @@ fn completed_with_agents(
                             seat.reported_severe_finding = reported_severe_finding && seat.score.is_some();
                             seat.reported_conflict = reported_conflict && seat.score.is_some();
                         }
-                        if pin_m2_report && worker.council.as_ref().is_some_and(|seat| seat.score.is_some()) {
+                        if pin_native_report && worker.council.as_ref().is_some_and(|seat| seat.score.is_some()) {
                             match council_requests::native_m2_report_pin(
                                 &store, team.council_since, worker, bounded_report,
                             ) {

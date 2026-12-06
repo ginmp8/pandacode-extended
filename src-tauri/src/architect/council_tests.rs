@@ -13885,6 +13885,27 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
     }
     let store = state.store.lock().unwrap();
     let root = load(&store, &sid).unwrap().unwrap();
+    // All native leaf callbacks settled, but no child receipt has been issued.
+    // A same-score replacement before first consolidation must not establish
+    // a new evidence identity or a composite root seat.
+    let child_id = child_council::inspect(&store, &root).unwrap()[0].child_session_id.clone();
+    let child = load(&store, &child_id).unwrap().unwrap();
+    let (report_id, original): (i64, String) = store.db.query_row(
+        "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+        [&child.workers[0].session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let replacement = original.replace("Independent review observation", "Replacement observation");
+    assert_ne!(replacement, original);
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![report_id, replacement]).unwrap();
+    child_council::admit_leaves(&store, &root).unwrap();
+    assert_eq!(store.db.query_row(
+        "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND worker_id=?2 AND kind IN ('council_child_receipt','council_parent_seat')",
+        rusqlite::params![sid, child_id], |row| row.get::<_, i64>(0),
+    ).unwrap(), 0, "a replacement with the same numeric score cannot establish first child evidence");
+    assert!(child_council::verified_parent_seats(&store, &root).unwrap().is_none());
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![report_id, original]).unwrap();
     assert!(child_council::admit_leaves(&store, &root).unwrap());
     let inspected = child_council::inspect(&store, &root).unwrap();
     assert_eq!(inspected.len(), 2);

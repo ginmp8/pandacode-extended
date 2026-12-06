@@ -1429,6 +1429,22 @@ fn child_report_pin(store: &Store, leaf: &Worker) -> Option<VerifiedChildReportP
     })
 }
 
+/// A child receipt can only consolidate the exact report captured when the
+/// native leaf callback settled. A transcript read at consolidation is not
+/// proof of the original callback, even when its score is unchanged.
+fn callback_bound_child_report_pin(
+    store: &Store, child: &TeamSnapshot, leaf: &Worker,
+) -> Option<VerifiedChildReportPin> {
+    // Every nested root mode uses the bounded native report contract.
+    let current = super::council_requests::native_m2_report_pin(
+        store, child.council_since, leaf, true,
+    ).ok()?;
+    if child.native_m2_report_pins.get(&leaf.id) != Some(&current) {
+        return None;
+    }
+    child_report_pin(store, leaf)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerifiedChildReceipt {
@@ -1690,7 +1706,7 @@ fn verified_receipt(
         });
     }
     let Some(report_pins) = first.workers.iter()
-        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+        .map(|leaf| callback_bound_child_report_pin(store, child, leaf)).collect::<Option<Vec<_>>>()
     else { return Ok(None) };
     Ok(Some(VerifiedChildReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
@@ -1777,7 +1793,7 @@ fn escalation_receipt_key(root: &TeamSnapshot, bot_id: &str) -> String {
 fn first_wave_report_pins(store: &Store, child: &TeamSnapshot) -> Result<Vec<VerifiedChildReportPin>> {
     child.workers.iter().filter(|leaf|
         leaf.council.as_ref().is_some_and(|seat| seat.round == 1)
-    ).map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+    ).map(|leaf| callback_bound_child_report_pin(store, child, leaf)).collect::<Option<Vec<_>>>()
         .filter(|pins| !pins.is_empty())
         .ok_or_else(|| "child_council_stale: S2 trigger report pin cannot be derived.".into())
 }
@@ -2021,7 +2037,7 @@ fn escalation_receipt(
         });
     }
     let Some(report_pins) = fresh.iter()
-        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+        .map(|leaf| callback_bound_child_report_pin(store, child, leaf)).collect::<Option<Vec<_>>>()
     else { return Ok(None) };
     Ok(Some(VerifiedChildReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
@@ -2201,7 +2217,7 @@ fn challenge_receipt(
         });
     }
     let Some(report_pins) = challengers.iter()
-        .map(|leaf| child_report_pin(store, leaf)).collect::<Option<Vec<_>>>()
+        .map(|leaf| callback_bound_child_report_pin(store, child, leaf)).collect::<Option<Vec<_>>>()
     else { return Ok(None) };
     Ok(Some(VerifiedChildChallengeReceipt {
         root_cycle_id: record.root_cycle_id.clone(),
@@ -3024,6 +3040,9 @@ fn require_s3_child_phase_one_reports(store: &Store, child: &TeamSnapshot) -> Re
             return Err("S3 child challenge handoff requires current native reviewer authority.".into());
         }
         super::council::bounded_s3_report(store, &leaf.session_id, seat)?;
+        if callback_bound_child_report_pin(store, child, leaf).is_none() {
+            return Err("S3 child challenge handoff rejected changed leaf report evidence.".into());
+        }
     }
     Ok(())
 }
@@ -4135,6 +4154,7 @@ fn authenticated_first_wave_s2_triggers(
             || !super::council::scored_report_is_current_for_boundary(store, &leaf.session_id, seat, config.requires_bounded_report())
             || seat.reported_severe_finding != native_severe
             || seat.reported_conflict != native_conflict
+            || callback_bound_child_report_pin(store, child, leaf).is_none()
             || binding.validate(child, leaf).is_err()
             || reviewer_security::validate_recorded_authority(store, &child.session_id, binding).is_err()
         {

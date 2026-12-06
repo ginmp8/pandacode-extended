@@ -872,6 +872,74 @@ pub(crate) fn headless_accept_coordinator_plan(
     serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())
 }
 
+/// A lost Desktop confirmation response must not force a second plan or
+/// dispatch. Recover only the original, immutable confirmation identity;
+/// this branch reads current receipt state without restoring any authority.
+fn replay_desktop_coordinator_confirmation(
+    store: &Store, tx: &rusqlite::Transaction<'_>, ticket_id: &str,
+    expected_revision: i64, request_key: &str,
+    (assignment_id, proposal_sha256): (&str, &str), continue_on_failure: bool,
+) -> Result<Option<serde_json::Value>> {
+    let key = super::headless_dispatch::combined_plan_key(request_key)?;
+    let prior: Option<(String, i64)> = tx.query_row(
+        "SELECT id,expected_revision FROM sa_headless_dispatch_requests
+         WHERE ticket_id=?1 AND request_key=?2",
+        params![ticket_id, &key], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((request_id, dispatch_revision)) = prior else { return Ok(None); };
+    let request = super::headless_dispatch::existing_combined_plan(
+        store, tx, ticket_id, dispatch_revision, &key, true, continue_on_failure,
+    )?.ok_or("Original Desktop dispatch receipt is unavailable.")?;
+    let mut stmt = tx.prepare(
+        "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='coordinator_proposal_confirmed'
+         AND CASE WHEN json_valid(detail) THEN
+             json_extract(detail,'$.dispatchRequestId')=?2 ELSE 0 END LIMIT 2",
+    ).map_err(|e| e.to_string())?;
+    let records = stmt.query_map(params![ticket_id, &request_id], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    if records.len() != 1 {
+        return Err("Original Coordinator confirmation receipt is missing or ambiguous.".into());
+    }
+    let receipt: serde_json::Value = serde_json::from_str(&records[0])
+        .map_err(|e| e.to_string())?;
+    if request.id != request_id
+        || receipt["assignmentId"].as_str() != Some(assignment_id)
+        || receipt["proposalSha256"].as_str() != Some(proposal_sha256)
+        || receipt["ticketRevision"].as_i64() != Some(expected_revision)
+        || receipt["desktop"].as_bool() != Some(true)
+        || receipt["continueOnFailure"].as_bool() != Some(continue_on_failure)
+    {
+        return Err("Coordinator confirmation key is bound to another authorization.".into());
+    }
+    // Historical receipts without this ordered membership cannot prove the
+    // exact response, so retain their previous fail-closed behavior.
+    let item_ids: Vec<String> = serde_json::from_value(receipt["itemIds"].clone())
+        .map_err(|_| "Original confirmation item identities are unavailable; inspect the Demand.")?;
+    if item_ids.is_empty() || item_ids.len() > 16
+        || expected_revision.checked_add(item_ids.len() as i64) != Some(dispatch_revision)
+    {
+        return Err("Original Coordinator confirmation receipt has invalid item identities.".into());
+    }
+    let (items, truncated) = list(store, ticket_id, 100)?;
+    if truncated {
+        return Err("Original confirmation exceeds the native WorkItem inspection limit.".into());
+    }
+    let mut by_id: std::collections::HashMap<_, _> =
+        items.into_iter().map(|item| (item.id.clone(), item)).collect();
+    let mut ordered = Vec::with_capacity(item_ids.len());
+    for id in item_ids {
+        ordered.push(by_id.remove(&id).ok_or(
+            "Original confirmed WorkItem is missing or duplicated; inspect the Demand.",
+        )?);
+    }
+    Ok(Some(serde_json::json!({
+        "items": ordered, "dispatchRequest": request, "continueOnFailure": continue_on_failure,
+        "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
+        "grantIssued": false, "externalEffectReplayed": false, "replayed": true,
+    })))
+}
+
 /// Desktop and detached callers share the same native proposal and revision
 /// checks. Host and continuation authority remain explicit, not inferred.
 pub(super) fn accept_coordinator_plan(
@@ -882,6 +950,17 @@ pub(super) fn accept_coordinator_plan(
     let tx = rusqlite::Transaction::new_unchecked(
         &store.db, rusqlite::TransactionBehavior::Immediate,
     ).map_err(|e| e.to_string())?;
+    // The exact Desktop replay only reads a previously committed receipt.
+    // A different key/identity still requires a fresh current proposal.
+    if desktop {
+        if let Some(receipt) = replay_desktop_coordinator_confirmation(
+            store, &tx, ticket_id, expected_revision, request_key,
+            (assignment_id, proposal_sha256), continue_on_failure,
+        )? {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(receipt);
+        }
+    }
     let ticket = super::get_ticket(store, ticket_id)?;
     if ticket.revision != expected_revision {
         return Err("Coordinator proposal revision changed; inspect the current Demand.".into());
@@ -905,13 +984,14 @@ pub(super) fn accept_coordinator_plan(
             "assignmentId": assignment_id, "ticketRevision": expected_revision,
             "proposalSha256": proposal_sha256, "dispatchRequestId": &request.id,
             "desktop": desktop, "continueOnFailure": continue_on_failure,
+            "itemIds": items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
         }).to_string(), storage::now()],
     ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "items": items, "dispatchRequest": request, "continueOnFailure": continue_on_failure,
         "humanAcceptanceStillRequired": true, "providerDispatchedByCommand": false,
-        "grantIssued": false, "externalEffectReplayed": false,
+        "grantIssued": false, "externalEffectReplayed": false, "replayed": false,
     }))
 }
 

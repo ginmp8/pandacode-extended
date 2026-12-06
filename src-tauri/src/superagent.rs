@@ -22318,7 +22318,26 @@ mod tests {
             [&request.id], |row| row.get(0),
         ).unwrap();
         assert!(desktop);
-        assert!(confirm(revision, &proposal.assignment_id, &proposal.proposal_sha256).is_err());
+        let confirmed_revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        let audit_count = history(&store, &ticket.id, 100).unwrap().len();
+        let replay = confirm(revision, &proposal.assignment_id, &proposal.proposal_sha256).unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["items"], result["items"]);
+        assert_eq!(replay["dispatchRequest"], result["dispatchRequest"]);
+        assert_eq!(replay["grantIssued"], false);
+        assert_eq!(replay["providerDispatchedByCommand"], false);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, confirmed_revision);
+        assert_eq!(history(&store, &ticket.id, 100).unwrap().len(), audit_count);
+        assert!(confirm(revision - 1, &proposal.assignment_id, &proposal.proposal_sha256).is_err());
+        assert!(confirm(revision, "wrong-assignment", &proposal.proposal_sha256).is_err());
+        assert!(confirm(revision, &proposal.assignment_id, &"0".repeat(64)).is_err());
+        assert!(work_items::accept_coordinator_plan(&store, &ticket.id, revision,
+            "desktop-confirm", &proposal.assignment_id, &proposal.proposal_sha256,
+            (true, false)).is_err());
+        assert!(work_items::accept_coordinator_plan(&store, &ticket.id, revision,
+            "different-key", &proposal.assignment_id, &proposal.proposal_sha256,
+            (true, true)).is_err());
+        assert_eq!(headless_dispatch::next_pending(&store).unwrap().unwrap().id, request.id);
         assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
         let audit: String = store.db.query_row(
             "SELECT detail FROM sa_audit WHERE ticket_id=?1 AND kind='coordinator_proposal_confirmed'",
@@ -22328,6 +22347,25 @@ mod tests {
         assert_eq!(receipt["proposalSha256"], proposal.proposal_sha256);
         assert_eq!(receipt["desktop"], true);
         assert_eq!(receipt["continueOnFailure"], true);
+        assert_eq!(receipt["itemIds"][0], result["items"][0]["id"]);
+
+        // After explicit revocation and reopening the same database, replay
+        // may report the original receipt but cannot authorize another run.
+        let (stopped, _) = stop(&store, &ticket.id).unwrap();
+        let path = store.path.clone();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let replay = work_items::accept_coordinator_plan(
+            &reopened, &ticket.id, revision, "desktop-confirm", &proposal.assignment_id,
+            &proposal.proposal_sha256, (true, true),
+        ).unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["dispatchRequest"]["id"], request.id);
+        assert_eq!(replay["dispatchRequest"]["state"], "rejected");
+        assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().revision, stopped.revision);
+        assert!(mandate(&reopened, &ticket.id).unwrap().revoked);
+        assert_eq!(assignments(&reopened, &ticket.id, 10).unwrap().len(), 1);
+        assert!(headless_dispatch::next_pending(&reopened).unwrap().is_none());
     }
 
     #[test]

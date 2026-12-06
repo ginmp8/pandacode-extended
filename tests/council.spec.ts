@@ -913,29 +913,29 @@ for (const used of [25, 30]) test(`at ${used} used rounds there is no empty Rais
   await expect(panel(page)).toHaveCount(0);
 });
 
-test('the tray button is settings only: no score badge, a cue dot when asking or settled', async ({ page }) => {
-  await open(page, '/?council');
-  await expect(button(page).locator('b')).toHaveCount(0);
-  await expect(button(page)).toHaveAccessibleName('Council: Round 2 of 10 · reviewing');
-  await expect(button(page).locator('.council-glyph')).toHaveAttribute('data-cue','');
-  const dot = () => button(page).locator('.council-glyph').evaluate(node => {
-    const marker = getComputedStyle(node, '::after');
-    // "normal" and "none" are both unrendered CSS content values.
-    // Require the six-pixel cue itself, not merely a non-"none" style.
-    return marker.content === '""' && marker.width === '6px' && marker.height === '6px';
+// Each case exercises a cold preview boot. Four independent navigations in a
+// single 60-second test can exhaust the deadline on loaded CI runners before
+// the final assertion even runs. Keep every state and the rendered cue oracle.
+for (const scenario of [
+  { state: 'reviewing', url: '/?council', name: 'Council: Round 2 of 10 · reviewing', cue: false },
+  { state: 'asking', url: '/?council=asking', name: 'Council needs you', cue: true },
+  { state: 'passed', url: '/?council=passed', name: /^Council: Passed/, cue: true },
+  { state: 'accepted', url: '/?council=accepted', name: /^Council: Accepted/, cue: false },
+]) {
+  test(`the tray button is settings only: no score badge, cue dot in ${scenario.state}`, async ({ page }) => {
+    await open(page, scenario.url);
+    await expect(button(page).locator('b')).toHaveCount(0);
+    await expect(button(page)).toHaveAccessibleName(scenario.name);
+    const glyph = button(page).locator('.council-glyph');
+    if (!scenario.cue) await expect(glyph).toHaveAttribute('data-cue','');
+    await expect.poll(() => glyph.evaluate(node => {
+      const marker = getComputedStyle(node, '::after');
+      // "normal" and "none" are both unrendered CSS content values.
+      // Require the six-pixel cue itself, not merely a non-"none" style.
+      return marker.content === '""' && marker.width === '6px' && marker.height === '6px';
+    })).toBe(scenario.cue);
   });
-  await expect.poll(dot).toBe(false);
-  await open(page, '/?council=asking');
-  await expect(button(page)).toHaveAccessibleName('Council needs you');
-  await expect.poll(dot).toBe(true);
-  await open(page, '/?council=passed');
-  await expect(button(page)).toHaveAccessibleName(/^Council: Passed/);
-  await expect.poll(dot).toBe(true);
-  await open(page, '/?council=accepted');
-  await expect(button(page)).toHaveAccessibleName(/^Council: Accepted/);
-  await expect(button(page).locator('.council-glyph')).toHaveAttribute('data-cue','');
-  await expect.poll(dot).toBe(false);
-});
+}
 
 test('in the thread, reviewers are ordinary worker rows with their verdict as status', async ({ page }) => {
   await open(page, '/?council=fixing');

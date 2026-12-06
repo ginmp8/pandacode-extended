@@ -173,6 +173,10 @@ impl Subagents {
             .min()
             .map(|at| at + self.interval)
     }
+    pub(super) fn has_observed_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
     pub(super) fn observe_tools(
         &mut self,
         events: &[AgentEvent],
@@ -626,6 +630,40 @@ mod tests {
             "receiverThreadIds":[id],"prompt":"Review the code","agentsStates":{id:{"status":"running","message":null}}
         }}})).unwrap()
     }
+    #[test]
+    fn native_superagent_rejects_ungranted_provider_children() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        let frames = [
+            ("codex", json!({"method":"item/started","params":{"threadId":"root","turnId":"turn-root","item":{"type":"collabAgentToolCall","id":"spawn-call","tool":"spawnAgent","receiverThreadIds":[]}}})),
+            ("codex", json!({"method":"thread/started","params":{"thread":{"id":"child","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"root"}}}}}})),
+            ("claude", json!({"type":"assistant","message":{"id":"parent","content":[{"type":"tool_use","id":"agent","name":"Agent","input":{"prompt":"Private child objective"}}]}})),
+            ("claude", json!({"type":"control_request","request_id":"child-permission","parent_tool_use_id":"child","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo test"}}})),
+            ("kimi", json!({"method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"turn/agent","title":"Agent: explore","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"{\"subagent_type\":\"explore\",\"prompt\":\"Find files\"}"}}]}}})),
+        ];
+        for (provider, frame) in frames {
+            let mut native = protocol(provider);
+            native.native_superagent = true;
+            native.config.reviewer_boundary = true;
+            native.config.mode = "plan".into();
+            native.config.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+            assert_eq!(native.receive(frame).err().as_deref(), Some(NATIVE_SUBAGENT_DENIED), "{provider}");
+            assert!(native.flush_subagents(true).events.is_empty());
+            assert_eq!(native.receive(json!({})).err().as_deref(), Some(NATIVE_SUBAGENT_DENIED));
+        }
+
+        let mut native = protocol("claude");
+        native.native_superagent = true;
+        native.config.reviewer_boundary = true;
+        native.config.mode = "plan".into();
+        native.config.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+        assert!(native.receive(json!({"type":"assistant","message":{"id":"parent","content":[{"type":"text","text":"Agent and spawnAgent are tool names."}]}})).is_ok());
+
+        // Ordinary bot sessions retain the existing native child activity path.
+        let mut ordinary = protocol("codex");
+        let started = spawn(&mut ordinary, "child");
+        assert_eq!(snapshot(&started, "child").status, "running");
+    }
+
     #[test]
     fn claude_children_stream_text_and_work_independently_from_parent() {
         let mut p = protocol("claude");

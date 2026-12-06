@@ -1443,9 +1443,14 @@ struct Protocol {
     mode_note: Option<String>,
     claude_input_tokens: Option<u64>,
     claude_output_tokens: u64,
+    // Set only by the guarded native launch path, never by provider metadata.
+    native_superagent: bool,
     subagents: Option<subagents::Subagents>,
     goals: goals::Runtime,
 }
+
+const NATIVE_SUBAGENT_DENIED: &str =
+    "policy_unsupported: native SuperAgent subagent delegation is not authorized.";
 
 fn string(value: &Value, key: &str) -> String {
     value
@@ -1571,6 +1576,7 @@ impl Protocol {
             mode_note: None,
             claude_input_tokens: None,
             claude_output_tokens: 0,
+            native_superagent: false,
             subagents: Some(subagents::Subagents::default()),
             goals: goals::Runtime::default(),
         }
@@ -2098,6 +2104,29 @@ impl Protocol {
         }
     }
     fn receive(&mut self, mut value: Value) -> Result<Step, String> {
+        if self.native_superagent {
+            // There is no native task-owned descendant grant or join contract yet.
+            // Reject explicit spawn attempts even before a child ID is allocated,
+            // and child permission requests before the ordinary approval gate.
+            let params = &value["params"];
+            let item = &params["item"];
+            let owner = params["threadId"].as_str().unwrap_or_default();
+            let current_turn = self.turn_id.is_empty()
+                || params["turnId"].as_str().is_none_or(|turn| turn.is_empty() || turn == self.turn_id.as_str());
+            let codex_spawn = self.config.provider == "codex"
+                && matches!(value["method"].as_str(), Some("item/started" | "item/completed"))
+                && (owner.is_empty() || owner == self.remote_id.as_str())
+                && current_turn
+                && item["type"] == "collabAgentToolCall" && item["tool"] == "spawnAgent";
+            let claude_child = matches!(self.config.provider.as_str(), "claude" | "glm" | "mimo")
+                && value["parent_tool_use_id"].as_str().is_some_and(|id| !id.is_empty())
+                && matches!(value["type"].as_str(), Some("stream_event" | "assistant" | "user" | "control_request"));
+            if self.subagents.is_none() || codex_spawn || claude_child {
+                // Keep the failure sticky and never flush ungranted child transcripts.
+                self.subagents = None;
+                return Err(NATIVE_SUBAGENT_DENIED.into());
+            }
+        }
         if self.config.reviewer_boundary {
             let method = value.get("method").and_then(Value::as_str).unwrap_or_default();
             let codex_permission = matches!(
@@ -2145,6 +2174,11 @@ impl Protocol {
         };
         if let Ok(step) = &mut result {
             subagents.observe_tools(&step.events, None, &self.config);
+            if self.native_superagent && subagents.has_observed_children() {
+                // The receive loop terminates through native process cleanup.
+                // Do not publish child activity or settle a parent as successful.
+                return Err(NATIVE_SUBAGENT_DENIED.into());
+            }
             step.events.extend(subagents.flush(self));
         }
         self.subagents = Some(subagents);
@@ -3914,7 +3948,8 @@ async fn run_process_with_tools_guarded(
     native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     enforce_reviewer_policy(&config, host.is_some())?;
-    if native_launch.is_some()
+    let native_superagent = native_launch.is_some();
+    if native_superagent
         && (!config.reviewer_boundary || config.reviewer_policy.as_ref()
             != Some(&crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly))
     {
@@ -4048,6 +4083,7 @@ async fn run_process_with_tools_guarded(
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;
     let mut stderr_task = StderrReader(tokio::spawn(read_stderr(stderr)));
     let mut protocol = Protocol::new(config);
+    protocol.native_superagent = native_superagent;
     if crate::cloud_agents::transport::is_cloud(&protocol.config.session_id) {
         protocol.claude_over_cloud();
     }

@@ -1,5 +1,11 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-06 — Atomic side-thread and cloud CLI candidate
+
+- [x] Verify the pinned upstream side-thread handoff and preserve the Extended delayed-slash and concurrent-read regressions; execute twelve isolated checks of verified production excerpts.
+- [x] Retain the cloud credential-transfer entry guard and import upstream missing-CLI regression.
+- [ ] Execute exact-candidate browser and native checks, including terminal Changes, reordered history, and credential control On/Off; resolve external PandaOS integrity independently. No release approval.
+
 ## 2026-12-04 — Mobile dependency follow-up
 
 - [x] Identify the exact parent audit advisory and documented cross-spawn 7.x success result; statically verify the targeted manifest and six lock records without unrelated dependency changes.

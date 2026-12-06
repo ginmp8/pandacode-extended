@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-06 — Current exact-parent CI and side-thread acceptance
+
+[PR CI 47695427003](https://github.com/ginmp8/pandacode-extended/actions/runs/47695427003) for `2977fea3a7aaa3d4ef681215f99aeef47a936be3` passed Chromium, WebKit, TypeScript/unit/website and Linux Rust at initial inspection. The external PandaOS strict bundle-equality test still fails, with external HEAD matching its pin; no guard changed. The new side-thread handoff and cloud CLI candidate requires fresh exact-SHA browser/native checks. Prior intermittent queue and picker failures are not conclusively resolved by a single passing run. Twelve isolated Node checks passed; see the parity contract.
+
 ## 2026-12-06 — Current compilation and external integrity acceptance
 
 Exact parent [PR CI 47682803515](https://github.com/ginmp8/pandacode-extended/actions/runs/47682803515) reports Rust E0308 in `web_server.rs` after the Colab/AXe reconciliation. The slice-based repair preserves the 42 desktop-only commands; Rust and ONNX CI must confirm it. Composer context readout isolated tests passed 7/7; native and browser validation are pending. The separate external PandaOS bundle check still fails with unchanged external pin. No tests or security gates relaxed; app baseline 0.3.172 remains unchanged.

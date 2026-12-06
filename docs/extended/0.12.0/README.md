@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-06 — Atomic /btw handoff and cloud CLI discovery (candidate)
+
+Restore the upstream atomic saved/live side-thread handoff and terminal Changes-row deduplication. Preserve the Extended delayed-slash session binding and concurrent session/history reads; defer the visual swap until both are ready. Import the two upstream browser regressions without deleting existing ones. Reconcile cloud GitHub CLI discovery through the existing tool resolver; retain the credential-transfer Settings guard before any local or remote credential work. The native missing-CLI regression is imported, not run. Twelve isolated Node cases on verified production excerpts passed; full browser, native and release suites remain unexecuted locally. App baseline 0.3.172 and planned Extended 0.12.0 DRAFT are unchanged.
+
 ## 2026-12-06 — Desktop command compilation repair and inherited context counter
 
 Repair the desktop-only IPC command count mismatch using the upstream slice; preserve all 42 command blocks and the default-deny allowlist. Restore the live composer context counter (including accessible counts and unknown capacity) while preserving Extended queue resume. Seven isolated Node checks and strict excerpt compilation passed; integrated Rust and Playwright acceptance remain pending. The external PandaOS bundle integrity failure remains open. See the upstream parity contract for pinned evidence. App baseline 0.3.172 and Extended 0.12.0 DRAFT remain unchanged.

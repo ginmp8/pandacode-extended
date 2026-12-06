@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-06 — Cloud GitHub CLI discovery
+
+Reconcile upstream optional GitHub CLI discovery with the Extended cloud credential-transfer control. Off still refuses at entry before any local-home read, sandbox access or credential work; On uses the existing host tool resolver and preserves the optional no-CLI behavior. The upstream missing-CLI regression is imported; native On/Off and transfer behavior are not executed locally. No secret values were read or transferred during reconciliation.
+
 ## Update checks: asynchronous mode changes (2026-12-04)
 
 A scheduled application-update check waiting on native readiness now revalidates the current mode before initiating the release request. Switching Off prevents an unstarted background request; explicit checks remain available, including joining an already scheduled check. Automatic/Notify behavior remains available when enabled. Six focused actual-module tests passed with mocked browser/native boundaries; full CI and live network behavior remain unverified for this change.

@@ -164,9 +164,15 @@ pub(crate) fn admit_channel(store: &Store, delivery_id: &str) -> Result<CouncilT
         // not just a matching JSON copy of the original request.
         let same = issued_id == previous.request_id && issued_session == scope.session_id
             && previous == CouncilTaskReviewRequest { request_id: issued_id, ..candidate };
-        return if same { Ok(previous) } else {
-            Err("council_task_conflict: this delivery was already admitted with different authority or evidence.".into())
-        };
+        if !same {
+            return Err("council_task_conflict: this delivery was already admitted with different authority or evidence.".into());
+        }
+        return validated_channel_request(store, &previous.request_id, delivery_id, &scope.session_id);
+    }
+    // Even an unstarted team cannot mint a replacement identity after its
+    // original admission was lost. The independent v46 marker survives loss.
+    if channel_request_required(store, delivery_id)? {
+        return Err("council_task_denied: admitted native request is missing.".into());
     }
     if !fresh {
         return Err("council_task_denied: a review cannot be admitted after its native cycle started.".into());

@@ -164,6 +164,34 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
     assert_eq!(first_request.session_id, first_session);
     assert_eq!(second_request.session_id, second_session);
     assert_eq!(crate::architect::council_requests::admit_channel(&f.store, &first_id).unwrap(), first_request);
+    // Losing a request before the first turn must not allow a new request ID
+    // to be issued for the already admitted delivery, even with a fresh team.
+    let (request_json, request_created_at): (String, i64) = f.store.db.query_row(
+        "SELECT context_json,created_at FROM extended_council_task_requests WHERE delivery_id=?1",
+        [&first_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    f.store.db.execute(
+        "DELETE FROM extended_council_task_requests WHERE delivery_id=?1", [&first_id],
+    ).unwrap();
+    assert!(crate::architect::council_requests::channel_request_required(&f.store, &first_id).unwrap());
+    for _ in 0..2 {
+        assert!(crate::architect::council_requests::admit_channel(&f.store, &first_id)
+            .unwrap_err().contains("admitted native request is missing"));
+    }
+    let replacement_count: i64 = f.store.db.query_row(
+        "SELECT COUNT(*) FROM extended_council_task_requests WHERE delivery_id=?1",
+        [&first_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(replacement_count, 0);
+    assert!(!crate::architect::council_requests::channel_request_is_current(
+        &f.store, &first_id, &first_session));
+    assert_eq!(crate::architect::council_requests::admit_channel(&f.store, &second_id).unwrap(), second_request);
+    f.store.db.execute(
+        "INSERT INTO extended_council_task_requests(request_id,delivery_id,session_id,context_json,created_at)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![first_request.request_id,first_id,first_session,request_json,request_created_at],
+    ).unwrap();
+    assert_eq!(crate::architect::council_requests::admit_channel(&f.store, &first_id).unwrap(), first_request);
     // A Channel review request is bound to the actual native Council cycle,
     // not merely to the objective and policy. A forged or stale revision may
     // neither expose a different generation nor be reported as current.
@@ -178,6 +206,8 @@ fn council_channel_deliveries_use_distinct_native_tasks_and_never_touch_desktop_
         &f.store, &first_request.request_id, &first_id, &first_session,
     ).unwrap_err();
     assert!(stale.contains("council_task_stale"), "{stale}");
+    assert!(crate::architect::council_requests::admit_channel(&f.store, &first_id)
+        .unwrap_err().contains("council_task_stale"), "admission replay cannot return stale authority");
     f.store.db.execute(
         "UPDATE extended_channel_council_deliveries SET artifact_revision='0' WHERE delivery_id=?1",
         [&first_id],

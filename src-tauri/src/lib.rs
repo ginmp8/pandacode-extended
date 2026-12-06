@@ -2550,11 +2550,13 @@ async fn launch_operation_admitted(
         } else if superagent_session {
             let launch_store = store.clone();
             let launch_stopped = stopped.clone();
+            let launch_app = app.clone();
             let original_session = config.session_id.clone();
             let original_cwd = config.cwd.clone();
             let guard: providers::NativeLaunchGuard = Box::new(move |command, actual| {
                 let db = launch_store.lock().map_err(|e| e.to_string())?;
                 if launch_stopped.load(Ordering::SeqCst)
+                    || launch_app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0
                     || actual.session_id != original_session
                     || actual.cwd != providers::external_path(&original_cwd)
                     || crate::cloud_agents::transport::is_cloud(&actual.session_id)
@@ -2570,8 +2572,9 @@ async fn launch_operation_admitted(
                 // reservation through the synchronous spawn. Detached
                 // revocation must linearize before admission or after spawn.
                 superagent::with_prepared_provider_launch(&db, &actual, || {
-                    if launch_stopped.load(Ordering::SeqCst) {
-                        return Err("policy_unsupported: native SuperAgent launch was stopped.".into());
+                    if launch_stopped.load(Ordering::SeqCst)
+                        || launch_app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
+                        return Err("policy_unsupported: native SuperAgent launch was stopped or the desktop is shutting down.".into());
                     }
                     providers::spawn_provider_process(command, &actual.provider)
                 })

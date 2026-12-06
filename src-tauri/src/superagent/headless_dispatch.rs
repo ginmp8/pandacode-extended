@@ -196,9 +196,9 @@ fn coordinator_continuation_key(
          JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
          JOIN sa_orchestrations o ON o.id=t.orchestration_id
          JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
-         LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
          JOIN sa_assignments a ON a.id=initial.assignment_id AND a.ticket_id=t.id
-         WHERE t.id=?1 AND (desktop.request_id IS NOT NULL)=opt.desktop_allowed
+         WHERE t.id=?1 AND opt.desktop_allowed=1
            AND initial.request_key='manual-create.initial' AND initial.state='admitted'
            AND initial.expected_revision+2=?2 AND a.bot_id=o.coordinator_bot_id
            AND a.attempt=1 AND a.state='finished' AND length(trim(a.result))>0
@@ -1556,11 +1556,11 @@ pub(super) fn pending_batch(store: &Store) -> Result<Vec<DispatchRequest>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
-/// Desktop consumes only dispatches explicitly authorized on Desktop. The CLI
-/// retains its existing serve-only semantics. A later serve host may continue
-/// an explicitly authorized Desktop dispatch through the same native CAS.
+/// Desktop consumes only dispatches explicitly authorized on Desktop.
+/// A serve process cannot consume any SuperAgent intent. The unfiltered
+/// branch remains for historical native receipt inspection/tests.
 pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<DispatchRequest>> {
-    if globally_paused(store)? { return Ok(Vec::new()); }
+    if crate::headless::active() || globally_paused(store)? { return Ok(Vec::new()); }
     if !desktop_only { return pending_batch(store); }
     let mut stmt = store.db.prepare(&format!(
         "{SELECT} WHERE state='pending' AND (

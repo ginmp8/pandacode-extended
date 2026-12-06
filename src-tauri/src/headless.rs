@@ -3291,6 +3291,12 @@ mod tests {
         let store = crate::storage::Store::open(&dir.join("kingcode.sqlite3")).unwrap();
         let error = crate::superagent::guard_dispatch_origin(&store, "missing", true).unwrap_err();
         assert!(error.contains("desktop-only"));
+        let error = crate::superagent::headless_queue_demand(
+            &store.path, "missing-team", "Inspect checkout", "blocked-serve",
+        ).unwrap_err();
+        assert!(error.contains("desktop-only"));
+        let count: i64 = store.db.query_row("SELECT COUNT(*) FROM sa_tickets", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

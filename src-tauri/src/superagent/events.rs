@@ -1295,12 +1295,13 @@ fn next_background_linked_pr_check(
     ).optional().map_err(|e| e.to_string())
 }
 
-/// One bounded, explicitly enabled Observe pass per interval, shared by
-/// desktop and live serve. The current native policy and authenticated GitHub
+/// One bounded, explicitly enabled Observe pass per interval in the desktop.
+/// The current native policy and authenticated GitHub
 /// identity are checked again at every source request and receipt transaction.
 /// Failed/Off/revoked sources cannot admit work, and the cursor advances in
 /// memory even on failure so a broken source does not starve another Team.
 pub(crate) fn start_observe_subscriptions(app: tauri::AppHandle) {
+    if crate::headless::active() { return; }
     tauri::async_runtime::spawn(async move {
         let mut after: Option<(i64, String)> = None;
         let mut after_check: Option<(String, String)> = None;

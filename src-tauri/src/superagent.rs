@@ -4405,6 +4405,7 @@ fn admit_role_with_observed_issue(
     busy: bool, options: ManualAdmissionOptions<'_>,
     intake: (Option<&events::ObservedIssueSelection>, ObservedDispatch),
 ) -> Result<(Ticket, bool)> {
+    require_desktop_execution()?;
     let (selection, dispatch_observed) = intake;
     let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true) | ObservedDispatch::ManualServe(_, _, true));
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision,
@@ -10086,7 +10087,7 @@ mod tests {
     }
 
     #[test]
-    fn serve_coordinator_continuation_preserves_host_authority_and_survives_restart() {
+    fn historical_serve_coordinator_receipt_cannot_continue_on_desktop_or_restart() {
         let mut store = fixture();
         let cfg = enabled(&store);
         let policy = (cfg.policy_revision, Some(1), Some(15));
@@ -10112,26 +10113,26 @@ mod tests {
         let queued = get_ticket(&store, id).unwrap();
         assert_eq!(queued.state, "queued");
         assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
-        let requests = headless_dispatch::pending_for_host(&store, false).unwrap();
-        assert_eq!(requests.len(), 1);
-        let request = requests[0].clone();
-        assert!(request.request_key.starts_with("coordinator-next."));
+        // This fixture simulates a pre-correction CLI-origin receipt. The
+        // historical authorization remains immutable but cannot create an
+        // automatic continuation under the current desktop-only policy.
+        assert!(headless_dispatch::pending_for_host(&store, false).unwrap().is_empty());
+        assert!(headless_dispatch::coordinator_continuation_opted_in(&store, id).unwrap());
+        assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+        let paused: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='coordinator_continuation_paused'",
+            [id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(paused, 1);
+        assert!(!on_run_finished(&store, &session, true, "Duplicate callback").unwrap());
         let path = store.path.clone();
         drop(store);
-        let mut store = Store::open(&path).unwrap();
+        let store = Store::open(&path).unwrap();
         assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
-        assert_eq!(headless_dispatch::pending_for_host(&store, false).unwrap()[0].id, request.id);
-        let (running, _, recipient, _) = prepare_coordinated_worker_with_request(
-            &mut store, id, queued.revision, false, Some(&request)).unwrap();
-        assert_eq!(recipient, "worker");
-        assert_eq!(running.state, "running");
-        assert!(prepare_coordinated_worker_with_request(
-            &mut store, id, queued.revision, false, Some(&request)).is_err());
-        let worker = assignment_session(&store, id).unwrap().unwrap();
-        assert!(read_only_policy(&store, &worker).unwrap().is_some());
+        assert!(headless_dispatch::pending_for_host(&store, false).unwrap().is_empty());
+        assert_eq!(assignments(&store, id, 10).unwrap().len(), 1);
+        assert!(headless_dispatch::coordinator_continuation_opted_in(&store, id).unwrap());
         assert!(!mandate(&store, id).unwrap().allowed_side_effects);
-        assert!(on_run_finished(&store, &worker, true, "Worker evidence").unwrap());
-        assert_eq!(get_ticket(&store, id).unwrap().state, "waiting_approval");
     }
 
     #[test]

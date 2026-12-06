@@ -4332,8 +4332,39 @@ pub(crate) fn guard_run_admission(
     Ok(())
 }
 
+#[cfg(test)]
 fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
+    let fence = effects::lock_dispatch(&store.path)?;
+    let ticket = get_ticket(store, ticket_id)?;
+    let assignment_id = ticket.active_assignment_id.as_deref()
+        .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
+    fail_launch_locked(store, ticket_id, assignment_id, reason, &fence)
+}
+
+/// Bind failure settlement to the actual admitted attempt, not the current
+/// assignment of a potentially retried Ticket. Never wait holding shared Store.
+fn fail_launch_from_shared_store(
+    shared: &std::sync::Mutex<Store>, ticket: &Ticket, reason: &str,
+) -> Result<()> {
+    fail_launch_with_lock_observer(shared, ticket, reason, || {})
+}
+
+fn fail_launch_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, ticket: &Ticket, reason: &str,
+    before_wait: impl FnOnce(),
+) -> Result<()> {
+    let assignment_id = ticket.active_assignment_id.as_deref()
+        .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    fail_launch_locked(&store, &ticket.id, assignment_id, reason, &fence)
+}
+
+fn fail_launch_locked(
+    store: &Store, ticket_id: &str, expected_assignment_id: &str, reason: &str,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<()> {
     // A failed gateway launch must release the worker lease, change the ticket
     // and retain its audit receipt atomically. An audit/storage failure cannot
     // leave a partially failed assignment or silently permit a second worker.
@@ -4343,8 +4374,8 @@ fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
     let assignment = tx.execute(
         "UPDATE sa_assignments SET state='failed',updated_at=?2,result=?3
          WHERE id=(SELECT active_assignment_id FROM sa_tickets
-                   WHERE id=?1 AND state='running') AND state='running'",
-        params![ticket_id, now, &detail],
+                   WHERE id=?1 AND state='running') AND state='running' AND id=?4",
+        params![ticket_id, now, &detail, expected_assignment_id],
     ).map_err(|e| e.to_string())?;
     if assignment != 1 {
         return Err("SuperAgent launch failure no longer owns an active assignment.".into());
@@ -5596,7 +5627,7 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
         },
     ).await;
     if let Err(error) = delivered {
-        if let Ok(store)=state.store.lock() { let _=fail_launch(&store,&ticket.id,&error); }
+        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
         return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -5934,7 +5965,7 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
         trusted: true, image_ids: None, moodboard_ids: None,
     }).await;
     if let Err(error) = delivered {
-        if let Ok(store) = state.store.lock() { let _ = fail_launch(&store,&ticket.id,&error); }
+        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
         return Err(format!("Coordinator dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e|e.to_string())?;
@@ -5966,7 +5997,7 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
         trusted: true, image_ids: None, moodboard_ids: None,
     }).await;
     if let Err(error) = delivered {
-        if let Ok(store) = state.store.lock() { let _ = fail_launch(&store,&ticket.id,&error); }
+        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
         return Err(format!("Worker dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e|e.to_string())?;
@@ -6044,7 +6075,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
         moodboard_ids: None,
     }).await;
     if let Err(error) = delivered {
-        if let Ok(store) = state.store.lock() { let _ = fail_launch(&store,&ticket.id,&error); }
+        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
         return Err(format!("Scoped worker dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -6112,7 +6143,7 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
         moodboard_ids: None,
     }).await;
     if let Err(error)=delivered {
-        if let Ok(store)=state.store.lock() { let _=fail_launch(&store,&ticket.id,&error); }
+        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
         return Err(format!("Retry dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store=state.store.lock().map_err(|e|e.to_string())?;
@@ -6547,6 +6578,78 @@ mod tests {
         assert!(mandate(&store, &ticket.id).unwrap().revoked);
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "stopped");
         assert!(get_ticket(&store, &ticket.id).unwrap().evidence.is_none());
+    }
+
+    #[test]
+    fn desktop_launch_failure_waits_without_store_and_cannot_outrun_stop() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &team.id, "Stop while launch failure waits",
+            "desktop-launch-failure-fence-order", false,
+        ).unwrap();
+        assert!(launched);
+        let callback_ticket = get_ticket(&store, &ticket.id).unwrap();
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let callback_store = Arc::clone(&shared);
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let callback = std::thread::spawn(move || {
+            fail_launch_with_lock_observer(
+                &callback_store, &callback_ticket, "Late launch failure",
+                || { waiting_tx.send(()).unwrap(); },
+            )
+        });
+        let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let stopped = if observed_wait {
+            shared.try_lock().ok().map(|store| {
+                stop_locked(&store, &ticket.id, Some(ticket.revision), &fence)
+            })
+        } else { None };
+        drop(fence);
+        let failed = callback.join().unwrap();
+        assert!(observed_wait, "Launch failure must serialize with the real dispatch fence");
+        let (stopped, _) = stopped.expect("Launch failure must leave Store available to Stop").unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert!(failed.is_err());
+        let store = shared.lock().unwrap();
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "stopped");
+        assert!(!history(&store, &ticket.id, 100).unwrap().iter().any(|entry| entry.kind == "launch_failed"));
+    }
+
+    #[test]
+    fn desktop_launch_failure_is_bound_to_the_original_assignment() {
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (first, launched) = admit(
+            &mut store, &team.id, "Reject a duplicate launch failure",
+            "desktop-launch-failure-identity", false,
+        ).unwrap();
+        assert!(launched);
+        let shared = std::sync::Mutex::new(store);
+        fail_launch_from_shared_store(&shared, &first, "First failure").unwrap();
+        let second = {
+            let mut store = shared.lock().unwrap();
+            retry_blocked(&mut store, &first.id, false).unwrap().0
+        };
+        assert_ne!(first.active_assignment_id, second.active_assignment_id);
+        assert!(fail_launch_from_shared_store(&shared, &first, "Late first failure").is_err());
+        {
+            let store = shared.lock().unwrap();
+            let current = get_ticket(&store, &first.id).unwrap();
+            assert_eq!(current.state, "running");
+            assert_eq!(current.active_assignment_id, second.active_assignment_id);
+            assert_eq!(current.revision, second.revision);
+            assert_eq!(history(&store, &first.id, 100).unwrap().iter().filter(|entry| entry.kind == "launch_failed").count(), 1);
+        }
+        fail_launch_from_shared_store(&shared, &second, "Second failure").unwrap();
+        let store = shared.lock().unwrap();
+        assert_eq!(get_ticket(&store, &first.id).unwrap().state, "blocked");
+        assert_eq!(history(&store, &first.id, 100).unwrap().iter().filter(|entry| entry.kind == "launch_failed").count(), 2);
     }
 
     #[test]

@@ -1782,19 +1782,47 @@ fn first_wave_report_pins(store: &Store, child: &TeamSnapshot) -> Result<Vec<Ver
         .ok_or_else(|| "child_council_stale: S2 trigger report pin cannot be derived.".into())
 }
 
-/// Freeze authenticated first-wave reports in the scheduler transaction.
-/// Reentry, launch/callback and settlement may only read the original pin.
+/// Immutable native trigger receipt, including the criterion/evidence
+/// deficit that authorized this exact escalation.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FrozenS2TriggerReceipt {
+    schema_version: u32,
+    triggers: Vec<String>,
+    report_pins: Vec<VerifiedChildReportPin>,
+}
+
+/// Freeze authenticated first-wave reports and trigger reasons in the
+/// scheduler transaction. Reentry, launch/callback and settlement may only
+/// read the original receipt, never replace it with a different trigger.
 fn bind_s2_trigger_reports(
     store: &Store, root: &TeamSnapshot, record: &FrozenChildReservation,
-    child: &TeamSnapshot, allow_create: bool,
+    child: &TeamSnapshot, choice: &CouncilNestedReviewer, allow_create: bool,
 ) -> Result<()> {
     let key = format!("native-council-child-s2-trigger:{}:{}", root.council_since, record.bot_id);
     let pins = first_wave_report_pins(store, child)?;
-    let payload = serde_json::to_string(&pins).map_err(|err| err.to_string())?;
-    match read_bound_receipt(store, root, &key, "council_child_s2_trigger", &record.child_session_id)? {
-        Some(existing) if existing == payload => Ok(()),
-        Some(_) => Err("child_council_stale: S2 trigger report pin changed.".into()),
+    let existing = read_bound_receipt(store, root, &key, "council_child_s2_trigger", &record.child_session_id)?;
+    // Old report-only receipts cannot prove the original trigger. Fail closed
+    // rather than invent a reason or silently upgrade a historical receipt.
+    let stored = existing.as_deref().map(serde_json::from_str::<FrozenS2TriggerReceipt>)
+        .transpose().map_err(|_| "child_council_stale: legacy or invalid S2 trigger receipt requires a fresh native review.")?;
+    if stored.as_ref().is_some_and(|receipt| receipt.schema_version != 1 || receipt.report_pins != pins) {
+        return Err("child_council_stale: S2 trigger report pin changed.".into());
+    }
+    let triggers = authenticated_first_wave_s2_triggers(store, root, record, child, choice)?;
+    if triggers.is_empty() {
+        return Err("child_council_revoked: native S2 escalation trigger was revoked.".into());
+    }
+    let receipt = FrozenS2TriggerReceipt {
+        schema_version: 1,
+        triggers: triggers.into_iter().map(str::to_owned).collect(),
+        report_pins: pins,
+    };
+    match stored {
+        Some(existing) if existing == receipt => Ok(()),
+        Some(_) => Err("child_council_stale: S2 escalation trigger reasons changed.".into()),
         None if allow_create => {
+            let payload = serde_json::to_string(&receipt).map_err(|err| err.to_string())?;
             super::record_request(store, &root.session_id, &key, "council_child_s2_trigger",
                 &payload, &record.child_session_id)?;
             Ok(())
@@ -1858,7 +1886,7 @@ fn escalation_receipt(
         return Ok(None);
     }
     if !root_config.force_escalation {
-        bind_s2_trigger_reports(store, root, record, child, false)?;
+        bind_s2_trigger_reports(store, root, record, child, choice, false)?;
     }
     let original_ids: HashSet<&str> = first.as_ref()
         .map(|receipt| receipt.leaf_worker_ids.iter()
@@ -2496,7 +2524,7 @@ pub(super) fn verified_triggered_s2_parent_seats(
         if child.workers.iter().any(|leaf|
             leaf.council.as_ref().is_some_and(|seat| seat.round == 2))
         {
-            bind_s2_trigger_reports(store, root, &record, &child, false)?;
+            bind_s2_trigger_reports(store, root, &record, &child, choice, false)?;
         }
         // Inspect both receipt slots even when the earlier sibling or wave
         // is pending. An invalid slot must not fall through to the clean S2
@@ -2983,7 +3011,7 @@ fn issue_leaf_wave(
         if triggers.is_empty() {
             return Err("S2 child escalation handoff requires a current native trigger.".into());
         }
-        bind_s2_trigger_reports(store, root, record, child, false)?;
+        bind_s2_trigger_reports(store, root, record, child, choice, false)?;
         require_s3_child_phase_one_reports(store, child)?;
         let pins = first_wave_report_pins(store, child)?;
         let reports = pinned_phase_one_reports(store, child, &pins, choice.child_reviewers)?;
@@ -3477,7 +3505,7 @@ fn admit_triggered_s2_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool>
         // Reentrant scheduler calls must reauthenticate already-admitted second
         // waves, including queued leaves. A stored worker count is not authority.
         if second > 0 {
-            bind_s2_trigger_reports(store, root, &record, &child, false)?;
+            bind_s2_trigger_reports(store, root, &record, &child, choice, false)?;
             if first != choice.child_reviewers || second != choice.child_reviewers
                 || child.workers.len() != first + second
             {
@@ -3514,7 +3542,7 @@ fn admit_triggered_s2_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool>
             continue;
         }
         require_total_attempt_capacity(store, root, choice.child_reviewers)?;
-        bind_s2_trigger_reports(store, root, &record, &child, true)?;
+        bind_s2_trigger_reports(store, root, &record, &child, choice, true)?;
         issue_leaf_wave(store, root, choice, &record, &mut child, 2)?;
         super::save(store, &mut child)?;
         // Revalidate all recorded reviewer sessions and grants before launch.
@@ -3605,7 +3633,7 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
             super::council::CouncilExecutionStrategy::Escalated
                 if !config.force_escalation =>
             {
-                bind_s2_trigger_reports(store, &root, &record, &child, false)?;
+                bind_s2_trigger_reports(store, &root, &record, &child, choice, false)?;
                 // The report digest alone cannot authorize a second wave after
                 // first-wave completion or mandatory evidence was revoked.
                 // Apply the same current trigger gate as the scheduler at

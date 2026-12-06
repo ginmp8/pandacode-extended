@@ -17417,7 +17417,13 @@ fn run_nested_child_triggered_s2_with_root_sources(mode: &str, root_triggered: b
                 rusqlite::params![sid, format!("native-council-child-s2-trigger:{}:security-child", root.council_since)],
                 |row| row.get(0),
             ).unwrap();
-            let pins: Vec<child_council::VerifiedChildReportPin> = serde_json::from_str(&pinned).unwrap();
+            let trigger_receipt: serde_json::Value = serde_json::from_str(&pinned).unwrap();
+            assert_eq!(trigger_receipt["schemaVersion"], 1);
+            assert_eq!(trigger_receipt["triggers"], if child_conflict {
+                json!(["below_target", "conflicting_verdict"])
+            } else { json!(["below_target"]) });
+            let pins: Vec<child_council::VerifiedChildReportPin> =
+                serde_json::from_value(trigger_receipt["reportPins"].clone()).unwrap();
             assert_eq!(pins.len(), 2);
             assert_eq!(child.workers.iter().filter(|worker|
                 worker.council.as_ref().is_some_and(|seat| seat.round == 2)).count(), 2);
@@ -18768,6 +18774,39 @@ fn nested_m4_triggered_s2_requires_authenticated_evidence_before_terminal_pass()
                 "a matching numeric score cannot authorize a changed first-wave report");
             store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
                 rusqlite::params![message_id, original]).unwrap();
+
+            // A different trigger cannot inherit the original native grant
+            // even when every first-wave report pin remains unchanged.
+            let root = load(&store, &sid).unwrap().unwrap();
+            let trigger_key = format!("native-council-child-s2-trigger:{}:security-child", root.council_since);
+            let original_receipt: String = store.db.query_row(
+                "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, trigger_key], |row| row.get(0),
+            ).unwrap();
+            let mut changed: serde_json::Value = serde_json::from_str(&original_receipt).unwrap();
+            assert_eq!(changed["triggers"], json!(["below_target"]));
+            changed["triggers"] = json!(["required_evidence"]);
+            for (payload, expected) in [
+                (changed.to_string(), "trigger reasons changed"),
+                (changed["reportPins"].to_string(), "requires a fresh native review"),
+            ] {
+                store.db.execute(
+                    "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                    rusqlite::params![sid, trigger_key, payload],
+                ).unwrap();
+                let denial = child_council::authorize_leaf(&store, &launch.sid, &launch.admission)
+                    .expect_err("a substituted or legacy trigger receipt cannot authorize a fresh leaf");
+                assert!(denial.contains(expected), "{denial}");
+                let retained: String = store.db.query_row(
+                    "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                    rusqlite::params![sid, trigger_key], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(retained, payload, "denial must not rewrite the trigger slot");
+            }
+            store.db.execute(
+                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![sid, trigger_key, original_receipt],
+            ).unwrap();
 
             // A report pin is not enough when the original native completion
             // was revoked. The provider/callback boundary must reject the

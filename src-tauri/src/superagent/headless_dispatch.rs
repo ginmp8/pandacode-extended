@@ -1651,6 +1651,52 @@ pub(super) fn pending_batch(store: &Store) -> Result<Vec<DispatchRequest>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
+/// Shared host-authority predicate for Desktop queue selection and recovery.
+/// A historical CLI intent cannot gain Desktop authority merely by reopening
+/// the application. Coordinator continuation inherits its original host.
+const DESKTOP_PENDING_AUTHORITY: &str = "
+    EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch d
+           WHERE d.request_id=sa_headless_dispatch_requests.id)
+    OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch d
+              WHERE d.request_id=sa_headless_dispatch_requests.id)
+    OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
+              WHERE d.request_id=sa_headless_dispatch_requests.id)
+    OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
+        EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
+            JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=c.initial_request_id
+            WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1))";
+
+/// Retire unconsumed legacy non-Desktop intents before selecting the live
+/// Desktop queue. Preserve admitted receipts and Ticket revisions; the user
+/// may explicitly recover the original Demand without inheriting old consent.
+pub(super) fn reconcile_desktop_pending(store: &Store) -> Result<()> {
+    super::require_desktop_execution()?;
+    let obsolete = format!("state='pending' AND NOT ({DESKTOP_PENDING_AUTHORITY})");
+    let present: bool = store.db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests WHERE {obsolete})"),
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !present { return Ok(()); }
+    let tx = Transaction::new_unchecked(
+        &store.db, rusqlite::TransactionBehavior::Immediate,
+    ).map_err(|e| e.to_string())?;
+    let now = storage::now();
+    tx.execute(
+        &format!("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'headless_dispatch_rejected',
+         'Dispatch request ' || id || ' rejected: Desktop authorization required',?1
+         FROM sa_headless_dispatch_requests WHERE {obsolete}"),
+        [now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        &format!("UPDATE sa_headless_dispatch_requests
+         SET state='rejected',rejection='Desktop authorization required',updated_at=?1
+         WHERE {obsolete}"),
+        [now],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// Desktop consumes only dispatches explicitly authorized on Desktop.
 /// A serve process cannot consume any SuperAgent intent. The unfiltered
 /// branch remains for historical native receipt inspection/tests.
@@ -1658,17 +1704,7 @@ pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<
     if crate::headless::active() || globally_paused(store)? { return Ok(Vec::new()); }
     if !desktop_only { return pending_batch(store); }
     let mut stmt = store.db.prepare(&format!(
-        "{SELECT} WHERE state='pending' AND (
-            EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch d
-                   WHERE d.request_id=sa_headless_dispatch_requests.id)
-            OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch d
-                      WHERE d.request_id=sa_headless_dispatch_requests.id)
-             OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
-                      WHERE d.request_id=sa_headless_dispatch_requests.id)
-             OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
-                 EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
-                     JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=c.initial_request_id
-                     WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1)))
+        "{SELECT} WHERE state='pending' AND ({DESKTOP_PENDING_AUTHORITY})
          ORDER BY created_at,id LIMIT 200"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], row).map_err(|e| e.to_string())?;

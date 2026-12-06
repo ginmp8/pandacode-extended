@@ -8885,6 +8885,13 @@ async fn dispatch_pending_local(app: &tauri::AppHandle) -> Result<()> {
     }
     let requests = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        require_desktop_dispatch_open(&state.shutdown)?;
+        // A legacy serve-only receipt cannot occupy Desktop capacity or
+        // prevent an explicit recovery forever. A failed audit rolls back the
+        // retirement; independently authorized Desktop intents remain eligible.
+        if headless_dispatch::reconcile_desktop_pending(&store).is_err() {
+            eprintln!("SuperAgent legacy dispatch reconciliation failed; inspect native Ticket activity.");
+        }
         headless_dispatch::pending_for_host(&store, true)?
     };
     for request in requests {
@@ -10311,6 +10318,59 @@ mod tests {
     }
 
     #[test]
+    fn desktop_reconciliation_retires_only_unconsumed_non_desktop_receipts() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let policy = (cfg.policy_revision, Some(1), Some(15));
+        let raw = headless_queue_manual_and_dispatch_with_limits(
+            &store.path, &cfg.id, "worker", "Inspect legacy checkout",
+            "legacy-serve-pending", false, policy,
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let id = receipt["ticketId"].as_str().unwrap();
+        let old_ticket = get_ticket(&store, id).unwrap();
+        let initial = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+        let desktop = queue_desktop_manual_demand(&mut store, &QueuedManualDemandInput {
+            orchestration_id: cfg.id.clone(), objective: "Inspect desktop checkout".into(),
+            request_key: "desktop-pending".into(), expected_team_revision: cfg.policy_revision,
+            worker_bot_id: "worker".into(), coordinated: false, max_worker_attempts: Some(1),
+            max_duration_minutes: None, continue_after_coordinator: false,
+        }).unwrap();
+        let current = headless_dispatch::initial_manual_request(&store, &desktop.id).unwrap().unwrap();
+        assert!(headless_dispatch::require_no_live_pending(&store, &old_ticket).is_err());
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_desktop_retirement BEFORE INSERT ON sa_audit
+             WHEN NEW.kind='headless_dispatch_rejected'
+             BEGIN SELECT RAISE(ABORT,'test audit failure'); END;"
+        ).unwrap();
+        assert!(headless_dispatch::reconcile_desktop_pending(&store).is_err());
+        assert_eq!(headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap().state, "pending");
+        assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap()[0].id, current.id);
+        store.db.execute_batch("DROP TRIGGER fail_desktop_retirement;").unwrap();
+
+        headless_dispatch::reconcile_desktop_pending(&store).unwrap();
+        headless_dispatch::reconcile_desktop_pending(&store).unwrap();
+        assert!(headless_dispatch::require_no_live_pending(&store, &old_ticket).is_ok());
+        let retired = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+        assert_eq!(retired.id, initial.id);
+        assert_eq!(retired.state, "rejected");
+        assert_eq!(retired.rejection.as_deref(), Some("Desktop authorization required"));
+        assert_eq!(get_ticket(&store, id).unwrap().revision, old_ticket.revision);
+        assert!(assignments(&store, id, 10).unwrap().is_empty());
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+            [id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        let path = store.path.clone();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        headless_dispatch::reconcile_desktop_pending(&store).unwrap();
+        assert_eq!(headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap().state, "rejected");
+        assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap()[0].id, current.id);
+    }
+
+    #[test]
     fn native_coordinator_continuation_is_opt_in_and_consumed_once() {
         let mut store = fixture();
         let cfg = enabled(&store);
@@ -10345,6 +10405,7 @@ mod tests {
         let path = store.path.clone();
         drop(store);
         let mut store = Store::open(&path).unwrap();
+        headless_dispatch::reconcile_desktop_pending(&store).unwrap();
         assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap()[0].id, request.id);
         // The current Ticket and original Coordinator evidence must agree with
         // the exact native key; a changed result must not reserve a Worker.

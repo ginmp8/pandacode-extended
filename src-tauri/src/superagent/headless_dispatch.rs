@@ -1485,6 +1485,18 @@ fn require_current_initial_source_dispatch(
          JOIN sa_source_actor_identity actor ON actor.source_id=src.id
          WHERE a.ticket_id=?1 AND a.kind IN ('source_issue_admitted','source_pull_admitted')
            AND a.detail=src.id||' / '||d.delivery_id||' / '||src.policy_revision||' / '||t.policy_revision
+           AND repo.repository_id>0 AND actor.actor_id>0
+           AND ((a.kind='source_issue_admitted'
+                 AND d.event_kind IN ('issues.opened','issues.reopened','issues.assigned')
+                 AND d.subject_key LIKE 'issue:%')
+             OR (a.kind='source_pull_admitted'
+                 AND d.event_kind IN ('pull_request.opened','pull_request.reopened','pull_request.assigned')
+                 AND d.subject_key LIKE 'pull:%'))
+           AND EXISTS(SELECT 1 FROM sa_audit subject
+             WHERE subject.ticket_id=t.id
+               AND subject.kind=CASE a.kind WHEN 'source_issue_admitted'
+                 THEN 'source_issue_subject' ELSE 'source_pull_subject' END
+               AND subject.detail=CAST(repo.repository_id AS TEXT)||' / '||d.subject_key)
            AND src.mode='observe' AND d.decision='observed_permitted'
            AND d.repository=src.repository COLLATE NOCASE
            AND d.actor=src.actor_filter COLLATE NOCASE AND d.event_kind=src.event_kind

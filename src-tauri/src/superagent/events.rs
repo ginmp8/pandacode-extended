@@ -4958,6 +4958,21 @@ mod tests {
             "UPDATE sa_audit SET detail=?2 WHERE ticket_id=?1 AND kind='source_dispatch_authorized'",
             params![&first,&marker],
         ).unwrap(), 1);
+        // The original numeric repository and typed subject receipt are
+        // independent of the mutable thread link and source policy. A partial
+        // restore must not authorize a different subject or repository.
+        for damaged_subject in ["789 / issue:51", "456 / issue:99", "456 / pull:51"] {
+            assert_eq!(peer.db.execute(
+                "UPDATE sa_audit SET detail=?2 WHERE ticket_id=?1 AND kind='source_issue_subject'",
+                params![&first,damaged_subject],
+            ).unwrap(), 1);
+            assert!(super::super::prepare_initial_coordinator(&mut store,&initial,false).is_err());
+            assert!(super::super::assignment_session(&store,&first).unwrap().is_none());
+        }
+        assert_eq!(peer.db.execute(
+            "UPDATE sa_audit SET detail='456 / issue:51' WHERE ticket_id=?1 AND kind='source_issue_subject'",
+            [&first],
+        ).unwrap(), 1);
         // Selected delivery still fits the damaged cursor, but newer durable
         // receipts do not. No native Assignment may survive the failed CAS.
         peer.db.execute("UPDATE sa_event_sources SET last_sequence=5000099201 WHERE id=?1",[&on.id]).unwrap();

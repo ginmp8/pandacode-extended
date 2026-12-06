@@ -2098,6 +2098,18 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
     assert_eq!(council::status(&verified).unwrap().state, "passed");
     assert_eq!(council::inspection(&verified, false).unwrap()
         .criterion_observations[0].state, "reviewed_file_sha256_verified");
+    {
+        let store = state.store.lock().unwrap();
+        assert!(reviewer_skill_evidence::flat_required_file_digests_current(&store, &verified));
+        std::fs::write(&file_path, b"changed outside native worker tracking\n").unwrap();
+        assert!(!reviewer_skill_evidence::flat_required_file_digests_current(&store, &verified),
+            "the original receipt cannot authorize different live bytes");
+        std::fs::remove_file(&file_path).unwrap();
+        assert!(!reviewer_skill_evidence::flat_required_file_digests_current(&store, &verified),
+            "missing pinned artifact must fail closed");
+        std::fs::write(&file_path, b"reviewed native artifact\n").unwrap();
+        assert!(reviewer_skill_evidence::flat_required_file_digests_current(&store, &verified));
+    }
     verified.config.council.as_mut().unwrap().criteria[0].target = 9.8;
     assert!(child_council::missing_required_first_wave_evidence(
         &verified, verified.config.council.as_ref().unwrap(),

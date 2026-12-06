@@ -719,6 +719,15 @@ fn refresh_council(store: &Store, team: &mut TeamSnapshot) {
             );
         }
     }
+    if projected.as_ref().is_some_and(|status| status.state == "passed")
+        && !reviewer_skill_evidence::flat_required_file_digests_current(store, team)
+    {
+        if let Some(status) = &mut projected {
+            status.state = "blocked".into();
+            status.stale = true;
+            status.notice = Some("Required file SHA-256 no longer matches the reviewed checkout; previous scores cannot authorize delivery.".into());
+        }
+    }
     if projected.as_ref().is_some_and(|status| status.state == "accepted") {
         if let Some(refusal) = council::direct_acceptance_refusal(store, team) {
             if let Some(status) = &mut projected {
@@ -1046,6 +1055,7 @@ pub(crate) fn verified_council_pass(store: &Store, team: &TeamSnapshot) -> bool 
     verified.state == "passed" && !verified.stale
         && mixed_native_authority_current(store, team)
         && selected_direct_native_authority_current(store, team)
+        && reviewer_skill_evidence::flat_required_file_digests_current(store, team)
         && stored.round == verified.round
         && stored.lowest == verified.lowest
         && stored.target == verified.target

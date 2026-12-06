@@ -353,11 +353,73 @@ pub(super) fn dispatch_state(
 }
 
 
+// Reuse precisely the same bounded, checkout-relative read at issue and
+// verification time. No new reviewer tool or file access is exposed.
+fn read_bounded_review_file(root_path: &std::path::Path, relative: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    // Frozen, checkout-relative evidence paths must not traverse mutable links.
+    // Even an in-checkout symlink can later be redirected to a private file.
+    let mut candidate = root_path.to_path_buf();
+    for component in std::path::Path::new(relative).components() {
+        candidate.push(component.as_os_str());
+        let metadata = std::fs::symlink_metadata(&candidate)
+            .map_err(|_| "reviewer_file_evidence_unavailable: required file unavailable.".to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("reviewer_file_evidence_denied: required file traverses a symbolic link.".into());
+        }
+    }
+    let target = std::fs::canonicalize(root_path.join(relative))
+        .map_err(|_| "reviewer_file_evidence_unavailable: required file unavailable.".to_string())?;
+    if !target.starts_with(root_path) || !target.is_file() {
+        return Err("reviewer_file_evidence_denied: required file escapes the reviewed checkout.".into());
+    }
+    let file = std::fs::File::open(&target)
+        .map_err(|_| "reviewer_file_evidence_unavailable: required file cannot be read.".to_string())?;
+    if file.metadata().map_err(|_| "reviewer_file_evidence_unavailable: file metadata unavailable.".to_string())?.len()
+        > MAX_EVIDENCE_FILE_BYTES
+    {
+        return Err("reviewer_file_evidence_denied: file exceeds the native check size limit.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_EVIDENCE_FILE_BYTES + 1).read_to_end(&mut bytes)
+        .map_err(|_| "reviewer_file_evidence_unavailable: file read failed.".to_string())?;
+    if bytes.len() as u64 > MAX_EVIDENCE_FILE_BYTES {
+        return Err("reviewer_file_evidence_denied: file exceeds the native check size limit.".into());
+    }
+    Ok(bytes)
+}
+
+/// Explicit required SHA-256 criteria pin the assessed bytes, not just a
+/// database revision. Check the live local checkout before honoring a flat
+/// Council's terminal pass, including edits not observed by a native worker.
+/// The existing native callback and criterion receipt gates remain mandatory.
+pub(super) fn flat_required_file_digests_current(store: &Store, team: &TeamSnapshot) -> bool {
+    let Some(config) = team.config.council.as_ref() else { return false };
+    // Hierarchical receipts have their own child checkout authority boundary.
+    if !config.nested_bot_reviewers.is_empty() { return true; }
+    let checks = config.criteria.iter().filter(|criterion| {
+        criterion.required && criterion.evidence_required
+    }).filter_map(|criterion| criterion.native_evidence.as_ref())
+        .filter(|check| check.kind == FILE_SHA256).collect::<Vec<_>>();
+    if checks.is_empty() { return true; }
+    if config.validate().is_err() { return false; }
+    let Ok(root) = store.session(&team.session_id) else { return false };
+    let Some(checkout) = root.worktree_path.as_deref().filter(|path| !path.is_empty())
+        else { return false };
+    let Ok(root_path) = std::fs::canonicalize(checkout) else { return false };
+    checks.into_iter().all(|check| {
+        let (Some(relative), Some(expected)) =
+            (check.path.as_deref(), check.expected_sha256.as_deref())
+        else { return false };
+        read_bounded_review_file(&root_path, relative).is_ok_and(|bytes|
+            format!("{:x}", Sha256::digest(&bytes)) == expected)
+    })
+}
+
 fn dispatch_file_state(
     state: &AppState, parent: &str, generation: u64,
     actor: &coordination::Actor, args: Value,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
-    use std::io::Read;
     let request: FileRequest = serde_json::from_value(args)
         .map_err(|err| format!("reviewer_file_evidence_denied: invalid arguments: {err}"))?;
     let (id, attempt) = match actor {
@@ -436,35 +498,7 @@ fn dispatch_file_state(
         std::fs::canonicalize(checkout)
             .map_err(|_| "reviewer_file_evidence_unavailable: reviewed checkout unavailable.".to_string())?
     };
-    // Frozen, checkout-relative evidence paths must not traverse mutable links.
-    // Even an in-checkout symlink can later be redirected to a private file.
-    let mut candidate = root_path.clone();
-    for component in std::path::Path::new(relative).components() {
-        candidate.push(component.as_os_str());
-        let metadata = std::fs::symlink_metadata(&candidate)
-            .map_err(|_| "reviewer_file_evidence_unavailable: required file unavailable.".to_string())?;
-        if metadata.file_type().is_symlink() {
-            return Err("reviewer_file_evidence_denied: required file traverses a symbolic link.".into());
-        }
-    }
-    let target = std::fs::canonicalize(root_path.join(relative))
-        .map_err(|_| "reviewer_file_evidence_unavailable: required file unavailable.".to_string())?;
-    if !target.starts_with(&root_path) || !target.is_file() {
-        return Err("reviewer_file_evidence_denied: required file escapes the reviewed checkout.".into());
-    }
-    let file = std::fs::File::open(&target)
-        .map_err(|_| "reviewer_file_evidence_unavailable: required file cannot be read.".to_string())?;
-    if file.metadata().map_err(|_| "reviewer_file_evidence_unavailable: file metadata unavailable.".to_string())?.len()
-        > MAX_EVIDENCE_FILE_BYTES
-    {
-        return Err("reviewer_file_evidence_denied: file exceeds the native check size limit.".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_EVIDENCE_FILE_BYTES + 1).read_to_end(&mut bytes)
-        .map_err(|_| "reviewer_file_evidence_unavailable: file read failed.".to_string())?;
-    if bytes.len() as u64 > MAX_EVIDENCE_FILE_BYTES {
-        return Err("reviewer_file_evidence_denied: file exceeds the native check size limit.".into());
-    }
+    let bytes = read_bounded_review_file(&root_path, relative)?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if let Some(previous) = binding.skill_evidence.get(&key)
         .filter(|previous| previous.content_sha256 != digest)

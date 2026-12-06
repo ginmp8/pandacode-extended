@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+Exact parent [PR CI 47707913491](https://github.com/ginmp8/pandacode-extended/actions/runs/47707913491) had 14 successes, one external PandaOS vendor-integrity failure and two pending macOS Clippy jobs at inspection. Source baseline 0.3.173 is structurally reconciled, not full behavioral acceptance. The live fork 0.3.175 is still ahead. Preserve strict bundle integrity and the Extended leading-hyphen pairing regression; no checksum or pin changed. Full release/native checks were unavailable locally.
+
 ## 2026-12-06 — Current exact-parent CI and side-thread acceptance
 
 [PR CI 47695427003](https://github.com/ginmp8/pandacode-extended/actions/runs/47695427003) for `2977fea3a7aaa3d4ef681215f99aeef47a936be3` passed Chromium, WebKit, TypeScript/unit/website and Linux Rust at initial inspection. The external PandaOS strict bundle-equality test still fails, with external HEAD matching its pin; no guard changed. The new side-thread handoff and cloud CLI candidate requires fresh exact-SHA browser/native checks. Prior intermittent queue and picker failures are not conclusively resolved by a single passing run. Twelve isolated Node checks passed; see the parity contract.

@@ -1,5 +1,12 @@
 # PandaCode Extended 0.12.0 — release readiness checklist
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+- [x] Review the frozen 162-path upstream delta; verify complete source path and mode coverage, 217 historical note pins, and aligned application manifests/locks.
+- [x] Preserve Extended-only paths, dependency resolutions and existing feature controls.
+- [ ] Run the full release suite, native Settings and platform acceptance, and exact-candidate CI; external PandaOS strict bundle equality is still failing on the parent.
+- [ ] Reconcile the subsequent live fork delta (observed 0.3.175). No approval, tag, publish or deployment.
+
 ## 2026-12-06 — Atomic side-thread and cloud CLI candidate
 
 - [x] Verify the pinned upstream side-thread handoff and preserve the Extended delayed-slash and concurrent-read regressions; execute twelve isolated checks of verified production excerpts.

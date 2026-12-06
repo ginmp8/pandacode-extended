@@ -1,5 +1,9 @@
 # Extended 0.12.0 — feature-control continuity
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+The 0.3.173 source reconciliation retains the existing Extended Settings and desktop-only command guard superset, including credential-transfer admission, Connect controls and queue resume. The checkpoint changes no control defaults or permissions; exact-candidate native On/Off acceptance remains unverified.
+
 ## 2026-12-06 — Cloud GitHub CLI discovery
 
 Reconcile upstream optional GitHub CLI discovery with the Extended cloud credential-transfer control. Off still refuses at entry before any local-home read, sandbox access or credential work; On uses the existing host tool resolver and preserves the optional no-CLI behavior. The upstream missing-CLI regression is imported; native On/Off and transfer behavior are not executed locally. No secret values were read or transferred during reconciliation.

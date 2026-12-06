@@ -1,5 +1,9 @@
 # PandaCode Extended documentation
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+The inherited application identity is now 0.3.173, pinned to `3f7fb90551d0d88831256fa412ae6b472816eee6`. All 2,799 source paths are present; all six application version fields and 217 original release-note pins align. The current fork 0.3.175 still requires its subsequent delta. [Candidate details](0.12.0/README.md) · [parity contract](upstream/parity-contract.md). Extended 0.12.0 remains DRAFT; external PandaOS integrity and native/CI acceptance remain open.
+
 ## 2026-12-04 — Upstream 0.3.172 structural reconciliation closure
 
 App 0.3.172 source baseline now pins `91b14f789d0ee92ea0bc5fa168e58a323f2091e2`. All 469 changed source paths are structurally reconciled, with 216 original release notes and six identity fields aligned. [Candidate details](0.12.0/README.md) · [parity contract](upstream/parity-contract.md). Planned Extended 0.12.0 remains DRAFT; native and CI acceptance pending.

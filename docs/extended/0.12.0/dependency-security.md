@@ -1,5 +1,9 @@
 # Extended 0.12.0 — dependency and security tracking
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+The 0.3.172 to 0.3.173 source manifest delta changes application versions only. Reconcile the six identity fields without changing the existing npm dependency resolutions, Rust dependency entries or Extended overrides. The parent npm and RustSec audit jobs passed; the new commit's audits and full release suite are pending.
+
 ## 2026-12-04 — Mobile minimatch cache integrity remediation
 
 Parent `783f0f0386346fc091eeeccbf93c3f35ecc8440d` [push audit](https://github.com/ginmp8/pandacode-extended/actions/runs/47443599365/job/145441809055) reports one low-severity finding, [GHSA-3924-r96c-gp9w / CVE-2026-141514](https://github.com/advisories/GHSA-3924-r96c-gp9w) (CVSS 3.7), affecting minimatch 11.0.6–11.0.9; the advisory was reviewed on December 4. Advance the existing override and all six lock entries from 11.0.8 to 11.0.10. The [tagged manifest](https://github.com/isaacs/minimatch/blob/v11.0.10/package.json) preserves dependency ranges, engines and license; retain brace-expansion 5.0.12 and the nonrecursive matcher 1.1.0. Tarball integrity is corroborated by [public-ledger](https://git.hackerspace-bremen.de/hackerspace-bremen-public/public-ledger/src/commit/95f4c02f7f09ff8104945dbd4cf323ff923f61b3/package-lock.json) and [a second lock record](https://git.cureselecthealthcare.com/KavyaCsh/postnatal-care-react-native/src/branch/main/package-lock.json); direct registry DNS fails, so fresh installation and tarball verification are pending. Parsed manifest/lock comparison confirms only the one override and six targeted records change. No unrelated dependencies or audit gates change.

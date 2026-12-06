@@ -2168,7 +2168,7 @@ async function emitStatusEvents(page: Page, sessionId: string, events: Array<Rec
   await page.clock.runFor(20);
 }
 
-/** /status names what the harness reported; the prompt box no longer shows it. */
+/** /status also names what the harness reported, with the full token count. */
 async function statusText(page: Page): Promise<string> {
   await prompt(page).fill('/status '); // The space leaves the command menu closed, so Enter sends.
   await page.keyboard.press('Enter');

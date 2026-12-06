@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-06 — Upstream 0.3.173 structural reconciliation closure
+
+The candidate now pins fork `3f7fb90551d0d88831256fa412ae6b472816eee6` (0.3.173). All 162 changed source paths were reviewed; 128 match upstream exactly, 34 retain reviewed Extended adaptations, and no source path or mode is missing. All six application version fields and 217 original release-note pins align. The live fork 0.3.175 remains ahead of this structural checkpoint. See the [parity contract](../upstream/parity-contract.md) for exact evidence and limitations. Extended 0.12.0 remains DRAFT; native and external PandaOS acceptance are not established.
+
 ## 2026-12-06 — Atomic /btw handoff and cloud CLI discovery (candidate)
 
 Restore the upstream atomic saved/live side-thread handoff and terminal Changes-row deduplication. Preserve the Extended delayed-slash session binding and concurrent session/history reads; defer the visual swap until both are ready. Import the two upstream browser regressions without deleting existing ones. Reconcile cloud GitHub CLI discovery through the existing tool resolver; retain the credential-transfer Settings guard before any local or remote credential work. The native missing-CLI regression is imported, not run. Twelve isolated Node cases on verified production excerpts passed; full browser, native and release suites remain unexecuted locally. App baseline 0.3.172 and planned Extended 0.12.0 DRAFT are unchanged.

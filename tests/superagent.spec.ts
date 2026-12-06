@@ -3215,6 +3215,14 @@ test('native-backed attempt inspector shows recorded sessions and run budgets wi
         attemptInsights:[{assignmentId:'attempt-one',currentAssignment:true,
           hasResult:false,mandateRevoked:false,runBudgetExpired:false,
           remainingRunBudgetMs:240000}],
+        nativeCommandObservations:[
+          {assignmentId:'attempt-one',sessionId:'session-one',toolId:'run:one',
+            status:'failed',outcome:{kind:'exitCode',code:7}},
+          {assignmentId:'attempt-one',sessionId:'session-one',toolId:'run:two',
+            status:'completed',outcome:{kind:'conflict'}},
+          {assignmentId:'attempt-one',sessionId:'other-session',toolId:'foreign',
+            status:'completed',outcome:{kind:'exitCode',code:99}}
+        ],truncatedNativeCommandObservations:false,
         activity:[]
       } as never;
       throw new Error('Unexpected native command: '+command);
@@ -3231,6 +3239,11 @@ test('native-backed attempt inspector shows recorded sessions and run budgets wi
   await expect(inspector).toContainText('240 seconds remain');
   await expect(inspector).toContainText('Recorded (not a tool grant)');
   await expect(inspector).toContainText('Not recorded');
+  const commandResults=inspector.getByRole('region',{name:'Native command observations'});
+  await expect(commandResults).toContainText('Exit code 7');
+  await expect(commandResults).toContainText('Conflicting terminal codes');
+  await expect(commandResults).not.toContainText('Exit code 99');
+  await expect(commandResults).toContainText('not proof of a test pass');
   await expect(host.locator('[data-sa-accept]')).toHaveCount(0);
   await inspector.getByRole('button',{name:'Open native chat'}).click();
   expect(await page.evaluate(() =>

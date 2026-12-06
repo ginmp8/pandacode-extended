@@ -1131,6 +1131,15 @@ fn event(sid: &str, kind: &str, text: &str) -> AgentEvent {
         tool: None,
     }
 }
+/// A provider-reported terminal exit code is an observation, not a test
+/// verdict or permission grant. Conflicting terminal frames stay ambiguous.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "code")]
+pub(crate) enum NativeCommandOutcome {
+    ExitCode(i64),
+    Conflict,
+}
+
 #[derive(Serialize)]
 struct StoredToolActivity<'a> {
     #[serde(rename = "type")]
@@ -1138,7 +1147,45 @@ struct StoredToolActivity<'a> {
     version: u8,
     #[serde(flatten)]
     tool: &'a providers::ToolActivity,
+    #[serde(rename = "nativeCommandOutcome", skip_serializing_if = "Option::is_none")]
+    native_command_outcome: Option<NativeCommandOutcome>,
 }
+
+/// Preserve structured terminal observations across sparse tool updates.
+/// Only the native Codex adapter's numeric metadata is accepted; command
+/// stdout, assistant messages, and legacy "Exit code:" strings are not proof.
+fn native_command_outcome(
+    db: &Store, activity: &AgentEvent, tool: &providers::ToolActivity,
+) -> Result<Option<NativeCommandOutcome>> {
+    if tool.name != "Command" {
+        return Ok(None);
+    }
+    let reported = activity.data.as_ref()
+        .and_then(|data| data.get("nativeCommandExitCode"))
+        .and_then(serde_json::Value::as_i64);
+    let reported = if reported.is_some()
+        && matches!(tool.status.as_str(), "completed" | "failed")
+        && db.session(&activity.session_id)?.provider == "codex"
+    { reported } else { None };
+    // The existing unique session/tool row is the durable identity. Retain
+    // a prior observation on replay and never replace a conflicting code
+    // with a later apparent success.
+    let raw: Option<String> = db.db.query_row(
+        "SELECT (SELECT CASE WHEN json_valid(content)
+             THEN CAST(json_extract(content,'$.nativeCommandOutcome') AS TEXT) END
+         FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool')",
+        rusqlite::params![activity.session_id, tool.id], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let prior = raw.map(|raw| serde_json::from_str::<NativeCommandOutcome>(&raw)
+        .unwrap_or(NativeCommandOutcome::Conflict));
+    Ok(match (prior, reported) {
+        (None, Some(code)) => Some(NativeCommandOutcome::ExitCode(code)),
+        (Some(NativeCommandOutcome::ExitCode(previous)), Some(code)) if previous != code =>
+            Some(NativeCommandOutcome::Conflict),
+        (prior, _) => prior,
+    })
+}
+
 fn run_tool_id(run_id: &str, native_turn_id: &str, tool_id: &str) -> String {
     if native_turn_id.is_empty() {
         return format!("{run_id}:{tool_id}");
@@ -1289,13 +1336,14 @@ fn save_agent_activity(
                 Ok(())
             };
             let saved = if let Some(tool) = &activity.tool {
-                serde_json::to_string(&StoredToolActivity {
-                    record_type: "tool_activity",
-                    version: 1,
-                    tool,
-                })
-                .map_err(|error| error.to_string())
-                .and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
+                native_command_outcome(db, activity, tool).and_then(|native_command_outcome| {
+                    serde_json::to_string(&StoredToolActivity {
+                        record_type: "tool_activity",
+                        version: 1,
+                        tool,
+                        native_command_outcome,
+                    }).map_err(|error| error.to_string())
+                }).and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
             } else {
                 bounded_tail(&mut activity.text, 8192);
                 db.message(&activity.session_id, &activity.kind, &activity.text)

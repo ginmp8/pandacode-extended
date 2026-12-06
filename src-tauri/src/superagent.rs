@@ -1097,6 +1097,86 @@ pub struct AssignmentInsight {
     pub remaining_run_budget_ms: Option<i64>,
 }
 
+/// Redacted, task-owned native command observations. They describe persisted
+/// provider metadata, not independent proof of a test, a file change, or an
+/// authorization to complete. The original native chat retains the preview.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCommandObservation {
+    assignment_id: String,
+    session_id: String,
+    message_id: i64,
+    tool_id: String,
+    status: String,
+    outcome: crate::NativeCommandOutcome,
+    input_preview_sha256: String,
+    output_preview_sha256: String,
+    first_recorded_at: i64,
+}
+
+fn native_command_observations(
+    store: &Store, ticket_id: &str,
+) -> Result<(Vec<NativeCommandObservation>, bool)> {
+    // Only the immutable Worker assignment identity qualifies. Coordinator
+    // sessions, unrelated ordinary chats and text-only legacy records never
+    // enter the result. Bound the projection and never copy command/output
+    // text, which may contain credentials, into the Demand snapshot.
+    const LIMIT: usize = 32;
+    let mut stmt = store.db.prepare(
+        "SELECT a.id,a.session_id,m.id,m.tool_id,m.content,m.created_at
+         FROM sa_assignments a
+         JOIN sa_assignment_worker_authority authority
+           ON authority.assignment_id=a.id AND authority.worker_bot_id=a.bot_id
+         JOIN messages m ON m.session_id=a.session_id
+         WHERE a.ticket_id=?1 AND m.role='tool' AND m.tool_id IS NOT NULL
+           AND m.created_at>=a.created_at
+           AND (a.state='running' OR m.created_at<=a.updated_at)
+           AND length(m.content)<=98304
+           AND CASE WHEN json_valid(m.content) THEN
+             json_extract(m.content,'$.type')='tool_activity'
+             AND json_extract(m.content,'$.version')=1
+             AND json_extract(m.content,'$.name')='Command'
+             AND json_type(m.content,'$.nativeCommandOutcome')='object'
+           ELSE 0 END
+         ORDER BY m.id DESC LIMIT ?2",
+    ).map_err(|error| error.to_string())?;
+    let rows = stmt.query_map(params![ticket_id, (LIMIT + 1) as i64], |row| Ok((
+        row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,i64>(2)?,
+        row.get::<_,String>(3)?, row.get::<_,String>(4)?, row.get::<_,i64>(5)?,
+    ))).map_err(|error| error.to_string())?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    let truncated = rows.len() > LIMIT;
+    let mut observations = Vec::new();
+    for (assignment_id, session_id, message_id, tool_id, content, first_recorded_at)
+        in rows.into_iter().take(LIMIT)
+    {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&content) else { continue };
+        let (Some(status), Some(input), Some(output)) =
+            (record["status"].as_str(), record["input"].as_str(), record["output"].as_str())
+        else { continue };
+        if record["id"].as_str() != Some(tool_id.as_str())
+            || !matches!(status, "completed" | "failed")
+        { continue; }
+        let Ok(outcome) = serde_json::from_value::<crate::NativeCommandOutcome>(
+            record["nativeCommandOutcome"].clone(),
+        ) else { continue };
+        // A later sparse display update cannot turn a nonzero exit into success.
+        let status = match &outcome {
+            crate::NativeCommandOutcome::ExitCode(code) if *code != 0 => "failed",
+            crate::NativeCommandOutcome::Conflict => "unresolved",
+            _ => status,
+        };
+        observations.push(NativeCommandObservation {
+            assignment_id, session_id, message_id, tool_id, status: status.into(), outcome,
+            input_preview_sha256: work_items::evidence_digest(input),
+            output_preview_sha256: work_items::evidence_digest(output),
+            first_recorded_at,
+        });
+    }
+    Ok((observations, truncated))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
@@ -1110,6 +1190,8 @@ pub struct TaskSnapshot {
     pub mandate: MandateSummary,
     pub assignments: Vec<Assignment>,
     pub attempt_insights: Vec<AssignmentInsight>,
+    pub native_command_observations: Vec<NativeCommandObservation>,
+    pub truncated_native_command_observations: bool,
     pub activity: Vec<AuditEntry>,
     /// Native chronological root-Ticket timeline (no inferred child or provider effects).
     pub timeline: Vec<TaskTimelineEntry>,
@@ -1245,6 +1327,8 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         "native_recheck_required"
     };
     let native_history = history(store, ticket_id, limit)?;
+    let (native_command_observations, truncated_native_command_observations) =
+        native_command_observations(store, ticket_id)?;
     let (work_items, truncated_work_items) = work_items::list(store, ticket_id, 100)?;
     let timeline = task_timeline(&native_history, &native_assignments, &work_items);
     let archived: bool = tx.query_row(
@@ -1271,6 +1355,8 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         mandate: native_mandate,
         assignments: native_assignments,
         attempt_insights,
+        native_command_observations,
+        truncated_native_command_observations,
         activity: native_history,
         timeline,
         work_items,
@@ -20158,6 +20244,72 @@ mod tests {
         assert_eq!(capture.summary.files[0].path, "proof.txt");
         assert!(capture.details[0].patch.contains("+after"));
         crate::turn_changes::persist(store, session, capture).unwrap();
+    }
+
+    #[test]
+    fn native_command_observations_are_worker_scoped_and_survive_restart() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
+        let (ticket, started) = admit(
+            &mut store, &cfg.id, "Inspect native command results", "command-observations", false,
+        ).unwrap();
+        assert!(started);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let record = |sid: &str, id: &str, code: Option<i64>, output: &str| {
+            let mut event = crate::providers::AgentEvent {
+                session_id: sid.into(), kind: "tool".into(), text: String::new(),
+                request_id: None,
+                data: code.map(|code| serde_json::json!({"nativeCommandExitCode": code})),
+                tool: Some(crate::providers::ToolActivity {
+                    id: id.into(), name: "Command".into(),
+                    status: if code.is_some_and(|code| code != 0) {
+                        "failed".into()
+                    } else { "completed".into() },
+                    input: "cargo test".into(), output: output.into(), write_paths: Some(vec![]),
+                }),
+            };
+            crate::save_agent_activity(
+                &store, &std::sync::Mutex::new(String::new()), &mut event, None,
+            ).unwrap();
+        };
+        // These are controlled native event fixtures, not live provider runs.
+        record(&ordinary.id, "run:result", Some(0), "Unrelated ordinary output");
+        record(&session, "run:text-only", None, "Exit code: 0");
+        record(&session, "run:result", Some(7), "PRIVATE_OUTPUT");
+        record(&session, "run:result", None, "PRIVATE_OUTPUT");
+        record(&session, "run:conflict", Some(0), "First result");
+        record(&session, "run:conflict", Some(1), "Conflicting result");
+        record(&session, "run:conflict", Some(0), "Replayed result");
+        let snapshot = ticket_snapshot(&store, &ticket.id, 20).unwrap();
+        assert_eq!(snapshot.native_command_observations.len(), 2);
+        let observed = snapshot.native_command_observations.iter()
+            .find(|item| item.tool_id == "run:result").unwrap();
+        assert_eq!(observed.session_id, session);
+        assert_eq!(observed.outcome, crate::NativeCommandOutcome::ExitCode(7));
+        assert_eq!(observed.status, "failed");
+        assert_eq!(observed.output_preview_sha256, work_items::evidence_digest("PRIVATE_OUTPUT"));
+        let conflicting = snapshot.native_command_observations.iter()
+            .find(|item| item.tool_id == "run:conflict").unwrap();
+        assert_eq!(conflicting.outcome, crate::NativeCommandOutcome::Conflict);
+        assert_eq!(conflicting.status, "unresolved");
+        assert!(!snapshot.truncated_native_command_observations);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("PRIVATE_OUTPUT"));
+        assert!(!json.contains("Unrelated ordinary output"));
+        assert!(!json.contains("run:text-only"));
+        assert_eq!(snapshot.ticket.state, "running"); // Observation is not settlement.
+        assert!(on_run_finished(&store, &session, true, "Advisory result").unwrap());
+        let current = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(current.state, "waiting_approval");
+        let path = store.path.clone();
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        let persisted = ticket_snapshot(&reopened, &ticket.id, 20).unwrap();
+        assert_eq!(persisted.native_command_observations.len(), 2);
+        assert!(persisted.native_command_observations.iter()
+            .any(|item| item.outcome == crate::NativeCommandOutcome::Conflict));
+        assert_eq!(persisted.ticket.state, "waiting_approval");
     }
 
     #[test]

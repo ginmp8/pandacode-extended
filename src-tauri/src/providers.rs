@@ -1799,6 +1799,25 @@ impl Protocol {
             step.events.push(event);
         }
     }
+    /// The display preview is not a command-result contract. Forward the
+    /// numeric field only from a native terminal Codex command frame. A sparse
+    /// completion with identical display text still needs a persistence event.
+    fn tool_command_exit(&self, id: &str, code: i64, step: &mut Step) {
+        if id.is_empty() || id.len() > 256 {
+            return; // The preview cache truncates IDs; do not attest aliases.
+        }
+        if let Some(event) = step.events.iter_mut().rev()
+            .find(|event| event.tool.as_ref().is_some_and(|tool| tool.id == id))
+        {
+            event.data = Some(json!({"nativeCommandExitCode": code}));
+        } else if let Some(tool) = self.tools.get(id).filter(|tool| tool.name == "Command") {
+            let mut event = self.event("tool", format!("{} · {}", tool.name, tool.status), None);
+            event.tool = Some(tool.clone());
+            event.data = Some(json!({"nativeCommandExitCode": code}));
+            step.events.push(event);
+        }
+    }
+
     fn codex_tool(&mut self, item: &Value, completed: bool, step: &mut Step) {
         let id = field(item, "id");
         let status = if matches!(field(item, "status"), "failed" | "declined")
@@ -1851,6 +1870,9 @@ impl Protocol {
                 };
                 self.tool_update(id, Some("Command"), Some(status), input, output, step);
                 self.tool_paths(id, Some(vec![]), step);
+                if let (true, Some(code)) = (completed, item["exitCode"].as_i64()) {
+                    self.tool_command_exit(id, code, step);
+                }
             }
             "fileChange" => {
                 let (input, output) = if let Some(changes) = item["changes"].as_array() {
@@ -5921,6 +5943,30 @@ mod tests {
             .unwrap()
             .contains("expected 4, got 5"));
         assert!(tool["output"].as_str().unwrap().contains("Exit code: 1"));
+    }
+
+    #[test]
+    fn codex_command_exit_metadata_requires_native_terminal_numeric_code() {
+        let mut p = Protocol::new(config("codex"));
+        let first = p.receive(json!({"method":"item/started","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","command":"cargo test",
+            "status":"inProgress","exitCode":0
+        }}})).unwrap();
+        assert!(first.events.iter().all(|e| e.data.as_ref()
+            .and_then(|d| d.get("nativeCommandExitCode")).is_none()));
+        let text_only = p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","status":"completed",
+            "aggregatedOutput":"Exit code: 0","exitCode":"0"
+        }}})).unwrap();
+        assert!(text_only.events.iter().all(|e| e.data.as_ref()
+            .and_then(|d| d.get("nativeCommandExitCode")).is_none()));
+        let explicit = p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","status":"completed",
+            "aggregatedOutput":"test failed","exitCode":7
+        }}})).unwrap();
+        let event = explicit.events.iter().find(|e| e.kind == "tool").unwrap();
+        assert_eq!(event.data.as_ref().unwrap()["nativeCommandExitCode"], 7);
+        assert_eq!(event.tool.as_ref().unwrap().status, "failed");
     }
 
     #[test]

@@ -193,8 +193,14 @@ interface PendingDispatch {
   id:string; ticketId:string; requestKey:string; expectedRevision:number;
   kind:string; state:string;
 }
+interface NativeCommandObservation {
+  assignmentId:string; sessionId:string; toolId:string; status:string;
+  outcome:{kind:'exitCode';code:number}|{kind:'conflict'};
+}
 interface TicketDetails {
   ticket: Ticket; mandate: Mandate; assignments: Assignment[];
+  nativeCommandObservations?: NativeCommandObservation[];
+  truncatedNativeCommandObservations?: boolean;
   archived?: boolean;
   initialCoordinatorPending?: boolean;
   pendingDispatch?: PendingDispatch | null;
@@ -849,6 +855,10 @@ let demandArchived = false;
       attemptUsage.orchestrationId === selected &&
       attemptUsage.ticketRevision === ticketDetails?.ticket.revision ? attemptUsage : null;
     const insight = ticketDetails?.attemptInsights?.find(item => item.assignmentId === inspectedAssignmentId);
+    const commandObservations = attempt
+      ? (ticketDetails?.nativeCommandObservations ?? []).filter(item =>
+        item.assignmentId === attempt.id && item.sessionId === attempt.sessionId)
+      : [];
     const attemptDetails = attempt
       ? '<section class="sa-assignment-inspector" role="region" aria-label="Native assignment inspector" tabindex="-1">' +
         '<h5>Attempt ' + attempt.attempt + ' · ' + safe(attempt.state) + '</h5>' +
@@ -873,7 +883,17 @@ let demandArchived = false;
         (!insight ? 'Unavailable' : insight.runBudgetExpired ? 'Expired' :
           insight.remainingRunBudgetMs === null ? 'Not running' :
           Math.max(0, Math.floor(insight.remainingRunBudgetMs / 1000)) + ' seconds remain') +
-        '</dd></dl><section role="region" aria-label="Assignment usage">' +
+        '</dd></dl><section role="region" aria-label="Native command observations">' +
+        '<h5>Native command observations</h5><p>Recorded terminal provider metadata; not proof of a test pass, file change or task approval. Open the original native chat for the command and output.</p>' +
+        '<ul>' + (commandObservations.map(item => '<li>' +
+          safe(item.status) + ' · ' +
+          (item.outcome?.kind === 'exitCode' && Number.isSafeInteger(item.outcome.code)
+            ? 'Exit code ' + safe(item.outcome.code)
+            : item.outcome?.kind === 'conflict' ? 'Conflicting terminal codes — unresolved' : 'Result unavailable') +
+          '</li>').join('') || '<li>No structured command result recorded.</li>') + '</ul>' +
+        (ticketDetails?.truncatedNativeCommandObservations
+          ? '<p>Only the most recent recorded command observations for this Demand are included.</p>' : '') +
+        '</section><section role="region" aria-label="Assignment usage">' +
         '<p>Observed local log usage for this attempt only. Attempt totals may overlap across resumed logs; do not add them to calculate Demand totals.</p>' +
         '<button type="button" data-sa-load-attempt-usage>Load attempt usage</button>' +
         (selectedUsage ? '<p>' + (selectedUsage.usage ?

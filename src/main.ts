@@ -89,6 +89,7 @@ import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, 
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
 import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './reduced-motion';
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
@@ -742,6 +743,7 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+restoreReducedMotion();
 // The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
 // choice, which follows its own Settings.
 if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
@@ -1423,7 +1425,7 @@ function followTranscript(): void {
   // A live trace's result card unfolding (a scripted animation in .live-tools) is followed on a short spring, so the
   // thread never lurches by the card's per-frame growth; a send (the bubble and the skeleton card) on a slower one
   // (SEND_RESPONSE); text, a switch or the composer still pin at once.
-  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !prefersReducedMotion()) {
     if (!followFrame) { followVelocity = 0; followStill = 0; followAt = performance.now(); followFrame = requestAnimationFrame(easeFollow); }
     // The spring steps before layout; this runs after it (the observer), so the frame's own growth is held to the cap too.
     const gap = transcriptGap();
@@ -1450,7 +1452,7 @@ function easeFollow(now: number): void {
   followFrame = 0;
   const gap = transcriptGap();
   if (!stickToBottom || gap <= 0.5) { sendFollow = false; return; }
-  if (gap >= FOLLOW_EASE_LIMIT) { sendFollow = false; stickTranscript(); return; }
+  if (gap >= FOLLOW_EASE_LIMIT || prefersReducedMotion()) { sendFollow = false; stickTranscript(); return; }
   const dt = Math.min(0.05, Math.max(0, (now - followAt) / 1000)), omega = 2 * Math.PI / (sendFollow ? SEND_RESPONSE : FOLLOW_RESPONSE), decay = Math.exp(-omega * dt);
   followAt = now;
   // Position relative to the target is -gap; the closed-form critically damped step. The bottom never runs more than
@@ -3254,8 +3256,9 @@ function stopTailEase(): void {
 let tailEase: Animation | undefined;
 function growTailRoom(from: number, to: number, timing: EffectTiming, done = () => {}, follow = false): void {
   stopTailEase();
+  if (prefersReducedMotion()) { followTranscript(); done(); return; }
   tailBridging = true; tailFollows = follow;
-  const room = transcriptScroller.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
+  const room = animateMotion(transcriptScroller, [{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
   tailEase = room;
   room.onfinish = room.oncancel = () => {
     if (tailEase !== room) return;

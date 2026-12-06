@@ -1,5 +1,12 @@
 # Upstream functional parity contract — PandaCode Extended
 
+## 2026-12-06 (UTC) — Preview relay attempt ownership
+
+Frozen source 91b14f789d0ee92ea0bc5fa168e58a323f2091e2 (app 0.3.172), parent 20c283d10394c377144837211959c0c57f68924c. No new source delta; 2,784 source paths, 2,663 exact, 121 content differences, zero missing, 71 Extended-only before this change. Six version fields still match. Extended distribution 0.12.0 remains DRAFT. Exact-parent [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47593960616) Typecheck/unit/website passed; the [external vendor job](https://github.com/ginmp8/pandacode-extended/actions/runs/47593960616/job/145906594817) failed bundle equality (expected 05c2d496a5bb6f03b4111d5b17f442d75937a1d144c59c0952fa121b07160495, actual e445a1e91987aaf643c67cee80fddaae138d0fd92781a92c3b6cd8a03519c97c). PandaOS main still equals the existing pin; no external write, checksum or gate change.
+
+The preview's finish callback could commit a cancelled or superseded pairing, overwrite the next poll, or repeat a completed switch. Match native relay_connect.rs take_pending/end semantics: admit one finish, ignore callbacks whose pending object has been retired, and clear the attempt on settlement. The race where approval wins cancellation still succeeds. Five Node 22.16 tests on the isolated pairing handlers (not full module): 1 passed/4 failed before, 5 passed after. The checked-in tests import the real module; full Node, browser and native execution remain pending. No native auth or MCP fix claimed. Git ls-remote failed DNS (128) for both repos; Cargo/Rustc/GH CLI absent. Next group: native auth lifecycle/credential persistence, warm MCP snapshot and unresolved current-blob review queue below. The external strict bundle mismatch remains blocked by the pinned vendor bytes and the retained pairing fix. No release or installer publication.
+
+
 ## 2026-12-05 — Revalidated parity evidence and contributor guidance
 
 Frozen fork `91b14f789d0ee92ea0bc5fa168e58a323f2091e2` (app 0.3.172; tree `a07be662133fae8358f52e1e8edbffdef0118f68`); destination parent `1d78706063dcecaf0012d4fc284fe65e6441de1e`. No new upstream delta. Complete recursive trees are not truncated: 2,784 upstream paths, 2,663 byte/type/mode-exact, 121 differing content paths, 71 Extended-only, zero missing or type/mode mismatches, 216 original release notes unchanged. All six manifest/lock identity fields match 0.3.172; the planned Extended release is 0.12.0 DRAFT.

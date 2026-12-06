@@ -2770,9 +2770,15 @@ async fn launch_operation_admitted(
                     "SELECT content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
                     [&session_id],|row| row.get::<_,String>(0),
                 ).ok()).unwrap_or_default();
-                let settled = store.lock().ok().and_then(|db| {
-                    superagent::on_run_finished(&db,&session_id,true,&reply).ok()
-                }).unwrap_or(false);
+                let settled = match superagent::on_run_finished_from_shared_store(
+                    &store, &session_id, true, &reply,
+                ) {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        eprintln!("SuperAgent pre-Council settlement failed: {error}");
+                        false
+                    }
+                };
                 if settled {
                     if let Err(error) = superagent::council_adapter::start_after_worker_completion(&app,&session_id) {
                         eprintln!("SuperAgent Council dispatch failed: {error}");

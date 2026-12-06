@@ -4388,8 +4388,34 @@ fn native_worker_write_attested(store: &Store, session_id: &str) -> Result<bool>
 
 /// Native Full Access may finish a Council-Off Worker turn without creating
 /// a fake Council/human verdict. Read-only and With Approval remain unchanged.
+#[cfg(test)]
 pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool, text: &str) -> Result<bool> {
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
+    let fence = effects::lock_dispatch(&store.path)?;
+    on_run_finished_locked(store, session_id, successful, text, &fence)
+}
+
+/// Desktop callbacks must not hold the shared Store while waiting for the
+/// dispatch fence. Revalidate the exact native assignment after acquiring both.
+pub(crate) fn on_run_finished_from_shared_store(
+    shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
+) -> Result<bool> {
+    on_run_finished_with_lock_observer(shared, session_id, successful, text, || {})
+}
+
+fn on_run_finished_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
+    before_wait: impl FnOnce(),
+) -> Result<bool> {
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    on_run_finished_locked(&store, session_id, successful, text, &fence)
+}
+
+fn on_run_finished_locked(
+    store: &Store, session_id: &str, successful: bool, text: &str,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<bool> {
     // A callback may arrive twice, after Stop, or after process restart.
     // Result, Ticket revision and audit must settle in one transaction; an
     // injected storage failure cannot strand an assignment in a terminal state.
@@ -6474,6 +6500,53 @@ mod tests {
         let store = shared.lock().unwrap();
         assert!(mandate(&store, &ticket.id).unwrap().revoked);
         assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+    }
+
+    #[test]
+    fn desktop_settlement_waits_without_store_and_cannot_outrun_stop() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &team.id, "Settle while Stop owns the dispatch fence",
+            "desktop-settlement-fence-order", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let callback_store = Arc::clone(&shared);
+        let callback_session = session.clone();
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let callback = std::thread::spawn(move || {
+            on_run_finished_with_lock_observer(
+                &callback_store, &callback_session, true, "Late result",
+                || { waiting_tx.send(()).unwrap(); },
+            )
+        });
+
+        let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        // Stop owns the real fence already. Try the shared Store without
+        // blocking, and complete revocation before allowing settlement to run.
+        // Always release the fence before joining, even on a regression.
+        let stopped = if observed_wait {
+            shared.try_lock().ok().map(|store| {
+                stop_locked(&store, &ticket.id, Some(ticket.revision), &fence)
+            })
+        } else { None };
+        drop(fence);
+        let settled = callback.join().unwrap().unwrap();
+        assert!(observed_wait, "Settlement must wait on the actual dispatch fence");
+        let (stopped, _) = stopped.expect("Settlement must leave Store available to Stop").unwrap();
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.revision, ticket.revision + 1);
+        assert!(!settled, "A callback after durable Stop must not settle");
+        let store = shared.lock().unwrap();
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "stopped");
+        assert!(get_ticket(&store, &ticket.id).unwrap().evidence.is_none());
     }
 
     #[test]

@@ -479,10 +479,10 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         // Internal task results are retained by the native ticket gate, never sent
         // as an external channel reply or an ambient bot notification.
         if settled {
-            if let Ok(store) = state.store.lock() {
-                if let Err(error) = crate::superagent::on_run_finished(&store, session_id, successful, &text) {
-                    eprintln!("SuperAgent settlement failed: {error}");
-                }
+            if let Err(error) = crate::superagent::on_run_finished_from_shared_store(
+                &state.store, session_id, successful, &text,
+            ) {
+                eprintln!("SuperAgent settlement failed: {error}");
             }
         }
     } else if thread.channel_id == "schedule" {

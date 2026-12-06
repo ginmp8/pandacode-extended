@@ -1443,9 +1443,14 @@ struct Protocol {
     mode_note: Option<String>,
     claude_input_tokens: Option<u64>,
     claude_output_tokens: u64,
+    // Set only by the guarded native launch path, never by provider metadata.
+    native_superagent: bool,
     subagents: Option<subagents::Subagents>,
     goals: goals::Runtime,
 }
+
+const NATIVE_SUBAGENT_DENIED: &str =
+    "policy_unsupported: native SuperAgent subagent delegation is not authorized.";
 
 fn string(value: &Value, key: &str) -> String {
     value
@@ -1571,6 +1576,7 @@ impl Protocol {
             mode_note: None,
             claude_input_tokens: None,
             claude_output_tokens: 0,
+            native_superagent: false,
             subagents: Some(subagents::Subagents::default()),
             goals: goals::Runtime::default(),
         }
@@ -1793,6 +1799,25 @@ impl Protocol {
             step.events.push(event);
         }
     }
+    /// The display preview is not a command-result contract. Forward the
+    /// numeric field only from a native terminal Codex command frame. A sparse
+    /// completion with identical display text still needs a persistence event.
+    fn tool_command_exit(&self, id: &str, code: i64, step: &mut Step) {
+        if id.is_empty() || id.len() > 256 {
+            return; // The preview cache truncates IDs; do not attest aliases.
+        }
+        if let Some(event) = step.events.iter_mut().rev()
+            .find(|event| event.tool.as_ref().is_some_and(|tool| tool.id == id))
+        {
+            event.data = Some(json!({"nativeCommandExitCode": code}));
+        } else if let Some(tool) = self.tools.get(id).filter(|tool| tool.name == "Command") {
+            let mut event = self.event("tool", format!("{} · {}", tool.name, tool.status), None);
+            event.tool = Some(tool.clone());
+            event.data = Some(json!({"nativeCommandExitCode": code}));
+            step.events.push(event);
+        }
+    }
+
     fn codex_tool(&mut self, item: &Value, completed: bool, step: &mut Step) {
         let id = field(item, "id");
         let status = if matches!(field(item, "status"), "failed" | "declined")
@@ -1845,6 +1870,9 @@ impl Protocol {
                 };
                 self.tool_update(id, Some("Command"), Some(status), input, output, step);
                 self.tool_paths(id, Some(vec![]), step);
+                if let (true, Some(code)) = (completed, item["exitCode"].as_i64()) {
+                    self.tool_command_exit(id, code, step);
+                }
             }
             "fileChange" => {
                 let (input, output) = if let Some(changes) = item["changes"].as_array() {
@@ -2098,6 +2126,29 @@ impl Protocol {
         }
     }
     fn receive(&mut self, mut value: Value) -> Result<Step, String> {
+        if self.native_superagent {
+            // There is no native task-owned descendant grant or join contract yet.
+            // Reject explicit spawn attempts even before a child ID is allocated,
+            // and child permission requests before the ordinary approval gate.
+            let params = &value["params"];
+            let item = &params["item"];
+            let owner = params["threadId"].as_str().unwrap_or_default();
+            let current_turn = self.turn_id.is_empty()
+                || params["turnId"].as_str().is_none_or(|turn| turn.is_empty() || turn == self.turn_id.as_str());
+            let codex_spawn = self.config.provider == "codex"
+                && matches!(value["method"].as_str(), Some("item/started" | "item/completed"))
+                && (owner.is_empty() || owner == self.remote_id.as_str())
+                && current_turn
+                && item["type"] == "collabAgentToolCall" && item["tool"] == "spawnAgent";
+            let claude_child = matches!(self.config.provider.as_str(), "claude" | "glm" | "mimo")
+                && value["parent_tool_use_id"].as_str().is_some_and(|id| !id.is_empty())
+                && matches!(value["type"].as_str(), Some("stream_event" | "assistant" | "user" | "control_request"));
+            if self.subagents.is_none() || codex_spawn || claude_child {
+                // Keep the failure sticky and never flush ungranted child transcripts.
+                self.subagents = None;
+                return Err(NATIVE_SUBAGENT_DENIED.into());
+            }
+        }
         if self.config.reviewer_boundary {
             let method = value.get("method").and_then(Value::as_str).unwrap_or_default();
             let codex_permission = matches!(
@@ -2145,6 +2196,11 @@ impl Protocol {
         };
         if let Ok(step) = &mut result {
             subagents.observe_tools(&step.events, None, &self.config);
+            if self.native_superagent && subagents.has_observed_children() {
+                // The receive loop terminates through native process cleanup.
+                // Do not publish child activity or settle a parent as successful.
+                return Err(NATIVE_SUBAGENT_DENIED.into());
+            }
             step.events.extend(subagents.flush(self));
         }
         self.subagents = Some(subagents);
@@ -3263,6 +3319,17 @@ fn reached_harness() {
     let _ = HARNESS.try_with(|reached| reached.store(true, std::sync::atomic::Ordering::SeqCst));
 }
 
+/// Native task authority owns the final process spawn, after asynchronous
+/// provider preparation. The caller may hold the task Store lock across
+/// revalidation and spawn; this cannot be supplied by provider or model text.
+pub(crate) type NativeLaunchGuard =
+    Box<dyn FnOnce(&mut Command, &RunConfig) -> Result<Child, String> + Send>;
+
+pub(crate) fn spawn_provider_process(command: &mut Command, provider: &str) -> Result<Child, String> {
+    reached_harness();
+    command.spawn().map_err(|e| format!("Could not start {provider}: {e}"))
+}
+
 /// `harness` is set once the run reaches the harness (`reached_harness`).
 pub async fn run_with_tools(
     config: RunConfig,
@@ -3270,6 +3337,17 @@ pub async fn run_with_tools(
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    run_with_tools_guarded(config, sink, input, host, harness, None).await
+}
+
+pub(crate) async fn run_with_tools_guarded(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    harness: Arc<std::sync::atomic::AtomicBool>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
@@ -3285,11 +3363,11 @@ pub async fn run_with_tools(
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     // Reviewer cycles must not rotate or persist Connection/account assignments.
-    let pooled = !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let pooled = native_launch.is_none() && !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let result = if pooled {
         HARNESS.scope(harness, pool::run(config, sink.clone(), input, host)).await
     } else {
-        HARNESS.scope(harness, run_inner(config, sink.clone(), input, host)).await
+        HARNESS.scope(harness, run_inner_guarded(config, sink.clone(), input, host, native_launch)).await
     };
     if let Err(error) = &result {
         sink(identity.event("error", error.clone(), None));
@@ -3634,10 +3712,20 @@ fn enforce_opencode_after_connection(
 }
 
 async fn run_inner(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_inner_guarded(config, sink, input, host, None).await
+}
+
+async fn run_inner_guarded(
     mut config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     if ![
         "claude",
@@ -3699,7 +3787,11 @@ async fn run_inner(
     config = prepared;
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
-    if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
+    if native_launch.is_some() {
+        if crate::cloud_agents::transport::is_cloud(&config.session_id) {
+            return Err("policy_unsupported: native SuperAgent cloud launch is unavailable.".into());
+        }
+    } else if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
         crate::blocking_snapshot(|| {
             configure_command_with_agents(command, &config, &disabled, &opencode_agents)
         })
@@ -3771,13 +3863,14 @@ async fn run_inner(
     } else {
         None
     };
-    run_process_with_tools(
+    run_process_with_tools_guarded(
         config,
         sink,
         input,
         command,
         image_blocks,
         host,
+        native_launch,
     )
     .await
     .map_err(|error| {
@@ -3859,12 +3952,31 @@ fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>
 async fn run_process_with_tools(
     config: RunConfig,
     sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    command: Command,
+    image_blocks: Vec<Value>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_process_with_tools_guarded(config, sink, input, command, image_blocks, host, None).await
+}
+
+async fn run_process_with_tools_guarded(
+    config: RunConfig,
+    sink: Sink,
     mut input: UnboundedReceiver<RunInput>,
     mut command: Command,
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
+    native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
     enforce_reviewer_policy(&config, host.is_some())?;
+    let native_superagent = native_launch.is_some();
+    if native_superagent
+        && (!config.reviewer_boundary || config.reviewer_policy.as_ref()
+            != Some(&crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly))
+    {
+        return Err("policy_unsupported: native SuperAgent launch requires read-only enforcement.".into());
+    }
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
             .into_iter()
@@ -3876,7 +3988,7 @@ async fn run_process_with_tools(
     };
     // A warm agent started after the task's last turn: same launch, tools already listed.
     let mut spare = match &host {
-        Some(tools) if warm::supported(&config) => {
+        Some(tools) if native_launch.is_none() && warm::supported(&config) => {
             // The key reads the task's switches and saved settings: off the runtime.
             let (keyed, catalog) = (config.clone(), tools.tools.clone());
             let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
@@ -3946,7 +4058,9 @@ async fn run_process_with_tools(
         }
         _ => None,
     };
-    reached_harness();
+    if native_launch.is_none() {
+        reached_harness();
+    }
     let lingers = config.provider == "antigravity" && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let mut agent_temp = None;
     let (mut child, mut group) = if let Some(spare) = spare {
@@ -3975,9 +4089,14 @@ async fn run_process_with_tools(
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
+        // All async provider preparation is finished. A native SuperAgent
+        // must revalidate task authority here, not only before entering this
+        // pipeline. No warm process or pooled retry can bypass this boundary.
+        let child = match native_launch {
+            Some(guard) => guard(&mut command, &config)?,
+            None => command.spawn()
+                .map_err(|e| format!("Could not start {}: {e}", config.provider))?,
+        };
         let group = ProcessGroup::register(child.id());
         (child, group)
     };
@@ -3986,6 +4105,7 @@ async fn run_process_with_tools(
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;
     let mut stderr_task = StderrReader(tokio::spawn(read_stderr(stderr)));
     let mut protocol = Protocol::new(config);
+    protocol.native_superagent = native_superagent;
     if crate::cloud_agents::transport::is_cloud(&protocol.config.session_id) {
         protocol.claude_over_cloud();
     }
@@ -4696,6 +4816,42 @@ mod tests {
             .await;
         assert!(started.unwrap_err().starts_with("Could not start"));
         assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn native_launch_denial_precedes_provider_spawn_and_model_health() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut local = config("claude");
+        local.mode = "plan".into();
+        local.reviewer_boundary = true;
+        local.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+        let sink: Sink = Arc::new(|_| {});
+        let reached: Arc<AtomicBool> = Default::default();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let denied: NativeLaunchGuard = Box::new(|_, _| {
+            Err("policy_unsupported: native authority revoked during provider preparation.".into())
+        });
+        let error = HARNESS.scope(reached.clone(), run_process_with_tools_guarded(
+            local.clone(), sink.clone(), rx,
+            Command::new("/nonexistent/pandacode-harness"), Vec::new(), None, Some(denied),
+        )).await.unwrap_err();
+        assert!(error.contains("native authority revoked"));
+        assert!(!reached.load(Ordering::SeqCst));
+
+        // A permitted launch reaches the actual OS spawn boundary, rather
+        // than fabricating success from a policy check.
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let permitted: NativeLaunchGuard = Box::new(|command, actual| {
+            spawn_provider_process(command, &actual.provider)
+        });
+        let error = HARNESS.scope(reached.clone(), run_process_with_tools_guarded(
+            local, sink, rx,
+            Command::new("/nonexistent/pandacode-harness"), Vec::new(), None, Some(permitted),
+        )).await.unwrap_err();
+        assert!(error.starts_with("Could not start"));
+        assert!(reached.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -5787,6 +5943,30 @@ mod tests {
             .unwrap()
             .contains("expected 4, got 5"));
         assert!(tool["output"].as_str().unwrap().contains("Exit code: 1"));
+    }
+
+    #[test]
+    fn codex_command_exit_metadata_requires_native_terminal_numeric_code() {
+        let mut p = Protocol::new(config("codex"));
+        let first = p.receive(json!({"method":"item/started","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","command":"cargo test",
+            "status":"inProgress","exitCode":0
+        }}})).unwrap();
+        assert!(first.events.iter().all(|e| e.data.as_ref()
+            .and_then(|d| d.get("nativeCommandExitCode")).is_none()));
+        let text_only = p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","status":"completed",
+            "aggregatedOutput":"Exit code: 0","exitCode":"0"
+        }}})).unwrap();
+        assert!(text_only.events.iter().all(|e| e.data.as_ref()
+            .and_then(|d| d.get("nativeCommandExitCode")).is_none()));
+        let explicit = p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"cmd-proof","status":"completed",
+            "aggregatedOutput":"test failed","exitCode":7
+        }}})).unwrap();
+        let event = explicit.events.iter().find(|e| e.kind == "tool").unwrap();
+        assert_eq!(event.data.as_ref().unwrap()["nativeCommandExitCode"], 7);
+        assert_eq!(event.tool.as_ref().unwrap().status, "failed");
     }
 
     #[test]

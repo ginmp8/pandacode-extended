@@ -168,6 +168,12 @@ impl RunningAgent {
             .ok_or("This approval belongs to an earlier run.")?
             .to_string();
         let store = store.lock().map_err(|error| error.to_string())?;
+        // Approval cards and ambient bot rules are not task-scoped grants.
+        // Recheck durable ownership at the shared native response boundary,
+        // including detached or revoked Assignments. Explicit denial is safe.
+        if approved && superagent::native_session_owned(&store, session_id)? {
+            return Err("policy_unsupported: SuperAgent read-only assignments cannot approve provider effects.".into());
+        }
         self.send(RunInput::Approval {
             request_id: original_id,
             approved,
@@ -1085,7 +1091,7 @@ fn persist_turn_changes(
     sid: &str,
     capture: turn_changes::Captured,
     last_write: i64,
-) {
+) -> Result<()> {
     let change_id = capture.summary.id.clone();
     match store
         .lock()
@@ -1099,6 +1105,7 @@ fn persist_turn_changes(
             let mut e = event(sid, "turn_changes", "");
             e.data = Some(serde_json::json!({"messageId":message_id,"turnChanges":summary}));
             let _ = app.emit("agent-event", e);
+            Ok(())
         }
         Err(error) => {
             let _ = app.emit(
@@ -1109,6 +1116,7 @@ fn persist_turn_changes(
                     &format!("Changes could not be saved: {error}"),
                 ),
             );
+            Err(error)
         }
     }
 }
@@ -1123,6 +1131,15 @@ fn event(sid: &str, kind: &str, text: &str) -> AgentEvent {
         tool: None,
     }
 }
+/// A provider-reported terminal exit code is an observation, not a test
+/// verdict or permission grant. Conflicting terminal frames stay ambiguous.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "code")]
+pub(crate) enum NativeCommandOutcome {
+    ExitCode(i64),
+    Conflict,
+}
+
 #[derive(Serialize)]
 struct StoredToolActivity<'a> {
     #[serde(rename = "type")]
@@ -1130,7 +1147,45 @@ struct StoredToolActivity<'a> {
     version: u8,
     #[serde(flatten)]
     tool: &'a providers::ToolActivity,
+    #[serde(rename = "nativeCommandOutcome", skip_serializing_if = "Option::is_none")]
+    native_command_outcome: Option<NativeCommandOutcome>,
 }
+
+/// Preserve structured terminal observations across sparse tool updates.
+/// Only the native Codex adapter's numeric metadata is accepted; command
+/// stdout, assistant messages, and legacy "Exit code:" strings are not proof.
+fn native_command_outcome(
+    db: &Store, activity: &AgentEvent, tool: &providers::ToolActivity,
+) -> Result<Option<NativeCommandOutcome>> {
+    if tool.name != "Command" {
+        return Ok(None);
+    }
+    let reported = activity.data.as_ref()
+        .and_then(|data| data.get("nativeCommandExitCode"))
+        .and_then(serde_json::Value::as_i64);
+    let reported = if reported.is_some()
+        && matches!(tool.status.as_str(), "completed" | "failed")
+        && db.session(&activity.session_id)?.provider == "codex"
+    { reported } else { None };
+    // The existing unique session/tool row is the durable identity. Retain
+    // a prior observation on replay and never replace a conflicting code
+    // with a later apparent success.
+    let raw: Option<String> = db.db.query_row(
+        "SELECT (SELECT CASE WHEN json_valid(content)
+             THEN CAST(json_extract(content,'$.nativeCommandOutcome') AS TEXT) END
+         FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool')",
+        rusqlite::params![activity.session_id, tool.id], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let prior = raw.map(|raw| serde_json::from_str::<NativeCommandOutcome>(&raw)
+        .unwrap_or(NativeCommandOutcome::Conflict));
+    Ok(match (prior, reported) {
+        (None, Some(code)) => Some(NativeCommandOutcome::ExitCode(code)),
+        (Some(NativeCommandOutcome::ExitCode(previous)), Some(code)) if previous != code =>
+            Some(NativeCommandOutcome::Conflict),
+        (prior, _) => prior,
+    })
+}
+
 fn run_tool_id(run_id: &str, native_turn_id: &str, tool_id: &str) -> String {
     if native_turn_id.is_empty() {
         return format!("{run_id}:{tool_id}");
@@ -1281,13 +1336,14 @@ fn save_agent_activity(
                 Ok(())
             };
             let saved = if let Some(tool) = &activity.tool {
-                serde_json::to_string(&StoredToolActivity {
-                    record_type: "tool_activity",
-                    version: 1,
-                    tool,
-                })
-                .map_err(|error| error.to_string())
-                .and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
+                native_command_outcome(db, activity, tool).and_then(|native_command_outcome| {
+                    serde_json::to_string(&StoredToolActivity {
+                        record_type: "tool_activity",
+                        version: 1,
+                        tool,
+                        native_command_outcome,
+                    }).map_err(|error| error.to_string())
+                }).and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
             } else {
                 bounded_tail(&mut activity.text, 8192);
                 db.message(&activity.session_id, &activity.kind, &activity.text)
@@ -1579,12 +1635,14 @@ struct RunAdmission<'a> {
     team: Option<architect::Admission>,
     /// Re-attach to a cloud task's remote run (`cloud_agents::resume`): no new turn.
     cloud_attach: bool,
+    native_superagent_dispatch: bool,
     /// An app-origin turn PandaCode itself starts (`launch_app_turn`).
     kind: Option<architect::internal_turns::CoordinationKind>,
 }
 
 struct PreparedRun {
     config: RunConfig,
+    superagent_session: bool,
     restore_stage: Option<String>,
     turn_message_id: i64,
     turn_started: std::time::Instant,
@@ -1645,6 +1703,7 @@ fn prepare_task_run_in_project(
     } else {
         architect::validate_admission(&store, &session_id, admission.team.as_ref())?;
     }
+    superagent::guard_dispatch_origin(&store, &session_id, admission.native_superagent_dispatch)?;
     let mut session = reconcile_inactive_task(&store, &agents, store.session(&session_id)?);
     // Both admission and registration hold agents -> Store in the same order,
     // so a running ordinary task cannot slip between SuperAgent's early busy
@@ -1693,7 +1752,8 @@ fn prepare_task_run_in_project(
         .to_string();
     // Extended bot-only hook after execution admission and before history handoff.
     // All non-bot tasks and special maintenance/Architect turns retain upstream behavior.
-    let text = if admission.team.is_none() && admission.goal.is_none()
+    let text = if !admission.native_superagent_dispatch
+        && admission.team.is_none() && admission.goal.is_none()
         && admission.kind.is_none() && admission.command.is_none()
         && slash_commands::split_command(&text).is_none()
     {
@@ -1768,6 +1828,7 @@ fn prepare_task_run_in_project(
     } else {
         context_recovery::prepare(&store, &session, &prompt)?
     };
+    let worker_skill_suffix=superagent::roster::worker_skill_suffix(&store,&session_id)?;
     let turn_started = std::time::Instant::now();
     let turn_message_id = if admission.goal.is_some() {
         if matches!(admission.goal, Some(goal_state::GoalRequest::Set { .. })) {
@@ -1810,8 +1871,14 @@ fn prepare_task_run_in_project(
         }
         error
     };
-    let prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
-    let reviewer_policy = match superagent::read_only_policy(&store, &session_id).map_err(restore)? {
+    let mut prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
+    if let Some(suffix)=worker_skill_suffix { prompt.push_str(&suffix); }
+    let superagent_policy = superagent::read_only_policy(&store, &session_id).map_err(restore)?;
+    let superagent_session = superagent::native_session_owned(&store, &session_id).map_err(restore)?;
+    if superagent_session != superagent_policy.is_some() {
+        return Err("policy_unsupported: native SuperAgent ownership has no matching provider policy.".into());
+    }
+    let reviewer_policy = match superagent_policy {
         Some(policy) => Some(policy),
         None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,
     };
@@ -1845,6 +1912,7 @@ fn prepare_task_run_in_project(
     agents.insert(session_id.clone(), agent);
     Ok(PreparedRun {
         config,
+        superagent_session,
         restore_stage: maintenance.then_some(session.task_stage),
         turn_message_id,
         turn_started,
@@ -1869,6 +1937,10 @@ fn prepare_cloud_attach(
     stopped: Arc<AtomicBool>,
 ) -> Result<PreparedRun> {
     let session_id = session.id.clone();
+    // Cloud reattachment is a separate provider entrypoint from normal run
+    // preparation. Never let a task-owned SuperAgent session reattach through
+    // this unrestricted path (reviewer_boundary=false, reviewer_policy=None).
+    superagent::guard_cloud_attach(store, &session_id)?;
     let cloud = cloud_agents::load(store, &session_id)?
         .filter(|cloud| cloud.active())
         .ok_or("This cloud run already ended.")?;
@@ -1895,6 +1967,7 @@ fn prepare_cloud_attach(
     let agent = RunningAgent::new(tx, stopped);
     let prepared = PreparedRun {
         config,
+        superagent_session: false,
         restore_stage: None,
         turn_message_id: cloud.turn_message,
         turn_started: std::time::Instant::now(),
@@ -1925,6 +1998,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
             goal: None,
             team: None,
             cloud_attach: true,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -1952,6 +2026,7 @@ pub(crate) async fn launch_app_turn(
             goal: None,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: Some(kind),
             command: None,
         },
@@ -1989,6 +2064,29 @@ async fn launch_task_in_project(
     .await
 }
 
+/// Only the internal bot gateway invokes this after matching a live Ticket,
+/// Assignment and native thread; no public chat command accepts this origin.
+pub(crate) async fn launch_native_superagent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    expected_project: String,
+) -> Result<()> {
+    launch_operation_admitted(
+        app, state, session_id, Some(text), None,
+        OperationAdmission {
+            expected_project: Some(expected_project),
+            goal: None,
+            team: None,
+            cloud_attach: false,
+            native_superagent_dispatch: true,
+            kind: None,
+            command: None,
+        },
+    ).await
+}
+
 async fn launch_operation(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2009,6 +2107,7 @@ async fn launch_operation(
             goal,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -2035,6 +2134,7 @@ pub(crate) fn launch_team_task<'a>(
             goal: None,
             team: Some(admission),
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: None,
         },
@@ -2062,6 +2162,7 @@ pub(crate) fn launch_team_maintenance<'a>(
             goal: None,
             team: None,
             cloud_attach: false,
+            native_superagent_dispatch: false,
             kind: None,
             command: Some(command),
         },
@@ -2073,6 +2174,7 @@ struct OperationAdmission {
     goal: Option<task_controls::GoalLaunch>,
     team: Option<architect::Admission>,
     cloud_attach: bool,
+    native_superagent_dispatch: bool,
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// Already resolved by the caller, so it is not looked up again.
     command: Option<PreparedCommand>,
@@ -2091,15 +2193,23 @@ async fn launch_operation_admitted(
         goal,
         team: team_admission,
         cloud_attach,
+        native_superagent_dispatch,
         kind,
         command: prepared,
     } = admission;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
+    // Reject a generic chat/remote start of a native Assignment before
+    // resolving commands or reading any attachment. The final admission
+    // repeats this under the agents and Store locks.
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        superagent::guard_dispatch_origin(&store, &session_id, native_superagent_dispatch)?;
+    }
     let command = if prepared.is_some() {
         prepared
-    } else if goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
+    } else if !native_superagent_dispatch && goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
         prepare_command(&state, &session_id, text.as_deref(), Some(&app)).await?
     } else {
         None
@@ -2138,6 +2248,7 @@ async fn launch_operation_admitted(
     let stopped = Arc::new(AtomicBool::new(false));
     let PreparedRun {
         mut config,
+        superagent_session,
         restore_stage,
         turn_message_id,
         turn_started,
@@ -2162,6 +2273,7 @@ async fn launch_operation_admitted(
             goal: goal_request,
             team: team_admission,
             cloud_attach,
+            native_superagent_dispatch,
             kind,
         },
     )?;
@@ -2391,7 +2503,11 @@ async fn launch_operation_admitted(
                             })
                     });
                     if let Some((capture, last_write)) = capture {
-                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write);
+                        if let Err(error) = persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write) {
+                            if superagent_session {
+                                if let Ok(mut slot) = errors_sink.lock() { *slot = Some(error); }
+                            }
+                        }
                     }
                 }
             }
@@ -2460,15 +2576,27 @@ async fn launch_operation_admitted(
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
         let managed_worker = team.as_ref().is_some_and(|admission| admission.parent != session_id);
-        let warm_next = (providers::warms(&config) && !managed_worker && !cloud).then(|| {
+        // Task-owned sessions may not start a spare after their Assignment settles.
+        let warm_next = (!superagent_session && providers::warms(&config) && !managed_worker && !cloud).then(|| {
             let tools = host.as_ref().map(|host| (host.tools.clone(), host.approval_tools.clone())).unwrap_or_default();
             (config.clone(), tools)
         });
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
         let reached_harness = Arc::new(AtomicBool::new(false));
+        let superagent_launch = if superagent_session {
+            // Drop any spare created by an older build; revalidate after all
+            // asynchronous preparation and before handing the turn to the provider.
+            providers::discard_warm_agent(&session_id);
+            store.lock().map_err(|e| e.to_string())
+                .and_then(|db| superagent::guard_prepared_provider_launch(&db, &config))
+        } else {
+            Ok(())
+        };
         let result = if stopped.load(Ordering::SeqCst) {
             Ok(())
+        } else if let Err(error) = superagent_launch {
+            Err(error)
         } else if let Some(error) = reviewer_host_error {
             Err(error)
         } else if team_tools_missing {
@@ -2476,6 +2604,41 @@ async fn launch_operation_admitted(
                 "Team tools could not be initialized. No unrestricted tool fallback was used."
                     .into(),
             )
+        } else if superagent_session {
+            let launch_store = store.clone();
+            let launch_stopped = stopped.clone();
+            let launch_app = app.clone();
+            let original_session = config.session_id.clone();
+            let original_cwd = config.cwd.clone();
+            let guard: providers::NativeLaunchGuard = Box::new(move |command, actual| {
+                let db = launch_store.lock().map_err(|e| e.to_string())?;
+                if launch_stopped.load(Ordering::SeqCst)
+                    || launch_app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0
+                    || actual.session_id != original_session
+                    || actual.cwd != providers::external_path(&original_cwd)
+                    || crate::cloud_agents::transport::is_cloud(&actual.session_id)
+                {
+                    return Err("policy_unsupported: native SuperAgent launch was stopped or its checkout changed.".into());
+                }
+                // Provider preparation normalizes the external process path.
+                // Check the actual prepared configuration, translating only
+                // the already verified path back to the native Store form.
+                let mut actual = actual.clone();
+                actual.cwd = original_cwd;
+                // Keep both local Store ownership and the SQLite writer
+                // reservation through the synchronous spawn. Detached
+                // revocation must linearize before admission or after spawn.
+                superagent::with_prepared_provider_launch(&db, &actual, || {
+                    if launch_stopped.load(Ordering::SeqCst)
+                        || launch_app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
+                        return Err("policy_unsupported: native SuperAgent launch was stopped or the desktop is shutting down.".into());
+                    }
+                    providers::spawn_provider_process(command, &actual.provider)
+                })
+            });
+            providers::run_with_tools_guarded(
+                config, sink, rx, host, reached_harness.clone(), Some(guard),
+            ).await
         } else {
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };
@@ -2516,7 +2679,11 @@ async fn launch_operation_admitted(
             })
             .await
             {
-                persist_turn_changes(&app, &store, &session_id, capture, last_write);
+                if let Err(error) = persist_turn_changes(&app, &store, &session_id, capture, last_write) {
+                    if superagent_session {
+                        if let Ok(mut slot) = persistence_error.lock() { *slot = Some(error); }
+                    }
+                }
             }
         }
         if cloud {
@@ -3856,7 +4023,7 @@ async fn start_run_script_terminal(
         let state = app.state::<AppState>();
         let _admission = state.agents.lock().map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        if request_id.is_some_and(|id| !agent_tools::agent_ui_request_active(app.state(), id)) {
+        if request_id.is_some_and(|id| !agent_tools::agent_ui_request_active(app.state(), app.state(), id)) {
             return Err("Run request was cancelled before the script could start.".into());
         }
         terminal::start_script(app.clone(), terms, &root, cols, rows)
@@ -4207,6 +4374,8 @@ pub fn run() {
             agents_dock::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
             overlay::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
             vm::watch_idle(app.handle().clone());
+            superagent::start_dispatch_poll(app.handle().clone());
+            superagent::events::start_observe_subscriptions(app.handle().clone());
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Menu bar item is unavailable: {error}");
             }
@@ -4437,26 +4606,70 @@ pub fn run() {
                 bots::bot_project_ids,
                 bots::bot_message,
                 superagent::superagent_create,
+                superagent::superagent_duplicate,
                 superagent::events::superagent_source_create,
                 superagent::events::superagent_source_list,
                 superagent::events::superagent_source_decisions,
+                superagent::events::superagent_source_integrity,
                 superagent::events::superagent_source_set_mode,
                 superagent::events::superagent_source_observe,
+                superagent::events::superagent_source_poll_authenticated,
+                superagent::events::superagent_source_poll_team_authenticated,
+                superagent::events::superagent_source_observe_check_run,
+                superagent::events::superagent_source_observe_linked_pr_checks,
                 superagent::events::superagent_source_link_thread,
+                superagent::events::superagent_source_link_issue_pull,
+                superagent::events::superagent_source_verify_link_issue_pull,
+                superagent::events::superagent_source_unlink_thread,
                 superagent::events::superagent_source_thread_links,
+                superagent::events::superagent_source_thread_activity,
+                superagent::events::superagent_source_thread_activity_page,
                 superagent::superagent_list,
+                superagent::roster::superagent_roster,
+                superagent::roster::superagent_roster_update,
+                superagent::roster::superagent_worker_attempt_limit_update,
+                superagent::roster::superagent_team_strategy_update,
+                superagent::roster::superagent_effective_team,
                 superagent::superagent_set_enabled,
                 superagent::superagent_update,
                 superagent::superagent_delete,
                 superagent::superagent_ticket,
                 superagent::superagent_mandate,
                 superagent::superagent_tickets,
+                superagent::superagent_all_demands,
+                superagent::superagent_review_inbox,
+                superagent::superagent_team_review_inbox,
                 superagent::superagent_assignments,
                 superagent::superagent_activity,
+                superagent::superagent_activity_page,
+                superagent::member_activity::superagent_member_activity_page,
+                superagent::member_activity::superagent_demand_usage,
+                superagent::member_activity::superagent_team_usage,
+                superagent::member_activity::superagent_member_assignment_chat_link,
                 superagent::superagent_snapshot,
+                superagent::superagent_plan_work_item,
+                superagent::superagent_plan_work_items,
+                superagent::superagent_plan_and_dispatch,
+                superagent::superagent_accept_coordinator_plan,
+                superagent::superagent_cancel_work_item,
+                superagent::superagent_graph,
+                superagent::superagent_effect_receipts,
+                superagent::superagent_effect_receipts_page,
+                superagent::superagent_quarantine_pending_effect,
+                superagent::superagent_recovery_status,
+                superagent::superagent_quarantine_assignment_fault,
+                superagent::superagent_preflight,
+                superagent::superagent_preflight_worker,
+                superagent::events::superagent_source_preflight_demand,
+                superagent::superagent_stage_observed_issue,
+                superagent::superagent_submit_to_worker,
+                superagent::superagent_submit_bounded,
+                superagent::superagent_queue_manual_demand,
                 superagent::superagent_submit,
                 superagent::superagent_submit_coordinated,
                 superagent::superagent_dispatch_worker,
+                superagent::superagent_dispatch_reviewed_plan,
+                superagent::superagent_cancel_dispatch_request,
                 superagent::superagent_retry,
                 superagent::superagent_accept,
                 superagent::superagent_reject,
@@ -4464,6 +4677,8 @@ pub fn run() {
                 superagent::manifest::superagent_manifest_preview,
                 superagent::manifest::superagent_manifest_import,
                 superagent::superagent_stop,
+                superagent::superagent_archive_demand,
+                superagent::superagent_restore_demand,
                 bots::shared_channels::bot_shared_channels,
                 bots::shared_channels::bot_shared_channel_detail,
                 bots::shared_channels::bot_shared_channel_create,

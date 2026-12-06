@@ -4757,5 +4757,58 @@ fn completed_with_agents(
         };
     }
 }
+// Keep host-owned Council evidence private, including in remote projection tests.
+#[cfg(test)]
+pub(crate) fn remote_test_team_fixture(workers: Vec<Worker>) -> TeamSnapshot {
+    TeamSnapshot {
+        session_id: "team-session".into(),
+        tool_catalog_version: 0,
+        config: TeamConfig {
+            auto: true,
+            roster_only: false,
+            name: None,
+            workers: vec![],
+            catalog: vec![],
+            max_parallel: 0,
+            max_rounds: 8,
+            max_assignments: 50,
+            workspace: "shared".into(),
+            summary_limit: 2000,
+            lead_guidance: None,
+            council: None,
+        },
+        status: "running".into(),
+        round: 3,
+        revision: 9,
+        workers,
+        error: None,
+        summary: Some("Team summary".into()),
+        updated_at: 300,
+        generation: 1,
+        objective: "Objective".into(),
+        reviewed_revision: 0,
+        dispatch_revision: 1,
+        pending_turn: None,
+        pending_setup: None,
+        coordination_revision: 0,
+        reviewed_coordination_revision: 0,
+        legacy_prompt_through_id: Some(0),
+        continued_revision: None,
+        last_turn_kind: None,
+        timed_out: false,
+        briefings: Default::default(),
+        last_wake_at: 0,
+        stalled_wakes: 0,
+        wake_baseline: (0, 0),
+        lead_failure: None,
+        council_since: 0,
+        native_m2_report_pins: Default::default(),
+        changed_at: 0,
+        council_status: None,
+        council_accepted: None,
+        council_reopened: None,
+    }
+}
+
 #[cfg(test)]
 mod tests;

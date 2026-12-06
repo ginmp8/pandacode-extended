@@ -4615,13 +4615,20 @@ fn accept(store: &Store, ticket_id: &str, expected_revision: i64) -> Result<Tick
 fn accept_with_pause(
     store: &Store, ticket_id: &str, expected_revision: i64, bots_paused: bool,
 ) -> Result<Ticket> {
+    let fence = effects::lock_dispatch(&store.path)?;
+    accept_locked(store, ticket_id, expected_revision, bots_paused, &fence)
+}
+
+fn accept_locked(
+    store: &Store, ticket_id: &str, expected_revision: i64, bots_paused: bool,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<Ticket> {
     // Native approval is still a state-changing orchestration action. A
     // globally paused bot fleet cannot complete a waiting task merely because
     // its worker had already produced evidence before the pause.
     if bots_paused {
         return Err("Bots are globally paused; SuperAgent acceptance is denied.".into());
     }
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
     // Acceptance and its attributed audit entry are one durable decision.
     // No terminal state may be visible without matching acceptance evidence.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -4729,11 +4736,18 @@ fn accept_with_pause(
 /// new grant. Preserve the rejected result in assignment history; only a
 /// separately authorized, bounded manual retry can produce fresh evidence.
 fn reject(store: &Store, ticket_id: &str, expected_revision: i64, reason: &str) -> Result<Ticket> {
+    let fence = effects::lock_dispatch(&store.path)?;
+    reject_locked(store, ticket_id, expected_revision, reason, &fence)
+}
+
+fn reject_locked(
+    store: &Store, ticket_id: &str, expected_revision: i64, reason: &str,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<Ticket> {
     let reason = reason.trim();
     if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
         return Err("Provide a nonempty rejection reason of at most 500 bytes.".into());
     }
-    let _dispatch_fence = effects::lock_dispatch(&store.path)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let now = storage::now();
     let changed = tx.execute(
@@ -5675,8 +5689,17 @@ mod retry_plan_membership_tests {
 /// explicit local request may retry it, under the original immutable mandate.
 /// Each attempt uses a separate native session; a late callback from a failed
 /// attempt never becomes evidence for a successor.
+#[cfg(test)]
 fn retry_blocked(
     store: &mut Store, ticket_id: &str, busy: bool,
+) -> Result<(Ticket, String, String)> {
+    let fence = effects::lock_dispatch(&store.path)?;
+    retry_blocked_locked(store, ticket_id, busy, &fence)
+}
+
+fn retry_blocked_locked(
+    store: &mut Store, ticket_id: &str, busy: bool,
+    _dispatch_fence: &effects::DispatchFence,
 ) -> Result<(Ticket, String, String)> {
     ensure_active_assignment_session_delete_guard(&store.db)?;
 
@@ -5743,7 +5766,6 @@ fn retry_blocked(
     let attempt=attempts+1;
     let thread=format!("{ticket_id}:attempt:{attempt}");
     let assignment_id=storage::id();
-    let _dispatch_fence=effects::lock_dispatch(&store.path)?;
     // Check the original parent Mandate and Team policy at the same dispatch
     // fence as the child retry. A blocked/revoked/stopped root never lends its
     // former Full Access authority to a new Worker attempt.
@@ -6123,23 +6145,60 @@ mod retry_mode_tests {
     }
 }
 
+/// Manual decisions and retry serialize with Stop without holding shared Store
+/// while waiting. Recheck all native state under the borrowed fence.
+fn desktop_manual_fence(
+    shared: &std::sync::Mutex<Store>, before_wait: impl FnOnce(),
+) -> Result<effects::DispatchFence> {
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    effects::lock_dispatch_before_wait(&path, before_wait)
+}
+
+fn desktop_retry_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, ticket_id: &str,
+    active_sessions: impl FnOnce() -> Result<Vec<String>>,
+    before_wait: impl FnOnce(),
+) -> Result<(Ticket, String, String, String)> {
+    let fence = desktop_manual_fence(shared, before_wait)?;
+    let active = active_sessions()?;
+    let mut store = shared.lock().map_err(|e| e.to_string())?;
+    let bot_id = ticket_worker(&store, ticket_id)?;
+    let ticket = get_ticket(&store, ticket_id)?;
+    let cfg = configuration(&store, &ticket.orchestration_id)?;
+    let mode = ticket_team_snapshot(&store, ticket_id)?.policy.autonomy;
+    let busy = active_manual_conflict(&store, &active, &bot_id, &cfg.project_id)?;
+    let (ticket, thread, worker_id) = retry_blocked_locked(&mut store, ticket_id, busy, &fence)?;
+    Ok((ticket, thread, worker_id, mode))
+}
+
+fn desktop_accept_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, ticket_id: &str, expected_revision: i64,
+    before_wait: impl FnOnce(),
+) -> Result<Ticket> {
+    let fence = desktop_manual_fence(shared, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    accept_locked(&store, ticket_id, expected_revision, crate::feature_controls::get().bots_paused, &fence)
+}
+
+fn desktop_reject_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, ticket_id: &str, expected_revision: i64,
+    reason: &str, before_wait: impl FnOnce(),
+) -> Result<Ticket> {
+    let fence = desktop_manual_fence(shared, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    reject_locked(&store, ticket_id, expected_revision, reason, &fence)
+}
+
 #[tauri::command]
 pub async fn superagent_retry(window: tauri::WebviewWindow, 
     app: tauri::AppHandle, state: State<'_,AppState>, ticket_id: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
-    let (ticket,thread,worker_id,mode)={
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
-            .keys().cloned().collect();
-        let mut store=state.store.lock().map_err(|e|e.to_string())?;
-        let bot_id=ticket_worker(&store,&ticket_id)?;
-        let ticket = get_ticket(&store, &ticket_id)?;
-        let cfg = configuration(&store, &ticket.orchestration_id)?;
-        let mode=ticket_team_snapshot(&store,&ticket_id)?.policy.autonomy;
-        let busy=active_manual_conflict(&store,&active,&bot_id,&cfg.project_id)?;
-        let (ticket,thread,worker_id)=retry_blocked(&mut store,&ticket_id,busy)?;
-        (ticket,thread,worker_id,mode)
-    };
+    let (ticket,thread,worker_id,mode) = desktop_retry_with_lock_observer(
+        &state.store, &ticket_id,
+        || Ok(state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect()),
+        || {},
+    )?;
     let delivered=bots::gateway::deliver(&app,bots::gateway::Inbound {
         bot_id: worker_id,
         channel_id: CHANNEL.into(),
@@ -6163,10 +6222,9 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
 #[tauri::command]
 pub async fn superagent_accept(window: tauri::WebviewWindow, app:tauri::AppHandle, state: State<'_,AppState>, ticket_id: String, expected_revision: i64) -> Result<Ticket> {
     require_main_window(&window)?;
-    let accepted={
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        accept(&store, &ticket_id, expected_revision)?
-    };
+    let accepted = desktop_accept_with_lock_observer(
+        &state.store, &ticket_id, expected_revision, || {},
+    )?;
     // A verified child can unblock dependent read-only WorkItems without
     // asking the user for another "continue" message.
     if let Err(error)=scheduler::advance(&app).await {
@@ -6206,8 +6264,9 @@ pub async fn superagent_reject(window: tauri::WebviewWindow,
     state: State<'_, AppState>, ticket_id: String, expected_revision: i64, reason: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    reject(&store, &ticket_id, expected_revision, &reason)
+    desktop_reject_with_lock_observer(
+        &state.store, &ticket_id, expected_revision, &reason, || {},
+    )
 }
 
 /// Verify a clean, already-pushed worker branch without creating any GitHub effect.
@@ -6659,6 +6718,63 @@ mod tests {
         let store = shared.lock().unwrap();
         assert_eq!(get_ticket(&store, &first.id).unwrap().state, "blocked");
         assert_eq!(history(&store, &first.id, 100).unwrap().iter().filter(|entry| entry.kind == "launch_failed").count(), 2);
+    }
+
+    #[test]
+    fn desktop_manual_decisions_and_retry_leave_store_available_to_stop() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        for action in ["accept", "reject", "retry"] {
+            let mut store = fixture();
+            let team = enabled(&store);
+            let (ticket, launched) = admit(
+                &mut store, &team.id, "Manual action must not outrun Stop",
+                &format!("desktop-manual-fence-{action}"), false,
+            ).unwrap();
+            assert!(launched);
+            if action == "retry" {
+                fail_launch(&store, &ticket.id, "Failed initial launch").unwrap();
+            } else {
+                let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+                assert!(on_run_finished(&store, &session, true, "Worker evidence").unwrap());
+            }
+            let current = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(current.state, if action == "retry" { "blocked" } else { "waiting_approval" });
+            let fence = effects::lock_dispatch(&store.path).unwrap();
+            let shared = Arc::new(Mutex::new(store));
+            let command_store = Arc::clone(&shared);
+            let command_id = ticket.id.clone();
+            let revision = current.revision;
+            let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+            let command = std::thread::spawn(move || {
+                let observer = || { waiting_tx.send(()).unwrap(); };
+                match action {
+                    "accept" => desktop_accept_with_lock_observer(&command_store, &command_id, revision, observer).map(|_| ()),
+                    "reject" => desktop_reject_with_lock_observer(&command_store, &command_id, revision, "Needs changes", observer).map(|_| ()),
+                    _ => desktop_retry_with_lock_observer(&command_store, &command_id, || Ok(Vec::new()), observer).map(|_| ()),
+                }
+            });
+            let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let stopped = if observed_wait {
+                shared.try_lock().ok().map(|store| {
+                    stop_locked(&store, &ticket.id, Some(revision), &fence)
+                })
+            } else { None };
+            drop(fence);
+            let outcome = command.join().unwrap();
+            assert!(observed_wait, "{action} must wait on the actual dispatch fence");
+            let (stopped, _) = stopped.expect("Manual action must leave Store available to Stop").unwrap();
+            assert_eq!(stopped.state, "stopped");
+            assert!(outcome.is_err(), "{action} must not mutate the revoked Ticket");
+            let store = shared.lock().unwrap();
+            let final_ticket = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(final_ticket.state, "stopped");
+            assert_eq!(final_ticket.revision, revision + 1);
+            assert!(mandate(&store, &ticket.id).unwrap().revoked);
+            assert!(!history(&store, &ticket.id, 100).unwrap().iter().any(|entry|
+                matches!(entry.kind.as_str(), "human_accepted" | "human_rejected" | "manual_retry")));
+        }
     }
 
     #[test]

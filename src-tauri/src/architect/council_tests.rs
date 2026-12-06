@@ -19332,6 +19332,18 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                             "UPDATE messages SET content=?2 WHERE id=?1",
                             rusqlite::params![message, "Replacement before first receipt.\nCouncil score: 9.7/10"],
                         ).unwrap();
+                        let original_team = load(&store, &sid).unwrap().unwrap();
+                        assert_eq!(original_team.native_m2_report_pins.len(), waves * direct_count);
+                        let original_revision = original_team.dispatch_revision;
+                        drop(store);
+                        // A repeated provider completion must not repin the replacement.
+                        completed_state(&state, reviewer, Some(&Admission {
+                            parent: sid.clone(), generation: started.generation,
+                        }), true, false, &mut |_| {});
+                        let store = state.store.lock().unwrap();
+                        let replayed = load(&store, &sid).unwrap().unwrap();
+                        assert_eq!(replayed.native_m2_report_pins, original_team.native_m2_report_pins);
+                        assert_eq!(replayed.dispatch_revision, original_revision);
                         let substituted = council_requests::record_native_terminal(
                             &store, &sid, &project, "root-matrix-task",
                             &artifact, &request.request_id,

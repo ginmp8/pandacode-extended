@@ -294,6 +294,44 @@ pub(crate) struct CouncilTaskTerminalReceipt {
     pub evidence_sha256: String,
 }
 
+/// Host-owned callback identity, persisted in the same native team snapshot
+/// as its settled score. No report text is retained in this pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NativeM2ReportPin {
+    cycle_started_at: i64,
+    round: usize,
+    attempt: usize,
+    session_id: String,
+    message_id: i64,
+    report_sha256: String,
+}
+
+pub(super) fn native_m2_report_pin(
+    store: &Store, cycle_started_at: i64, worker: &super::Worker, require_complete: bool,
+) -> Result<NativeM2ReportPin> {
+    let seat = worker.council.as_ref()
+        .ok_or("council_task_stale: native M2 reviewer seat disappeared.")?;
+    if worker.created_at < cycle_started_at || worker.abandoned || !worker.read_only
+        || worker.status != "completed" || seat.score.is_none()
+        || !council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, require_complete)
+    {
+        return Err("council_task_stale: native M2 reviewer report is not current.".into());
+    }
+    let (message_id, report): (i64, String) = store.db.query_row(
+        "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant'
+         AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1
+                  AND (role IN ('user','coordination') OR (?2 AND role='tool')))
+         ORDER BY id DESC LIMIT 1",
+        params![worker.session_id, require_complete],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|e| e.to_string())?;
+    Ok(NativeM2ReportPin {
+        cycle_started_at, round: seat.round, attempt: worker.attempt,
+        session_id: worker.session_id.clone(), message_id, report_sha256: digest(report.as_bytes()),
+    })
+}
+
 /// The scalar verdict alone cannot distinguish two different native M2 reports
 /// with the same score. Bind the exact terminal review waves to the receipt,
 /// including message identity and full report bytes. Never expose report text.
@@ -323,21 +361,14 @@ fn terminal_evidence_digest(
         {
             continue;
         }
-        if !council::scored_report_is_current_for_boundary(
-            store, &worker.session_id, seat, config.requires_bounded_report(),
-        ) {
-            return Err("council_task_stale: native M2 reviewer report changed.".into());
+        let current = native_m2_report_pin(
+            store, team.council_since, worker, config.requires_bounded_report(),
+        )?;
+        if team.native_m2_report_pins.get(&worker.id) != Some(&current) {
+            return Err("council_task_stale: original native M2 callback report identity is missing or changed.".into());
         }
-        let (message_id, report): (i64, String) = store.db.query_row(
-            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant'
-             AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1
-                      AND (role IN ('user','coordination') OR (?2 AND role='tool')))
-             ORDER BY id DESC LIMIT 1",
-            params![worker.session_id, config.requires_bounded_report()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|e| e.to_string())?;
         pins.push((seat.round, worker.id.clone(), worker.session_id.clone(),
-            message_id, digest(report.as_bytes())));
+            current.message_id, current.report_sha256));
     }
     if pins.len() != rounds.len() * config.reviewer_bot_ids.len() {
         return Err("council_task_stale: native M2 reviewer proof is incomplete.".into());

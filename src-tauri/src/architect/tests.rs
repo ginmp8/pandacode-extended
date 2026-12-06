@@ -937,6 +937,7 @@ fn fixture() -> (Store, TeamSnapshot) {
         wake_baseline: (0, 0),
         lead_failure: None,
         council_since: 0,
+        native_m2_report_pins: Default::default(),
         changed_at: 0,
         council_status: None,
         council_accepted: None,

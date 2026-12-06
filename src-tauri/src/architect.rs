@@ -329,6 +329,10 @@ pub struct TeamSnapshot {
     /// reviewers and writers before it belong to an earlier cycle and do not count.
     #[serde(default)]
     pub council_since: i64,
+    /// Host-owned report identity captured by the original M2 native callback.
+    /// Persisted with the score, never reconstructed from later transcript text.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    native_m2_report_pins: std::collections::BTreeMap<String, council_requests::NativeM2ReportPin>,
     /// The newest changed-file record of any team conversation this cycle (`council::changed_at`),
     /// refreshed on every save.
     #[serde(default)]
@@ -1160,6 +1164,7 @@ fn event_payload(team: &TeamSnapshot) -> TeamSnapshot {
     lean.config.catalog = Vec::new();
     lean.objective = String::new();
     lean.pending_turn = None;
+    lean.native_m2_report_pins.clear();
     if let Some(setup) = &mut lean.pending_setup {
         setup.config.catalog = Vec::new();
     }
@@ -1543,6 +1548,7 @@ pub(super) fn new_team(session_id: String, config: TeamConfig) -> TeamSnapshot {
         wake_baseline: (0, 0),
         lead_failure: None,
         council_since: 0,
+        native_m2_report_pins: Default::default(),
         changed_at: 0,
         council_status: None,
         council_accepted: None,
@@ -4525,6 +4531,18 @@ fn completed_with_agents(
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
+                        let pin_m2_report = root_report_boundary.is_none()
+                            && team.config.council.as_ref().is_some_and(|config| config.mode() == "m2")
+                            && team.workers[index].council.is_some();
+                        // A settled M2 callback has one immutable report identity.
+                        // Replayed or previous-cycle callbacks cannot replace it or
+                        // manufacture provenance for a previously settled legacy seat.
+                        if pin_m2_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)
+                            || !unsettled(&team.workers[index].status)
+                            || team.workers[index].created_at < team.council_since)
+                        {
+                            return;
+                        }
                         // A composed root callback cannot settle a seat from
                         // a revoked grant, changed model or foreign session.
                         if root_report_boundary.is_none()
@@ -4605,6 +4623,22 @@ fn completed_with_agents(
                             seat.score = score.filter(|_| settled_status);
                             seat.reported_severe_finding = reported_severe_finding && seat.score.is_some();
                             seat.reported_conflict = reported_conflict && seat.score.is_some();
+                        }
+                        if pin_m2_report && worker.council.as_ref().is_some_and(|seat| seat.score.is_some()) {
+                            match council_requests::native_m2_report_pin(
+                                &store, team.council_since, worker, bounded_report,
+                            ) {
+                                Ok(pin) => { team.native_m2_report_pins.insert(id.clone(), pin); }
+                                Err(_) => {
+                                    worker.status = "failed".into();
+                                    worker.error = Some("Native reviewer report identity could not be captured.".into());
+                                    if let Some(seat) = &mut worker.council {
+                                        seat.score = None;
+                                        seat.reported_severe_finding = false;
+                                        seat.reported_conflict = false;
+                                    }
+                                }
+                            }
                         }
                         if !worker.read_only {
                             worker.wrote_at = storage::now();

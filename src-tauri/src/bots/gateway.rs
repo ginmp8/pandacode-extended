@@ -318,6 +318,9 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     let state = app.state::<AppState>();
     let (bot, session_id, created, kind) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        if inbound.channel_id == crate::superagent::CHANNEL {
+            crate::superagent::require_desktop_dispatch_open(&state.shutdown)?;
+        }
         let bot = super::get(&store, &inbound.bot_id)?;
         let native_session = if inbound.channel_id == crate::superagent::CHANNEL {
             if !task_attachments_allowed(

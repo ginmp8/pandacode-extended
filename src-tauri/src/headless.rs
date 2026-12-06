@@ -3291,6 +3291,13 @@ mod tests {
         let store = crate::storage::Store::open(&dir.join("kingcode.sqlite3")).unwrap();
         let error = crate::superagent::guard_dispatch_origin(&store, "missing", true).unwrap_err();
         assert!(error.contains("desktop-only"));
+        let error = crate::superagent::guard_gateway_inbound(
+            &store, "missing-bot", "missing-thread", "local-user", true,
+        ).unwrap_err();
+        assert!(error.contains("desktop-only"));
+        let shutdown = std::sync::atomic::AtomicU8::new(0);
+        assert!(crate::superagent::require_desktop_dispatch_open(&shutdown)
+            .unwrap_err().contains("desktop-only"));
         let error = crate::superagent::headless_queue_demand(
             &store.path, "missing-team", "Inspect checkout", "blocked-serve",
         ).unwrap_err();
@@ -4762,8 +4769,9 @@ mod tests {
     }
 
     #[test]
-    fn help_mentions_every_flag() {
+    fn help_lists_supported_connect_flags_and_hides_superagent_commands() {
         let text = help();
+        assert!(text.contains("SuperAgent is desktop-only."));
         for flag in [
             "--sign-in",
             "--sign-out",
@@ -4772,6 +4780,14 @@ mod tests {
             "--device-name",
             "--import-bots",
             "--export-bots",
+            "--sync-bots",
+            "xvfb-run",
+        ] {
+            assert!(text.contains(flag), "{flag}");
+        }
+        // Historical CLI spellings remain parsed for explicit rejection,
+        // but advertising them would contradict the desktop-only contract.
+        for flag in [
             "--preview-orchestrations",
             "--import-orchestrations",
             "--export-orchestrations",
@@ -4817,10 +4833,11 @@ mod tests {
             "--rename-orchestration",
             "--duplicate-orchestration",
             "--set-team-strategy",
-            "--sync-bots",
-            "xvfb-run",
+            "--queue-and-dispatch-coordinated-demand",
+            "--queue-and-dispatch-worker-demand",
+            "--continue-after-coordinator",
         ] {
-            assert!(text.contains(flag), "{flag}");
+            assert!(!text.contains(flag), "Unsupported SuperAgent flag advertised: {flag}");
         }
     }
 

@@ -5309,6 +5309,7 @@ pub(crate) fn guard_cloud_attach(store: &Store, session_id: &str) -> Result<()> 
 pub(crate) fn guard_gateway_inbound(
     store: &Store, bot_id: &str, external_id: &str, sender_id: &str, trusted: bool,
 ) -> Result<String> {
+    require_desktop_execution()?;
     if !trusted || sender_id != "local-user" {
         return Err("policy_unsupported: internal SuperAgent delivery requires local authority.".into());
     }
@@ -7545,11 +7546,13 @@ async fn submit_desktop_manual_demand(
     orchestration_id: &str, objective: &str, request_key: &str,
     options: ManualAdmissionOptions<'_>,
 ) -> Result<Ticket> {
+    require_desktop_dispatch_open(&state.shutdown)?;
     let coordinate = options.coordinate;
     let (ticket, launch, recipient, packet) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        require_desktop_dispatch_open(&state.shutdown)?;
         let (ticket, launch, recipient) = admit_desktop_manual_request(
             &mut store, &active, orchestration_id, objective, request_key, options,
         )?;
@@ -7640,6 +7643,7 @@ pub fn superagent_queue_manual_demand(
 ) -> Result<Ticket> {
     require_main_window(&window)?;
     let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    require_desktop_dispatch_open(&state.shutdown)?;
     queue_desktop_manual_demand(&mut store, &input)
 }
 
@@ -8442,11 +8446,12 @@ async fn dispatch_worker_native(
     expected_revision: i64, coordinated: bool,
     request: Option<&headless_dispatch::DispatchRequest>,
 ) -> Result<Ticket> {
-    require_desktop_execution()?;
+    require_desktop_dispatch_open(&state.shutdown)?;
     let (ticket, thread, worker_id, context) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        require_desktop_dispatch_open(&state.shutdown)?;
         // Check live provider conflicts for the exact selected Worker inside
         // the native admission transaction, not a pre-transaction route that
         // can change while another connection pauses or resumes a bot.
@@ -8577,11 +8582,12 @@ async fn dispatch_initial_coordinator(
     app: &tauri::AppHandle, state: &AppState, ticket_id: &str, expected_revision: i64,
     request: Option<&headless_dispatch::DispatchRequest>,
 ) -> Result<Ticket> {
-    require_desktop_execution()?;
+    require_desktop_dispatch_open(&state.shutdown)?;
     let (ticket, coordinator_id, packet, thread) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        require_desktop_dispatch_open(&state.shutdown)?;
         let ticket = get_ticket(&store,ticket_id)?;
         let config = configuration(&store,&ticket.orchestration_id)?;
         let coordinator = bots::get(&store,&config.coordinator_bot_id)?;
@@ -8649,6 +8655,19 @@ fn require_desktop_execution() -> Result<()> {
     Ok(())
 }
 
+/// Reject a fresh native dispatch before it can consume a durable intent
+/// or allocate an Assignment during desktop shutdown. The final provider
+/// launch guard still independently rechecks the live lifecycle.
+pub(crate) fn require_desktop_dispatch_open(
+    shutdown: &std::sync::atomic::AtomicU8,
+) -> Result<()> {
+    require_desktop_execution()?;
+    if shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return Err("SuperAgent dispatch is unavailable while PandaCode is shutting down.".into());
+    }
+    Ok(())
+}
+
 async fn dispatch_pending_local(app: &tauri::AppHandle) -> Result<()> {
     require_desktop_execution()?;
     let state = app.state::<AppState>();
@@ -8681,6 +8700,12 @@ async fn dispatch_pending_local(app: &tauri::AppHandle) -> Result<()> {
         match result {
             Ok(_) => break,
             Err(error) => {
+                // Shutdown is not a dispatch failure. If the intent has not
+                // been consumed, leave it for desktop startup reconciliation.
+                // Already admitted failures are settled by the native launch path.
+                if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    return Ok(());
+                }
                 let store = state.store.lock().map_err(|e| e.to_string())?;
                 // Busy or terminally rejected pre-admission intents do not
                 // consume the poll's native reservation budget. Only an
@@ -8759,6 +8784,7 @@ pub async fn superagent_dispatch_reviewed_plan(
 ) -> Result<serde_json::Value> {
     require_main_window(&window)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    require_desktop_dispatch_open(&state.shutdown)?;
     let request = if let Some(previous) = retry_assignment_id.as_deref() {
         if continue_independent_on_failure.unwrap_or(false) {
             return Err("Selected retry does not authorize independent continuation on failure.".into());
@@ -10028,6 +10054,17 @@ mod tests {
             [&team.id], |row| row.get(0),
         ).unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn native_desktop_dispatch_gate_rejects_both_shutdown_phases() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let shutdown = AtomicU8::new(0);
+        assert!(require_desktop_dispatch_open(&shutdown).is_ok());
+        shutdown.store(1, Ordering::SeqCst);
+        assert!(require_desktop_dispatch_open(&shutdown).unwrap_err().contains("shutting down"));
+        shutdown.store(2, Ordering::SeqCst);
+        assert!(require_desktop_dispatch_open(&shutdown).unwrap_err().contains("shutting down"));
     }
 
     #[test]

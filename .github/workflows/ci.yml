@@ -113,23 +113,17 @@ jobs:
       - run: npm run test:release
       - run: npm run site:build
 
-  pandaos-e2e:
-    name: PandaOS Playwright E2E & a11y (${{ matrix.browser }})
+  pandaos-relay-drift:
+    name: PandaOS relay drift guard
     runs-on: ubuntu-latest
-    # About 200 specs per browser with one worker: about 35 minutes each on a hosted runner, so one job per browser.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        browser: [chromium, webkit]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
-        with: { node-version: '22', cache: npm }
-      - run: npm ci
-      # Chromium for the web build, WebKit for the native macOS webview: both run the PandaOS specs.
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
-      # tests/pandaos-relay-approval.spec.ts clicks Approve on the real self-hosted relay bundle in both browsers.
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
       - name: Build the PandaOS relay bundle
         working-directory: relay
         run: |
@@ -143,7 +137,6 @@ jobs:
       # variable PANDAOS_RELAY_REF overrides it (to check a PandaOS branch before the pin moves). The step never skips:
       # a missing or malformed pin, a fetch failure or a revision without the drift test fails it.
       - name: PandaOS relay drift guard (PandaOS tests/panda-relay/drift.test.mjs)
-        id: pandaos_relay_drift
         env:
           PANDACODE_CHECKOUT: ${{ github.workspace }}
           PANDAOS_RELAY_REF: ${{ vars.PANDAOS_RELAY_REF }}
@@ -164,14 +157,36 @@ jobs:
           git checkout -q FETCH_HEAD
           test -f tests/panda-relay/drift.test.mjs || { echo "::error title=PandaOS relay drift guard::PandaOS $ref has no tests/panda-relay/drift.test.mjs: move $pin_file to a PandaOS commit that vendors the relay."; exit 1; }
           node --test tests/panda-relay/drift.test.mjs
+
+  pandaos-e2e:
+    name: PandaOS Playwright E2E & a11y (${{ matrix.browser }}, shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    # Shard the complete suite across isolated runners; retries and failures must not exhaust one job's budget.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with: { node-version: '22', cache: npm }
+      - run: npm ci
+      # Chromium for the web build, WebKit for the native macOS webview: both run the PandaOS specs.
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      # tests/pandaos-relay-approval.spec.ts clicks Approve on the real self-hosted relay bundle in both browsers.
+      - name: Build the PandaOS relay bundle
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build:selfhost
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
       - name: PandaOS specs (${{ matrix.browser }})
-        # A failed drift guard still fails the job; collect independent browser evidence.
-        if: ${{ !cancelled() && (success() || steps.pandaos_relay_drift.outcome == 'failure') }}
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
 
   connect-preview-e2e:
     name: Connect preview regressions (${{ matrix.browser }})
@@ -304,9 +319,13 @@ jobs:
 
   customize-skills-browser:
     # Run the Skills regressions independently, even when an unrelated Bots test fails.
-    name: Customize Skills UI (Playwright)
+    name: Customize Skills UI (Playwright, ${{ matrix.suite }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [skills, desktop, workspace]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -316,10 +335,12 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - name: Exercise Customize Skills and ZIP/GitHub UI
+        if: ${{ matrix.suite == 'skills' }}
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/customize-skills.spec.ts tests/skills-library.spec.ts --workers=1
       - name: Exercise desktop notifications and settings navigation
+        if: ${{ matrix.suite == 'desktop' }}
         run: |
           export PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')"
           npx playwright test tests/notifications.spec.ts --workers=1
@@ -327,11 +348,12 @@ jobs:
           npx playwright test tests/update-pill.spec.ts --workers=1
           npx playwright test tests/settings.spec.ts --grep 'settings organization' --workers=1
       - name: Exercise workspace file explorer and adaptive polling
+        if: ${{ matrix.suite == 'workspace' }}
         run: |
           export PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')"
           npx playwright test tests/file-explorer.spec.ts --workers=1
       - name: Publish Customize UI review screenshots
-        if: ${{ always() }}
+        if: ${{ always() && matrix.suite == 'skills' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: customize-issue-129-ui-review

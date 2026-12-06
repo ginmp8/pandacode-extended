@@ -13,15 +13,34 @@ export function reconciliationCandidate(source) {
   if (!source || !Object.hasOwn(source, 'reconciliation_candidate')) return undefined;
   const candidate = source.reconciliation_candidate;
   const history = source.release_history;
-  const sha = /^[a-f0-9]{40}$/;
-  if (!candidate || !history || candidate.status !== 'unverified'
-      || !sha.test(candidate.source_commit ?? '') || !sha.test(candidate.release_sha ?? '')
-      || !sha.test(candidate.tree_sha ?? '') || candidate.release_sha !== history.release_sha
-      || candidate.tree_sha !== history.tree_sha || version(candidate.version) !== version(history.version)
-      || version(candidate.version) === version(source.version)) {
-    throw new Error('Invalid reconciliation candidate provenance.');
-  }
+  // Older registries use history as the anchor only while it describes the same release.
+  const pinned = Object.hasOwn(source, 'reconciliation_candidate_source');
+  const pin = pinned ? source.reconciliation_candidate_source : history;
+  const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isSha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+  const isRelease = value => isRecord(value) && typeof value.version === 'string'
+    && isSha(value.release_sha) && isSha(value.tree_sha);
+  const sameRelease = (a, b) => a.version === b.version
+    && a.release_sha === b.release_sha && a.tree_sha === b.tree_sha;
+  const invalid = () => new Error('Invalid reconciliation candidate provenance.');
+  if (!isRelease(candidate) || !isRelease(history) || !isRelease(pin)
+      || candidate.status !== 'unverified' || !isSha(candidate.source_commit)
+      || !sameRelease(candidate, pin)) throw invalid();
+
+  const historyOrder = compareStableVersions(history.version, candidate.version);
+  if (historyOrder < 0 || compareStableVersions(candidate.version, source.version) <= 0
+      || (historyOrder === 0 && !sameRelease(candidate, history))) throw invalid();
+  if (pinned && (!isSha(pin.source_commit) || pin.source_commit !== candidate.source_commit
+      || !isSha(pin.release_note_sha) || !isRecord(history.release_notes)
+      || !Object.hasOwn(history.release_notes, pin.version)
+      || history.release_notes[pin.version] !== pin.release_note_sha)) throw invalid();
   return candidate;
+}
+
+function compareStableVersions(a, b) {
+  const [ma, na, pa] = version(a).split('.').map(Number);
+  const [mb, nb, pb] = version(b).split('.').map(Number);
+  return ma - mb || na - nb || pa - pb;
 }
 
 export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes, sourceHistoryVersion, source, publishRequested = false }) {
@@ -31,8 +50,12 @@ export function resolveReleaseIdentity({ appVersion, refType, refName, hasNotes,
     if (!isReconciliationBranch(refType, refName) || publishRequested !== false) {
       throw new Error('Unverified reconciliation candidates may only build artifacts on a reconciliation branch; publishing and tags are forbidden.');
     }
-    if (app !== candidate.version || app !== version(sourceHistoryVersion)) {
+    if (app !== candidate.version) {
       throw new Error(`Application version ${app} does not match reconciliation candidate ${candidate.version}.`);
+    }
+    const history = version(sourceHistoryVersion);
+    if (history !== source.release_history.version) {
+      throw new Error('Workflow history ' + history + ' does not match reconciliation candidate history pin ' + source.release_history.version + '.');
     }
     const notes = 'docs/extended/reconciliation-candidate.md';
     if (!hasNotes(notes)) throw new Error('Reconciliation candidate notes are missing or empty.');

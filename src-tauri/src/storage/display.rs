@@ -1,16 +1,12 @@
 //! Decode each display column independently. SQL NULL is an ordinary optional field.
 //! A value that fails decoding is named in the wire row's `unreadableFields`.
 
-use super::{ContextUsage, Project, Session};
+use super::sql::{SESSIONS_SQL, SESSION_SQL};
+use super::{ContextUsage, Project, RemoteDevice, Result as StoreResult, Session, Store, TaskLink};
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Result, Row};
 use serde::Serialize;
-
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct RemoteDevice {
-    pub id: String,
-    pub name: String,
-}
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Fields(pub(super) Vec<&'static str>);
@@ -100,12 +96,6 @@ impl Fields {
     }
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum ProjectList {
-    Details(Vec<ListedProject>),
-    Ids(Vec<String>),
-}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,4 +213,134 @@ pub(super) fn session(row: &Row<'_>) -> Result<Session> {
         pull_request: None,
         unreadable_fields: fields.0,
     })
+}
+
+struct ListedLink {
+    link: Option<TaskLink>,
+    unreadable_field: Option<&'static str>,
+}
+
+/// Preserve a link with a readable identity and number, but never invent either.
+fn link(row: &Row<'_>, at: usize) -> Result<ListedLink> {
+    let kind = match row.get_ref(at)?.as_str() {
+        Ok("issue") => Some("issue"),
+        Ok("pull") => Some("pull"),
+        _ => None,
+    };
+    let number = row.get_ref(at + 1)?.as_i64().ok();
+    let mut fields = Fields::default();
+    let url = fields.text(row, at + 2, "url", "")?;
+    let title = fields.text(row, at + 3, "title", "Unavailable")?;
+    let state = fields.text(row, at + 4, "state", "unavailable")?;
+    let checked_at = fields.required(row, at + 5, "checkedAt", 0)?;
+    let unreadable_field =
+        (kind.is_none() || number.is_none() || !fields.0.is_empty()).then_some(match kind {
+            Some("issue") => "issue",
+            Some("pull") => "pullRequest",
+            _ => "taskLinks",
+        });
+    let link = kind.zip(number).map(|(kind, number)| TaskLink {
+        kind: kind.into(),
+        number,
+        url,
+        title,
+        state,
+        checked_at,
+    });
+    Ok(ListedLink {
+        link,
+        unreadable_field,
+    })
+}
+
+fn place_link(task: &mut Session, listed: ListedLink) {
+    if let Some(field) = listed.unreadable_field {
+        if !task.unreadable_fields.contains(&field) {
+            task.unreadable_fields.push(field);
+        }
+    }
+    if let Some(link) = listed.link {
+        if link.kind == "pull" {
+            task.pull_request = Some(link);
+        } else {
+            task.issue = Some(link);
+        }
+    }
+}
+
+impl Store {
+    /// The desktop project list keeps healthy rows available if a saved field is unreadable.
+    pub(crate) fn listed_projects(&self) -> StoreResult<Vec<ListedProject>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], project).map_err(|error| error.to_string())?;
+        rows.collect::<Result<_>>().map_err(|error| error.to_string())
+    }
+
+    /// Sidebar card previews, not an authoritative source for execution or mutation.
+    pub(crate) fn display_sessions(&self) -> StoreResult<Vec<Session>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(SESSIONS_SQL)
+            .map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], session).map_err(|error| error.to_string())?;
+        let mut tasks = rows.collect::<Result<Vec<_>>>().map_err(|error| error.to_string())?;
+        self.attach_display_links(&mut tasks)?;
+        Ok(tasks)
+    }
+
+    /// The selected desktop task, with display fallbacks kept separate from Store::session.
+    pub(crate) fn display_session(&self, id: &str) -> StoreResult<Session> {
+        let mut task = self.session_columns(SESSION_SQL, id, session)?;
+        self.attach_display_links(std::slice::from_mut(&mut task))?;
+        Ok(task)
+    }
+
+    fn attach_display_links(&self, tasks: &mut [Session]) -> StoreResult<()> {
+        if let [task] = tasks {
+            if !task.unreadable_fields.contains(&"id") {
+                let mut stmt = self
+                    .db
+                    .prepare_cached("SELECT kind,number,url,title,state,checked_at FROM task_links WHERE session_id=?1")
+                    .map_err(|error| error.to_string())?;
+                let links = stmt.query_map([&task.id], |row| link(row, 0))
+                    .map_err(|error| error.to_string())?;
+                for listed in links {
+                    place_link(task, listed.map_err(|error| error.to_string())?);
+                }
+            }
+            return Ok(());
+        }
+        let links = {
+            let mut by_id = HashMap::with_capacity(tasks.len());
+            for (at, task) in tasks.iter().enumerate() {
+                // A stand-in may equal a real ID. Never join or act on it.
+                if !task.unreadable_fields.contains(&"id") {
+                    by_id.entry(task.id.as_str()).or_insert(at);
+                }
+            }
+            if by_id.is_empty() {
+                return Ok(());
+            }
+            let mut stmt = self
+                .db
+                .prepare_cached("SELECT session_id,kind,number,url,title,state,checked_at FROM task_links")
+                .map_err(|error| error.to_string())?;
+            let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
+            let mut links = Vec::new();
+            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                let id = row.get_ref(0).map_err(|error| error.to_string())?;
+                if let Some(&at) = id.as_str().ok().and_then(|id| by_id.get(id)) {
+                    links.push((at, link(row, 1).map_err(|error| error.to_string())?));
+                }
+            }
+            links
+        };
+        for (at, listed) in links {
+            place_link(&mut tasks[at], listed);
+        }
+        Ok(())
+    }
 }

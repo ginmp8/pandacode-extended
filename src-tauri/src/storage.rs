@@ -65,6 +65,9 @@ impl ContextUsage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    /// A display row's saved fields that could not be decoded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_fields: Vec<&'static str>,
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -180,6 +183,7 @@ macro_rules! journal_size_limit_pragma {
 const STMT_CACHE_CAPACITY: usize = 256;
 /// `Store::open_read_only`'s page cache (4 MiB) and in-memory temp storage.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;";
+mod display;
 mod helpers;
 mod messages;
 pub(crate) mod model_audit;
@@ -187,6 +191,7 @@ mod schema_v38;
 mod sessions;
 mod sql;
 mod subagents;
+pub(crate) use display::ListedProject;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
@@ -941,6 +946,8 @@ pub const MAX_MISSING_ID_CHARS: usize = 128;
 #[path = "storage_sidebar_tests.rs"]
 mod sidebar_tests;
 
+#[cfg(test)]
+mod tests_display;
 #[cfg(test)]
 mod tests_messages;
 #[cfg(test)]

@@ -1270,7 +1270,11 @@ function workspaceContext(s = session()): { projectId: string; sessionId?: strin
 function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
-function workspacePath(): string { return session()?.worktreePath ?? project()?.path ?? ''; }
+function workspacePath(task = session()): string {
+  if (unreadableFields(task).some(field => field === 'id' || field === 'projectId' || field === 'worktreePath')) return '';
+  const parent = task ? state.projects.find(item => item.id === task.projectId) : project();
+  return task?.worktreePath ?? (unreadableFields(parent).some(field => field === 'id' || field === 'path') ? '' : parent?.path ?? '');
+}
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
   resolve: (context, paths) => call<ResolvedFile[]>('resolve_workspace_files', { ...context, paths }),
@@ -1336,6 +1340,10 @@ function activateProject(id: string, render = true): void {
 }
 function setProjectFilter(id: string): void { state.projectFilter = id; localStorage.setItem('pandacode.projectFilter', id); }
 function saveCollapsedFolders(): void { try { localStorage.setItem('pandacode.collapsedFolders', JSON.stringify([...state.collapsedFolders])); } catch { /* per-launch preference only */ } }
+/** Field names supplied by the native display decoder when saved values are unreadable. */
+function unreadableFields(row: Session | Project | undefined): readonly string[] {
+  return (row as { unreadableFields?: string[] } | undefined)?.unreadableFields ?? [];
+}
 /** Tasks shown in lists: a New task draft appears only after its first prompt. */
 function listedSessions(): Session[] { return state.sessions.filter(task => !task.draft); }
 /** Leaving an untouched draft discards it; one with typed text, attachments or a worktree stays hidden and New task reopens it. */
@@ -1740,12 +1748,15 @@ function renderNavigation(): void {
     const signals = `${status ? `<span class="task-indicator ${status}" role="img" aria-label="${statusLabel}" title="${statusLabel}"></span>` : unread ? '<span class="task-indicator unread" role="img" aria-label="Unread" title="Unread"></span>' : '<span class="task-indicator" aria-hidden="true"></span>'}${word ? `<span class="task-status ${status}" aria-hidden="true">${word}</span>` : ''}${age && !word ? `<span class="task-age${elapsed ? ' task-runtime' : ''}"${elapsed ? ` data-started-at="${startedAt}"` : ''} title="${elapsed ? `Working for ${elapsed}` : `Last message: ${escape(new Date(activityAt!).toLocaleString())}`}">${age}</span>` : ''}${wakeGlyph(s.id)}`;
     const stage = taskStage(s), done = stage === 'completed';
     const selected = s.id === state.sessionId;
-    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : p?.name ?? '' : '', s.worktreeBranch ?? ''].filter(Boolean).join('\n'))}">`;
+    const unreadable = unreadableFields(s);
+    const savedFields = unreadable.length ? `Unreadable saved fields: ${unreadable.join(', ')}` : '';
+    const reorderableId = reorderable && !unreadable.includes('id');
+    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="${reorderableId}" data-reorderable="${reorderableId}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderableId ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : p?.name ?? '' : '', s.worktreeBranch ?? '', savedFields].filter(Boolean).join('\n'))}">`;
     const pin = s.pinned ? `<span class="task-pin" role="img" aria-label="Pinned">${icon('pin')}</span>` : '';
     const projectLabel = `<span class="task-project">${escape(p?.name ?? 'Project')}</span>`;
     // Row actions sit beside the row's button (buttons cannot nest), over its right edge. They
     // are not Tab stops: ⌘↩ completes and the menu key or ⇧F10 opens the menu.
-    const title = escape(s.title), id = escape(s.id), busy = isRunning(s.id) || configuringSessions.has(s.id);
+    const title = escape(s.title), id = escape(s.id), busy = isRunning(s.id) || configuringSessions.has(s.id) || unreadable.includes('id');
     const tick = busy ? '' : `<button class="task-action task-check${done ? ' checked' : ''}" data-action="${done ? 'sidebar-reopen' : 'sidebar-complete'}" data-task="${id}" tabindex="-1" aria-label="${done ? 'Reopen' : 'Settle'}: ${title}" title="${done ? 'Reopen task' : 'Settle task'}">${icon('check')}</button>`;
     // Delete and the rest sit in the row's menu.
     const extra = `<button class="task-action task-more" data-action="sidebar-more" data-task="${id}" tabindex="-1" aria-haspopup="menu" aria-label="Task actions: ${title}" title="Task actions">${icon('more')}</button>`;
@@ -3364,6 +3375,8 @@ function setWorkspaceView(view: WorkspaceView): void {
 async function editBoardTask(): Promise<void> {
   const task = session(), generation = state.generation;
   if (!task || task.archived || isRunning() || state.messagesLoading || state.messagesError) return;
+  const project = state.projects.find(item => item.id === task.projectId);
+  if (unreadableFields(task).length || unreadableFields(project).length) { notify('Task details are unavailable because saved fields are unreadable.'); return; }
   const details = await call<Session>('get_task', { sessionId: task.id });
   if (task.id !== state.sessionId || generation !== state.generation || isRunning()) return;
   fullTaskDescription = { id: task.id, value: details.taskDescription ?? '' };
@@ -3373,6 +3386,7 @@ async function editBoardTask(): Promise<void> {
 function showBoardTaskForm(task?: Session): void {
   const p = task ? state.projects.find(p => p.id === task.projectId) : project() ?? state.projects[0];
   if (!p) { notify('Open a project to add a task.'); return; }
+  if (unreadableFields(p).length || task && unreadableFields(task).length) { notify('This task or project cannot be edited because saved fields are unreadable.'); return; }
   modal(task ? 'Task details' : 'Add task', `<form id="board-task-form" class="board-task-form" data-project-id="${escape(p.id)}" ${task ? `data-session-id="${escape(task.id)}"` : ''}><p class="board-task-project">${icon('folder')}${escape(p.name)}</p><label class="field-label" for="board-task-title">Task title</label><input id="board-task-title" name="title" maxlength="200" placeholder="What needs to be done?" value="${escape(task?.title ?? '')}" required><label class="field-label" for="board-task-description">Task description</label><textarea id="board-task-description" name="description" rows="5" maxlength="${MESSAGE_LIMIT}" placeholder="Describe the outcome, context, and anything the agent should know.">${escape(task?.taskDescription ?? '')}</textarea><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${task ? 'Save details' : 'Add to pending'}</button></div></form>`);
   document.querySelector<HTMLInputElement>('#board-task-title')?.focus();
   const description = document.querySelector<HTMLTextAreaElement>('#board-task-description')!;
@@ -3383,6 +3397,9 @@ function showBoardTaskForm(task?: Session): void {
   });
 }
 async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise<void> {
+  const project = state.projects.find(item => item.id === form.dataset.projectId);
+  const task = form.dataset.sessionId ? state.sessions.find(item => item.id === form.dataset.sessionId) : undefined;
+  if (project && unreadableFields(project).length || task && unreadableFields(task).length) { notify('This task or project cannot be edited because saved fields are unreadable.'); return; }
   const title = String(data.get('title') ?? '').trim(), description = String(data.get('description') ?? '').trim();
   if (!title) return;
   const id = form.dataset.sessionId, generation = state.generation;
@@ -3408,6 +3425,7 @@ async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
 /** Settle or reopen any task. Settling a worktree task first offers to remove its clean checkout
  * (unless `offer` is false: the caller already dealt with it). */
 async function changeTaskStage(s: Session, stage: TaskStage, offer = true, automatic = false): Promise<void> {
+  if (unreadableFields(s).includes('id')) { notify('Task actions are unavailable because its saved ID is unreadable.'); return; }
   if (isRunning(s.id) || configuringSessions.has(s.id)) return;
   if (stage === 'completed' && offer && s.worktreePath) {
     const selected = s.id === state.sessionId;
@@ -3649,6 +3667,8 @@ const pageSignature = (messages: Message[]): string => messages.filter(message =
 // The menu bar item lists finished tasks until they are viewed.
 function markTraySeen(sessionId: string): void { void call('tray_seen', { sessionId }).catch(() => undefined); }
 function selectSession(id: string, focusComposer = false): Promise<void> {
+  const task = state.sessions.find(item => item.id === id);
+  if (task && unreadableFields(task).includes('id')) { notify('This task cannot be opened because its saved ID is unreadable.'); return Promise.resolve(); }
   state.drafts.flush();
   if (id !== state.sessionId) voiceDictation.detach();
   return id === state.sessionId ? openThread(id, focusComposer) : snapDockDuring(() => openThread(id, focusComposer));
@@ -3748,6 +3768,8 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   await refreshInspector(); renderHeader();
 }
 async function selectProject(id: string): Promise<void> {
+  const selected = state.projects.find(item => item.id === id);
+  if (selected && unreadableFields(selected).includes('id')) { notify('This project cannot be opened because its saved ID is unreadable.'); return; }
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id); return; }
   leaveDraft(''); saveThreadPanel();
@@ -3992,6 +4014,8 @@ async function enqueueFromComposer(forceQueue = false): Promise<void> {
 async function enqueueDraft(forceQueue: boolean): Promise<void> {
   if (btwFromComposer()) return;
   const s = session(); if (!s) return;
+  const unreadable = unreadableFields(s);
+  if (unreadable.length) { showComposerNote(s, `Cannot send while saved task fields are unreadable: ${unreadable.join(', ')}.`); return; }
   if (remoteOffline(s)) { renderComposer(); return; }
   const { text, items } = composerPayload(s);
   if (isWake(text)) { await wakeFromComposer(s, text); return; }
@@ -4480,6 +4504,8 @@ async function sendDraft(): Promise<void> {
   if (btwFromComposer()) return;
   const draft = document.querySelector<HTMLTextAreaElement>('#prompt')?.value ?? ''; const text = draft.trim(); const s = session();
   if (!s) return;
+  const unreadable = unreadableFields(s);
+  if (unreadable.length) { showComposerNote(s, `Cannot send while saved task fields are unreadable: ${unreadable.join(', ')}.`); return; }
   if (isWake(text)) { await wakeFromComposer(s, text); return; }
   const bot = sidebarBots.find(item => item.desktopSession === s.id);
   const hasBotAttachments = Boolean(bot && (state.attachments.length || state.browserAttachments.get(s.id)?.length || attachments.list(s.id).length || state.moodboardAttachments.get(s.id)?.some(item => item.projectId === s.projectId)));
@@ -4733,6 +4759,7 @@ function btwLink(mainId: string): BtwLink | undefined {
 function openBtw(): void { inspectorSuppressed = false; state.inspector = true; state.inspectorTab = 'btw'; state.selectedKind = ''; renderInspector(); }
 /** Why this task cannot open a side thread, if it cannot. */
 function btwRefusal(main: Session): string {
+  if (unreadableFields(main).length) return 'The saved task settings must be readable before opening a side thread.';
   if (main.remoteDevice || main.cloud) return 'Side threads run on this computer, and this task runs elsewhere.';
   if (botProjects.has(main.projectId)) return 'Bot conversations cannot open side threads. Ask in a project task instead.';
   return '';
@@ -5938,6 +5965,7 @@ async function startTask(projectId: string): Promise<void> {
   const active = projects.find(p => p.id === projectId)
     ?? projects.find(p => p.id === localStorage.getItem('pandacode.project')) ?? userProjects()[0];
   if (!active) { notify('Open a project to start a task.'); return; }
+  if (unreadableFields(active).length) { notify('A task cannot be started because project fields are unreadable.'); return; }
   closeModelPicker();
   closeProjectPicker();
   const generation = state.generation;
@@ -6069,6 +6097,7 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
 }
 async function showTaskMenu(anchor: HTMLElement): Promise<void> {
   const s = session(); if (!s) { await createTask(); return; }
+  if (unreadableFields(s).includes('id')) { notify('Task actions are unavailable because its saved ID is unreadable.'); return; }
   const generation = state.generation;
   await showChoices(anchor, { title: 'Task actions', actions: true, items: [
     { id: 'pin-task', label: s.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
@@ -6078,7 +6107,7 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     taskStage(s) === 'completed' ? { id: 'board-reopen', label: 'Reopen task', icon: 'undo' } : { id: 'board-complete', label: 'Settle task', icon: 'check', disabled: isRunning(s.id) || configuringSessions.has(s.id) },
     ...s.provider === 'codex' ? [{ id: 'goal', label: 'Manage goal', icon: 'spark' }, { id: 'jobs', label: 'Background commands', icon: 'terminal' }, { id: 'usage', label: 'Codex usage', icon: 'activity' }] : [],
     { id: 'harness-console', label: 'Open harness console', icon: 'terminal' },
-    { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy' },
+    { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy', disabled: !workspacePath(s) },
     ...s.worktreePath ? [] : [{ id: 'worktree', label: newTaskView() ? 'Work in a new worktree…' : 'New task in a worktree…', icon: 'worktree' }],
     { id: 'delete-task', label: 'Delete task…', icon: 'trash', danger: true, disabled: isRunning(s.id) || configuringSessions.has(s.id) || finishingStreams.has(s.id), description: isRunning(s.id) ? 'Stop the agent before deleting this task.' : undefined },
   ], onSelect: id => {
@@ -6089,6 +6118,7 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
 async function pinTask(id: string): Promise<void> {
   const task = state.sessions.find(item => item.id === id);
   if (!task || orderingBusy) return;
+  if (unreadableFields(task).includes('id')) { notify('Task actions are unavailable because its saved ID is unreadable.'); return; }
   orderingBusy = true; $('#navigation').setAttribute('aria-busy', 'true');
   try {
     const saved = await call<Session>('pin_session', { sessionId: id, pinned: !task.pinned });
@@ -6117,6 +6147,7 @@ async function reorderThreads(ids: string[], focus: string): Promise<void> {
 /** Row buttons and the row menu act on any sidebar task, not only the open one. */
 function sidebarTaskAction(kind: 'complete' | 'reopen' | 'delete', id: string): void {
   const task = state.sessions.find(item => item.id === id); if (!task) return;
+  if (unreadableFields(task).includes('id')) { notify('Task actions are unavailable because its saved ID is unreadable.'); return; }
   const current = () => state.sessions.find(item => item.id === id);
   if (kind === 'delete') showDeleteTask(task);
   else {
@@ -6137,12 +6168,13 @@ function sidebarTaskAction(kind: 'complete' | 'reopen' | 'delete', id: string): 
 async function showSidebarTaskMenu(anchor: HTMLElement, point?: { x: number; y: number }): Promise<void> {
   const id = anchor.dataset.id!, task = state.sessions.find(item => item.id === id);
   if (!task) return;
+  if (unreadableFields(task).includes('id')) { notify('Task actions are unavailable because its saved ID is unreadable.'); return; }
   const ids = threadGroupRows(anchor).map(row => row.dataset.id!), index = ids.indexOf(id);
   const group = anchor.closest<HTMLElement>('[data-thread-group]')?.dataset.threadGroup ?? '';
   // Active and Settled keep their own order: no Move up/down there.
   const movable = !['active', 'completed'].includes(group);
   const fixed = anchor.dataset.reorderable !== 'true', busy = isRunning(id) || configuringSessions.has(id), done = taskStage(task) === 'completed';
-  const unread = unreviewed?.has(id) ?? false, path = task.worktreePath ?? state.projects.find(p => p.id === task.projectId)?.path ?? '';
+  const unread = unreviewed?.has(id) ?? false, path = workspacePath(task);
   const branch = task.worktreeBranch ?? '';
   await showChoices(anchor, { title: 'Task actions', point, actions: true, width: 280, items: [
     { id: 'pin', label: task.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
@@ -6194,11 +6226,12 @@ async function showSidebarTaskMenu(anchor: HTMLElement, point?: { x: number; y: 
 async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: number }): Promise<void> {
   const id = heading.dataset.project!, project = state.projects.find(p => p.id === id);
   if (!project) return;
+  if (unreadableFields(project).includes('id')) { notify('Project actions are unavailable because its saved ID is unreadable.'); return; }
   const anchor = heading.parentElement?.querySelector<HTMLElement>('.folder-actions') ?? heading;
   await showChoices(anchor, { title: 'Project actions', point, actions: true, width: 280, items: [
     { id: 'new', label: 'New task', icon: 'plus' },
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
-    { id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true },
+    ...(unreadableFields(project).includes('path') ? [] : [{ id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true }]),
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     closeChoiceMenu();
@@ -8200,7 +8233,7 @@ async function boot(): Promise<void> {
   ]);
   projectsListed = true;
   void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
-  if (Array.isArray(state.projects)) dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id));
+  if (Array.isArray(state.projects) && !state.projects.some(project => unreadableFields(project).includes('id'))) dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id));
   run(call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   // Queues from an earlier launch wait for an explicit Resume.
   for (const entry of await call<QueuedMessage[]>('queue_list').catch(() => [])) {

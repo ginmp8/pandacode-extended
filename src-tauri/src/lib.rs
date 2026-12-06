@@ -455,6 +455,10 @@ fn reconcile_inactive_task_with_active(
     active_teams: Option<&HashSet<String>>,
     mut task: Session,
 ) -> Session {
+    // A damaged row may display a synthetic ID, even one matching another real task.
+    if task.unreadable_fields.contains(&"id") {
+        return task;
+    }
     let team_active = match active_teams {
         Some(leads) => leads.contains(&task.id),
         None => architect::is_active(store, &task.id),
@@ -1003,8 +1007,8 @@ async fn delete_session_with_attachment_cleanup(
 }
 
 #[tauri::command]
-async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>> {
-    state.store.lock().map_err(|e| e.to_string())?.projects()
+async fn list_projects(state: State<'_, AppState>) -> Result<Vec<storage::ListedProject>> {
+    state.store.lock().map_err(|e| e.to_string())?.listed_projects()
 }
 #[tauri::command]
 async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project> {
@@ -1209,7 +1213,7 @@ async fn relink_project(state: State<'_, AppState>, project_id: String, path: St
 }
 #[tauri::command]
 async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>> {
-    listed_sessions(&state)
+    listed_sessions_with(&state, Store::display_sessions)
 }
 /// The ids among `ids` with no task row at all (launch restore drops their saved drafts).
 /// Store lock alone, on the blocking pool.
@@ -1218,11 +1222,18 @@ async fn sessions_missing(state: State<'_, AppState>, ids: Vec<String>) -> Resul
     let store = state.store.clone();
     blocking(move || store.lock().map_err(|e| e.to_string())?.missing_sessions(&ids)).await
 }
-/// Tasks as the sidebar shows them, with stale running states settled.
+/// The native tray does not carry damage markers in its wire rows: keep its strict read.
 pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
+    listed_sessions_with(state, Store::sessions)
+}
+
+fn listed_sessions_with(
+    state: &AppState,
+    read: impl FnOnce(&Store) -> Result<Vec<Session>>,
+) -> Result<Vec<Session>> {
     let agents = registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let tasks = store.sessions()?;
+    let tasks = read(&store)?;
     Ok(reconcile_listed(&store, &agents, tasks))
 }
 #[tauri::command]
@@ -1266,7 +1277,7 @@ async fn get_task(state: State<'_, AppState>, session_id: String) -> Result<Sess
     Ok(reconcile_inactive_task(
         &store,
         &agents,
-        store.session(&session_id)?,
+        store.display_session(&session_id)?,
     ))
 }
 #[tauri::command]

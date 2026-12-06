@@ -271,6 +271,7 @@ impl Store {
                 usage.is_valid().then_some(usage)
             });
         Ok(Session {
+            unreadable_fields: Vec::new(),
             id: r.get(0)?,
             project_id: r.get(1)?,
             title: r.get(2)?,

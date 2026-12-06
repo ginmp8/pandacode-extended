@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Command, time::Duration};
 
-use crate::workspace::{checked, run_process, Capture};
+use crate::workspace::{checked, run_process, tool_git_env, Capture, Trust};
 
 pub(crate) const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const BODY_LIMIT: usize = 4 * 1024;
@@ -116,7 +116,26 @@ fn gh_command(root: &Path, args: &[&str]) -> Command {
     command
 }
 pub(crate) fn run_gh(root: &Path, args: &[&str], timeout: Duration) -> Result<Capture, String> {
-    checked(run_process(gh_command(root, args), "GitHub CLI", OUTPUT_LIMIT, timeout)?)
+    run_gh_as(root, args, timeout, Trust::Desktop)
+}
+/// `gh` with the call's `trust`: for an untrusted phone the `git` that `gh` runs in the
+/// checkout gets the closed gate's overrides ([`tool_git_env`]); Desktop adds nothing.
+fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Command {
+    let mut command = gh_command(root, args);
+    // The preflight and the delegated Git must inspect the same checkout and config.
+    // Match workspace's Git environment isolation for an untrusted caller.
+    if trust.untrusted() {
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+    }
+    command.envs(tool_git_env(trust));
+    command
+}
+pub(crate) fn run_gh_as(root: &Path, args: &[&str], timeout: Duration, trust: Trust) -> Result<Capture, String> {
+    checked(run_process(gh_trusted_command(root, args, trust), "GitHub CLI", OUTPUT_LIMIT, timeout)?)
 }
 pub(crate) fn json(capture: &Capture) -> Result<serde_json::Value, String> {
     if capture.truncated {
@@ -275,8 +294,25 @@ fn item(kind: &str, value: &serde_json::Value) -> Option<Item> {
     })
 }
 pub(crate) fn view(root: &Path, kind: &str, number: i64, fields: &str) -> Result<serde_json::Value, String> {
+    view_as(root, kind, number, fields, Trust::Desktop)
+}
+/// [`view`] with the caller's trust (see [`run_gh_as`]).
+pub(crate) fn view_as(root: &Path, kind: &str, number: i64, fields: &str, trust: Trust) -> Result<serde_json::Value, String> {
+    view_in_as(root, None, kind, number, fields, trust)
+}
+/// `gh issue|pr view`'s arguments; with `repo` (`owner/name`) pinned by `--repo=…`, so `gh`
+/// never picks `upstream` or a `gh-resolved` remote of a fork checkout (Round 18).
+fn view_args(repo: Option<&str>, kind: &str, number: i64, fields: &str) -> Vec<String> {
     let command = if kind == "pull" { "pr" } else { "issue" };
-    let value = json(&run_gh(root, &[command, "view", &number.to_string(), "--json", fields], TIMEOUT)?)?;
+    let mut args = vec![command.to_owned(), "view".to_owned(), number.to_string(), "--json".to_owned(), fields.to_owned()];
+    args.extend(repo.map(|repo| flag("repo", repo)));
+    args
+}
+/// [`view_as`] in repository `repo` (`owner/name`, the project's `origin`) when given: the
+/// phone's `github.item` and `github.startTask` pass it.
+pub(crate) fn view_in_as(root: &Path, repo: Option<&str>, kind: &str, number: i64, fields: &str, trust: Trust) -> Result<serde_json::Value, String> {
+    let args = view_args(repo, kind, number, fields);
+    let value = json(&run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), TIMEOUT, trust)?)?;
     // The REST-style issue lookup can answer for a pull request; keep the kinds honest.
     if kind == "issue" && text(&value, "url").contains("/pull/") {
         return Err("This number is a pull request.".into());

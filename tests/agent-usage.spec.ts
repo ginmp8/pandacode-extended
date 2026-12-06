@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes'];
+const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'alibaba'];
 const usageButton = (page: Page) => page.getByRole('button', { name: 'Agent usage', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent usage', exact: true });
 const card = (page: Page, name: string) => dialog(page).locator('.usage-card').filter({ hasText: name });
@@ -46,6 +46,7 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
         muse: result('muse', 'unsupported', 'Muse Code reports its usage windows only inside a running session.'),
         devin: result('devin', 'unsupported', 'Devin does not expose plan limits through its ACP server.'),
         zcode: result('zcode', 'unsupported', 'ZCode does not expose plan limits through its app-server.'),
+        cursor: result('cursor', 'unsupported', 'Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard.'),
       },
     };
   }, { hold, failures, ledgerFixture: ledger(), connections, pool });
@@ -58,10 +59,18 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
       if (command === 'usage_ledger') {
         const fixture = window.__usageFixture;
         fixture.ledgerCalls.push(structuredClone(args));
-        if (fixture.ledgerError) throw new Error(fixture.ledgerError);
+        if (fixture.ledgerError) throw fixture.ledgerError;
         return structuredClone(fixture.ledger);
       }
       if (command === 'prompt_activity') return structuredClone(window.__usageFixture.prompts);
+      if (command === 'agent_usage_asking_claude') {
+        const { asking, saved } = window.__usageFixture;
+        window.__usageFixture.waitingPolls = (window.__usageFixture.waitingPolls ?? 0) + 1;
+        return Object.fromEntries(args.connections.map(id => [id, {
+          asking: typeof asking === 'object' && asking ? Boolean(asking[id]) : Boolean(asking),
+          saved: saved?.[id] ? structuredClone(saved[id]) : null,
+        }]));
+      }
       if (command === 'connections_list' && window.__usageFixture.connections) return structuredClone(window.__usageFixture.connections);
       if (command === 'account_pool_status' && window.__usageFixture.pool) return structuredClone(window.__usageFixture.pool[args.provider] ?? []);
       if (command === 'agent_usage') {
@@ -81,7 +90,7 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
     `) });
   });
   await page.goto('/', { waitUntil: 'domcontentloaded' });
-  await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled();
+  await expect(usageButton(page)).toBeEnabled();
 }
 
 async function openUsage(page: Page): Promise<void> {
@@ -150,6 +159,8 @@ test('Agent usage shows successful and unavailable cards while a different provi
   await expect(card(page, 'Kimi Code')).toContainText('Sign in to Kimi Code to check usage.');
   await expect(card(page, 'OpenCode')).toContainText('OpenCode does not expose account usage.');
   await expect(card(page, 'GLM Coding Plan')).toContainText('The GLM usage service is temporarily unavailable.');
+  // Without a fix the backend names, an error stays "Unavailable".
+  await expect(card(page, 'GLM Coding Plan').locator('.usage-state')).toHaveText('Unavailable');
   await expect(card(page, 'MiMo Token Plan')).toContainText('Usage is not available for this MiMo account.');
   await expect(card(page, 'DeepSeek')).toContainText('Balance CNY 110.00 (granted 10.00, topped up 100.00).');
   for (const name of ['Kimi Code', 'OpenCode', 'GLM Coding Plan', 'MiMo Token Plan', 'DeepSeek']) {
@@ -161,6 +172,368 @@ test('Agent usage shows successful and unavailable cards while a different provi
   await tab(page, 'Codex').click();
   await expect(card(page, 'Codex').getByRole('progressbar').first()).toHaveAttribute('aria-valuenow', '35');
   await expect(refresh(page)).toBeEnabled();
+});
+
+test('a rate-limited Claude card shows its saved snapshot with the date it was taken and when it is asked again', async ({ page }) => {
+  // A fixed noon: the retry time is always on the same day, whenever the test runs.
+  await page.clock.setFixedTime(new Date(2026, 10, 9, 12, 0));
+  await openApp(page);
+  const times = await page.evaluate(() => {
+    const now = new Date();
+    const taken = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 14, 5).getTime();
+    const retry = Date.now() + 2 * 60_000;
+    const automatic = Date.now() + 15 * 60_000;
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = {
+      ...fixture.responses.claude, stale: true, checkedAt: taken, retryAt: retry, autoRetryAt: automatic, action: 'rateLimited',
+      message: "Claude's usage service is rate limited; showing the last good reading.",
+      windows: [{ label: 'Weekly', usedPercent: 37, resetsAt: null, detail: null }],
+    };
+    const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return { taken: `${new Date(taken).toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time(taken)}`, retry: time(retry), automatic: time(automatic) };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude).toHaveClass(/usage-stale/);
+  await expect(claude.locator('.usage-card-checked')).toContainText(`Last success ${times.taken}`);
+  await expect(claude.locator('.usage-state')).toHaveText('Saved · rate limited');
+  await expect(claude).toContainText("Claude's usage service is rate limited; showing the last good reading.");
+  // Refresh may ask after the server's own wait; opening the panel checks later.
+  await expect(claude).toContainText(`Press Refresh after ${times.retry} to check again; opening this panel checks on its own after ${times.automatic}.`);
+  await expect(claude.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '37');
+});
+
+test('a rate-limited Claude card with no saved reading says "Rate limited", not "Needs refresh"', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 10, 9, 12, 0));
+  await openApp(page);
+  const retry = await page.evaluate(() => {
+    const at = Date.now() + 60_000;
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'rateLimited', retryAt: at, autoRetryAt: at,
+      message: "Claude's usage service is rate limited, and there is no earlier reading for this account." };
+    return new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText('Rate limited');
+  await expect(claude).toContainText(`Press Refresh after ${retry} to check again.`);
+  await expect(claude).not.toContainText('opening this panel');
+});
+
+test('an error is labelled by what fixes it: "Needs refresh", "Sign in via Claude Code", "Keychain locked"', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'refresh',
+      message: "macOS didn't let PandaCode read Claude's login (denied or not answered). Press Refresh to try again; if macOS asks, choose Always Allow." };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText('Needs refresh');
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, action: 'claude', message: 'Open Claude Code to renew it, then refresh.' };
+  });
+  await refresh(page).click();
+  await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText('Sign in via Claude Code');
+  for (const [action, label] of [['unlock', 'Keychain locked'], ['apiConnection', 'Not your subscription'], ['retry', 'Temporary problem'], ['updateClaude', 'Update Claude Code'], ['expired', 'Login expired']]) {
+    await page.evaluate((next) => {
+      const fixture = (window as any).__usageFixture;
+      fixture.responses.claude = { ...fixture.responses.claude, action: next };
+    }, action);
+    await refresh(page).click();
+    await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText(label);
+  }
+  // A saved snapshot standing in names its cause; without one it is a plain snapshot.
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'ready', stale: true, action: 'claude',
+      windows: [{ label: 'Weekly', usedPercent: 12, resetsAt: null, detail: null }] };
+  });
+  await refresh(page).click();
+  await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText('Saved · sign in via Claude Code');
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, action: null };
+  });
+  await refresh(page).click();
+  await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText('Saved snapshot');
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, stale: false, windows: [] };
+  });
+  // A sign-out keeps its own label even when Claude Code fixes it.
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'signedOut', action: 'claude' };
+  });
+  await refresh(page).click();
+  await expect(card(page, 'Claude Code').locator('.usage-state')).toHaveText('Sign-in needed');
+});
+
+test('a fix PandaCode can start is a button: Refresh for a passing problem, Open Settings for an expired login with the switch off', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'retry', message: "Claude Code couldn't refresh the login. Try again later, or open Claude Code." };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText('Temporary problem');
+  await expect(refresh(page)).toBeEnabled();
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, action: 'settings',
+      message: 'Your Claude login has expired. Open Claude Code, or turn on Let PandaCode ask Claude Code for usage when it can’t read it in Settings.' };
+  });
+  await claude.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect.poll(async () => (await calls(page)).some(call => call.provider === 'claude' && call.refresh)).toBe(true);
+  await expect(claude.locator('.usage-state')).toHaveText('Login expired');
+  await expect(claude.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0);
+  await claude.getByRole('button', { name: 'Open Settings', exact: true }).click();
+  await expect(page.locator('#claude-connection')).toHaveAttribute('open', '');
+  await expect(page.locator('#claude-cli-refresh')).toBeFocused();
+});
+
+test('"Sign in via Claude Code" offers the sign-in command for its own config folder and names no retry times', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 10, 10, 12, 0));
+  const connection = { id: 'personal', provider: 'claude', name: 'Claude Personal', args: [], env: {}, secretEnv: [], configDir: "/Users/sample/.claude-o'personal", revision: 1 };
+  await openApp(page, [], [], { connections: [connection], tasks: {} });
+  await page.evaluate(() => {
+    (window as any).__copied = [];
+    navigator.clipboard.writeText = async (text: string) => { (window as any).__copied.push(text); };
+    const fixture = (window as any).__usageFixture;
+    const next = Date.now() + 15 * 60_000;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'signedOut', windows: [], action: 'claude', retryAt: next, autoRetryAt: next,
+      message: "Claude Code's login was refused. Sign in again in Claude Code (/login), then refresh." };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state').first()).toHaveText('Sign-in needed');
+  await expect(claude).not.toContainText('Opening this panel');
+  await expect(claude).not.toContainText('Press Refresh after');
+  await expect(claude.locator('.usage-retry')).toHaveCount(0);
+  const own = claude.locator('.usage-card-body').first();
+  await expect(own).toContainText('Run claude auth login in a terminal, or /login in Claude Code, then press Refresh.');
+  await expect(own.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
+  await own.getByRole('button', { name: 'Copy command', exact: true }).click();
+  // A connection signs in with its own config folder, quoted for the shell.
+  const personal = claude.getByRole('region', { name: 'Claude Personal', exact: true });
+  await personal.getByRole('button', { name: 'Copy command', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__copied)).toEqual(['claude auth login', "CLAUDE_CONFIG_DIR='/Users/sample/.claude-o'\\''personal' claude auth login"]);
+});
+
+test('a Claude card waiting on a run of Claude Code says "Asking Claude Code…"', async ({ page }) => {
+  await openApp(page, ['claude']);
+  await page.evaluate(() => { (window as any).__usageFixture.asking = true; });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-card-body')).toHaveText('Asking Claude Code…');
+  await release(page, 'claude');
+  await expect(claude.locator('.usage-window')).toHaveCount(1);
+  await expect(claude).not.toContainText('Asking Claude Code');
+});
+
+test('"Asking Claude Code…" shows only on the card whose setup is running it', async ({ page }) => {
+  const connection = (id: string, name: string) => ({ id, provider: 'claude', name, args: [], env: {}, secretEnv: [], configDir: `/Users/sample/.claude-${id}`, revision: 1 });
+  await openApp(page, ['claude'], [], { connections: [connection('personal', 'Claude Personal'), connection('work', 'Claude Work')], tasks: {} });
+  await page.evaluate(() => { (window as any).__usageFixture.asking = { personal: true }; });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await page.waitForTimeout(1500);
+  await expect(claude.locator('.usage-card-body').first()).toHaveText('Checking limits…');
+  await release(page, 'claude');
+  const personal = claude.getByRole('region', { name: 'Claude Personal', exact: true });
+  await expect(personal.locator('.usage-card-body')).toHaveText('Asking Claude Code…');
+  await expect(claude.getByRole('region', { name: 'Claude Work', exact: true }).locator('.usage-card-body')).toHaveText('Checking limits…');
+  await expect(claude.locator('.usage-card-body').first()).not.toContainText('Asking');
+  await release(page, 'claude');
+});
+
+test('an expired login Claude Code could not refresh says when opening the panel asks again, with a Refresh button', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 10, 10, 12, 0));
+  await openApp(page);
+  const at = await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    const next = Date.now() + 15 * 60_000;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'expired', autoRetryAt: next, message: "Claude Code couldn't refresh the login." };
+    return new Date(next).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText('Login expired');
+  await expect(claude).toContainText(`Opening this panel after ${at} will ask Claude Code again, or press Refresh.`);
+  await expect(claude).not.toContainText('try again in');
+  await expect(claude.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible();
+});
+
+test('a connection card whose connection is gone gets its Refresh button back', async ({ page }) => {
+  const connection = { id: 'personal', provider: 'claude', name: 'Claude Personal', args: [], env: {}, secretEnv: [], configDir: '/Users/sample/.claude-personal', revision: 1 };
+  await openApp(page, [], [], { connections: [connection], tasks: {} });
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.byConnection = { personal: { ...fixture.responses.claude, status: 'error', windows: [], action: 'retry', message: 'PandaCode couldn\'t read Claude\'s login just now. Press Refresh to try again.' } };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const personal = card(page, 'Claude Code').getByRole('region', { name: 'Claude Personal', exact: true });
+  const button = personal.getByRole('button', { name: 'Refresh', exact: true });
+  await expect(button).toBeVisible();
+  await personal.evaluate(section => { section.dataset.connection = 'gone'; });
+  await button.click();
+  await expect(button).toBeEnabled();
+  await expect(button).not.toHaveAttribute('aria-busy', 'true');
+  await expect(personal.locator('.usage-card-body')).not.toHaveAttribute('data-loading', 'true');
+});
+
+test("a card's own Refresh works while other providers are still loading", async ({ page }) => {
+  await openApp(page, ['codex']);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'retry', message: 'PandaCode couldn\'t read Claude\'s login just now. Press Refresh to try again.' };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText('Temporary problem');
+  await expect(refresh(page)).toBeDisabled();
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'ready', action: null, message: null, windows: [{ label: 'Weekly', usedPercent: 41, resetsAt: null, detail: null }] };
+  });
+  await claude.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(claude.locator('.usage-window')).toHaveCount(1);
+  expect((await calls(page)).filter(call => call.provider === 'claude').map(call => call.refresh)).toEqual([false, true]);
+  await release(page, 'codex');
+  await expect(refresh(page)).toBeEnabled();
+});
+
+test('once the extra Refresh is used, the card says "Next try after" until then, and Refresh still reads again', async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 10, 10, 12, 0) });
+  await openApp(page);
+  const at = await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    const next = Date.now() + 10 * 60_000;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'expired', retryAt: next, autoRetryAt: next, message: "Claude Code couldn't refresh the login." };
+    return new Date(next).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText(`Next try after ${at}`);
+  await expect(claude).toContainText(`Opening this panel after ${at} will ask Claude Code again.`);
+  const button = claude.getByRole('button', { name: 'Refresh', exact: true });
+  await expect(button).toBeEnabled();
+  await page.clock.fastForward(10 * 60_000 + 1000);
+  await expect(claude.locator('.usage-state')).toHaveText('Login expired');
+  // The time has passed: no stale "Opening this panel after…" line is left.
+  await expect(claude).not.toContainText('Opening this panel after');
+  await expect(claude.locator('.usage-retry')).toHaveCount(0);
+  // The card's Refresh reads the login and the service again at any time.
+  await expect(refresh(page)).toBeEnabled();
+  await button.click();
+  await expect.poll(async () => (await calls(page)).some(call => call.provider === 'claude' && call.refresh)).toBe(true);
+});
+
+test('a locked Keychain card has a Refresh button', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'unlock', message: "Your login Keychain is locked, so PandaCode can't read Claude's login. Unlock it, then refresh." };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-state')).toHaveText('Keychain locked');
+  await expect(claude.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
+});
+
+test('a reading Claude Code printed shows its reset text when no reset time is known, unless that date has passed', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 10, 10, 12, 0));
+  await openApp(page);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'ready', source: 'Claude Code CLI', windows: [
+      { label: 'Weekly', usedPercent: 48, resetsAt: null, detail: 'Resets Nov 15 at 8pm (America/New_York)' },
+      { label: 'Weekly · Sonnet', usedPercent: 7, resetsAt: null, detail: null },
+    ] };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const resets = card(page, 'Claude Code').locator('.usage-reset');
+  await expect(resets.nth(0)).toHaveText('Resets Nov 15 at 8pm (America/New_York)');
+  await expect(resets.nth(1)).toContainText('Reset time not reported');
+  // Nov 9 has passed: that stale reset text is not shown; a time without a date stays.
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, windows: [
+      { label: 'Weekly', usedPercent: 48, resetsAt: null, detail: 'Resets Nov 9 at 8pm (America/New_York)' },
+      { label: '5 hours', usedPercent: 12, resetsAt: null, detail: 'Resets 3pm (America/New_York)' },
+    ] };
+  });
+  await refresh(page).click();
+  await expect(resets.nth(0)).toContainText('Reset time not reported');
+  await expect(resets.nth(1)).toHaveText('Resets 3pm (America/New_York)');
+});
+
+test('while a Claude check runs its saved reading shows at once, with the checking line under it', async ({ page }) => {
+  await openApp(page, ['claude']);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.saved = { '': { ...fixture.responses.claude, status: 'ready', stale: true, checkedAt: Date.now() - 3_600_000, windows: [{ label: 'Weekly', usedPercent: 21, resetsAt: null, detail: null }] } };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  await expect(claude.locator('.usage-window')).toHaveCount(1);
+  await expect(claude.locator('.usage-window')).toContainText('21%');
+  await expect(claude.locator('.usage-state')).toHaveText('Saved snapshot');
+  await expect(claude.locator('.usage-checking')).toHaveText('Checking limits…');
+  await page.evaluate(() => { (window as any).__usageFixture.asking = true; });
+  await expect(claude.locator('.usage-checking')).toHaveText('Asking Claude Code…');
+  await release(page, 'claude');
+  await expect(claude.locator('.usage-checking')).toHaveCount(0);
+  await expect(claude.locator('.usage-state')).toHaveCount(0);
+  // One poll served the card; none is left running once it settled.
+  const polls = await page.evaluate(() => (window as any).__usageFixture.waitingPolls);
+  await page.waitForTimeout(1500);
+  expect(await page.evaluate(() => (window as any).__usageFixture.waitingPolls)).toBe(polls);
+});
+
+test('a rate limit with no reading gets a Refresh once the server\'s wait ends; Update Claude Code offers its command', async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 10, 10, 12, 0) });
+  await openApp(page);
+  await page.evaluate(() => {
+    (window as any).__copied = [];
+    navigator.clipboard.writeText = async (text: string) => { (window as any).__copied.push(text); };
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, status: 'error', windows: [], action: 'rateLimited', retryAt: Date.now() + 60_000, autoRetryAt: Date.now() + 300_000,
+      message: "Claude's usage service is rate limited, and there is no earlier reading for this account." };
+  });
+  await openUsage(page);
+  await tab(page, 'Claude').click();
+  const claude = card(page, 'Claude Code');
+  const button = claude.getByRole('button', { name: 'Refresh', exact: true });
+  await expect(button).toBeDisabled();
+  await page.clock.fastForward(61_000);
+  await expect(button).toBeEnabled();
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.claude = { ...fixture.responses.claude, action: 'updateClaude', retryAt: null, autoRetryAt: null, message: 'Update Claude Code to let PandaCode refresh an expired login.' };
+  });
+  await button.click();
+  await expect(claude.locator('.usage-state')).toHaveText('Update Claude Code');
+  await expect(claude).toContainText('Run claude update in a terminal, then press Refresh.');
+  await claude.getByRole('button', { name: 'Copy command', exact: true }).click();
+  await expect(claude.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__copied)).toEqual(['claude update']);
 });
 
 test('Agent usage refresh bypasses cached results and stays disabled until every provider settles', async ({ page }) => {
@@ -198,14 +571,14 @@ test('Agent usage isolates a failed IPC request and recovers on refresh', async 
   await openApp(page, [], ['codex']);
   await openUsage(page);
   await tab(page, 'Codex').click();
-  await expect(card(page, 'Codex')).toContainText('Could not read limits. Try Refresh.');
+  await expect(card(page, 'Codex')).toContainText('Usage service temporarily unavailable.');
   await expect(card(page, 'Codex').getByRole('progressbar')).toHaveCount(0);
   await expect(card(page, 'Claude Code')).toContainText('22% used');
   await expect(refresh(page)).toBeEnabled();
   await page.evaluate(() => { (window as any).__usageFixture.failures = []; });
   await refresh(page).click();
   await expect(card(page, 'Codex').getByRole('progressbar').first()).toHaveAttribute('aria-valuenow', '35');
-  await expect(card(page, 'Codex')).not.toContainText('Could not read limits. Try Refresh.');
+  await expect(card(page, 'Codex')).not.toContainText('Usage service temporarily unavailable.');
   await expect(refresh(page)).toBeEnabled();
   expect(errors).toEqual([]);
 });
@@ -294,6 +667,19 @@ test('Agent usage estimates API cost by range, agent, model, and day from local 
   await expect(table.locator('tbody tr')).toHaveCount(3);
   await expect(table.locator('tbody tr').first()).toContainText('claude-opus-5-5');
   await expect(table.locator('tbody tr').last()).toContainText('unpriced');
+  // Rendered table headers use the shared caption and subheading roles.
+  for (const [selector, size, leading] of [
+    ['thead th', 11, 14.3], ['tbody th', 14, 19.6],
+  ] as const) {
+    const header = table.locator(selector).first();
+    await expect(header).toHaveCSS('font-weight', '500');
+    const metrics = await header.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { size: parseFloat(style.fontSize), leading: parseFloat(style.lineHeight) };
+    });
+    expect(metrics.size).toBeCloseTo(size, 1);
+    expect(metrics.leading).toBeCloseTo(leading, 1);
+  }
   // Re-rendering the table keeps keyboard focus on the switch that was used.
   await overview.getByRole('button', { name: 'Day', exact: true }).focus();
   await page.keyboard.press('Enter');
@@ -319,6 +705,31 @@ test('Agent usage estimates API cost by range, agent, model, and day from local 
   await page.keyboard.press('ArrowRight');
   await expect(tab(page, 'OpenCode')).toBeFocused();
   await expect(card(page, 'OpenCode')).toContainText('No activity recorded for this agent yet.');
+});
+
+test('Agent usage names Pi among the logs used for estimates', async ({ page }, testInfo) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const ledger = (window as any).__usageFixture.ledger;
+    ledger.sources = [];
+    ledger.rows = [];
+    ledger.sessions = [];
+  });
+  await openUsage(page);
+  await expect(tab(page, 'Overview')).toBeVisible({ timeout: 20_000 });
+  await expect(dialog(page).locator('.usage-cost-empty')).toHaveText('No local usage logs were found for Claude Code, Codex, and Pi.');
+  await expect(dialog(page).getByRole('img', { name: 'About estimated API cost' })).toHaveAttribute('aria-description', /Claude Code, Codex, and Pi logs/);
+  await page.evaluate(hour => {
+    Object.assign((window as any).__usageFixture.ledger, {
+      sources: [{ provider: 'pi', files: 1 }],
+      models: [{ provider: 'pi', name: 'claude-sonnet-5-5', priced: true }],
+      rows: [[hour, 0, 2000, 3500, 0, 2500, 0.12, 0.03]],
+      sessions: [{ provider: 'pi', first: hour, last: hour }],
+    });
+  }, hourOn(0));
+  await refresh(page).click();
+  await expect(dialog(page).getByRole('button', { name: /^Pi\. \$0\.12 estimated/ })).toBeVisible();
+  await dialog(page).screenshot({ path: testInfo.outputPath('pi-usage.png'), animations: 'disabled' });
 });
 
 test('Agent usage keeps limits working when local logs cannot be read', async ({ page }) => {
@@ -447,6 +858,15 @@ test('Claude Code and Codex accounts show email, plan and accessible pool state'
   await work.getByRole('button', { name: 'Open Settings' }).click();
   await expect(dialog(page)).toBeHidden();
   await expect(page.locator('#settings-panel-providers')).toBeVisible();
+  for (const selector of ['.account-meter-label', '.account-meter-reset']) {
+    const text = page.locator(`#settings-panel-providers ${selector}`).first();
+    await expect(text).toBeVisible();
+    const leading = await text.evaluate(node => {
+      const style = getComputedStyle(node);
+      return { actual: parseFloat(style.lineHeight) / parseFloat(style.fontSize), expected: parseFloat(style.getPropertyValue('--type-meta-leading')) };
+    });
+    expect(leading.actual).toBeCloseTo(leading.expected, 3);
+  }
   expect(errors).toEqual([]);
 });
 
@@ -503,4 +923,54 @@ test('Agent usage fresh sign-out overrides a locally signed-in default identity'
   await expect(heading.locator('[data-status]')).toHaveAttribute('aria-label', 'Not signed in');
   await expect(heading.locator('.usage-account-who')).not.toContainText('old@example.invalid');
   await expect(card(page, 'Codex').getByRole('progressbar')).toHaveCount(0);
+});
+
+test('OpenCode shows an unknown cost and still renders explicitly reported zero', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(({ nowHour, oldHour }) => {
+    const fixture = (window as any).__usageFixture;
+    fixture.ledger.sources = [{ provider: 'opencode', files: 1 }];
+    fixture.ledger.models = [{ provider: 'opencode', name: 'unreported', priced: false }, { provider: 'opencode', name: 'reported-zero', priced: true }];
+    fixture.ledger.rows = [[nowHour, 0, 260, 0, 0, 0, 0, 0], [oldHour, 1, 400, 0, 0, 0, 0, 0]];
+    fixture.ledger.sessions = [];
+  }, { nowHour: hourOn(0), oldHour: hourOn(14) });
+  await openUsage(page);
+  const overview = dialog(page).locator('.usage-overview');
+  const amount = overview.locator('[data-provider="opencode"] .usage-agent-cost');
+  await expect(amount).toHaveText('$0.00');
+  await overview.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(amount).toHaveText('—');
+  await expect(overview.locator('.usage-hero-value').first()).toHaveText('—');
+  await tab(page, 'OpenCode').click();
+  const openCode = card(page, 'OpenCode').locator('.usage-agent-cost-section');
+  await expect(openCode).toContainText('260');
+  await expect(openCode).toContainText('unpriced');
+  await expect(openCode).not.toContainText('$0.00');
+});
+
+test('the cost chart distinguishes unknown, explicit zero and an empty day for one provider', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(({ now, yesterday }) => {
+    const fixture = (window as any).__usageFixture;
+    fixture.ledger.sources = [{ provider: 'opencode', files: 1 }];
+    fixture.ledger.models = [{ provider: 'opencode', name: 'same-model', priced: true }];
+    fixture.ledger.rows = [[yesterday, 0, 25, 0, 0, 0, null, 0], [now, 0, 10, 0, 0, 0, 0, 0]];
+    fixture.ledger.sessions = [];
+  }, { now: hourOn(0), yesterday: hourOn(1) });
+  await openUsage(page);
+  const overview = dialog(page).locator('.usage-overview');
+  await overview.getByRole('button', { name: 'Week', exact: true }).click();
+  const chart = overview.locator('.cost-chart-frame');
+  const readout = overview.locator('.cost-chart-readout [data-provider="opencode"]');
+  const point = chart.locator('.cost-chart-dot[data-provider="opencode"]');
+  await chart.focus();
+  await chart.press('End');
+  await expect(readout).toContainText('$0.00');
+  await expect(point).toBeVisible();
+  await chart.press('ArrowLeft');
+  await expect(readout).toContainText('Cost unavailable');
+  await expect(readout).not.toContainText('$0.00');
+  await expect(point).toBeHidden();
+  await chart.press('ArrowLeft');
+  await expect(readout).toContainText('No recorded usage');
 });

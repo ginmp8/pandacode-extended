@@ -2,6 +2,7 @@ import type { VoiceConfiguration, VoiceProfileInput, VoiceEvent, VoiceFailure, V
 import { VOICE_CANCELLED } from './voice-types';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
+import { createPreviewFileExplorer } from './preview-file-explorer';
 import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
 import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
@@ -12,6 +13,7 @@ import { namedTeamSetup } from './team-mode';
 import type { TeamSnapshot, TeamWorker } from './architect-types';
 import { createPreviewCloud, createPreviewVm } from './preview-vm';
 import { createPreviewTurnChanges } from './preview-turn-changes';
+import { previewNormalChunkEnd } from './preview-stream-clock';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
@@ -31,6 +33,7 @@ const previewWorkspaceFiles = ['index.html', '.gitignore', 'README.md', 'package
 const sampleTestOutput = 'PASS src/components/search.test.ts\n  ✓ filters results as the query changes\n  ✓ preserves keyboard selection\n\nTests: 12 passed, 12 total\nTime: 0.8s\nSample output — no command was executed.';
 function encodeTool(tool: ToolActivity): string { return JSON.stringify({ type: 'tool_activity', version: 1, ...tool }); }
 let projects: Project[] = [{ id: 'project-1', name: 'orbit', path: '/Users/you/Projects/orbit' }, { id: 'project-2', name: 'pandacode', path: '/Users/you/Projects/pandacode' }];
+const previewExplorer = createPreviewFileExplorer();
 let sessions: Session[] = [
   { id: 'session-1', projectId: 'project-1', title: 'Make search feel instant', provider: 'claude', model: 'sonnet', mode: 'ask', status: 'idle', createdAt: now - 420000, updatedAt: now, archived: false, worktreePath: null, resumeId: 'preview-session', lastResponseAt: now - 300000 },
   { id: 'session-2', projectId: 'project-1', title: 'Refine the navigation', provider: 'codex', model: '', mode: 'ask', status: 'idle', createdAt: now - 8200000, updatedAt: now - 8000000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: null },
@@ -116,6 +119,15 @@ if (typeof location !== 'undefined' && new URLSearchParams(location.search).has(
   // These finished while another thread was open, so they show unread (failed ones wait in Active).
   localStorage.setItem('pandacode.sidebar.unreviewed', JSON.stringify(['sections-review-1', 'sections-review-2', 'sections-failed']));
 }
+// Damaged saved rows showcase: opt in with ?unreadable so default session counts stay unchanged. Like native's
+// display decoder (storage/display.rs), a listing row names the fields it could not read in `unreadableFields`
+// and keeps a placeholder: an unreadable title reads "Unavailable", an unreadable worktree path as null and an
+// unreadable project path as "Unavailable". The task's saved subagent row is seeded beside `mirrorSubagents`.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  const damaged: Session & { unreadableFields: string[] } = { id: 'unreadable-task', projectId: 'unreadable-project', title: 'Unavailable', provider: 'codex', model: '', mode: 'ask', status: 'idle', createdAt: now - 3600000, updatedAt: now - 2300000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: now - 2300000, lastPromptAt: now - 2400000, pinned: false, sidebarOrder: null, taskStage: 'review', taskDescription: '', completedAt: null, unreadableFields: ['title', 'worktreePath'] };
+  sessions.push(damaged);
+  projects.push({ id: 'unreadable-project', name: 'Orbit (damaged rows)', path: 'Unavailable', addedOrder: projects.length + 1, unreadableFields: ['path'] } as Project);
+}
 // Saved pins and ranks apply to every sample, the ?sections ones included.
 loadThreadOrder();
 let id = 10;
@@ -148,6 +160,7 @@ function previewRoute(text: string, pool: { provider: string; model: string; nam
   return { pick: ranking[0] ?? null, ranking, unrated: [], difficulty: Math.max(1, Math.round(difficulty * 10)), category: /test|bug|fix/i.test(text) ? 'debugging' : 'general coding', profiler: 'onnx', latencyMs: 12 };
 }
 let previewClaudeMode: 'inherit' | 'subscription' = 'inherit';
+let previewClaudeRefresh = true;
 let previewTelemetryOff = false;
 /** A sample of `providers/privacy.rs` COVERAGE, one row per status. */
 const previewPrivacy = () => ({ off: previewTelemetryOff, harnesses: [
@@ -161,12 +174,12 @@ const previewEnvState = { global: [] as [string, string][], providers: {} as Rec
 const previewEnvNames = (vars: [string, string][]) => vars.map(([name]) => name);
 function previewProviderConfiguration(): Record<string, unknown> {
   return {
-    executablePaths: {}, claudeConnectionMode: previewClaudeMode,
+    executablePaths: {}, claudeConnectionMode: previewClaudeMode, claudeCliRefresh: previewClaudeRefresh,
     globalEnvironment: previewEnvNames(previewEnvState.global),
     environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvNames(vars)])),
     useGlobalEnvironment: previewEnvState.useGlobal,
     providers: providers.map(provider => [provider.id, provider.name]),
-    glmKeySaved: false, glmKeyFromEnvironment: false, deepseekKeySaved: false, deepseekKeyFromEnvironment: false, commandcodeKeySaved: false, commandcodeKeyFromEnvironment: false, mimoKeySaved: false, mimoKeyFromEnvironment: false, mimoEndpoint: previewMimoEndpoint, mimoEndpoints: previewMimoEndpoints, secureStorageAvailable: false,
+    glmKeySaved: false, glmKeyFromEnvironment: false, deepseekKeySaved: false, deepseekKeyFromEnvironment: false, commandcodeKeySaved: false, commandcodeKeyFromEnvironment: false, mimoKeySaved: false, mimoKeyFromEnvironment: false, alibabaKeySaved: false, alibabaKeyFromEnvironment: false, mimoEndpoint: previewMimoEndpoint, mimoEndpoints: previewMimoEndpoints, secureStorageAvailable: false,
   };
 }
 const traceRoot = '/Users/you/Projects/orbit';
@@ -222,6 +235,7 @@ const providers: Provider[] = [
   { id: 'antigravity', name: 'Antigravity', installed: false, path: null, version: '', models: [] },
   { id: 'grok', name: 'Grok Build', installed: true, path: '/sample/bin/grok', version: 'grok 1.0.40 (sample)', models: [] },
   { id: 'mimo', name: 'MiMo Token Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
+  { id: 'alibaba', name: 'Alibaba Token Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
   { id: 'pi', name: 'Pi', installed: true, path: '/sample/bin/pi', version: 'Sample provider', models: [] },
   { id: 'deepseek', name: 'DeepSeek', installed: true, path: '/sample/bin/dsh', version: 'Sample provider', models: [] },
   { id: 'commandcode', name: 'Command Code', installed: true, path: '/sample/bin/command-code', version: '1.87.1 (sample)', models: [] },
@@ -233,7 +247,29 @@ const providers: Provider[] = [
   { id: 'devin', name: 'Devin CLI', installed: true, path: '/sample/bin/devin', version: 'devin 3000.11.216 (sample)', models: [] },
   { id: 'zcode', name: 'ZCode', installed: true, path: '/sample/bin/zcode', version: '3.16.3', models: [] },
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
+  { id: 'cursor', name: 'Cursor CLI', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.22-27dcf5f (sample)', models: [] },
 ];
+/* Mirrors the native list_providers contract: install state at once, each version the cached one or '' until probed;
+ * the probe reports by `provider-versions` ({ versions, done }) shortly after (force clears the cache). Tests: `window.__previewHoldVersions
+ * = true` (before load) keeps each report until `window.__previewReleaseVersions()`. */
+const PREVIEW_VERSION_PROBE_MS = 400;
+let previewVersionsProbed = false;
+let previewVersionProbe: number | undefined;
+function listPreviewProviders(force: boolean): Provider[] {
+  if (force) previewVersionsProbed = false;
+  const listed = providers.map(p => ({ ...p, version: previewVersionsProbed ? p.version : '' }));
+  if (!previewVersionsProbed && previewVersionProbe === undefined) {
+    const report = () => {
+      previewVersionProbe = undefined; previewVersionsProbed = true;
+      // Like the native probe round: every installed harness reported (a failed probe as ''), then done.
+      emit('provider-versions', { versions: Object.fromEntries(providers.filter(p => p.installed).map(p => [p.id, p.version])), done: true });
+    };
+    const w = window as typeof window & { __previewHoldVersions?: boolean; __previewReleaseVersions?: () => void };
+    if (w.__previewHoldVersions) { previewVersionProbe = -1; w.__previewReleaseVersions = report; }
+    else previewVersionProbe = window.setTimeout(report, PREVIEW_VERSION_PROBE_MS);
+  }
+  return listed;
+}
 // Mirrors providers::mimo::ENDPOINTS; the native side is the authority.
 const previewMimoEndpoints = [
   { id: 'token-plan-cn', url: 'https://token-plan-cn.xiaomimimo.com/anthropic', label: 'Token Plan · China cluster' },
@@ -324,6 +360,13 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     // A long catalog (over the team limit of 10) for Settings → Model routing.
     ...Array.from({ length: 12 }, (_, i) => ({ id: `nous/sample-${i + 1}`, name: `Nous Sample ${i + 1}`, description: 'Sample Hermes provider model.' })),
   ],
+  // Shaped like `cursor-agent acp`'s parameterized catalog: each base model lists its own thinking levels.
+  cursor: ([
+    ['default', 'Default', [], '', 0], ['auto-smart', 'Auto', [], '', 0],
+    ['composer-2.5', 'Composer 2.5', [], '', 0],
+    ['claude-opus-5', 'Claude Opus 5', ['low', 'medium', 'high', 'xhigh', 'max'], 'high', 200000],
+    ['gpt-5.5', 'GPT-5.5', ['none', 'low', 'medium', 'high', 'extra-high'], 'medium', 272000],
+  ] as [string, string, string[], string, number][]).map(([id, name, efforts, effort, context]) => ({ id, name, description: id === 'default' ? 'Use the model last chosen in Cursor.' : '', reasoningEfforts: efforts.map(value => ({ id: value, name: value === 'xhigh' || value === 'extra-high' ? 'Extra High' : value[0].toUpperCase() + value.slice(1), description: '' })), ...(effort ? { defaultReasoningEffort: effort } : {}), ...(context ? { contextWindow: context } : {}) })),
   muse: ['muse-wonder-1.0', 'muse-spark-1.3'].map(id => ({ id, name: id, description: '', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => ({ id: effort, name: effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'high', contextWindow: 1007997 })),
   opencode: openCodePreviewModels,
   glm: [
@@ -338,14 +381,23 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     { id: 'mimo-v2.6-pro[1m]', name: 'MiMo-V2.6-Pro · 1M context', description: 'Flagship with the extended 1M-token context window. Availability depends on your plan.' },
     { id: 'mimo-v2.6-flash', name: 'MiMo-V2.6-Flash', description: 'Fast and a third of Pro\'s credit cost. Availability depends on your plan.' },
   ],
+  // Sample of providers::alibaba::models, including the distinct model variants.
+  alibaba: [
+    { id: 'qwen3.8-max', name: 'Qwen3.8-Max', description: 'Qwen flagship. Availability depends on your plan.' },
+    { id: 'qwen3.8-flash', name: 'Qwen3.8-Flash', description: 'Fast Qwen model; used for background work. Availability depends on your plan.' },
+    { id: 'qwen4-max', name: 'Qwen4-Max', description: 'Stable Qwen4 flagship. Availability depends on your plan.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }, { id: 'xhigh', name: 'Extra high', description: '' }], defaultReasoningEffort: 'high' },
+    { id: 'qwen4-max-preview', name: 'Qwen4-Max-Preview', description: 'Preview. Retires after November 25, 2026 (UTC+8). Availability depends on your plan.' },
+    { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', description: 'Fast DeepSeek on Token Plan. Availability depends on your plan.' },
+    { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017', description: 'October 17 snapshot of DeepSeek-V4.1-Flash. Availability depends on your plan.' },
+  ],
   antigravity: [{ id: 'default', name: 'Server default', description: 'Connect the Antigravity ACP server to load models.' }],
   claude: [
     { id: 'sonnet', name: 'Claude Sonnet 5', description: 'Sample Claude Code model metadata.', reasoningEfforts: ['low', 'medium', 'high'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })), defaultReasoningEffort: 'medium', contextWindow: 200000 },
-    { id: 'opus', name: 'Claude Opus 5', description: 'Sample Claude Code model metadata.', reasoningEfforts: ['low', 'medium', 'high', 'max'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })), contextWindow: 1000000 },
+    { id: 'opus', name: 'Claude Opus 5', description: 'Sample Claude Code model metadata.', reasoningEfforts: ['low', 'medium', 'high', 'max'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })), contextWindow: 1000000, speedTiers: [{ id: 'fast', name: 'Fast', description: 'Claude Code fast mode: faster output at a higher price.' }] },
     { id: 'haiku', name: 'Claude Haiku 4.5', description: 'Sample Claude Code model metadata.', contextWindow: 200000 },
   ],
   codex: [
-    { id: 'gpt-6-astra', name: 'GPT-6-Astra', description: 'Sample Codex model metadata.', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id === 'xhigh' ? 'Extra high' : id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })), defaultReasoningEffort: 'medium', contextWindow: 400000 },
+    { id: 'gpt-6-astra', name: 'GPT-6-Astra', description: 'Sample Codex model metadata.', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id === 'xhigh' ? 'Extra high' : id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })), defaultReasoningEffort: 'medium', contextWindow: 400000, speedTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed' }, { id: 'ultrafast', name: 'Ultra Fast', description: 'Sample experimental tier.' }] },
     { id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol', description: 'Sample Codex model metadata.', reasoningEfforts: ['low', 'medium', 'high'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), description: `Sample ${id} effort.` })) },
   ],
   kimi: [{ id: 'kimi-code/k3', name: 'K3', description: 'Sample configured Kimi model.', reasoningEfforts: [{ id: 'on', name: 'On', description: 'Enable thinking.' }, { id: 'off', name: 'Off', description: 'Disable thinking.' }], contextWindow: 256000 }],
@@ -365,7 +417,7 @@ const benchDiffs = typeof location !== 'undefined' && (new URLSearchParams(locat
 const BENCH_LINES: Record<string, (n: number, word: string) => string> = {
   ts: (n, w) => [`export function ${w}${n}(input: ${w[0].toUpperCase()}${w.slice(1)}Options): number {`, `  const ${w} = input.items.filter(item => item.weight > ${n % 17});`, `  if (!${w}.length) return ${n};`, `  return ${w}.reduce((total, item) => total + item.weight * ${n % 9 + 1}, 0);`, `}`, `// ${w} keeps the index warm between keystrokes (${n})`, `const ${w}Cache = new Map<string, ${w[0].toUpperCase()}${w.slice(1)}Entry>();`][n % 7],
   rs: (n, w) => [`pub fn ${w}_${n}(input: &[u32]) -> u64 {`, `    let ${w}: u64 = input.iter().map(|v| *v as u64 * ${n % 9 + 1}).sum();`, `    if ${w} > ${n} { return ${w}; }`, `    ${w}.saturating_sub(${n % 13})`, `}`, `// ${w} runs on the background pool (${n})`][n % 6],
-  css: (n, w) => [`.${w}-${n} {`, `  padding: ${n % 12}px ${n % 7}px;`, `  color: rgb(var(--accent-rgb) / 0.${n % 9 + 1});`, `  border-radius: ${n % 5}px;`, `}`][n % 5],
+  css: (n, w) => [`.${w}-${n} {`, `  padding: ${n % 12}px ${n % 7}px;`, `  color: rgb(var(--accent-rgb) / 0.${n % 9 + 1});`, `  border-radius: var(--radius-chip);`, `}`][n % 5],
   json: (n, w) => `  "${w}${n}": { "weight": ${n % 97}, "enabled": ${n % 2 === 0}, "label": "${w} ${n}" },`,
   md: (n, w) => [`## ${w[0].toUpperCase()}${w.slice(1)} ${n}`, ``, `The ${w} step runs after indexing and takes about ${n % 40} ms on a warm cache.`, `- Keep ${w} under ${n % 9 + 1} passes`, `- See \`${w}${n}()\` for details`][n % 5],
 };
@@ -497,7 +549,8 @@ const previewVm = createPreviewVm();
 const previewDesign = createPreviewDesign();
 const previewSkills = createPreviewSkills();
 const previewSkillManager = createPreviewSkillManager({ library: previewSkills });
-const previewCloud = createPreviewCloud();
+const previewCloud = createPreviewCloud((name, event) => emit(name, event));
+(window as any).__previewColabRuntime = (sessionId: string, runtimes: unknown[]) => previewCloud.setColabRuntimes(sessionId, runtimes);
 /** Each preview cloud preparation step takes this long; tests can watch the stages go by. */
 const CLOUD_STEP_MS = 400;
 function cloudStage(s: Session, stage: NonNullable<Session['cloud']>['stage'], detail: string | null = null): void {
@@ -601,7 +654,13 @@ const previewThemes = (() => {
   };
 })();
 /** Whether the preview's sample machine has rtk; installing it flips this. */
-let previewRtk = false;
+/** Optional token-saver tools the preview's sample machine has; installing one flips it. */
+const previewTools: Record<string, { name: string; version: string; install: string; installable: boolean; installed: boolean }> = {
+  rtk: { name: 'RTK', version: '1.0.1', install: 'brew install rtk', installable: true, installed: false },
+  gortex: { name: 'Gortex', version: '0.62.0', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false, installed: true },
+  pxpipe: { name: 'pxpipe', version: '0.16.0', install: 'npm install -g pxpipe-proxy', installable: true, installed: false },
+};
+const previewToolsReply = () => ({ tools: Object.entries(previewTools).map(([id, item]) => ({ id, name: item.name, installed: item.installed, version: item.installed ? item.version : '', install: item.install, installable: item.installable, path: item.installed ? `/usr/local/bin/${id}` : '' })) });
 const listeners = new Map<string, Set<(event: any) => void>>();
 const timers = new Map<string, number>();
 const activeTools = new Map<string, { activity: ToolActivity; message: Message }>();
@@ -679,6 +738,11 @@ function syncMirror(sessionId: string): void { if (mirrorSynced.has(sessionId)) 
  * with what native code would have saved from the host's events; `remote_team` and
  * `remote_worker_messages` answer like remote/mirror.rs from the host's `task.team`. */
 const mirrorSubagents = new Map<string, Map<string, unknown>>();
+// ?unreadable: the damaged task's saved child row as storage/subagents.rs lists one whose name and status
+// could not be read: placeholders plus `unreadableFields`, answered by list_subagents and get_subagent.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  mirrorSubagents.set('unreadable-task', new Map([['unreadable-agent', { id: 'unreadable-agent', parentId: null, name: 'Unavailable', prompt: 'Check the damaged index', status: 'unreadable', response: 'Checked the index before its snapshot was damaged.', startedAt: now - 2000, updatedAt: now - 1000, unreadableFields: ['name', 'status'] }]]));
+}
 const mirrorTeams = new Map<string, TeamSnapshot>();
 const mirrorWorkerMessages = new Map<string, Message[]>();
 (window as any).__previewMirrorTeam = (sessionId = 'mirror-team') => {
@@ -766,8 +830,8 @@ function runPreviewGoal(task: Session): void {
   };
   timers.set(task.id, window.setTimeout(tick, 150));
 }
-/** Sample estimated API cost for the Agent usage window: a year of Claude Code and Codex days at 14:00 local. */
-const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }] as const;
+/** Sample estimated API cost for the Agent usage window: a year of Claude Code, Codex and OpenCode days at 14:00 local. */
+const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }, { provider: 'opencode', name: 'big-pickle', priced: true }] as const;
 const i2p = (model: number) => sampleModels[model]?.provider ?? 'claude';
 function sampleUsageLedger() {
   const today = new Date(); let seed = 11;
@@ -785,10 +849,10 @@ function sampleUsageLedger() {
       const cost = model.priced ? (index === 0 ? input * 4e-6 + read * 2e-7 + write * 5e-6 + output * 2e-5 : input * 1e-5 + read * 1e-6 + output * 5e-5) : 0;
       const savings = model.priced ? read * (index === 0 ? 3.8e-6 : 9e-6) : 0;
       rows.push([hour, index, input, read, write, output, cost, savings]);
-      if (index < 2) sessions.push({ provider: model.provider, first: hour, last: hour });
+      if (index < 2 || model.provider === 'opencode') sessions.push({ provider: model.provider, first: hour, last: hour });
     });
   }
-  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 40 }, { provider: 'codex', files: 180 }], models: sampleModels, rows, sessions };
+  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 40 }, { provider: 'codex', files: 180 }, { provider: 'opencode', files: 1 }], models: sampleModels, rows, sessions };
 }
 /** A deterministic year of sample activity: quieter weekends, occasional gaps, today at 3,420 tokens. */
 function sampleDailyTokens(): { date: string; tokens: number }[] {
@@ -808,8 +872,8 @@ function previewQueue(): PreviewQueued[] {
   try { return (JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]') as PreviewQueued[]).filter(e => sessions.some(task => task.id === e.sessionId)).sort((a, b) => a.sessionId.localeCompare(b.sessionId) || a.position - b.position); } catch { return []; }
 }
 function savePreviewQueue(queue: PreviewQueued[]): void { try { localStorage.setItem('pandacode.preview.queue', JSON.stringify(queue)); } catch { /* preview only */ } }
-/** Sample conversations from the Claude Code and Codex CLIs for the Import conversations window. */
-const previewImportables: Record<'claude' | 'codex', { id: string; title: string; folder: string; updatedAt: number; messages: number | null; model: string | null }[]> = {
+/** Sample conversations from Claude Code, Codex and ZCode for the Import conversations window. */
+const previewImportables: Record<'claude' | 'codex' | 'zcode', { id: string; title: string; folder: string; updatedAt: number; messages: number | null; model: string | null }[]> = {
   claude: [
     { id: '7d3f2c1a-0b4e-4c6d-9a8b-1f2e3d4c5b6a', title: 'Fix login redirect loop', folder: '/Users/you/Projects/orbit', updatedAt: now - 3 * 3600000, messages: 24, model: 'claude-opus-5-5' },
     { id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d', title: 'Draft the pricing page copy', folder: '/Users/you/Projects/marketing-site', updatedAt: now - 2 * 86400000, messages: 12, model: 'claude-sonnet-5' },
@@ -817,6 +881,9 @@ const previewImportables: Record<'claude' | 'codex', { id: string; title: string
   ],
   codex: [
     { id: '4c5d6e7f-8a9b-4c0d-9e1f-2a3b4c5d6e7f', title: 'Speed up the search index', folder: '/Users/you/Projects/pandacode', updatedAt: now - 5 * 3600000, messages: null, model: 'gpt-6-astra' },
+  ],
+  zcode: [
+    { id: 'sess_6b7c8d9e-0f1a-4b2c-8d3e-4f5a6b7c8d9e', title: 'Trace a slow build', folder: '/Users/you/Projects/demo-app', updatedAt: now - 7 * 3600000, messages: 9, model: null },
   ],
 };
 /** Mirrors native storage: a New task draft is published by its first saved prompt. */
@@ -992,6 +1059,14 @@ function trayCommand(command: string, args: Record<string, any>): unknown {
   };
 }
 /** The Running agents widget's commands (header and pinned window). */
+/** The native banner is a no-op in the browser preview; specs read its arguments. */
+function previewNotifications<T>(command: string, args: Record<string, any>): T {
+  if (command === 'notifications_show') {
+    ((window as any).__notificationsShow ??= []).push(args);
+    return undefined as T;
+  }
+  throw new Error(`Unknown notifications command: ${command}`);
+}
 function previewAgentsDock<T>(command: string, args: Record<string, any>): T {
   if (command === 'agents_dock_snapshot') {
     // Tests push a native change event with this, as the app does when a run's state changes.
@@ -1463,7 +1538,17 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
   throw new Error(`Unknown voice command: ${command}`);
 }
 
+/** Browser tests opt in before navigation to count real file reads made by the preview. */
+function recordPreviewFileRead(rootList = false): void {
+  const browser = window as Window & { __filePolls?: number; __fileRootReadTimes?: number[] };
+  if (typeof browser.__filePolls === 'number') browser.__filePolls++;
+  const times = browser.__fileRootReadTimes;
+  if (rootList && times && times.length < 3) times.push(performance.now());
+}
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
+  if (command.startsWith('pandaos_') || command.startsWith('remote_relay_')) {
+    throw new Error('PandaOS is unavailable in this desktop build.');
+  }
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
     sessions: () => sessions.map(s => ({ id: s.id, title: s.title, projectId: s.projectId })),
@@ -1473,10 +1558,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   });
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
+  if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
   if (command.startsWith('superagent_')) return (await import('./preview-superagent')).invokeSuperagent<T>(command, args, () => invoke<any[]>('bots_list', {}));
+  if (command === 'bot_shared_channel_post') {
+    const posts = ((window as any).__previewSharedChannelPosts ??= []) as Record<string, unknown>[];
+    posts.push(structuredClone(args));
+  }
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); return p; },
@@ -1551,6 +1641,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     return (w.__remoteStartBusy ? { sessionId: s.id, note: w.__remoteStartBusy } : { sessionId: s.id }) as T;
   }
   if (command.startsWith('remote_') && command !== 'remote_team' && command !== 'remote_worker_messages') return invokeRemote<T>(command, args, emit);
+  // Install-chat creation must remain unavailable until its native permission guards are reconciled.
   if (command.startsWith('orchestration_')) installMachineChildren();
   if (command === 'orchestration_threads') {
     // The named threads of this task only, whatever their age (at most 64 per call).
@@ -1596,14 +1687,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('recipes_')) { const r = recipesCommand(command, args); if (r.handled) return r.result as T; }
   let result: unknown;
   switch (command) {
-    case 'check_agent_updates': result = providers.filter(provider => provider.installed && !['glm', 'mimo'].includes(provider.id)).map(provider => {
+    case 'check_agent_updates': result = providers.filter(provider => provider.installed && !['glm', 'mimo', 'alibaba'].includes(provider.id)).map(provider => {
       const version = provider.version?.match(/\d+\.\d+\.\d+/)?.[0] ?? null;
-      return { provider: provider.id, name: provider.name, providers: provider.id === 'claude' ? ['claude', 'glm', 'mimo'] : [provider.id], installedVersion: version, latestVersion: version, status: 'current', method: null, canUpdate: false, message: 'Browser preview · installed agents are checked in the desktop app.', checkedAt: Date.now(), docsUrl: null };
+      return { provider: provider.id, name: provider.name, providers: provider.id === 'claude' ? ['claude', 'glm', 'mimo', 'alibaba'] : [provider.id], installedVersion: version, latestVersion: version, status: 'current', method: null, canUpdate: false, message: 'Browser preview · installed agents are checked in the desktop app.', checkedAt: Date.now(), docsUrl: null };
     }); break;
     case 'update_agent': throw new Error('Agent updates are available in the desktop app.');
-    case 'jev_configuration': result = { enabled: false, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', openrouterKeySaved: false, pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false }; break;
+    case 'jev_configuration': result = { enabled: false, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', decisionBaseUrl: 'http://127.0.0.1:8000', openrouterKeySaved: false, pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false }; break;
     case 'jev_doctor': result = { ready: false, pythonVersion: '', jevVersion: '', chromePath: '', issues: ['Jev runs in the desktop app. This browser preview does not launch browsers or contact model APIs.'] }; break;
-    case 'jev_decision_models': result = args?.provider === 'openrouter' ? [{ id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' }, { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5' }] : [{ id: 'jev-1.13.0', name: 'jev-1.13.0' }]; break;
+    case 'jev_decision_models': result = args?.provider === 'openrouter' ? [{ id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' }, { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5' }] : args?.provider === 'laya' ? [{ id: 'laya-system-one', name: 'laya-system-one' }] : [{ id: 'jev-1.13.0', name: 'jev-1.13.0' }]; break;
     case 'jev_list_runs': case 'jev_assist_list': result = []; break;
     case 'jev_watch_run': break; // Preview never starts Chrome or contacts model providers.
     case 'jev_assist_prepare': {
@@ -1619,6 +1710,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (typeof args.off !== 'boolean') throw new Error('Choose on or off.');
       previewTelemetryOff = args.off; result = previewPrivacy(); break;
     }
+    case 'provider_set_claude_cli_refresh': previewClaudeRefresh = Boolean(args.enabled); return invoke<T>('provider_configuration', {});
     case 'provider_set_claude_connection_mode': {
       if (!['inherit', 'subscription'].includes(args.mode)) throw new Error('Choose a Claude connection mode.');
       previewClaudeMode = args.mode; return invoke<T>('provider_configuration', {});
@@ -1749,7 +1841,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!previewMimoEndpoints.some(entry => entry.id === args.endpoint)) throw new Error('Choose one of the MiMo endpoints listed in Settings.');
       previewMimoEndpoint = args.endpoint;
       result = previewProviderConfiguration(); break;
-    case 'provider_save_glm_key': case 'provider_remove_glm_key': case 'provider_save_deepseek_key': case 'provider_remove_deepseek_key': case 'provider_save_commandcode_key': case 'provider_remove_commandcode_key': case 'provider_save_mimo_key': case 'provider_remove_mimo_key': case 'provider_set_executable': throw new Error('Provider connections can only be changed in the desktop app.');
+    case 'provider_save_glm_key': case 'provider_remove_glm_key': case 'provider_save_deepseek_key': case 'provider_remove_deepseek_key': case 'provider_save_commandcode_key': case 'provider_remove_commandcode_key': case 'provider_save_mimo_key': case 'provider_remove_mimo_key': case 'provider_save_alibaba_key': case 'provider_remove_alibaba_key': case 'provider_set_executable': throw new Error('Provider connections can only be changed in the desktop app.');
     case 'turn_change_summary': {
       session(args.sessionId);
       const summary = (messages[String(args.sessionId)] ?? []).find(m => m.turnChanges?.id === args.changeId)?.turnChanges;
@@ -1816,7 +1908,16 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'codex_command': result = commandPanel(codexTask(args.sessionId), args.request ?? {}); break;
     case 'codex_jobs': codexTask(args.sessionId); if (args.stopId) throw new Error('This sample task has no background jobs.'); result = { kind: 'jobs', jobs: [], notes: ['Browser preview · no commands are running.'] }; break;
     case 'set_task_preference': {
-      const task = codexTask(args.sessionId), request = args.request ?? {};
+      const request = args.request ?? {};
+      if (request.action === 'speed') {
+        // Mirrors native: the tier must be one the task's model lists.
+        const task = session(args.sessionId), tiers = catalogs[task.provider]?.find(model => model.id === task.model)?.speedTiers ?? [];
+        if (!['codex', 'claude'].includes(task.provider)) throw new Error('This agent does not support speed tiers.');
+        if (request.tier !== null && !tiers.some(tier => tier.id === request.tier)) throw new Error('This speed is not available for this model.');
+        task.codexSettings = { ...task.codexSettings, serviceTier: request.tier };
+        task.updatedAt = Date.now(); result = task; break;
+      }
+      const task = codexTask(args.sessionId);
       if (!['plan', 'fast'].includes(request.action) || typeof request.enabled !== 'boolean') throw new Error('Choose a valid task preference.');
       task.codexSettings ??= {};
       if (request.action === 'plan') task.codexSettings.collaborationMode = { mode: request.enabled ? 'plan' : 'default' };
@@ -1911,7 +2012,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       Object.assign(entry, { text: String(args.text ?? ''), attachments: args.attachments ?? [], updatedAt: Date.now() });
       savePreviewQueue(queue); result = entry; break;
     }
-    case 'queue_remove': savePreviewQueue(previewQueue().filter(e => e.id !== args.id)); result = null; break;
+    case 'queue_remove': case 'queue_take_steered': savePreviewQueue(previewQueue().filter(e => e.id !== args.id)); result = null; break;
     case 'queue_reorder': {
       const queue = previewQueue(), own = queue.filter(e => e.sessionId === args.sessionId);
       if ([...own.map(e => e.id)].sort().join() !== [...args.ids].sort().join()) throw new Error('The queue changed. Try reordering again.');
@@ -1952,14 +2053,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'list_importable_conversations': {
       const query = String(args.search ?? '').toLowerCase();
-      const source = args.provider === 'codex' ? 'codex' : 'claude';
+      const source = args.provider === 'zcode' ? 'zcode' : args.provider === 'codex' ? 'codex' : 'claude';
       const imported = (id: string) => sessions.find(task => task.provider === source && task.resumeId === id)?.id ?? null;
       const items = previewImportables[source].filter(item => !query || `${item.title} ${item.folder}`.toLowerCase().includes(query))
         .map(item => ({ ...item, importedTaskId: imported(item.id), unavailable: item.folder.startsWith('/missing') ? 'Its folder no longer exists on this computer.' : null }));
-      result = { items, cursor: null, note: items.length ? null : `No ${source === 'codex' ? 'Codex' : 'Claude Code'} conversations were found on this computer.` }; break;
+      const label = source === 'codex' ? 'Codex' : source === 'zcode' ? 'ZCode' : 'Claude Code';
+      result = { items, cursor: null, note: items.length ? null : `No ${label} conversations were found on this computer.` }; break;
     }
     case 'import_conversations': {
-      const source = args.provider === 'codex' ? 'codex' : 'claude';
+      const source = args.provider === 'zcode' ? 'zcode' : args.provider === 'codex' ? 'codex' : 'claude';
       const imported: Session[] = [], existing: string[] = [], failed: { id: string; message: string }[] = [];
       for (const conversationId of args.ids as string[]) {
         const found = previewImportables[source].find(item => item.id === conversationId);
@@ -2005,7 +2107,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = reordered.map(taskSummary); break;
     }
     case 'get_task': result = settleDraft(session(args.sessionId)); break;
-    case 'list_providers': result = args.deviceId ? remoteProviders() : providers; break;
+    case 'list_providers': result = args.deviceId ? remoteProviders() : listPreviewProviders(Boolean(args.force)); break;
     case 'provider_check_connection': result = { installed: true, acpReady: true, sessionReady: true, state: 'ready', message: 'Sample connection check. No prompt sent.' }; break;
     case 'list_slash_commands': result = slashCatalog(session(args.sessionId).provider); break;
     case 'resolve_slash_command': result = resolveSlash(session(args.sessionId).provider, String(args.text)); break;
@@ -2054,7 +2156,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       emit('sessions-deleted', { sessionIds: deletedSessionIds }); emit('sessions-changed', undefined);
       result = { deletedSessionIds }; break;
     }
-    case 'create_session': { const s: Session = { id: crypto.randomUUID(), ...args, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; architect.inherit(s.id); result = s; break; }
+    case 'create_session': { const { team, mainSessionId: _mainSessionId, ...fields } = args; const s: Session = { id: crypto.randomUUID(), ...fields, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; if (team !== false) architect.inherit(s.id); result = s; break; }
     case 'chat_create': {
       const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` }; projects.push(project);
       result = await invoke<Session>('create_session', { projectId: project.id, provider: args.provider, model: args.model, mode: args.mode });
@@ -2160,8 +2262,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       agent({ sessionId: s.id, kind: 'tool', text: 'Bash', tool: { ...tool } });
       const output = shortReply ? 'All tests pass in the preview.' : 'This is the browser preview. Your task and conversation are saved in this preview session, but no agent or shell is running here.\n\nOpen the native PandaCode app to work with your files using Claude Code, Codex, or Kimi Code. The desktop app connects to the CLI tools installed on your machine.';
       let cursor = 0;
+      const firstChunkAt = performance.now() + 200;
       const tick = () => {
-        const next = output.slice(cursor, cursor + 13); cursor += 13;
+        const end = shortReply || slowTurn ? cursor + 13 : previewNormalChunkEnd(cursor, output.length, performance.now() - firstChunkAt, tool.status === 'running');
+        const next = output.slice(cursor, end); cursor = end;
         if (next.trim()) s.lastResponseAt = Date.now();
         agent({ sessionId: s.id, kind: 'text', text: next });
         if (tool.status === 'running' && cursor >= (shortReply ? 13 : slowTurn ? 26 : 130)) {
@@ -2194,6 +2298,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'git_status': result = checkoutGit(args.sessionId); break;
     case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
     case 'git_stage': checkoutGit(args.sessionId).files.forEach(file => { if (args.paths.includes(file.path)) { file.index = args.staged ? 'M' : ' '; file.working = args.staged ? ' ' : 'M'; } }); break;
+    case 'commit_message_generate': result = 'feat: describe the staged changes\n\nGenerated preview message.'; break;
     case 'git_commit': {
       const checkout = checkoutGit(args.sessionId);
       if (!checkout.files.some(file => file.index !== ' ' && file.index !== '?')) throw new Error('Stage changes before committing.');
@@ -2211,6 +2316,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const worktree = previewWorktree(s, args);
       Object.assign(s, { worktreePath: worktree.path, worktreeBranch: worktree.branch, updatedAt: Date.now() }); result = s; break;
     }
+    case 'git_compare': { const checkout = checkoutGit(args.sessionId); result = { base: args.base, files: [{ path: 'src/components/search.ts', index: 'M', working: ' ' }, { path: 'src/components/index.ts', index: 'A', working: ' ' }], commits: args.commit ? [{ hash: args.commit, short: String(args.commit).slice(0, 7), subject: 'Rebuild search index' }] : [{ hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'Rebuild search index' }, { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: `Start ${checkout.branch}` }] }; break; }
+    case 'git_compare_diff': result = `diff --git a/${args.path} b/${args.path}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,2 +1,3 @@\n export const search = true;\n+export const indexed = true;\n`; break;
     case 'git_branches': { const checkout = checkoutGit(args.sessionId); result = { current: checkout.branch, defaultBranch: 'main', branches: [...new Set([checkout.branch, 'main', 'release/1.4', ...previewBranches])].filter(Boolean) }; break; }
     case 'git_switch_branch': {
       if (args.sessionId && session(args.sessionId).worktreePath) throw new Error('This task works in its own worktree; its branch stays as it is.');
@@ -2320,12 +2427,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = s; break;
     }
     case 'task_token_usage': result = { input: 91234, cacheRead: 1000000, cacheWrite: 45000, output: 152340, firstUsed: Date.now() - 86400000, lastUsed: Date.now() - 300000 }; break;
-    case 'token_saver_tools': result = { rtk: previewRtk, rtkVersion: previewRtk ? '1.0.1' : '', rtkInstall: 'brew install rtk' }; break;
+    case 'token_saver_tools': result = previewToolsReply(); break;
     case 'token_saver_install': {
-      if (args.tool !== 'rtk') throw new Error('Unknown tool.');
+      if (!Object.hasOwn(previewTools, String(args.tool))) throw new Error('Unknown tool.');
+      if (!previewTools[String(args.tool)].installable) throw new Error('This tool must be installed manually.');
       await new Promise(resolve => setTimeout(resolve, 500));
-      previewRtk = true;
-      result = { rtk: true, rtkVersion: '1.0.1', rtkInstall: 'brew install rtk' }; break;
+      previewTools[String(args.tool)].installed = true;
+      result = previewToolsReply(); break;
     }
     case 'themes_list': result = previewThemes.list(); break;
     case 'theme_import': result = previewThemes.import(String(args.path ?? '')); break;
@@ -2346,6 +2454,17 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'cloud_setup_sandboxes': result = previewCloud.setupSandboxes(); emit('vm-changed', {}); break;
     case 'cloud_instabox_images': result = previewCloud.instaboxImages(); break;
     case 'cloud_instabox_set_image': result = previewCloud.setInstaboxImage(args.image); break;
+    case 'cloud_colab_sign_in_start': result = previewCloud.colabSignInStart(args.authMode, args.oauthConfigPath); break;
+    case 'cloud_colab_sign_in_status': result = previewCloud.colabSignInStatus(); break;
+    case 'cloud_colab_usage': result = previewCloud.colabUsage(); break;
+    case 'cloud_colab_sign_in_cancel': result = previewCloud.colabSignInCancel(); break;
+    case 'cloud_colab_config': result = previewCloud.colabConfig(); break;
+    case 'cloud_colab_set_config': result = await previewCloud.colabSetConfig(args); break;
+    case 'cloud_colab_install_cli': result = previewCloud.colabInstallCli(); break;
+    case 'cloud_colab_thread_runtimes': result = previewCloud.colabThreadRuntimes(args.sessionId, args.refresh); break;
+    case 'cloud_colab_runtime_action': result = await previewCloud.colabRuntimeAction(args.sessionId, args.endpoint, args.action); break;
+    case 'cloud_digitalocean_catalog': result = previewCloud.digitalOceanCatalog(); break;
+    case 'cloud_digitalocean_set_options': result = previewCloud.setDigitalOceanOptions(args.region, args.size); break;
     case 'cloud_machines': result = previewCloud.list(); break;
     case 'cloud_create': result = previewCloud.create(args.provider, args.name); break;
     case 'cloud_power': result = previewCloud.power(args.id, args.action); break;
@@ -2393,7 +2512,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'simulator_input': result = previewSimulator.input(args.udid, args.input); break;
     case 'simulator_appearance': result = previewSimulator.appearance(args.mode); break;
     case 'simulator_capture': result = await previewSimulator.capture(args.udid); break;
-    case 'list_files': result = (args.path ? args.path === 'public' ? [{ name: 'favicon.svg', isDir: false }] : args.path === 'src' ? [{ name: 'components', isDir: true }, { name: 'lib', isDir: true }, { name: 'main.ts', isDir: false }, { name: 'style.css', isDir: false }] : [{ name: 'search.ts', isDir: false }, { name: 'search.test.ts', isDir: false }] : [{ name: 'src', isDir: true }, { name: 'public', isDir: true }, { name: 'index.html', isDir: false }, { name: 'package.json', isDir: false }, { name: 'README.md', isDir: false }, { name: 'tsconfig.json', isDir: false }, { name: 'report.pdf', isDir: false }, { name: 'proposal.docx', isDir: false }, { name: 'budget.xlsx', isDir: false }, { name: 'screenshot.png', isDir: false }]).map(f => ({ ...f, path: [args.path, f.name].filter(Boolean).join('/') })) satisfies FileEntry[]; break;
+    case 'list_files': recordPreviewFileRead(args.path === ''); result = previewExplorer.list(args); break;
     case 'search_files': {
       const query = String(args.query ?? '').trim().toLocaleLowerCase().replace(/\/$/, '');
       const files = previewWorkspaceFiles.map(path => ({ path, isDir: false }));
@@ -2470,6 +2589,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!previewWorkspaceFiles.includes(path) || !isPreviewableFile(path)) throw new Error('This file cannot be previewed in the browser.');
       result = { path, name: path.split('/').pop(), url: 'http://127.0.0.1:4179/preview/' + encodeURIComponent(args.sessionId ?? args.projectId) + '/' + path.split('/').map(encodeURIComponent).join('/') }; break;
     }
+    case 'tool_image': {
+      // A drawn stand-in for an image an agent viewed (tool-row thumbnails).
+      // Absolute or checkout-relative, like the real command; never `..` or network paths.
+      if (!/^(file:\/\/)?[^\\]*\.(png|jpe?g|gif|webp)$/i.test(String(args.path)) || /(^|\/)\.\.(\/|$)|^(file:)?\/\//.test(String(args.path).replace(/^file:\/\/(?=\/[^/])/, ''))) throw new Error('Only PNG, JPEG, GIF and WebP images can be shown');
+      const name = String(args.path).split('/').pop()?.replace(/[<>&"']/g, '') ?? '';
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" rx="10" fill="#1f3a5f"/><rect x="16" y="16" width="288" height="24" rx="6" fill="#3d6aa8"/><rect x="16" y="52" width="180" height="132" rx="8" fill="#e8eef7"/><text x="250" y="124" fill="#fffcef" font-family="sans-serif" font-size="14" text-anchor="middle">${name}</text></svg>`;
+      result = `data:image/svg+xml;base64,${btoa(svg)}`; break;
+    }
     case 'workspace_image': {
       // A drawn stand-in for any workspace image a question shows.
       if (!/\.(png|jpe?g|gif|webp|svg)$/i.test(String(args.path)) || String(args.path).includes('..')) throw new Error('Only workspace images can be shown');
@@ -2486,7 +2613,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     // Like `Store::workspace_root`: a task on another computer has no checkout here.
     case 'read_file': { const mirror = args.sessionId ? sessions.find(s => s.id === args.sessionId)?.remoteDevice : null; if (mirror) throw new Error(`This task runs on ${mirror.name}.`); }
-      result = /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource; break;
+      result = previewExplorer.read(args, /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource); break;
+    case 'workspace_file_stamp': recordPreviewFileRead(); result = previewExplorer.stamp(args); break;
+    case 'manage_workspace_entry': result = previewExplorer.manage(args, projects.find(project => project.id === args.projectId)?.path ?? ''); break;
+    case 'write_workspace_file': {
+      const original = await invoke<string>('read_file', args);
+      previewExplorer.save(args, original); result = null; break;
+    }
+    case 'open_workspace_file': result = null; break;
     case 'get_metrics': result = { coreRssBytes: 0, activeAgents: timers.size, activeTerminals: 0, databaseBytes: 0 }; break;
     case 'get_terminal_activity': result = { running: false, processNames: [], uncertain: false }; break;
     case 'get_run_script': result = null; break;

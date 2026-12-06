@@ -1,5 +1,5 @@
 /** The queue above the composer: follow-ups typed while an agent works, delivered in order. */
-import { escape, icon } from './dom';
+import { escape, icon } from './dom.ts';
 
 export interface QueuedMessage {
   id: string;
@@ -13,12 +13,13 @@ export interface QueuedMessage {
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 
-export type HoldReason = 'restart' | 'failed' | 'stopped' | 'limited';
+export type HoldReason = 'restart' | 'failed' | 'stopped' | 'limited' | 'reset';
 export const HOLD_LABEL: Record<HoldReason, string> = {
   restart: 'Paused after restart',
   failed: 'Paused after the run failed',
   stopped: 'Paused after you stopped the run',
   limited: 'Paused until the usage limit resets',
+  reset: 'The usage limit has reset',
 };
 
 export interface QueueView {
@@ -26,8 +27,10 @@ export interface QueueView {
   hold: HoldReason | null;
   running: boolean;
   steerable: boolean;
-  /** Send now can start a turn here (bot conversations drain natively, so they cannot). */
+  /** Send now can start a turn here (not for native bot queues or offline computers). */
   sendable: boolean;
+  /** The window owns the queue hold; native bot queues do not have a window-side Resume path. */
+  resumable: boolean;
   editingId: string | null;
   busy: boolean;
   /** Entries whose steer is in flight; they leave the queue once it is taken. */
@@ -71,10 +74,10 @@ export function queuePanel(view: QueueView): string {
   const count = view.entries.length;
   // A limit is resolved from its banner (Continue now or Resume at reset), so the queue offers no Resume then.
   // Native bot queues have no window-side Resume path; do not offer an inert button.
-  const resume = view.hold === 'limited' || !view.sendable ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
+  const resume = view.hold === 'limited' || !view.resumable ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
   const status = view.hold ? `<span class="queue-hold">${HOLD_LABEL[view.hold]}</span>${resume}`
     : `<span class="queue-next">${view.running ? (view.agentName ? `Waiting – ${escape(view.agentName)} is working` : 'Sends when the agent finishes') : view.busy ? `${SPINNER}Sending next…` : 'Queued for delivery'}</span>`;
-  return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
+  return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list" data-queue-session-id="${escape(view.entries[0].sessionId)}">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
 }
 
 /** The order of ids once `id` has moved to `target`: dragged down it lands after that row, dragged up before it. */
@@ -110,30 +113,44 @@ async function moveTo(row: HTMLElement, target: number): Promise<void> {
   requestAnimationFrame(() => rowOf(id)?.focus());
 }
 
-let dragged: HTMLElement | null = null;
+// The composer may replace the queue DOM while a drag is in progress.
+// Resolve the dragged entry in the current list, never a different session.
+let dragged: { id: string; sessionId: string } | null = null;
+function currentDraggedRow(list: HTMLElement): HTMLElement | undefined {
+  if (!dragged || list.dataset.queueSessionId !== dragged.sessionId) return undefined;
+  return [...list.querySelectorAll<HTMLElement>(':scope > .queue-row')].find(row => row.dataset.queueId === dragged?.id && row.getAttribute('draggable') === 'true');
+}
 function dropTarget(event: DragEvent): HTMLElement | null { return (event.target as HTMLElement | null)?.closest<HTMLElement>('.queue-list > .queue-row') ?? null; }
 const clearDropLine = (): void => document.querySelectorAll('.queue-row.drag-over').forEach(other => other.classList.remove('drag-over', 'drag-over-after'));
+function clearDrag(): void { dragged = null; clearDropLine(); document.querySelectorAll('.queue-row.dragging').forEach(row => row.classList.remove('dragging')); }
 function installQueueInteractions(): void {
   document.addEventListener('dragstart', event => {
-    const row = dropTarget(event); if (!row || row.classList.contains('editing')) return;
-    dragged = row; row.classList.add('dragging');
-    event.dataTransfer?.setData('text/plain', row.dataset.queueId ?? ''); if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    if (dragged) clearDrag();
+    const row = dropTarget(event), sessionId = row?.parentElement?.dataset.queueSessionId, id = row?.dataset.queueId;
+    if (!row || !sessionId || !id || row.getAttribute('draggable') !== 'true') return;
+    dragged = { id, sessionId }; row.classList.add('dragging');
+    event.dataTransfer?.setData('text/plain', id); if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
   });
   document.addEventListener('dragover', event => {
     if (!dragged) return;
-    const row = dropTarget(event), list = dragged.closest('.queue-list');
+    const row = dropTarget(event), list = row?.parentElement;
     clearDropLine();
-    if (!row || !list || row.parentElement !== list) return;
+    if (!row || !list) return;
+    const source = currentDraggedRow(list);
+    if (!source) return;
     event.preventDefault();
-    if (row === dragged) return;
+    if (row === source) return;
     // The line shows where it lands: below the row when it moves down, above it when it moves up.
-    const ids = idsIn(list), down = ids.indexOf(dragged.dataset.queueId ?? '') < ids.indexOf(row.dataset.queueId ?? '');
+    const ids = idsIn(list), down = ids.indexOf(dragged.id) < ids.indexOf(row.dataset.queueId ?? '');
     row.classList.add('drag-over'); row.classList.toggle('drag-over-after', down);
   });
-  document.addEventListener('dragend', () => { dragged = null; clearDropLine(); document.querySelectorAll('.queue-row.dragging').forEach(row => row.classList.remove('dragging')); });
+  document.addEventListener('dragend', clearDrag);
   document.addEventListener('drop', event => {
-    const row = dropTarget(event), source = dragged, list = source?.closest('.queue-list');
-    if (!row || !source || !list || row.parentElement !== list) return;
+    const row = dropTarget(event), list = row?.parentElement;
+    if (!dragged) return;
+    const source = list ? currentDraggedRow(list) : undefined;
+    clearDrag();
+    if (!row || !list || !source) return;
     event.preventDefault();
     void moveTo(source, idsIn(list).indexOf(row.dataset.queueId ?? ''));
   });

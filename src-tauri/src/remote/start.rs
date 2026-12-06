@@ -30,6 +30,14 @@ const PROGRESS_EVENT: &str = "task.progress";
 /// The error of a start the viewer cancelled (`task.cancelStart`); no `error` stage is sent for it.
 pub(crate) const CANCELLED: &str = "Start cancelled.";
 
+/// A fresh clone may bring executable harness configuration; refuse it without full access.
+fn refuse_clone(trust: workspace::Trust) -> Result<()> {
+    if trust.untrusted() {
+        return Err("Turn on Full access for remote tasks on this computer to clone a repository from the phone.".into());
+    }
+    Ok(())
+}
+
 /// A start's cancel switch: `task.cancelStart` flips it only until the start commits to
 /// making its task; after that it is too late, and the caller links and stops the task instead.
 #[derive(Default)]
@@ -79,6 +87,10 @@ pub(crate) struct Start {
     pub effort: Option<String>,
     /// Images the viewer sent with `image.put` for the first prompt.
     pub image_ids: Vec<String>,
+    /// Whether the authenticated remote start may inherit the saved default team.
+    pub team: bool,
+    /// Host-authorized access, never accepted from the wire.
+    pub full_access: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +123,8 @@ pub(crate) fn parse(params: &Value) -> Result<Start> {
         mode: name_param(params, "mode")?,
         effort: name_param(params, "effort")?,
         image_ids: super::images::ids_param(params)?,
+        team: false,
+        full_access: false,
     })
 }
 
@@ -127,66 +141,18 @@ pub(crate) fn find_project(projects: Vec<(Project, Option<String>)>, repo: &str)
     projects.into_iter().find(|(_, origin)| origin.as_deref().is_some_and(|origin| origin.eq_ignore_ascii_case(repo))).map(|(project, _)| project)
 }
 
-/// The repository's own config file, where `remote.origin.url` lives: `.git/config`, or the
-/// common directory's for a linked worktree.
-fn config_path(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.join("config"));
-    }
-    let gitdir = root.join(std::fs::read_to_string(&dot_git).ok()?.trim().strip_prefix("gitdir:")?.trim());
-    Some(match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(common) => gitdir.join(common.trim()).join("config"),
-        Err(_) => gitdir.join("config"),
-    })
-}
-
-/// `remote.origin.url` from the text of a git config, as the GitHub repository it names.
-/// The outer None means this file can't answer the way `git config --get` would (an include,
-/// a quoted or escaped value, an unusual header), so ask git.
-fn config_repo(config: &str) -> Option<Option<String>> {
-    let (mut inside, mut url) = (false, None);
-    for line in config.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix('[') {
-            let (name, rest) = header.split_once(']')?;
-            if !(rest.trim().is_empty() || rest.trim().starts_with(['#', ';'])) {
-                return None;
-            }
-            let name = name.trim();
-            let lowered = name.to_ascii_lowercase();
-            if lowered.starts_with("include") || lowered.starts_with("remote.") {
-                return None;
-            }
-            inside = name.split_once(char::is_whitespace).is_some_and(|(section, subsection)| section.eq_ignore_ascii_case("remote") && subsection.trim() == "\"origin\"");
-        } else if inside {
-            if let Some((_, value)) = line.split_once('=').filter(|(key, _)| key.trim().eq_ignore_ascii_case("url")) {
-                let value = value.trim();
-                if value.contains(['"', '\\', '#', ';']) {
-                    return None;
-                }
-                url = Some(value.to_owned());
-            }
-        }
-    }
-    Some(url.and_then(|url| github_hub::repo_from_remote(&url)))
-}
-
-/// Each project's GitHub repository. The origin comes from the config file, which takes
-/// microseconds; only a project whose config is out of the ordinary costs a git process, and
-/// those run side by side.
+/// Each project's GitHub repository, using the bounded no-program origin lookup.
 pub(crate) fn origins(projects: Vec<Project>) -> Vec<(Project, Option<String>)> {
-    let direct: Vec<_> = projects.iter().map(|project| config_path(Path::new(&project.path)).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|config| config_repo(&config))).collect();
-    let found: Vec<Option<String>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = projects.iter().zip(&direct).map(|(project, direct)| direct.is_none().then(|| scope.spawn(|| github_hub::project_repo(Path::new(&project.path))))).collect();
-        direct.iter().zip(asked).map(|(direct, asked)| direct.clone().unwrap_or_else(|| asked.and_then(|handle| handle.join().ok()).flatten())).collect()
-    });
-    projects.into_iter().zip(found).collect()
+    projects.into_iter().map(|project| {
+        let origin = origin_repo(Path::new(&project.path));
+        (project, origin)
+    }).collect()
 }
 
-/// The GitHub repository `root`'s origin names, from its config file when that can answer.
+/// The GitHub repository named by the local origin, without following config includes
+/// or reading an unbounded or symlinked config file.
 pub(crate) fn origin_repo(root: &Path) -> Option<String> {
-    let direct = config_path(root).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|config| config_repo(&config));
-    direct.unwrap_or_else(|| github_hub::project_repo(root))
+    github_hub::project_repo(root)
 }
 
 fn find_project_id(projects: Vec<Project>, id: &str) -> Option<Project> {
@@ -201,14 +167,16 @@ pub(crate) fn clone_path(home: &Path, repo: &str, taken: impl Fn(&Path) -> bool)
 }
 
 pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(args);
-    let output = workspace::checked(workspace::run_process(command, "Git", 64 * 1024, timeout)?)?;
+    git_as(root, args, timeout, workspace::Trust::Desktop)
+}
+
+fn git_as(root: &Path, args: &[&str], timeout: Duration, trust: workspace::Trust) -> Result<String> {
+    let output = workspace::checked(workspace::git_change(root, args, 64 * 1024, timeout, false, trust)?)?;
     Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned())
 }
 
-fn on_origin(root: &Path, branch: &str) -> bool {
-    git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")], GIT).is_ok()
+fn on_origin(root: &Path, branch: &str, trust: workspace::Trust) -> bool {
+    git_as(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")], GIT, trust).is_ok()
 }
 
 /// One `git clone --progress` line as overall clone progress: receiving is 0–80 %,
@@ -407,7 +375,7 @@ pub(crate) fn progress(app: &tauri::AppHandle, from: &str, data: &Value) {
 
 /// The project checking out `repo`, cloned into `~/PandaCode` when there is none (with an
 /// empty working tree when `lazy`), and whether it was cloned just now.
-fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: bool, cancel: &Cancel) -> Result<(Project, bool)> {
+fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: bool, cancel: &Cancel, trust: workspace::Trust) -> Result<(Project, bool)> {
     let (projects, bot_projects) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         (store.projects()?, crate::bots::project_ids(&store)?)
@@ -423,26 +391,36 @@ fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: boo
             if let Some(project) = find_project(origins(projects), repo) {
                 return Ok((project, false));
             }
+            refuse_clone(trust)?;
             let home = crate::agent_usage_providers::home().ok_or("This computer has no home folder to clone into.")?;
             let destination = clone_path(&home, repo, Path::exists);
             std::fs::create_dir_all(home.join(CLONE_FOLDER)).map_err(|e| e.to_string())?;
             progress.report("downloading", None, None);
             clone_with_progress(repo, &destination, CLONE, lazy, cancel, |percent| progress.report("downloading", Some(percent), None))?;
-            Ok((state.store.lock().map_err(|e| e.to_string())?.add_project(&destination)?, true))
+            let added = state.store.lock().map_err(|e| e.to_string())?.add_project(&destination);
+            crate::skill_manager::projects_changed();
+            Ok((added?, true))
         }
     }
 }
 
 /// Picks the viewer's branch when origin has it, else the default branch. An existing
 /// checkout fetches first (`fetch`); a clone made a moment ago already has origin's refs.
+#[cfg(test)]
 pub(crate) fn pick_branch(root: &Path, wanted: Option<&str>, fetch: bool) -> Result<String> {
+    pick_branch_as(root, wanted, fetch, workspace::Trust::Desktop)
+}
+
+fn pick_branch_as(root: &Path, wanted: Option<&str>, fetch: bool, trust: workspace::Trust) -> Result<String> {
     if fetch {
-        git(root, &["fetch", "--quiet", "origin"], FETCH).map_err(|e| format!("Could not fetch from GitHub: {e}"))?;
+        workspace::git_change(root, &["fetch", "--quiet", "origin"], 64 * 1024, FETCH, true, trust)
+            .and_then(workspace::checked)
+            .map_err(|e| format!("Could not fetch from GitHub: {e}"))?;
     }
-    if let Some(branch) = wanted.filter(|branch| on_origin(root, branch)) {
+    if let Some(branch) = wanted.filter(|branch| on_origin(root, branch, trust)) {
         return Ok(branch.to_owned());
     }
-    let head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], GIT).unwrap_or_default();
+    let head = git_as(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], GIT, trust).unwrap_or_default();
     head.strip_prefix("origin/").map(str::to_owned).filter(|branch| valid_branch(branch).is_ok()).ok_or_else(|| "Could not find the repository's default branch.".into())
 }
 
@@ -464,14 +442,14 @@ pub(crate) fn in_place_refusal(host: &str, project: &str, current: &str, branch:
 
 /// Readies the main checkout for a task in place, fast-forwarded to origin when it can, or
 /// returns why it can't (busy, dirty or on another branch) without touching it.
-fn ready_in_place(root: &Path, project: &str, branch: &str, busy: bool) -> Result<Option<String>> {
-    let current = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], GIT).unwrap_or_default();
-    let dirty = !git(root, &["status", "--porcelain"], GIT)?.is_empty();
+fn ready_in_place(root: &Path, project: &str, branch: &str, busy: bool, trust: workspace::Trust) -> Result<Option<String>> {
+    let current = git_as(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], GIT, trust).unwrap_or_default();
+    let dirty = !git_as(root, &["status", "--porcelain"], GIT, trust)?.is_empty();
     if let Some(refusal) = in_place_refusal(&super::config::device_name(), project, &current, branch, dirty, busy) {
         return Ok(Some(refusal));
     }
     // A local branch that diverged keeps its own commits; the agent starts from them.
-    let _ = git(root, &["merge", "--ff-only", "--quiet", &format!("origin/{branch}")], GIT);
+    let _ = git_as(root, &["merge", "--ff-only", "--quiet", &format!("origin/{branch}")], GIT, trust);
     Ok(None)
 }
 
@@ -516,38 +494,48 @@ fn busy_in_place(state: &AppState, project_id: &str) -> Result<bool> {
 /// Puts a fresh clone's checkout on `branch`; nobody's work is there yet. A clone starts on
 /// origin's default branch at origin's commit, so that branch needs no switch and no merge,
 /// and any other is made from origin's ref.
+#[cfg(test)]
 pub(crate) fn checkout(root: &Path, branch: &str) -> Result<()> {
-    if git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], GIT).is_ok_and(|current| current == branch) {
+    checkout_as(root, branch, workspace::Trust::Desktop)
+}
+
+fn checkout_as(root: &Path, branch: &str, trust: workspace::Trust) -> Result<()> {
+    if git_as(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], GIT, trust).is_ok_and(|current| current == branch) {
         return Ok(());
     }
-    let local = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], GIT).is_ok();
-    let switched = if local { git(root, &["switch", branch], GIT) } else { git(root, &["switch", "--track", "-c", branch, &format!("origin/{branch}")], GIT) };
+    let local = git_as(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], GIT, trust).is_ok();
+    let switched = if local { git_as(root, &["switch", branch], GIT, trust) } else { git_as(root, &["switch", "--track", "-c", branch, &format!("origin/{branch}")], GIT, trust) };
     switched.map(drop).map_err(|e| format!("Could not check out {branch}: {e}"))
 }
 
 /// Fills the working tree of a clone made with `--no-checkout` from its HEAD.
-fn restore_checkout(root: &Path) -> Result<()> {
-    git(root, &["reset", "--hard", "--quiet"], CHECKOUT).map(drop).map_err(|e| format!("Could not check out the repository: {e}"))
+fn restore_checkout(root: &Path, trust: workspace::Trust) -> Result<()> {
+    git_as(root, &["reset", "--hard", "--quiet"], CHECKOUT, trust).map(drop).map_err(|e| format!("Could not check out the repository: {e}"))
 }
 
-fn remote_worktree(root: &Path, branch: &str) -> Result<workspace::Worktree> {
+fn remote_worktree(root: &Path, branch: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
     let name = format!("pandacode/remote-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    workspace::create_worktree_with(root, &name, Some(&format!("origin/{branch}")), false)
+    workspace::create_worktree_for(root, &name, Some(&format!("origin/{branch}")), false, trust)
 }
 
 /// A worktree for a task on a `--no-checkout` clone, made while the clone's own working tree
 /// is filled in: two separate checkouts in parallel, each with its own index, instead of one
 /// after the other. Both finish before this returns, so the project is never left empty.
+#[cfg(test)]
 pub(crate) fn worktree_while_restoring(root: &Path, branch: &str) -> Result<workspace::Worktree> {
+    worktree_while_restoring_as(root, branch, workspace::Trust::Desktop)
+}
+
+fn worktree_while_restoring_as(root: &Path, branch: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
     std::thread::scope(|scope| {
-        let main = scope.spawn(|| restore_checkout(root));
-        let made = remote_worktree(root, branch);
+        let main = scope.spawn(|| restore_checkout(root, trust));
+        let made = remote_worktree(root, branch, trust);
         let restored = main.join().unwrap_or_else(|_| Err("Could not check out the repository.".into()));
         match (made, restored) {
             (Ok(made), Ok(())) => Ok(made),
             (made, restored) => {
                 if let Ok(made) = &made {
-                    discard(root, made);
+                    discard(root, made, trust);
                 }
                 Err(restored.err().or(made.err()).unwrap_or_default())
             }
@@ -556,8 +544,8 @@ pub(crate) fn worktree_while_restoring(root: &Path, branch: &str) -> Result<work
 }
 
 /// Removes a worktree made for a start that did not go on, best effort.
-fn discard(root: &Path, made: &workspace::Worktree) {
-    let _ = workspace::remove_worktree(root, &made.path, Some(&made.branch), true);
+fn discard(root: &Path, made: &workspace::Worktree, trust: workspace::Trust) {
+    let _ = workspace::remove_worktree_for(root, &made.path, Some(&made.branch), true, trust);
 }
 
 /// The refusal for a harness `host` doesn't have, naming it as the app does when it knows it.
@@ -598,22 +586,24 @@ pub(crate) async fn run_cancellable(app: &tauri::AppHandle, from: &str, start: S
 /// The checkout a start works in once the project is found or cloned: the branch to use, the
 /// worktree made along the way (a worktree start on a fresh clone, or an in-place start whose
 /// main checkout is busy, dirty or elsewhere), and the note saying why it fell back.
-fn prepare(state: &AppState, project: &Project, cloned: bool, worktree: bool, wanted: Option<&str>, progress: &Progress, cancel: &Cancel) -> Result<Prepared> {
+#[allow(clippy::too_many_arguments)]
+fn prepare(state: &AppState, project: &Project, cloned: bool, worktree: bool, wanted: Option<&str>, progress: &Progress, cancel: &Cancel, trust: workspace::Trust) -> Result<Prepared> {
     check(cancel)?;
     progress.report("preparing", None, None);
     let root = PathBuf::from(&project.path);
-    let branch = pick_branch(&root, wanted, !cloned)?;
+    workspace::refuse_untrusted_programs_for(&root, trust, "start a task")?;
+    let branch = pick_branch_as(&root, wanted, !cloned, trust)?;
     check(cancel)?;
     let made = match (worktree, cloned) {
-        (true, true) => Some(worktree_while_restoring(&root, &branch)?),
+        (true, true) => Some(worktree_while_restoring_as(&root, &branch, trust)?),
         (false, true) => {
-            checkout(&root, &branch)?;
+            checkout_as(&root, &branch, trust)?;
             None
         }
         (false, false) => {
             let reserved = reserve_in_place(&project.id, || busy_in_place(state, &project.id))?;
-            if let Some(reason) = ready_in_place(&root, &project.name, &branch, reserved.is_none())? {
-                let made = remote_worktree(&root, &branch)?;
+            if let Some(reason) = ready_in_place(&root, &project.name, &branch, reserved.is_none(), trust)? {
+                let made = remote_worktree(&root, &branch, trust)?;
                 return Ok((branch, Some(made), Some(worktree_note(&reason)), None));
             }
             return Ok((branch, None, None, reserved));
@@ -629,7 +619,7 @@ type Prepared = (String, Option<workspace::Worktree>, Option<String>, Option<Res
 
 /// A worktree made for a start, removed when dropped unless [`Made::keep`] took it: every
 /// failure, panic or cancel between making it and the task owning it cleans it up.
-struct Made(PathBuf, Option<workspace::Worktree>);
+struct Made(PathBuf, Option<workspace::Worktree>, workspace::Trust);
 
 impl Made {
     fn keep(mut self) -> Option<workspace::Worktree> {
@@ -640,23 +630,29 @@ impl Made {
 impl Drop for Made {
     fn drop(&mut self) {
         if let Some(made) = &self.1 {
-            discard(&self.0, made);
+            discard(&self.0, made, self.2);
         }
     }
 }
 
 /// Gives task `id` its worktree: `made`, or a new one on `branch`. A worktree made here or
 /// handed in is removed again if the task can't take it.
-fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made: Option<workspace::Worktree>, id: &str) -> Result<workspace::Worktree> {
-    let made = Made(root.to_owned(), Some(made.map_or_else(|| remote_worktree(root, branch), Ok)?));
+fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made: Option<workspace::Worktree>, id: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
+    let made = Made(root.to_owned(), Some(made.map_or_else(|| remote_worktree(root, branch, trust), Ok)?), trust);
     let checkout = made.1.as_ref().expect("just made");
-    store.lock().map_err(|e| e.to_string())?.attach_worktree(id, &checkout.path, &checkout.branch)?;
+    let attached = store.lock().map_err(|e| e.to_string())?.attach_worktree(id, &checkout.path, &checkout.branch);
+    crate::skill_manager::projects_changed();
+    attached?;
     Ok(made.keep().expect("just made"))
 }
 
 /// The host task a start makes.
 pub(super) fn create_task(store: &crate::storage::Store, project: &str, start: &Start) -> Result<crate::storage::Session> {
-    let task = crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?;
+    let task = if start.team {
+        crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+    } else {
+        crate::architect::profiles::create_task_without_team(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+    };
     if start.effort.is_some() {
         store.set_reasoning_effort(&task.id, start.effort.as_deref())?;
     }
@@ -668,25 +664,43 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
     progress.report("finding", None, None);
     // Before any clone: the images must be ones this caller just sent.
     super::images::claim(app, from, &start.image_ids)?;
+    let image_ids = start.image_ids.clone();
+    let started = start_claimed(app, from, start, progress, cancel).await;
+    // Like `task.send`, `chat.start` and `team.start`: a start that failed gives its images
+    // back, so a retry with the same `startId` finds them.
+    if started.is_err() {
+        super::images::restore(app, from, &image_ids);
+    }
+    started
+}
+
+async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
     require_installed(&start.provider).await?;
     check(cancel)?;
+    let full_access = super::host::admit(&super::remote(app).lock(), from)?;
+    super::grants::check(app, from, "task.start")?;
+    if start.full_access && !full_access { return Err(super::host::full_access_off()); }
+    let trust = workspace::Trust::phone(start.full_access && full_access);
     let handle = app.clone();
     let (target, wanted, worktree, reporter, flag) = (start.target.clone(), start.branch.clone(), start.worktree, progress.clone(), cancel.clone());
     let (project, (branch, made, mut note, reserved)) = tauri::async_runtime::spawn_blocking(move || -> Result<(Project, Prepared)> {
         let state = handle.state::<AppState>();
         // A worktree start never uses the clone's own checkout, so a fresh clone defers it.
-        let (project, cloned) = project_for(&state, &target, &reporter, worktree, &flag)?;
-        let prepared = prepare(&state, &project, cloned, worktree, wanted.as_deref(), &reporter, &flag);
+        let (project, cloned) = project_for(&state, &target, &reporter, worktree, &flag, trust)?;
+        let prepared = prepare(&state, &project, cloned, worktree, wanted.as_deref(), &reporter, &flag, trust);
         if cloned && worktree && prepared.is_err() {
-            let _ = restore_checkout(Path::new(&project.path));
+            let _ = restore_checkout(Path::new(&project.path), trust);
         }
         prepared.map(|prepared| (project, prepared))
     })
     .await
     .map_err(|e| e.to_string())??;
     let root = PathBuf::from(&project.path);
-    let made = Made(root.clone(), made);
+    let made = Made(root.clone(), made, trust);
     // From here the task is made, so a cancel arriving now is answered "too late".
+    let full_access = super::host::admit(&super::remote(app).lock(), from)?;
+    super::grants::check(app, from, "task.start")?;
+    if start.full_access && !full_access { return Err(super::host::full_access_off()); }
     cancel.commit()?;
     let state = app.state::<AppState>();
     let task = create_task(&*state.store.lock().map_err(|e| e.to_string())?, &project.id, &start)?;
@@ -701,7 +715,7 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
         let store = state.store.clone();
         let id = task.id.clone();
         let made = made.keep();
-        let attached = tauri::async_runtime::spawn_blocking(move || attach(&store, &root, &branch, made, &id)).await.map_err(|e| e.to_string()).and_then(|attached| attached);
+        let attached = tauri::async_runtime::spawn_blocking(move || attach(&store, &root, &branch, made, &id, trust)).await.map_err(|e| e.to_string()).and_then(|attached| attached);
         if let Err(error) = attached {
             let _ = crate::task_deletion::delete_state(&state, &task.id);
             return Err(error);
@@ -710,18 +724,51 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
     progress.report("starting", None, note.as_deref());
     // The caller mirrors the task from its first event.
     super::host::follow(app, from, &task.id);
-    crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await?;
+    let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
+    if let Err(error) = sent {
+        return Ok(made_but_not_sent(&task.id, error));
+    }
     Ok(match note {
         Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
         None => json!({"sessionId": task.id}),
     })
 }
 
+/// Round 11: the reply of a start whose task (or chat) was made but whose first message did
+/// not go. The start is remembered (`startStatus` reports it done) with the `sessionId`, so
+/// the phone opens the task it made, holding the prompt to retry, instead of an orphan it
+/// can't find; `error` says why the message did not go.
+pub(crate) fn made_but_not_sent(session_id: &str, error: String) -> Value {
+    json!({"sessionId": session_id, "sent": false, "error": error})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_made_task_whose_message_failed_still_answers_with_its_session() {
+        let reply = made_but_not_sent("s1", "Could not start claude.".into());
+        assert_eq!(reply, json!({"sessionId": "s1", "sent": false, "error": "Could not start claude."}));
+        let source = include_str!("start.rs");
+        let body = &source[source.find("progress.report(\"starting\"").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let send = body.find("crate::send_message(").unwrap();
+        assert!(!body[send..].starts_with("crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await?"));
+        assert!(body.find("made_but_not_sent(&task.id, error)").unwrap() > send);
+    }
+
+    #[test]
+    fn a_failed_start_gives_its_images_back() {
+        let source = include_str!("start.rs");
+        let body = &source[source.find("async fn start_task(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let claim = body.find("images::claim(app, from, &start.image_ids)?").expect("claimed first");
+        let restore = body.find("if started.is_err() {\n        super::images::restore(app, from, &image_ids);").expect("restored on failure");
+        assert!(restore > claim);
+    }
 
     fn project(id: &str) -> Project {
         Project { id: id.into(), name: id.into(), path: format!("/p/{id}"), added_order: 0 }
@@ -847,7 +894,13 @@ mod tests {
 
     #[test]
     fn the_origin_is_read_from_the_config_file_like_git_reads_it() {
-        let repo = |config: &str| config_repo(config).unwrap();
+        let base = temp_base("config");
+        let config_path = base.join(".git/config");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        let repo = |config: &str| {
+            std::fs::write(&config_path, config).unwrap();
+            origin_repo(&base)
+        };
         assert_eq!(repo("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/Orbit-Labs/Orbit.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"), Some("Orbit-Labs/Orbit".into()));
         assert_eq!(repo("[remote \"origin\"]\n\turl = git@github.com:orbit-labs/orbit.git\n"), Some("orbit-labs/orbit".into()));
         assert_eq!(repo("[REMOTE \"origin\"]\n\tURL=https://github.com/a/b\n"), Some("a/b".into()));
@@ -855,10 +908,25 @@ mod tests {
         assert_eq!(repo("[remote \"origin\"]\n\turl = https://github.com/a/first\n\turl = https://github.com/a/last\n"), Some("a/last".into()), "the last value wins");
         assert_eq!(repo("[remote \"origin\"]\n\turl = https://gitlab.com/a/b\n"), None, "not GitHub");
         assert_eq!(repo(""), None);
-        // What the file alone can't answer is left to git.
-        for hard in ["[include]\n\tpath = ../more\n[remote \"origin\"]\n\turl = https://github.com/a/b\n", "[includeIf \"gitdir:~/\"]\n\tpath = x\n", "[remote.origin]\n\turl = https://github.com/a/b\n", "[remote \"origin\"] url = https://github.com/a/b\n", "[remote \"origin\"]\n\turl = \"https://github.com/a/b\"\n", "[remote \"origin\"]\n\turl = https://github.com/a/b # mine\n", "[remote \"origin\"\n"] {
-            assert_eq!(config_repo(hard), None, "{hard}");
+        // The bounded parser handles ordinary Git syntax without consulting include files.
+        std::fs::write(base.join("more"), "[remote \"origin\"]\nurl = https://github.com/private/repo\n").unwrap();
+        for config in ["[include]\n\tpath = ../more\n[remote \"origin\"]\n\turl = https://github.com/a/b\n", "[remote.origin]\n\turl = https://github.com/a/b\n", "[remote \"origin\"] url = https://github.com/a/b\n", "[remote \"origin\"]\n\turl = \"https://github.com/a/b\"\n", "[remote \"origin\"]\n\turl = https://github.com/a/b # mine\n"] {
+            assert_eq!(repo(config).as_deref(), Some("a/b"), "{config}");
         }
+        for config in ["[include]\n\tpath = ../more\n", "[includeIf \"gitdir:/\"]\n\tpath = ../more\n", "[remote \"origin\"\n"] {
+            assert_eq!(repo(config), None, "{config}");
+        }
+        let large = format!("[remote \"origin\"]\nurl = https://github.com/a/b\n#{}", "x".repeat(256 * 1024));
+        assert_eq!(repo(&large), None, "oversized config is refused");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&config_path).unwrap();
+            std::os::unix::fs::symlink(base.join("more"), &config_path).unwrap();
+            assert_eq!(origin_repo(&base), None, "symlinked config is refused");
+            let project = Project { id: "linked".into(), name: "linked".into(), path: base.to_string_lossy().into_owned(), added_order: 0 };
+            assert_eq!(origins(vec![project])[0].1, None, "bulk lookup also refuses the symlink");
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -884,15 +952,15 @@ mod tests {
         let missing = base.join("missing");
         let folders = [&main, &linked, &included, &bare, &sub, &missing];
         let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
-        assert_eq!(config_path(&main).as_deref(), Some(main.join(".git/config")).as_deref());
-        assert!(config_path(&linked).is_some_and(|path| path == main.join(".git").join("config") || path.canonicalize().ok() == main.join(".git/config").canonicalize().ok()));
-        assert_eq!(config_path(&sub), None);
+        assert_eq!(origin_repo(&main).as_deref(), Some("Orbit-Labs/Orbit"));
+        assert_eq!(origin_repo(&linked), origin_repo(&main));
+        assert_eq!(origin_repo(&sub), origin_repo(&main));
         let found: Vec<Option<String>> = origins(projects).into_iter().map(|(_, origin)| origin).collect();
-        let by_git: Vec<Option<String>> = folders.iter().map(|path| github_hub::project_repo(path)).collect();
-        assert_eq!(found, by_git);
+        let by_config: Vec<Option<String>> = folders.iter().map(|path| github_hub::project_repo(path)).collect();
+        assert_eq!(found, by_config);
         assert_eq!(found[0].as_deref(), Some("Orbit-Labs/Orbit"));
         assert_eq!(found[1], found[0], "a linked worktree shares its main checkout's config");
-        assert_eq!(found[2].as_deref(), Some("orbit-labs/included"), "an include goes through git");
+        assert_eq!(found[2], None, "Round 20: an origin only in an [include] file is not followed");
         assert_eq!((found[3].clone(), found[4].as_deref(), found[5].clone()), (None, Some("Orbit-Labs/Orbit"), None));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -972,7 +1040,7 @@ mod tests {
         checkout(&clone, "main").unwrap();
         checkout(&clone, "feature").unwrap();
         assert_eq!(git(&clone, &["branch", "--show-current"], GIT).unwrap(), "feature");
-        discard(&clone, &made);
+        discard(&clone, &made, workspace::Trust::Desktop);
         assert!(!made.path.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1023,15 +1091,76 @@ mod tests {
         git_in(&base, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
         let root = std::fs::canonicalize(&clone).unwrap();
         let store = Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap());
-        let handed = remote_worktree(&root, "main").unwrap();
+        let handed = remote_worktree(&root, "main", workspace::Trust::Desktop).unwrap();
         let (path, branch) = (handed.path.clone(), handed.branch.clone());
-        assert!(attach(&store, &root, "main", Some(handed), "missing").is_err());
+        assert!(attach(&store, &root, "main", Some(handed), "missing", workspace::Trust::Desktop).is_err());
         assert!(!path.exists());
         assert!(git(&root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], GIT).is_err(), "branch deleted");
-        assert!(attach(&store, &root, "main", None, "missing").is_err());
+        assert!(attach(&store, &root, "main", None, "missing", workspace::Trust::Desktop).is_err());
         assert_eq!(git(&root, &["worktree", "list", "--porcelain"], GIT).unwrap().matches("worktree ").count(), 1, "only the main checkout");
         assert_eq!(git(&root, &["branch", "--list", "pandacode/*"], GIT).unwrap(), "");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Round 9: a phone start with Full access off never runs a program the checkout's own
+    /// config names. Here a smudge/clean filter (which a worktree checkout would run) and a gc
+    /// hook: every step `prepare` takes for a worktree start is refused and the filter's marker
+    /// is never made, while the desktop's (and a Full-access phone's) worktree really runs it.
+    #[test]
+    fn an_untrusted_phone_start_runs_no_program_from_the_checkouts_config() {
+        let base = temp_base("untrusted");
+        let (origin, clone) = (base.join("origin"), base.join("clone"));
+        std::fs::create_dir_all(&origin).unwrap();
+        git_in(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".gitattributes"), "a.txt filter=mark\n").unwrap();
+        std::fs::write(origin.join("a.txt"), "a\n").unwrap();
+        git_in(&origin, &["add", "."]);
+        git_in(&origin, &["commit", "-q", "-m", "one"]);
+        git_in(&base, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+        let root = std::fs::canonicalize(&clone).unwrap();
+        // A GitHub origin, so the refusal below is the filter's, not a local-path remote's.
+        git_in(&root, &["remote", "set-url", "origin", "https://github.com/octo/orbit.git"]);
+        let marker = base.join("marker");
+        let program = format!("touch '{}'; cat", marker.display());
+        git_in(&root, &["config", "filter.mark.smudge", &program]);
+        git_in(&root, &["config", "filter.mark.clean", &program]);
+        git_in(&root, &["config", "gc.recentObjectsHook", &format!("touch '{}'", marker.display())]);
+        let phone = workspace::Trust::phone(false);
+        let refused = workspace::refuse_untrusted_programs(&root, phone).unwrap_err();
+        assert!(refused.contains("filter.mark.smudge") && refused.contains("gc.recentobjectshook"), "{refused}");
+        // Round 10: the refusal names the start, not a commit.
+        let refused = workspace::refuse_untrusted_programs_for(&root, phone, "start a task").unwrap_err();
+        assert!(refused.ends_with("to start a task from the phone.") && !refused.contains("commit"), "{refused}");
+        assert!(pick_branch_as(&root, Some("main"), true, phone).unwrap_err().contains("to start a task from the phone"));
+        assert!(pick_branch_as(&root, Some("main"), false, phone).is_err());
+        assert!(remote_worktree(&root, "main", phone).is_err());
+        assert!(worktree_while_restoring_as(&root, "main", phone).is_err());
+        assert!(checkout_as(&root, "main", phone).is_err());
+        assert!(!marker.exists(), "no filter or hook ran for the phone");
+        assert_eq!(git(&root, &["worktree", "list", "--porcelain"], GIT).unwrap().matches("worktree ").count(), 1, "no worktree was made");
+        for trust in [workspace::Trust::phone(true), workspace::Trust::Desktop] {
+            let made = remote_worktree(&root, "main", trust).unwrap();
+            assert!(marker.exists(), "the setup really runs the filter ({trust:?})");
+            discard(&root, &made, trust);
+            std::fs::remove_file(&marker).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Round 10: with the switch off a phone start never clones (the clone's own harness
+    /// config would run unapproved), but finds an existing project as before.
+    #[test]
+    fn an_untrusted_phone_start_never_clones() {
+        assert_eq!(refuse_clone(workspace::Trust::phone(false)).unwrap_err(), "Turn on Full access for remote tasks on this computer to clone a repository from the phone.");
+        assert!(refuse_clone(workspace::Trust::phone(true)).is_ok());
+        assert!(refuse_clone(workspace::Trust::Desktop).is_ok());
+        let source = include_str!("start.rs");
+        let body = &source[source.find("fn project_for(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let found = body.find("find_project(origins(projects), repo)").unwrap();
+        let refusal = body.find("refuse_clone(trust)?").expect("project_for refuses a clone");
+        assert!(found < refusal && refusal < body.find("clone_path(").unwrap() && refusal < body.find("clone_with_progress(").unwrap());
+        assert!(source.contains("project_for(&state, &target, &reporter, worktree, &flag, trust)"));
     }
 
     /// Picks a pushed branch, falls back to origin's default, and checks it out.
@@ -1049,25 +1178,25 @@ mod tests {
         assert_eq!(pick_branch(&clone, Some("unpushed"), true).unwrap(), "main");
         assert_eq!(pick_branch(&clone, None, true).unwrap(), "main");
         // An existing checkout on another branch, dirty or busy is never switched.
-        assert!(ready_in_place(&clone, "orbit", "feature", false).unwrap().unwrap().contains("on main, not feature"));
-        assert!(ready_in_place(&clone, "orbit", "main", true).unwrap().unwrap().contains("an agent working"));
+        assert!(ready_in_place(&clone, "orbit", "feature", false, workspace::Trust::Desktop).unwrap().unwrap().contains("on main, not feature"));
+        assert!(ready_in_place(&clone, "orbit", "main", true, workspace::Trust::Desktop).unwrap().unwrap().contains("an agent working"));
         std::fs::write(clone.join("notes.txt"), "work").unwrap();
-        assert!(ready_in_place(&clone, "orbit", "main", false).unwrap().unwrap().contains("uncommitted changes"));
+        assert!(ready_in_place(&clone, "orbit", "main", false, workspace::Trust::Desktop).unwrap().unwrap().contains("uncommitted changes"));
         assert_eq!(git(&clone, &["branch", "--show-current"], GIT).unwrap(), "main");
         // The fallback worktree leaves the busy checkout's branch and files alone.
         let root = std::fs::canonicalize(&clone).unwrap();
-        let made = remote_worktree(&root, "feature").unwrap();
+        let made = remote_worktree(&root, "feature", workspace::Trust::Desktop).unwrap();
         assert!(made.branch.starts_with("pandacode/remote-"));
         assert_eq!(std::fs::read_to_string(clone.join("notes.txt")).unwrap(), "work");
         assert_eq!(git(&clone, &["branch", "--show-current"], GIT).unwrap(), "main");
         assert_eq!(git(&made.path, &["rev-parse", "HEAD"], GIT).unwrap(), git(&clone, &["rev-parse", "origin/feature"], GIT).unwrap());
         assert!(!made.path.join("notes.txt").exists());
-        discard(&root, &made);
+        discard(&root, &made, workspace::Trust::Desktop);
         std::fs::remove_file(clone.join("notes.txt")).unwrap();
         // Clean, idle and on the branch: fast-forwarded and used in place.
         run(&origin, &["commit", "-q", "--allow-empty", "-m", "two"]);
         pick_branch(&clone, Some("main"), true).unwrap();
-        assert_eq!(ready_in_place(&clone, "orbit", "main", false).unwrap(), None);
+        assert_eq!(ready_in_place(&clone, "orbit", "main", false, workspace::Trust::Desktop).unwrap(), None);
         assert_eq!(git(&clone, &["rev-parse", "HEAD"], GIT).unwrap(), git(&origin, &["rev-parse", "HEAD"], GIT).unwrap());
         checkout(&clone, "feature").unwrap();
         assert_eq!(git(&clone, &["branch", "--show-current"], GIT).unwrap(), "feature");

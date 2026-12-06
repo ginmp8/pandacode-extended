@@ -260,19 +260,21 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     }
     block(Hetzner::new(None, key.into()).verify())?;
     super::set_secret("hetzner_key", key)?;
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("hetzner".into()).or_default();
-    if let Some(location) = location {
-        entry.insert("location".into(), location.into());
-    }
-    entry.insert("detail".into(), "API token saved".into());
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("hetzner".into()).or_default();
+        if let Some(location) = location {
+            entry.insert("location".into(), location.into());
+        }
+        entry.insert("detail".into(), "API token saved".into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("hetzner_key");
-    let mut settings = super::settings();
-    settings.providers.remove("hetzner");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("hetzner");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Hetzner::connected()?))

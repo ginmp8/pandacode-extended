@@ -1,8 +1,10 @@
 use serde::Serialize;
 mod file_search;
 mod text_search;
+mod explorer;
+pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
 pub use file_search::search_files;
-pub use text_search::{search_text, TextSearchResult};
+pub use text_search::{search_text, search_text_for_phone, TextSearchResult};
 /// Build output and version-control folders that no listing should walk into.
 pub(crate) fn excluded_entry(name: &str, directory: bool) -> bool {
     file_search::excluded(std::ffi::OsStr::new(name), directory)
@@ -104,9 +106,27 @@ fn resolve_scoped_path(root: &Path, value: &str) -> Result<PathBuf, PathError> {
     Ok(candidate)
 }
 
+#[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) bytes: Vec<u8>,
     pub(crate) truncated: bool,
+}
+/// Why a bounded run ended without its own exit status, with what the process printed
+/// before it was stopped (empty when it never started or its streams did not close).
+pub(crate) struct Stopped {
+    pub(crate) message: String,
+    pub(crate) stdout: Capture,
+    pub(crate) stderr: Capture,
+}
+impl From<String> for Stopped {
+    fn from(message: String) -> Self {
+        Stopped { message, stdout: Capture::default(), stderr: Capture::default() }
+    }
+}
+impl From<Stopped> for String {
+    fn from(stopped: Stopped) -> Self {
+        stopped.message
+    }
 }
 pub(crate) struct GitOutput {
     pub(crate) status: ExitStatus,
@@ -151,12 +171,29 @@ fn run_git(root: &Path, args: &[&str], limit: usize, commit: bool) -> Result<Git
         Duration::from_secs(if commit { 120 } else { 30 }),
     )
 }
-pub(crate) fn run_git_bounded(
+pub(crate) fn run_git_bounded(root: &Path, args: &[&str], limit: usize, commit: bool, timeout: Duration) -> Result<GitOutput, String> {
+    run_git_scoped(root, args, limit, commit, timeout, false)
+}
+
+fn run_git_scoped(
     root: &Path,
     args: &[&str],
     limit: usize,
     commit: bool,
     timeout: Duration,
+    untrusted: bool,
+) -> Result<GitOutput, String> {
+    run_git_scoped_with_network(root, args, limit, commit, timeout, untrusted, false)
+}
+
+fn run_git_scoped_with_network(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+    commit: bool,
+    timeout: Duration,
+    untrusted: bool,
+    network: bool,
 ) -> Result<GitOutput, String> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -175,6 +212,11 @@ pub(crate) fn run_git_bounded(
     if !commit {
         command.args(["-c", "core.hooksPath=/dev/null"]);
     }
+    if untrusted {
+        for rule in SKIP_HOOKS_PROTOCOLS { command.args(["-c", rule]); }
+        if !network { command.args(UNTRUSTED_ARGS); }
+        command.args(MAINTENANCE_OFF).envs(UNTRUSTED_ENV);
+    }
     command
         .arg("-C")
         .arg(git_path(root))
@@ -187,6 +229,349 @@ pub(crate) fn run_git_bounded(
     run_process(command, "Git", limit, timeout)
 }
 
+
+// Source-derived read gate: remote reads do not inherit checkout filters, submodules, or lazy fetch.
+const SKIP_HOOKS_PROTOCOLS: [&str; 7] = [
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.http.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.git.allow=always",
+    "protocol.file.allow=never",
+    "protocol.ext.allow=never",
+];
+
+const SKIP_SUBMODULES: [&str; 5] = [
+    "diff.ignoreSubmodules=all",
+    "status.submoduleSummary=false",
+    "submodule.recurse=false",
+    "push.recurseSubmodules=no",
+    "fetch.recurseSubmodules=false",
+];
+
+const INCLUDES_REFUSED: &str = "This repository's git config includes other config files; turn on Full access for remote tasks on this computer to see its changes from the phone.";
+
+const WORKTREE_REFUSED: &str = "This repository's git config points its working tree outside the project (core.worktree); turn on Full access for remote tasks on this computer to see its changes from the phone.";
+
+pub(crate) const UNTRUSTED_ENV: [(&str, &str); 2] = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+
+pub(crate) const UNTRUSTED_ARGS: [&str; 4] = ["-c", "credential.helper=", "-c", "core.askPass="];
+
+pub(crate) const MAINTENANCE_OFF: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+
+fn skip_submodule_args() -> Vec<&'static str> {
+    SKIP_SUBMODULES.iter().flat_map(|rule| ["-c", rule]).collect()
+}
+
+
+/// Trust boundary for Git commands delegated to GitHub CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Trust {
+    Desktop,
+    Phone { full_access: bool },
+}
+impl Trust {
+    pub fn phone(full_access: bool) -> Self { Self::Phone { full_access } }
+    pub fn untrusted(self) -> bool { matches!(self, Self::Phone { full_access: false }) }
+}
+
+const PLAIN_SCHEMES: [&str; 6] = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
+
+/// Whether a remote URL reaches another machine through Git's own transports: a plain-scheme
+/// URL or scp-like `host:path`. Never a local path or `file://` (the target repository's
+/// receive hooks would run), `<helper>::<address>`, `ext::`, an unknown scheme (a
+/// `git-remote-<scheme>` helper) or a value that starts like an option.
+fn plain_remote_url(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return false;
+    }
+    match value.split_once("://") {
+        Some((scheme, _)) => PLAIN_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()),
+        None => scp_like_url(value),
+    }
+}
+
+/// `host:path` as Git reads it: a colon before any slash, with a host longer than one letter
+/// (`C:` is a Windows drive). Anything else is a local path.
+fn scp_like_url(value: &str) -> bool {
+    if value.contains("::") {
+        return false;
+    }
+    let Some((host, _)) = value.split_once(':') else { return false };
+    host.len() > 1 && !host.contains(['/', '\\'])
+}
+
+/// Whether `branch.*.remote`/`pushRemote` names a remote (resolved through `remote.*.url`,
+/// which the allowlist checks itself) or holds a plain network URL. `.` (this repository) and
+/// anything path-like refuse: Git would push into a local repository.
+fn plain_remote_name(value: &str) -> bool {
+    let value = value.trim();
+    if value.contains(':') {
+        return plain_remote_url(value);
+    }
+    !value.is_empty() && !value.starts_with(['-', '.']) && !value.contains(['/', '\\'])
+}
+
+/// Whether a repository-local config entry is one PandaCode knows runs no program, so a phone
+/// may use Git on the checkout with hooks skipped. An allowlist: anything else (filters, diff
+/// and merge drivers, signing programs, `url.*.insteadOf`, `protocol.*`, `core.sshCommand`,
+/// `core.alternateRefsCommand`, includes, credential helpers, keys Git adds later…) refuses.
+/// `core.hooksPath` and `core.fsmonitor` are allowed because every hooks-skipped call
+/// overrides both on the command line (see `tool_git_env`).
+fn config_entry_is_inert(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let Some((section, rest)) = key.split_once('.') else { return false };
+    let (sub, name) = match rest.rsplit_once('.') {
+        Some((sub, name)) => (Some(sub), name),
+        None => (None, rest),
+    };
+    let flag = || matches!(value.trim().to_ascii_lowercase().as_str(), "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0");
+    match (section, sub.is_some(), name) {
+        (
+            "core",
+            false,
+            "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode" | "symlinks"
+            | "autocrlf" | "eol" | "safecrlf" | "sparsecheckout" | "sparsecheckoutcone" | "hookspath" | "untrackedcache"
+            | "checkstat" | "trustctime" | "quotepath",
+        ) => true,
+        ("core", false, "fsmonitor") => flag(),
+        ("remote", true, "url" | "pushurl") | ("submodule", true, "url") => plain_remote_url(value),
+        ("branch", true, "remote" | "pushremote") => plain_remote_name(value),
+        (
+            "remote",
+            true,
+            "fetch" | "push" | "tagopt" | "prune" | "prunetags" | "mirror" | "promisor" | "partialclonefilter" | "skipdefaultupdate" | "skipfetchall",
+        ) => true,
+        ("branch", true, "merge" | "rebase" | "description") => true,
+        ("submodule", _, "active") => true,
+        ("user", false, "name" | "email") => true,
+        ("pull", false, "rebase" | "ff") => true,
+        ("push", false, "default" | "autosetupremote") => true,
+        ("init", false, "defaultbranch") => true,
+        ("extensions", false, "worktreeconfig" | "objectformat" | "refstorage" | "partialclone") => true,
+        ("fetch", false, "prune" | "prunetags") => true,
+        // Thresholds and expiry times only: `gc.recentObjectsHook` is a shell command, and any
+        // other gc key Git adds later refuses until it is vetted here.
+        (
+            "gc",
+            false,
+            "auto" | "autopacklimit" | "autodetach" | "reflogexpire" | "reflogexpireunreachable" | "pruneexpire" | "worktreepruneexpire"
+            | "packrefs" | "aggressivewindow" | "aggressivedepth" | "bigpackthreshold" | "logexpiry",
+        ) => true,
+        ("gc", true, "reflogexpire" | "reflogexpireunreachable") => true,
+        // Signing uses the user's own (global) gpg settings; a local gpg.* key refuses.
+        ("commit", false, "gpgsign") => flag(),
+        // Written by `git lfs install`; the LFS filter itself lives in the user's global config.
+        ("lfs", false, "repositoryformatversion") | ("lfs", true, "access") => true,
+        _ => false,
+    }
+}
+
+/// The keys PandaCode cannot vouch for among `git config --null --list` output (`key\nvalue\0`).
+fn program_config_keys(listing: &[u8]) -> Vec<String> {
+    let mut keys: Vec<String> = String::from_utf8_lossy(listing)
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            (!key.is_empty() && !config_entry_is_inert(key, value)).then(|| key.to_string())
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+pub(crate) const TOOL_GIT_CONFIG: [(&str, &str); 6] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("protocol.ext.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+];
+
+/// Environment for a tool that runs Git itself on a phone's behalf: nothing for the desktop or
+/// a Full-access phone; for an untrusted phone [`UNTRUSTED_ENV`] plus [`TOOL_GIT_CONFIG`] as
+/// environment config (which outranks every config file, like `-c`).
+pub(crate) fn tool_git_env(trust: Trust) -> Vec<(String, String)> {
+    if !trust.untrusted() {
+        return Vec::new();
+    }
+    let mut env: Vec<(String, String)> = UNTRUSTED_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+    env.push(("GIT_CONFIG_COUNT".into(), TOOL_GIT_CONFIG.len().to_string()));
+    for (index, (key, value)) in TOOL_GIT_CONFIG.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{index}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
+    }
+    env
+}
+
+/// Check repository-local programs before an untrusted phone's GitHub merge.
+pub(crate) fn refuse_untrusted_programs(root: &Path, trust: Trust) -> Result<(), String> {
+    refuse_untrusted_programs_for(root, trust, "merge")
+}
+
+pub(crate) fn refuse_untrusted_programs_for(root: &Path, trust: Trust, action: &str) -> Result<(), String> {
+    if !trust.untrusted() { return Ok(()); }
+    let mut keys: Vec<String> = local_config_listings(root)?.iter().flat_map(|listing| program_config_keys(listing)).collect();
+    keys.sort();
+    keys.dedup();
+    if !keys.is_empty() {
+        return Err(format!("This repository's git config runs programs ({}); turn on Full access for remote tasks on this computer to {action} from the phone.", keys.join(", ")));
+    }
+    refuse_submodules_for(root, action)
+}
+
+/// A remote start's Git command. An untrusted checkout cannot supply executable configuration,
+/// hooks or submodules. Only network fetches retain the user's own credential helper.
+pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Duration, network: bool, trust: Trust) -> Result<GitOutput, String> {
+    if !trust.untrusted() {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(git_path(root)).args(args);
+        return run_process(command, "Git", limit, timeout);
+    }
+    refuse_untrusted_programs_for(root, trust, "start a task")?;
+    let mut all = skip_submodule_args();
+    all.extend_from_slice(args);
+    run_git_scoped_with_network(root, &all, limit, false, timeout, true, network)
+}
+
+fn git_worktree_for(root: &Path, args: &[&str], limit: usize, trust: Trust) -> Result<GitOutput, String> {
+    if !trust.untrusted() { return run_git(root, args, limit, false); }
+    let mut all = skip_submodule_args();
+    all.extend_from_slice(args);
+    run_git_scoped(root, &all, limit, false, Duration::from_secs(30), true)
+}
+
+fn refuse_submodules_for(root: &Path, action: &str) -> Result<(), String> {
+    let mut found = root.join(".gitmodules").exists() || root.join(".git").join("modules").exists();
+    if !found {
+        let output = checked(run_git(root, &["rev-parse", "--git-common-dir"], 8192, false)?)?;
+        let common = String::from_utf8_lossy(&output.bytes).trim_end_matches(['\n', '\r']).to_string();
+        found = !common.is_empty() && root.join(common).join("modules").exists();
+    }
+    if found {
+        return Err(format!("This repository has submodules, which carry their own git config; turn on Full access for remote tasks on this computer to {action} from the phone."));
+    }
+    Ok(())
+}
+
+fn local_config_listings(root: &Path) -> Result<Vec<Vec<u8>>, String> {
+    const LIMIT: usize = 256 * 1024;
+    let mut listings = Vec::new();
+    for scope in ["--local", "--worktree"] {
+        let output = run_git(root, &["config", scope, "--null", "--list"], LIMIT, false)?;
+        // --worktree fails without extensions.worktreeConfig in a linked worktree: nothing to read.
+        // --local exits 1 with no entries only when the file is empty or missing.
+        if !output.status.success() {
+            if scope == "--local" && !output.stdout.bytes.is_empty() {
+                return Err("Could not read this repository's git config.".into());
+            }
+            continue;
+        }
+        if output.stdout.truncated {
+            return Err("This repository's git config is too large to check; turn on Full access for remote tasks on this computer to use Git from the phone.".into());
+        }
+        listings.push(output.stdout.bytes);
+    }
+    Ok(listings)
+}
+
+
+fn untrusted_inspection_args(root: &Path) -> Result<Vec<String>, String> {
+    let listings = local_config_listings(root)?;
+    let entries: Vec<String> = listings.iter().flat_map(|listing| String::from_utf8_lossy(listing).split('\0').map(str::to_owned).collect::<Vec<_>>()).collect();
+    if entries.iter().any(|entry| config_entry_includes(entry)) {
+        return Err(INCLUDES_REFUSED.into());
+    }
+    if entries.iter().any(|entry| config_entry_moves_worktree(entry)) {
+        return Err(WORKTREE_REFUSED.into());
+    }
+    let mut risky: Vec<String> = entries.iter().filter_map(|entry| network_program_key(entry)).collect();
+    if !risky.is_empty() {
+        risky.sort();
+        risky.dedup();
+        return Err(format!(
+            "This repository's git config can run programs or fetch from the network while reading it ({}); turn on Full access for remote tasks on this computer to see its changes from the phone.",
+            risky.join(", ")
+        ));
+    }
+    let mut names: Vec<String> = entries.iter().filter_map(|entry| filter_name(entry)).collect();
+    names.sort();
+    names.dedup();
+    let mut args: Vec<String> = Vec::new();
+    for name in &names {
+        if name.contains('=') || name.contains('\n') {
+            return Err("This repository's git config defines a filter PandaCode cannot switch off; turn on Full access for remote tasks on this computer to see its changes from the phone.".into());
+        }
+        for (option, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            args.extend(["-c".to_string(), format!("filter.{name}.{option}={value}")]);
+        }
+    }
+    args.extend(skip_submodule_args().into_iter().map(String::from));
+    Ok(args)
+}
+
+
+fn network_program_key(entry: &str) -> Option<String> {
+    let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+    let lower = key.to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    let falsy = matches!(value.as_str(), "false" | "no" | "off" | "0");
+    let risky = match lower.as_str() {
+        "core.sshcommand" | "core.askpass" => true,
+        "extensions.partialclone" => !value.is_empty(),
+        _ if lower.starts_with("credential.") => true,
+        _ if lower.starts_with("remote.") && lower.ends_with(".promisor") => !falsy,
+        _ => false,
+    };
+    risky.then_some(lower)
+}
+
+
+fn config_entry_moves_worktree(entry: &str) -> bool {
+    entry.split_once('\n').map_or(entry, |(key, _)| key).eq_ignore_ascii_case("core.worktree")
+}
+
+
+fn config_entry_includes(entry: &str) -> bool {
+    let key = entry.split_once('\n').map_or(entry, |(key, _)| key).to_ascii_lowercase();
+    key.starts_with("include.") || key.starts_with("includeif.")
+}
+
+
+fn inspection_args<'a>(untrusted: Option<&'a [String]>, subcommand: &[&'a str]) -> Vec<&'a str> {
+    let mut args: Vec<&str> = untrusted.map(|prefix| prefix.iter().map(String::as_str).collect()).unwrap_or_default();
+    args.extend_from_slice(&subcommand[..1]);
+    if untrusted.is_some() {
+        args.push("--ignore-submodules=all");
+    }
+    args.extend_from_slice(&subcommand[1..]);
+    args
+}
+
+
+fn filter_name(entry: &str) -> Option<String> {
+    let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
+    key.get(..7).filter(|head| head.eq_ignore_ascii_case("filter."))?;
+    let (name, _) = key[7..].rsplit_once('.')?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+
+fn run_git_inspecting(root: &Path, args: &[&str], limit: usize, untrusted: bool) -> Result<GitOutput, String> {
+    run_git_scoped(root, args, limit, false, Duration::from_secs(30), untrusted)
+}
+
+pub(crate) fn git_inspect_for_phone(root: &Path, args: &[&str], limit: usize, timeout: Duration, full_access: bool) -> Result<GitOutput, String> {
+    let prefix = if full_access { Vec::new() } else { untrusted_inspection_args(root)? };
+    let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    all.extend_from_slice(args);
+    run_git_scoped(root, &all, limit, false, timeout, !full_access)
+}
+
 /// Run a prepared external command with a null stdin, byte-bounded pipes, and a
 /// deadline that also stops the process group, so no tool can hold the app.
 pub(crate) fn run_process(
@@ -195,7 +580,37 @@ pub(crate) fn run_process(
     limit: usize,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, 16 * 1024, timeout, None)
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, None)
+}
+
+/// `run_process_graceful_until` that is only stopped by its timeout (tests).
+#[cfg(all(test, unix))]
+pub(crate) fn run_process_graceful(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    timeout: Duration,
+    grace: Duration,
+) -> Result<GitOutput, String> {
+    run_process_graceful_until(command, tool, limit, timeout, Graceful { grace, stop: &|| false })
+}
+
+/// How a graceful run ends early: `stop` is asked every `STOP_POLL` while it
+/// runs, and once it says so the run is stopped as at its timeout.
+pub(crate) struct Graceful<'a> {
+    pub grace: Duration,
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+const STOP_POLL: Duration = Duration::from_secs(2);
+
+/// Like `run_process`, but at `timeout` (or once `graceful.stop` says so) the
+/// process group is first asked to stop (SIGTERM; on Windows a plain
+/// `taskkill /T`) and given `graceful.grace` to exit before it is killed, so a
+/// tool can save what it was writing (see `ask_to_stop`); a clean exit when
+/// asked still gives its own output.
+pub(crate) fn run_process_graceful_until(command: Command, tool: &str, limit: usize, timeout: Duration, graceful: Graceful) -> Result<GitOutput, String> {
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, Some(graceful))
 }
 
 /// Like `run_process`, but feeds `input` to stdin (from a thread, then closes it) and keeps
@@ -207,17 +622,53 @@ pub(crate) fn run_process_with_input(
     timeout: Duration,
     input: Option<&[u8]>,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, limit, timeout, input)
+    run_bounded(command, tool, limit, limit, ProcessDeadline::Relative(timeout), input, None)
+}
+
+/// Run with an absolute deadline and a cooperative guard checked before spawning
+/// and while the child runs. A guard failure stops and reaps the process group;
+/// the error keeps what the process printed before it was stopped.
+pub(crate) fn run_process_with_input_until(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    deadline: Instant,
+    input: Option<&[u8]>,
+    running: &dyn Fn() -> Result<(), String>,
+) -> Result<GitOutput, Stopped> {
+    run_bounded_keeping(command, tool, limit, limit, ProcessDeadline::Guarded { deadline, running }, input, None)
+}
+
+#[derive(Clone, Copy)]
+enum ProcessDeadline<'a> {
+    Relative(Duration),
+    Guarded { deadline: Instant, running: &'a dyn Fn() -> Result<(), String> },
 }
 
 fn run_bounded(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    stderr_limit: usize,
+    budget: ProcessDeadline,
+    input: Option<&[u8]>,
+    graceful: Option<Graceful>,
+) -> Result<GitOutput, String> {
+    run_bounded_keeping(command, tool, limit, stderr_limit, budget, input, graceful).map_err(String::from)
+}
+
+/// How long a stopped process's streams get to deliver what it printed.
+const STOPPED_DRAIN: Duration = Duration::from_secs(1);
+
+fn run_bounded_keeping(
     mut command: Command,
     tool: &str,
     limit: usize,
     stderr_limit: usize,
-    timeout: Duration,
+    budget: ProcessDeadline,
     input: Option<&[u8]>,
-) -> Result<GitOutput, String> {
+    graceful: Option<Graceful>,
+) -> Result<GitOutput, Stopped> {
     crate::child_env::sanitize(&mut command);
     #[cfg(unix)]
     command.process_group(0);
@@ -227,12 +678,33 @@ fn run_bounded(
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let timed_out = || format!("{tool} operation timed out. Check the repository before retrying.");
+    let running = match budget {
+        ProcessDeadline::Relative(_) => None,
+        ProcessDeadline::Guarded { deadline, running } => {
+            running()?;
+            if Instant::now() >= deadline {
+                return Err(timed_out().into());
+            }
+            Some(running)
+        }
+    };
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start {tool}: {e}"))?;
     let process_id = child.id();
+    // The job ends the whole tree when it closes; without one, cleanup relies on
+    // `taskkill /T /F` alone, so say so where a surviving tree can be traced.
     #[cfg(windows)]
-    let _job = crate::providers::windows_job::Job::attach(process_id);
+    let job = crate::providers::windows_job::Job::attach(process_id);
+    #[cfg(windows)]
+    if job.is_none() {
+        eprintln!("{tool}: could not place process {process_id} in a Windows job object; cleanup falls back to taskkill");
+    }
+    #[cfg(windows)]
+    let in_job = job.is_some();
+    #[cfg(not(windows))]
+    let in_job = true;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         let input = input.to_vec();
         // A process that exits without reading gives a broken pipe; its status tells the story.
@@ -254,57 +726,92 @@ fn run_bounded(
             .ok_or(format!("Missing {tool} stderr"))?,
         stderr_limit,
     );
-    let deadline = Instant::now() + timeout;
+    let mut deadline = match budget {
+        ProcessDeadline::Relative(timeout) => Instant::now() + timeout,
+        ProcessDeadline::Guarded { deadline, .. } => deadline,
+    };
     // Most git calls finish in a few ms; back off from 1 ms so they aren't rounded up to 10.
     let mut pause = Duration::from_millis(1);
+    let mut next_poll = Instant::now() + STOP_POLL;
     let status = loop {
+        let canceled = running.and_then(|running| running().err());
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(pause);
+            Ok(None) if canceled.is_none() && Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
+                thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
                 pause = (pause * 2).min(Duration::from_millis(10));
             }
             Ok(None) => {
-                stop_process_group(process_id);
+                let left = graceful.as_ref().is_some_and(|graceful| ask_to_stop(process_id, graceful.grace, || child_exited(&mut child, process_id)));
+                // The leader is not reaped yet: its group id is still ours.
+                stop_process_group(process_id, in_job);
+                // It exited cleanly when asked to stop: its own status and
+                // output (the streams get a moment to close), not a timeout.
+                if left {
+                    if let Ok(status) = child.wait().map_err(drop).and_then(|status| status.success().then_some(status).ok_or(())) {
+                        deadline = Instant::now() + Duration::from_secs(1);
+                        break status;
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{tool} operation timed out. Check the repository before retrying."
-                ));
+                // The group is gone, so its pipes close: keep what it printed before.
+                let until = Instant::now() + STOPPED_DRAIN;
+                let partial = |stream: &mpsc::Receiver<Result<Capture, String>>| {
+                    stream.recv_timeout(until.saturating_duration_since(Instant::now())).ok().and_then(Result::ok).unwrap_or_default()
+                };
+                return Err(Stopped { message: canceled.unwrap_or_else(timed_out), stdout: partial(&stdout), stderr: partial(&stderr) });
             }
             Err(e) => {
-                stop_process_group(process_id);
+                stop_process_group(process_id, in_job);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
         }
     };
-    let stdout = stdout
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} output stream did not close")
-        })??;
-    let stderr = stderr
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} error stream did not close")
-        })??;
-    Ok(GitOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    let finish = |stream: &mpsc::Receiver<Result<Capture, String>>, name: &str| {
+        let drain_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+        let result = loop {
+            if let Some(error) = running.and_then(|running| running().err()) {
+                break Err(error);
+            }
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if running.is_some() && Instant::now() >= deadline {
+                break Err(timed_out());
+            }
+            let wait = if running.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
+            match stream.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < drain_deadline => continue,
+                Err(_) => break Err(format!("{tool} {name} stream did not close")),
+            }
+        };
+        stop_process_group(process_id, in_job);
+        result
+    };
+    let drained_out = finish(&stdout, "output");
+    let drained_err = match &drained_out {
+        Ok(_) => finish(&stderr, "error"),
+        Err(error) => Err(error.clone()),
+    };
+    match (drained_out, drained_err) {
+        (Ok(stdout), Ok(stderr)) => Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        }),
+        // Stopped or out of time while reading what a finished process printed: the group
+        // is stopped, so its pipes close; keep that output with the reason.
+        (out, err) => {
+            let message = out.as_ref().err().or(err.as_ref().err()).cloned().unwrap_or_default();
+            let until = Instant::now() + STOPPED_DRAIN;
+            let keep = |drained: Result<Capture, String>, stream: &mpsc::Receiver<Result<Capture, String>>| {
+                drained.or_else(|_| stream.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(drop).and_then(|r| r.map_err(drop))).unwrap_or_default()
+            };
+            Err(Stopped { message, stdout: keep(out, &stdout), stderr: keep(err, &stderr) })
+        }
+    }
 }
 
 /// Read-only index enumeration: no refresh, checkout, filters, refs, or index writes.
@@ -378,19 +885,137 @@ pub(crate) fn turn_snapshot_paths(
     Ok(Some((paths, excluded, truncated)))
 }
 
-fn stop_process_group(process_id: u32) {
+/// Asks a timed-out process group to stop (SIGTERM) and waits up to `grace`
+/// for its leader to exit, without reaping it: the group id stays held until
+/// `stop_process_group` has killed whatever is left, so it can't be reused.
+/// Whether the leader exited within the grace.
+/// Windows spends at most `WINDOWS_GRACE` asking with `taskkill /T` and waiting:
+/// that request reaches only processes with a window, so tools run with
+/// CREATE_NO_WINDOW (and their children) may ignore it and need the forced
+/// stop (`taskkill /T /F`) that follows.
+fn ask_to_stop(process_id: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(process_id as i32), libc::SIGTERM);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = process_id;
+    #[cfg(windows)]
+    let grace = grace.min(WINDOWS_GRACE);
+    let until = Instant::now() + grace;
+    #[cfg(windows)]
+    let _ = windows_taskkill(
+        process_id,
+        false,
+        until.min(Instant::now() + TASKKILL_TIMEOUT),
+    );
+    while Instant::now() < until {
+        if exited() {
+            return true;
+        }
+        thread::sleep(
+            Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
+        );
+    }
+    false
+}
+
+/// The most a Windows process gets for graceful shutdown, including `taskkill /T`.
+#[cfg(windows)]
+const WINDOWS_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether `taskkill` finished before `deadline`.
+#[cfg(windows)]
+fn windows_taskkill(process_id: u32, force: bool, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let mut command = Command::new("taskkill.exe");
+    command
+        .creation_flags(0x08000000)
+        .args(["/PID", &process_id.to_string(), "/T"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if force {
+        command.arg("/F");
+    }
+    match command.spawn() {
+        Ok(mut child) => wait_for_windows_cleanup(&mut child, deadline),
+        Err(_) => false,
+    }
+}
+
+/// Whether `child` exited before `deadline`.
+#[cfg(windows)]
+fn wait_for_windows_cleanup(child: &mut std::process::Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => break,
+        }
+    }
+    // Closing the process handle is sufficient on Windows. A wait here
+    // could delay the caller's direct kill and reap of the original child.
+    let _ = child.kill();
+    false
+}
+
+/// Whether `graceful.stop` says to stop now, asked at most every `STOP_POLL`.
+fn asked_to_stop(graceful: Option<&Graceful>, next_poll: &mut Instant) -> bool {
+    let Some(graceful) = graceful.filter(|_| Instant::now() >= *next_poll) else { return false };
+    *next_poll = Instant::now() + STOP_POLL;
+    (graceful.stop)()
+}
+
+/// Whether the child has exited. Unix: unreaped, so its group id stays held
+/// for `stop_process_group`; elsewhere `Child` keeps its handle open, so the
+/// id can't be reused either.
+fn child_exited(child: &mut std::process::Child, process_id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = child;
+        exited_unreaped(process_id)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = process_id;
+        matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
+
+/// Whether the child `process_id` has exited, leaving it unreaped (WNOWAIT).
+#[cfg(unix)]
+fn exited_unreaped(process_id: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let status = unsafe { libc::waitid(libc::P_PID, process_id as libc::id_t, &mut info, flags) };
+    status == 0 && unsafe { info.si_pid() } != 0
+}
+
+/// `in_job`: Windows only, whether a job object also holds the tree (it ends the
+/// tree when `run_process` returns), so a slow `taskkill` need not be reported.
+fn stop_process_group(process_id: u32, in_job: bool) {
     #[cfg(unix)]
     // Each Git command owns a fresh group, so timeout cleanup includes its hooks.
     unsafe {
         libc::kill(-(process_id as i32), libc::SIGKILL);
     }
     #[cfg(windows)]
-    {
-        let mut command = Command::new("taskkill.exe");
-        command.creation_flags(0x08000000);
-        let _ = command.args(["/PID", &process_id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !windows_taskkill(process_id, true, Instant::now() + TASKKILL_TIMEOUT) && !in_job {
+        eprintln!("taskkill /T /F did not finish for process {process_id} within {TASKKILL_TIMEOUT:?} and no job object holds it; its process tree may still be running");
     }
+    #[cfg(not(windows))]
+    let _ = in_job;
     #[cfg(not(any(unix, windows)))]
     let _ = process_id;
 }
@@ -489,18 +1114,22 @@ pub fn git_status(root: &Path) -> Result<GitStatus, String> {
 
 /// `git status` for a root already known to be the repository root.
 fn read_status(root: &Path) -> Result<GitStatus, String> {
-    let output = checked(run_git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--branch",
-            "-z",
-            "--untracked-files=all",
-        ],
-        STATUS_LIMIT,
-        false,
-    )?)?;
+    status_with(root, None)
+}
+
+pub(crate) fn git_status_for_phone(root: &Path, full_access: bool) -> Result<GitStatus, String> {
+    if !is_repository(root)? { return Ok(GitStatus { branch: String::new(), files: vec![], is_repo: false }); }
+    let result = (|| {
+        let prefix = if full_access { None } else { Some(untrusted_inspection_args(root)?) };
+        status_with(root, prefix.as_deref())
+    })();
+    if result.is_err() { forget_repository(root); }
+    result
+}
+
+fn status_with(root: &Path, untrusted: Option<&[String]>) -> Result<GitStatus, String> {
+    let args = inspection_args(untrusted, &["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all"]);
+    let output = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
     if output.truncated {
         return Err("Git status exceeds the 1 MiB inspection limit".into());
     }
@@ -563,13 +1192,10 @@ fn diff_text(bytes: &[u8], truncated: bool) -> String {
 }
 
 /// The path itself when Git reports it untracked (exact match, as in `git status`).
-fn untracked_path(root: &Path, path: &str) -> Result<Vec<String>, String> {
-    let output = checked(run_git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z", "--", path],
-        STATUS_LIMIT,
-        false,
-    )?)?;
+fn untracked_path(root: &Path, path: &str, untrusted: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut args: Vec<&str> = untrusted.map(|prefix| prefix.iter().map(String::as_str).collect()).unwrap_or_default();
+    args.extend(["ls-files", "--others", "--exclude-standard", "-z", "--", path]);
+    let output = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
     let untracked = output.bytes.split(|byte| *byte == 0).any(|entry| entry == path.as_bytes());
     Ok(if untracked { vec![path.to_string()] } else { Vec::new() })
 }
@@ -583,34 +1209,267 @@ pub fn git_diff(root: &Path, path: Option<String>, staged: bool) -> Result<Strin
     diff
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+}
+/// What a branch adds to a base: the commits (newest first) and the files they change.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCompare {
+    pub base: String,
+    pub files: Vec<GitFile>,
+    pub commits: Vec<CompareCommit>,
+}
+
+/// Resolve only local branches, then pin the base and HEAD to commits. A selected commit
+/// must belong to the comparison range; raw revision expressions never reach Git.
+fn compare_revisions(root: &Path, base: &str, commit: Option<&str>) -> Result<(String, String, Vec<String>), String> {
+    if base.is_empty() || base.starts_with('-') || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !git_branches(root)?.branches.iter().any(|name| name == base) {
+        return Err("Choose an existing local base branch".into());
+    }
+    let resolve = |rev: &str| -> Result<String, String> {
+        let spec = format!("{rev}^{{commit}}");
+        let output = checked(run_git_inspecting(root, &["rev-parse", "--verify", "--end-of-options", &spec], 8192, false)?)?;
+        let hash = String::from_utf8_lossy(&output.bytes).trim().to_string();
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid Git commit identity".into());
+        }
+        Ok(hash)
+    };
+    let base_id = resolve(&format!("refs/heads/{base}"))?;
+    let head_id = resolve("HEAD")?;
+    let range = if let Some(commit) = commit {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid comparison commit".into());
+        }
+        let id = resolve(commit)?;
+        let ancestor = |left: &str, right: &str| -> Result<bool, String> {
+            let output = run_git_inspecting(root, &["merge-base", "--is-ancestor", left, right], 8192, false)?;
+            match output.status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("Could not check comparison ancestry".into()),
+            }
+        };
+        if !ancestor(&id, &head_id)? || ancestor(&id, &base_id)? {
+            return Err("That commit is outside this branch comparison".into());
+        }
+        let parent = resolve(&format!("{id}^1"))?;
+        vec![parent, id]
+    } else {
+        vec![format!("{base_id}...{head_id}")]
+    };
+    Ok((base_id, head_id, range))
+}
+
+/// The commits and changed files of the current branch against `base` (the commits since the
+/// merge base), or of the single `commit` among them.
+pub fn git_compare(root: &Path, base: &str, commit: Option<&str>) -> Result<GitCompare, String> {
+    require_repository(root)?;
+    let (base_id, head_id, range) = compare_revisions(root, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(None, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-status", "--no-renames", "-z"]));
+    args.extend(range.iter().map(String::as_str));
+    args.push("--");
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, false)?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    let mut parts = names.bytes.split(|byte| *byte == 0).filter(|v| !v.is_empty());
+    let mut files = Vec::new();
+    while let (Some(code), Some(path)) = (parts.next(), parts.next()) {
+        files.push(GitFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            index: String::from_utf8_lossy(&code[..1]).into_owned(),
+            working: " ".into(),
+        });
+        if files.len() > FILE_COUNT_LIMIT {
+            return Err(format!("More than {} changed files; use Git in the terminal", FILE_COUNT_LIMIT));
+        }
+    }
+    let log_range = format!("{base_id}..{head_id}");
+    let mut args: Vec<&str> = inspection_args(None, &["log", "--no-color", "--max-count=300", "-z", "--format=%H%x1f%h%x1f%s"]);
+    args.push(&log_range);
+    args.push("--");
+    let log = checked(run_git_inspecting(root, &args, STATUS_LIMIT, false)?)?;
+    if log.truncated {
+        return Err("Git commit history exceeds the 1 MiB inspection limit".into());
+    }
+    let commits = log
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+        .filter_map(|record| {
+            let text = String::from_utf8_lossy(record);
+            let mut fields = text.trim_start_matches('\n').splitn(3, '\u{1f}');
+            Some(CompareCommit { hash: fields.next()?.into(), short: fields.next()?.into(), subject: fields.next()?.into() })
+        })
+        .collect();
+    Ok(GitCompare { base: base.to_string(), files, commits })
+}
+
+/// The diff of one file in a [`git_compare`].
+pub fn git_compare_diff(root: &Path, base: &str, commit: Option<&str>, path: &str) -> Result<String, String> {
+    require_repository(root)?;
+    scoped_path(root, path)?;
+    let (_, _, range) = compare_revisions(root, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.push("--literal-pathspecs");
+    args.extend(inspection_args(None, &[
+        "diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--no-renames", "--unified=3",
+    ]));
+    args.extend(range.iter().map(String::as_str));
+    args.extend(["--", path]);
+    let output = checked(run_git_inspecting(root, &args, DIFF_LIMIT, false)?)?;
+    Ok(diff_text(&output.bytes, output.truncated))
+}
+
 fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<String, String> {
     require_repository(root)?;
+    diff_with(root, path, staged, None, false).map(|(diff, _)| diff)
+}
+
+pub(crate) fn git_diff_for_phone(root: &Path, path: Option<String>, staged: bool, full_access: bool) -> Result<(String, usize), String> {
+    let result = (|| {
+        require_repository(root)?;
+        let prefix = if full_access { None } else { Some(untrusted_inspection_args(root)?) };
+        diff_with(root, path, staged, prefix.as_deref(), true)
+    })();
+    if result.is_err() { forget_repository(root); }
+    result
+}
+
+const PATHSPEC_CHUNK_BYTES: usize = 8 * 1024;
+
+const DIFF_PREFIX_CONFIG: [&str; 4] = ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"];
+
+const DIFF_PATH_PREFIXES: [&str; 2] = ["--src-prefix=a/", "--dst-prefix=b/"];
+
+
+fn pathspec_chunks(names: &[String], budget: usize) -> Vec<&[String]> {
+    let (mut chunks, mut start, mut used) = (Vec::new(), 0, 0);
+    for (index, name) in names.iter().enumerate() {
+        let size = name.len() + 1;
+        if index > start && used + size > budget {
+            chunks.push(&names[start..index]);
+            (start, used) = (index, 0);
+        }
+        used += size;
+    }
+    if start < names.len() {
+        chunks.push(&names[start..]);
+    }
+    chunks
+}
+
+
+pub fn hard_linked(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+
+fn without_hard_links(root: &Path, path: Option<&str>, staged: bool, untrusted: Option<&[String]>) -> Result<(Option<Vec<String>>, usize), String> {
+    let (linked, shown): (Vec<String>, Vec<String>) = changed_names(root, path, staged, untrusted)?
+        .into_iter()
+        .partition(|name| hard_linked(&root.join(name)));
+    Ok(if linked.is_empty() { (None, 0) } else { (Some(shown), linked.len()) })
+}
+
+
+fn changed_names(root: &Path, path: Option<&str>, staged: bool, untrusted: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-only", "--no-renames", "-z"]));
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.extend(path);
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    Ok(names
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
+
+fn diff_with(root: &Path, path: Option<String>, staged: bool, untrusted: Option<&[String]>, skip_links: bool) -> Result<(String, usize), String> {
     let target = path.as_deref().map(|path| scoped_path(root, path)).transpose()?;
-    let mut args = vec![
+    if skip_links && target.as_deref().is_some_and(hard_linked) {
+        return Ok((String::new(), 1));
+    }
+    let (shown, mut skipped) = if skip_links { without_hard_links(root, path.as_deref(), staged, untrusted)? } else { (None, 0) };
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &[
         "diff",
+        DIFF_PATH_PREFIXES[0],
+        DIFF_PATH_PREFIXES[1],
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
         "--submodule=short",
         "--unified=3",
-    ];
+    ]));
     if staged {
         args.push("--cached");
     }
     args.push("--");
-    if let Some(path) = &path {
-        args.push(path);
-    }
-    let mut output = checked(run_git(root, &args, DIFF_LIMIT, false)?)?;
+    let mut output = match &shown {
+        // Every tracked change is a hard-linked file: no tracked diff at all.
+        Some(shown) if shown.is_empty() => Capture { bytes: Vec::new(), truncated: false },
+        Some(shown) => {
+            // In bounded chunks: the list may be long (ARG_MAX). Git sorts the names, so the
+            // chunks' diffs concatenate in the same order one diff would print them.
+            let mut output = Capture { bytes: Vec::new(), truncated: false };
+            for chunk in pathspec_chunks(shown, PATHSPEC_CHUNK_BYTES) {
+                let remaining = DIFF_LIMIT.saturating_sub(output.bytes.len());
+                if remaining == 0 {
+                    output.truncated = true;
+                    break;
+                }
+                let mut chunk_args = args.clone();
+                chunk_args.extend(chunk.iter().map(String::as_str));
+                let part = checked(run_git_inspecting(root, &chunk_args, remaining, untrusted.is_some())?)?;
+                output.bytes.extend_from_slice(&part.bytes);
+                output.truncated |= part.truncated;
+                if output.truncated {
+                    break;
+                }
+            }
+            output
+        }
+        None => {
+            args.extend(path.as_deref());
+            checked(run_git_inspecting(root, &args, DIFF_LIMIT, untrusted.is_some())?)?
+        }
+    };
     if !staged && !output.truncated {
         // `git diff` omits untracked files. Preview them without altering the index.
         let untracked = match &path {
             // A path with tracked changes can't be untracked; otherwise ask about it alone.
             Some(path) if output.bytes.is_empty() && target.as_ref().is_some_and(|t| t.is_file()) => {
-                untracked_path(root, path)?
+                untracked_path(root, path, untrusted)?
             }
             Some(_) => vec![],
-            None => read_status(root)?
+            None => status_with(root, untrusted)?
                 .files
                 .into_iter()
                 .filter(|file| file.index == "?")
@@ -622,26 +1481,19 @@ fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<St
             if !target.is_file() {
                 continue;
             }
+            if skip_links && hard_linked(&target) {
+                skipped += 1;
+                continue;
+            }
             let remaining = DIFF_LIMIT.saturating_sub(output.bytes.len());
             if remaining == 0 {
                 output.truncated = true;
                 break;
             }
-            let result = run_git(
-                root,
-                &[
-                    "diff",
-                    "--no-index",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--",
-                    "/dev/null",
-                    &file,
-                ],
-                remaining,
-                false,
-            )?;
+            let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+            args.extend(untrusted.into_iter().flatten().map(String::as_str));
+            args.extend(["diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--", "/dev/null", &file]);
+            let result = run_git_inspecting(root, &args, remaining, untrusted.is_some())?;
             if result.status.success() || result.status.code() == Some(1) {
                 output.bytes.extend_from_slice(&result.stdout.bytes);
                 output.truncated |= result.stdout.truncated;
@@ -653,8 +1505,9 @@ fn diff_repository(root: &Path, path: Option<String>, staged: bool) -> Result<St
             }
         }
     }
-    Ok(diff_text(&output.bytes, output.truncated))
+    Ok((diff_text(&output.bytes, output.truncated), skipped))
 }
+
 
 pub fn git_stage(root: &Path, paths: Vec<String>, staged: bool) -> Result<(), String> {
     require_repository(root)?;
@@ -680,6 +1533,24 @@ pub fn git_stage(root: &Path, paths: Vec<String>, staged: bool) -> Result<(), St
     args.extend(paths.iter().map(String::as_str));
     checked(run_git(root, &args, 16 * 1024, false)?)?;
     Ok(())
+}
+
+/// Recent non-merge subjects, bounded for the optional commit-message writer.
+pub fn git_recent_subjects(root: &Path, limit: usize) -> Vec<String> {
+    let count = format!("-{}", limit.clamp(1, 200));
+    let args = ["log", &count, "--no-merges", "--pretty=%s", "--no-color"];
+    let Ok(output) = run_git_inspecting(root, &args, 8 * 1024, false) else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.truncated {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout.bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn git_commit(root: &Path, message: String) -> Result<String, String> {
@@ -767,15 +1638,23 @@ pub fn create_worktree_with(
     base: Option<&str>,
     existing: bool,
 ) -> Result<Worktree, String> {
+    create_worktree_for(root, branch, base, existing, Trust::Desktop)
+}
+
+pub(crate) fn create_worktree_for(
+    root: &Path,
+    branch: &str,
+    base: Option<&str>,
+    existing: bool,
+    trust: Trust,
+) -> Result<Worktree, String> {
     require_repository(root)?;
+    refuse_untrusted_programs_for(root, trust, "create a worktree")?;
+    let git = |args: &[&str], limit| git_worktree_for(root, args, limit, trust);
+    let exists = |reference: &str| git(&["rev-parse", "--verify", "--quiet", reference], 8192).map(|output| output.status.success());
     let branch = worktree_branch_name(branch)?;
-    checked(run_git(
-        root,
-        &["check-ref-format", "--branch", &branch],
-        8192,
-        false,
-    )?)?;
-    let branch_exists = ref_exists(root, &format!("refs/heads/{branch}"))?;
+    checked(git(&["check-ref-format", "--branch", &branch], 8192)?)?;
+    let branch_exists = exists(&format!("refs/heads/{branch}"))?;
     if existing && !branch_exists {
         return Err(format!("Branch {branch} does not exist yet. Create it instead."));
     }
@@ -792,7 +1671,7 @@ pub fn create_worktree_with(
             if !valid_start_point(base) {
                 return Err("Choose a valid branch to start from.".into());
             }
-            if !ref_exists(root, &format!("{base}^{{commit}}"))? {
+            if !exists(&format!("{base}^{{commit}}"))? {
                 return Err(format!("Start point {base} was not found."));
             }
             Some(base.to_string())
@@ -830,7 +1709,7 @@ pub fn create_worktree_with(
     } else if let Some(base) = &base {
         args.push(base);
     }
-    checked(run_git(root, &args, 16 * 1024, false)?)?;
+    checked(git(&args, 16 * 1024)?)?;
     let path = fs::canonicalize(destination).map_err(|e| e.to_string())?;
     Ok(Worktree { path, branch })
 }
@@ -916,12 +1795,11 @@ struct WorktreeEntry {
 
 /// The registered entry for a checkout, including one whose folder is gone.
 fn worktree_entry(root: &Path, path: &Path) -> Result<Option<WorktreeEntry>, String> {
-    let output = checked(run_git(
-        root,
-        &["worktree", "list", "--porcelain"],
-        256 * 1024,
-        false,
-    )?)?;
+    worktree_entry_for(root, path, Trust::Desktop)
+}
+
+fn worktree_entry_for(root: &Path, path: &Path, trust: Trust) -> Result<Option<WorktreeEntry>, String> {
+    let output = checked(git_worktree_for(root, &["worktree", "list", "--porcelain"], 256 * 1024, trust)?)?;
     let wanted = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = String::from_utf8_lossy(&output.bytes);
     for block in text.split("\n\n") {
@@ -964,6 +1842,16 @@ pub struct WorktreeStatus {
     pub merged: bool,
 }
 
+/// A truncated status is incomplete, even when no full changed entry was retained.
+fn worktree_change_summary(status: &Capture) -> (u32, bool) {
+    let changes = status
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .count() as u32;
+    (changes, changes == 0 && !status.truncated)
+}
+
 /// Everything the cleanup offer needs in one round trip.
 pub fn worktree_status(
     main: &Path,
@@ -996,11 +1884,7 @@ pub fn worktree_status(
         STATUS_LIMIT,
         false,
     )?)?;
-    let changes = status
-        .bytes
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .count() as u32;
+    let (changes, clean) = worktree_change_summary(&status);
     let has_upstream = run_git(
         path,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
@@ -1016,10 +1900,13 @@ pub fn worktree_status(
             8192,
             false,
         )?)?;
+        if output.truncated {
+            return Err("Could not read worktree publication status.".into());
+        }
         String::from_utf8_lossy(&output.bytes)
             .trim()
             .parse()
-            .unwrap_or(0)
+            .map_err(|_| "Could not read worktree publication status.".to_string())?
     } else {
         0
     };
@@ -1036,7 +1923,7 @@ pub fn worktree_status(
         exists: true,
         branch,
         changes,
-        clean: changes == 0 || status.truncated,
+        clean,
         has_upstream,
         ahead,
         merged,
@@ -1131,11 +2018,26 @@ pub fn remove_worktree(
     stored_branch: Option<&str>,
     delete_branch: bool,
 ) -> Result<WorktreeRemoval, String> {
+    remove_worktree_for(main, path, stored_branch, delete_branch, Trust::Desktop)
+}
+
+pub(crate) fn remove_worktree_for(
+    main: &Path,
+    path: &Path,
+    stored_branch: Option<&str>,
+    delete_branch: bool,
+    trust: Trust,
+) -> Result<WorktreeRemoval, String> {
     require_repository(main)?;
     if path == main {
         return Err("The main checkout cannot be removed.".into());
     }
-    let entry = worktree_entry(main, path)?;
+    refuse_untrusted_programs_for(main, trust, "remove a worktree")?;
+    if path.is_dir() && path.join(".git").is_file() {
+        refuse_untrusted_programs_for(path, trust, "remove a worktree")?;
+    }
+    let git = |args: &[&str], limit| git_worktree_for(main, args, limit, trust);
+    let entry = worktree_entry_for(main, path, trust)?;
     let branch = stored_branch
         .map(str::to_string)
         .or_else(|| entry.as_ref().and_then(|e| e.branch.clone()))
@@ -1146,18 +2048,13 @@ pub fn remove_worktree(
             return Err("This folder is not a worktree of the project.".into());
         }
         let path_text = git_path(path).to_str().ok_or("Worktree path is not UTF-8")?;
-        checked(run_git(
-            main,
-            &["worktree", "remove", "--", path_text],
-            16 * 1024,
-            false,
-        )?)?;
+        checked(git(&["worktree", "remove", "--", path_text], 16 * 1024)?)?;
     }
-    checked(run_git(main, &["worktree", "prune"], 16 * 1024, false)?)?;
+    checked(git(&["worktree", "prune"], 16 * 1024)?)?;
     let mut note = String::new();
     let mut branch_deleted = false;
     if delete_branch && !branch.is_empty() {
-        match checked(run_git(main, &["branch", "-d", &branch], 16 * 1024, false)?) {
+        match checked(git(&["branch", "-d", &branch], 16 * 1024)?) {
             Ok(_) => branch_deleted = true,
             Err(message) => {
                 note = format!(
@@ -1392,6 +2289,10 @@ pub fn image_data_url(root: &Path, path: &str) -> Result<String, String> {
         Some("svg") => "image/svg+xml",
         _ => return Err("Only PNG, JPEG, GIF, WebP and SVG images can be shown".into()),
     };
+    // Before opening: opening a FIFO blocks until a writer appears, and a device never ends.
+    if !fs::metadata(&target).map_err(|e| e.to_string())?.is_file() {
+        return Err("The image is missing or larger than 8 MB".into());
+    }
     let file = File::open(&target).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
@@ -1447,6 +2348,9 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     if !document(&target) || !document(&resolved) || in_git {
         return Err("Only PDF, Word (.docx), spreadsheet and image files can be shown".into());
     }
+    if !fs::metadata(&resolved).map_err(|e| e.to_string())?.is_file() {
+        return Err("The file is missing or larger than 64 MB".into());
+    }
     let file = File::open(&resolved).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > DOCUMENT_LIMIT {
@@ -1460,10 +2364,252 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_bounded_file(path, limit, false)
+}
+
+/// [`read_regular`] that follows a symlink to a regular file (a symlinked `AGENTS.md` or a
+/// dotfiles `~/.claude/CLAUDE.md`), for callers that never send the content anywhere; a link to
+/// `/dev/zero` or a FIFO is still refused on the opened handle.
+pub(crate) fn read_regular_target(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_bounded_file(path, limit, true)
+}
+
+fn read_bounded_file(path: &Path, limit: u64, follow: bool) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let not_regular = || Error::new(ErrorKind::InvalidInput, "not a regular file");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(if follow { libc::O_NONBLOCK } else { libc::O_NOFOLLOW | libc::O_NONBLOCK });
+    }
+    #[cfg(not(unix))]
+    if !follow && fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(not_regular());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+        // ELOOP: the final component is a symlink; ENXIO: a socket.
+        Err(e) => return Err(Error::new(ErrorKind::InvalidInput, e)),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    let too_large = || Error::new(ErrorKind::InvalidData, "file too large");
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn phone_diffs_leave_out_hard_linked_files() {
+        let f = Fixture::new(true);
+        let secret = f.base.join("id_rsa");
+        fs::write(&secret, "PRIVATE KEY MATERIAL\n").unwrap();
+        fs::write(f.root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(f.root.join("plain.txt"), "one\n").unwrap();
+        f.git(&["add", "tracked.txt", "plain.txt"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-m", "Tracked"]);
+        // Untracked: a hard link named like a note; tracked: a file swapped for a hard link.
+        fs::hard_link(&secret, f.root.join("notes.txt")).unwrap();
+        fs::remove_file(f.root.join("tracked.txt")).unwrap();
+        fs::hard_link(&secret, f.root.join("tracked.txt")).unwrap();
+        fs::write(f.root.join("plain.txt"), "two\n").unwrap();
+        fs::write(f.root.join("fresh.txt"), "new\n").unwrap();
+        for full_access in [false, true] {
+            let (diff, skipped) = git_diff_for_phone(&f.root, None, false, full_access).unwrap();
+            assert!(!diff.contains("PRIVATE KEY"), "{diff}");
+            assert!(!diff.contains("notes.txt") && !diff.contains("tracked.txt"), "{diff}");
+            assert!(diff.contains("+two") && diff.contains("fresh.txt"), "other files still show: {diff}");
+            assert_eq!(skipped, 2);
+            for path in ["notes.txt", "tracked.txt"] {
+                assert_eq!(git_diff_for_phone(&f.root, Some(path.into()), false, full_access).unwrap(), (String::new(), 1), "{path}");
+            }
+        }
+        f.git(&["add", "tracked.txt", "notes.txt"]);
+        let (staged, skipped) = git_diff_for_phone(&f.root, None, true, false).unwrap();
+        assert!(!staged.contains("PRIVATE KEY") && skipped == 2, "{staged}");
+        // Every tracked change linked: nothing but the remaining untracked file.
+        let (only, _) = git_diff_for_phone(&f.root, None, true, true).unwrap();
+        assert!(only.is_empty(), "{only}");
+        let (desktop, skipped) = diff_with(&f.root, None, false, None, false).unwrap();
+        assert_eq!(skipped, 0, "the desktop's own diff is unchanged");
+        assert!(desktop.contains("+two"), "{desktop}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_with_hooks_skipped_switches_off_the_checkouts_filters() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("tracked.txt"), "one").unwrap();
+        git_stage(&f.root, vec!["tracked.txt".into()], true).unwrap();
+        git_commit(&f.root, "Tracked".into()).unwrap();
+        let marker = f.base.join("filter-ran");
+        fs::write(f.root.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        f.git(&["config", "filter.x.clean", &format!("touch '{}'; cat", marker.display())]);
+        f.git(&["config", "filter.x.required", "true"]);
+        // Same size, older mtime: status must hash the file, through its clean filter.
+        let touch = |file: &Path| assert!(Command::new("touch").args(["-t", "200001010000"]).arg(file).status().unwrap().success());
+        touch(&f.root.join("tracked.txt"));
+        let status = git_status_for_phone(&f.root, false).unwrap();
+        assert!(status.is_repo && status.files.iter().any(|file| file.path == ".gitattributes"));
+        assert!(!marker.exists(), "no filter ran");
+        // The desktop's status (the user's own config) does run it: the check above means something.
+        git_status(&f.root).unwrap();
+        assert!(marker.exists(), "the fixture reaches the clean filter");
+        assert_eq!(filter_name("filter.a.b.clean\nx").as_deref(), Some("a.b"));
+        assert_eq!(filter_name("Filter.Up.smudge").as_deref(), Some("Up"));
+        assert!(filter_name("diff.x.textconv\ny").is_none());
+        // An allowlisted checkout gets the plain status.
+        let plain = Fixture::new(true);
+        assert!(git_status_for_phone(&plain.root, false).unwrap().is_repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_diffs_with_many_paths_run_in_chunks() {
+        let f = Fixture::new(true);
+        let secret = f.base.join("id_rsa");
+        fs::write(&secret, "PRIVATE KEY MATERIAL\n").unwrap();
+        // Enough names that one command line would exceed a chunk several times over.
+        let names: Vec<String> = (0..400).map(|i| format!("dir/{}-{i:04}.txt", "n".repeat(60))).collect();
+        assert!(names.iter().map(|name| name.len() + 1).sum::<usize>() > 3 * PATHSPEC_CHUNK_BYTES);
+        fs::create_dir_all(f.root.join("dir")).unwrap();
+        for name in &names {
+            fs::write(f.root.join(name), "one\n").unwrap();
+        }
+        fs::write(f.root.join("linked.txt"), "one\n").unwrap();
+        f.git(&["add", "."]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-m", "Many"]);
+        for name in &names {
+            fs::write(f.root.join(name), "two\n").unwrap();
+        }
+        fs::remove_file(f.root.join("linked.txt")).unwrap();
+        fs::hard_link(&secret, f.root.join("linked.txt")).unwrap();
+        let (diff, skipped) = git_diff_for_phone(&f.root, None, false, false).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(!diff.contains("PRIVATE KEY") && !diff.contains("linked.txt"));
+        let headers: Vec<&str> = diff.lines().filter(|line| line.starts_with("diff --git ")).collect();
+        assert_eq!(headers.len(), names.len(), "every other file, once");
+        let expected: Vec<String> = names.iter().map(|name| format!("diff --git a/{name} b/{name}")).collect();
+        assert_eq!(headers, expected, "in Git's order");
+    }
+
+    #[test]
+    fn pathspec_chunks_keep_order_within_the_budget() {
+        let names: Vec<String> = ["aaaa", "bbbb", "cccc", "dddddddddddd", "e"].map(String::from).to_vec();
+        let chunks = pathspec_chunks(&names, 10);
+        assert_eq!(chunks, [&names[0..2], &names[2..3], &names[3..4], &names[4..5]]);
+        assert_eq!(chunks.concat(), names, "every name once, in order");
+        assert!(pathspec_chunks(&[], 10).is_empty());
+        assert_eq!(pathspec_chunks(&names, 1 << 20), [&names[..]]);
+    }
+
     use super::*;
     use std::{fs, process::Command};
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_reaps_the_child_after_cancellation() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf %s \"$$\" > \"$1\"; exec sleep 60", "fixture"]).arg(&pid_file);
+        // The pid marker drives the cancel; the deadline is only a generous ceiling.
+        let error = run_process_with_input_until(command, "Fixture", 1024, Instant::now() + Duration::from_secs(30), None, &|| {
+            if fs::read_to_string(&pid_file).is_ok_and(|text| !text.is_empty()) {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(error.message, "fixture canceled");
+        let pid: i32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child was still alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_output_printed_before_it_was_stopped() {
+        let fixture = Fixture::new(false);
+        let ready = fixture.root.join("ready");
+        // The marker is written after both lines, so the stop always comes after them.
+        let script = "printf 'step 1'; printf warn >&2; : > \"$1\"; exec sleep 30";
+        let command = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, "fixture"]).arg(&ready);
+            command
+        };
+        let canceled = run_process_with_input_until(command(), "Fixture", 1024, Instant::now() + Duration::from_secs(20), None, &|| {
+            if ready.exists() {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(canceled.message, "fixture canceled");
+        assert_eq!((canceled.stdout.bytes.as_slice(), canceled.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+
+        // At the deadline instead. Once the child runs, the guard holds the wait loop until the
+        // marker says both lines were written, so a slow start cannot beat the deadline.
+        fs::remove_file(&ready).unwrap();
+        let start = Instant::now();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let deadlined = run_process_with_input_until(command(), "Fixture", 1024, start + Duration::from_secs(1), None, &|| {
+            if spawned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                while !ready.exists() && start.elapsed() < Duration::from_secs(30) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        }).err().unwrap();
+        assert!(deadlined.message.contains("timed out"), "{}", deadlined.message);
+        assert_eq!((deadlined.stdout.bytes.as_slice(), deadlined.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the 30 s sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_a_finished_process_output_when_stopped_while_draining() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        // The leader exits; a background sleep keeps both pipes open, so the drain is waiting.
+        let script = "printf out; printf err >&2; sleep 60 & printf %s \"$$\" > \"$1\"; exit 0";
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "fixture"]).arg(&pid_file);
+        let start = Instant::now();
+        // Cancel only once the leader is reaped (a zombie still answers signal 0): after exit.
+        let stopped = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_secs(30), None, &|| {
+            let reaped = fs::read_to_string(&pid_file).ok().and_then(|text| text.parse::<i32>().ok()).is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0);
+            if reaped { Err("fixture canceled".into()) } else { Ok(()) }
+        }).err().unwrap();
+        assert_eq!(stopped.message, "fixture canceled");
+        assert_eq!((stopped.stdout.bytes.as_slice(), stopped.stderr.bytes.as_slice()), (&b"out"[..], &b"err"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the background sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_obeys_its_absolute_deadline() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let start = Instant::now();
+        let error = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_millis(100), None, &|| Ok(())).err().unwrap();
+        assert!(error.message.contains("timed out"));
+        // Far below the 30 s sleep, with room for a loaded machine.
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1481,6 +2627,42 @@ mod tests {
         sleeper.args(["-c", "sleep 30"]);
         let err = run_process_with_input(sleeper, "sh", 1024, Duration::from_millis(200), None).err().unwrap();
         assert!(err.contains("timed out"));
+    }
+
+    #[test]
+    fn compare_lists_commits_and_files_against_a_base() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("a.txt"), "one\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Base"]);
+        let base = current_branch(&f.root).unwrap();
+        f.git(&["checkout", "-q", "-b", "feature"]);
+        fs::write(f.root.join("b.txt"), "b\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Add b"]);
+        fs::write(f.root.join("a.txt"), "two\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Change a"]);
+        let all = git_compare(&f.root, &base, None).unwrap();
+        assert_eq!(all.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Change a", "Add b"]);
+        assert_eq!(all.files.iter().map(|file| (file.path.as_str(), file.index.as_str())).collect::<Vec<_>>(), [("a.txt", "M"), ("b.txt", "A")]);
+        let one = git_compare(&f.root, &base, Some(&all.commits[1].hash)).unwrap();
+        assert_eq!(one.files.len(), 1);
+        assert!(git_compare_diff(&f.root, &base, Some(&all.commits[1].hash), "b.txt").unwrap().contains("+b"));
+        assert!(git_compare_diff(&f.root, &base, None, "a.txt").unwrap().contains("+two"));
+        assert!(git_compare(&f.root, "--output=x", None).is_err());
+        let base_commit = checked(run_git_inspecting(&f.root, &["rev-parse", &base], 8192, false).unwrap()).unwrap();
+        let base_hash = String::from_utf8_lossy(&base_commit.bytes).trim().to_string();
+        assert!(git_compare(&f.root, &base, Some(&base_hash)).is_err());
+        assert!(git_compare_diff(&f.root, &base, Some(&base_hash), "a.txt").is_err());
+        assert!(git_compare(&f.root, &base, Some("--help")).is_err());
+        assert!(git_compare_diff(&f.root, &base, None, "../outside.txt").is_err());
+        fs::write(f.root.join("[x].txt"), "literal\n").unwrap();
+        fs::write(f.root.join("x.txt"), "different\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Literal paths"]);
+        let literal = git_compare_diff(&f.root, &base, None, "[x].txt").unwrap();
+        assert!(literal.contains("+literal") && !literal.contains("+different"));
     }
 
     struct Fixture {
@@ -1543,6 +2725,30 @@ mod tests {
         assert!(image_data_url(&f.root, "notes.txt").is_err(), "not an image");
         assert!(image_data_url(&f.root, "../outside.png").is_err(), "outside the project");
         assert!(image_data_url(&f.root, "missing.png").is_err());
+    }
+
+    /// Round 11: a FIFO (or device) named like an image is refused before it is opened,
+    /// which would otherwise block the phone's request until a writer appeared.
+    #[cfg(unix)]
+    #[test]
+    fn fifos_named_like_images_or_documents_are_never_opened() {
+        let f = Fixture::new(false);
+        for name in ["x.png", "x.pdf"] {
+            let status = Command::new("mkfifo").arg(f.root.join(name)).status().unwrap();
+            assert!(status.success());
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let root = f.root.clone();
+        std::thread::spawn(move || {
+            let image = image_data_url(&root, "x.png");
+            let document = read_document_bytes(&root, "x.pdf");
+            let text = read_file(&root, "x.png".into());
+            let _ = done.send((image, document, text));
+        });
+        let (image, document, text) = finished.recv_timeout(std::time::Duration::from_secs(5)).expect("a FIFO blocked the read");
+        assert!(image.is_err());
+        assert!(document.is_err());
+        assert!(text.is_err());
     }
 
     #[test]
@@ -1969,6 +3175,24 @@ mod tests {
     }
 
     #[test]
+    fn worktree_status_rejects_truncated_git_output_as_clean() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("dirty.txt"), "unsaved").unwrap();
+        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        let full = checked(run_git(&f.root, &args, STATUS_LIMIT, false).unwrap()).unwrap();
+        assert_eq!(worktree_change_summary(&full), (1, false));
+        let truncated = checked(run_git(&f.root, &args, 1, false).unwrap()).unwrap();
+        assert!(truncated.truncated);
+        assert!(!worktree_change_summary(&truncated).1);
+        let empty = checked(run_git(&f.root, &args, 0, false).unwrap()).unwrap();
+        assert!(empty.truncated);
+        assert_eq!(worktree_change_summary(&empty), (0, false));
+        fs::remove_file(f.root.join("dirty.txt")).unwrap();
+        let clean = checked(run_git(&f.root, &args, STATUS_LIMIT, false).unwrap()).unwrap();
+        assert_eq!(worktree_change_summary(&clean), (0, true));
+    }
+
+    #[test]
     fn worktree_lifecycle_reports_state_and_removes_only_clean_checkouts() {
         let f = Fixture::new(true);
         fs::write(f.root.join("base.txt"), "base").unwrap();
@@ -2286,7 +3510,7 @@ mod tests {
             store
                 .db
                 .execute_batch(
-                    "ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
+                    "DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
                 )
                 .unwrap();
         }
@@ -2384,7 +3608,7 @@ mod tests {
                         .unwrap();
                     store.resume(&yo_task.id, "nested-resume").unwrap();
                     if old_version == 3 {
-                        store.db.execute_batch("ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
+                        store.db.execute_batch("DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
                     } else {
                         // Match an installed v4 build: New is already a task,
                         // while its nested Yo checkout remains a project.
@@ -2397,7 +3621,7 @@ mod tests {
                             .unwrap();
                         store
                             .db
-                            .execute_batch("ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
+                            .execute_batch("DROP INDEX IF EXISTS sessions_active_goal; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
                             .unwrap();
                         store.db.pragma_update(None, "user_version", 4).unwrap();
                     }
@@ -2474,4 +3698,37 @@ mod tests {
         ]);
         assert!(legacy_worktree_parent(&unrelated, std::slice::from_ref(&fixture.root)).is_none());
     }
+
+    #[test]
+    fn program_config_keys_cover_drivers_signing_and_transports() {
+        let listing = b"core.bare\nfalse\0filter.lfs.process\ngit-lfs\0diff.pdf.textconv\npdftotext\0diff.external\nx\0merge.ours.driver\ntrue\0gpg.program\ngpg2\0gpg.ssh.program\nx\0core.sshcommand\nssh\0core.fsmonitor\n./hook\0credential.helper\nstore\0credential.https://h.helper\nx\0includeif.gitdir:/x.path\ny\0remote.origin.url\next::sh -c x\0remote.up.url\nhttps://h/x\0user.name\nme\0";
+        assert_eq!(
+            program_config_keys(listing),
+            ["core.fsmonitor", "core.sshcommand", "credential.helper", "credential.https://h.helper", "diff.external", "diff.pdf.textconv", "filter.lfs.process", "gpg.program", "gpg.ssh.program", "includeif.gitdir:/x.path", "merge.ours.driver", "remote.origin.url"]
+        );
+    }
+
+
+    #[test]
+    fn the_allowlist_takes_only_keys_known_to_run_nothing() {
+        let listing = b"core.repositoryformatversion\n0\0core.filemode\ntrue\0core.hookspath\n.husky\0remote.origin.url\ngit@github.com:o/r.git\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0branch.release-0.3.18.remote\norigin\0branch.feat/x.pushremote\nhttps://github.com/o/r.git\0branch.main.merge\nrefs/heads/main\0user.email\na@b\0commit.gpgsign\nfalse\0submodule.lib.url\nhttps://h/lib\0lfs.repositoryformatversion\n0\0gc.auto\n0\0";
+        assert!(program_config_keys(listing).is_empty(), "{:?}", program_config_keys(listing));
+        let listing = b"url.ext::sh -c touch% x.insteadof\nhttps://e/\0url.ext::y.pushinsteadof\nhttps://e/\0protocol.allow\nalways\0gpg.ssh.defaultkeycommand\nx\0core.alternaterefscommand\nx\0remote.a.url\ncodecommit::us-east-1://r\0remote.b.url\nevil://h/r\0remote.c.url\n-oProxyCommand=x\0branch.m.remote\next::sh\0submodule.s.update\n!sh\0remote.d.vcs\nx\0core.editor\nx\0commit.gpgsign\nsometimes\0";
+        assert_eq!(
+            program_config_keys(listing),
+            ["branch.m.remote", "commit.gpgsign", "core.alternaterefscommand", "core.editor", "gpg.ssh.defaultkeycommand", "protocol.allow", "remote.a.url", "remote.b.url", "remote.c.url", "remote.d.vcs", "submodule.s.update", "url.ext::sh -c touch% x.insteadof", "url.ext::y.pushinsteadof"]
+        );
+        assert!(plain_remote_url("ssh://[::1]/repo") && plain_remote_url("HTTPS://h/r") && plain_remote_url("git@github.com:o/r.git") && plain_remote_url("host:repo"));
+        assert!(!plain_remote_url("ext::sh") && !plain_remote_url("foo::bar") && !plain_remote_url("hg://h/r"));
+        // Round 7: a local-path or file:// remote runs the target repository's receive hooks.
+        for local in ["/srv/git/r.git", "../lib", "./x", "r.git", "file:///srv/r.git", "FILE://h/r", "C:\\repo", "C:/repo", "a/b:c", ""] {
+            assert!(!plain_remote_url(local), "{local}");
+        }
+        assert!(plain_remote_name("origin") && plain_remote_name("up-stream") && plain_remote_name("https://h/r"));
+        for local in [".", "..", "../x", "/srv/r", "a/b", "file:///r", "-x", ""] {
+            assert!(!plain_remote_name(local), "{local}");
+        }
+        assert_eq!(program_config_keys(b"submodule.lib.url\n../lib\0remote.o.url\n/srv/r\0remote.o.pushurl\nfile:///r\0branch.m.remote\n.\0"), ["branch.m.remote", "remote.o.pushurl", "remote.o.url", "submodule.lib.url"]);
+    }
+
 }

@@ -43,8 +43,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
   let bots: Bot[] = [], presets: Config[] = [], tickets: Ticket[] = [];
   let selected = '', busy = false, loading = true, error = '', feedback = '', importText = '';
   let preview: Preview | null = null, inspected: unknown = null;
-  let confirm: { message: string; action: () => Promise<void> } | null = null;
+  let confirm: { message: string; action: () => Promise<void>; isContinuation: boolean } | null = null;
   let taskKey = crypto.randomUUID();
+  let draftObjective = '', draftDispatchMode: 'coordinated' | 'direct' = 'coordinated';
   // Persist the user's editable preset draft across asynchronous list refreshes.
   let draftPresetName = '', draftPresetTemplate = '';
   let rejectingTicket = '', inspectedTicket = '';
@@ -161,11 +162,14 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
       '</select></label></div><button class="primary-button" type="submit"' +
       (chosen.enabled ? ' disabled' : '') + '>Save preset</button></form>' +
       '<p>Policy revision ' + chosen.policyRevision + ' · Native read-only permission until separately authorized.</p>' +
-      '<form data-sa-form="run"><label>Task objective<textarea name="objective" rows="3" maxlength="16000" required></textarea></label>' +
+      '<form data-sa-form="run"><label>Task objective<textarea name="objective" rows="3" maxlength="16000" required>' +
+      safe(draftObjective) + '</textarea></label>' +
       '<label>Dispatch<select name="mode"><option value="coordinated">Coordinator, then worker</option>' +
-      '<option value="direct">Worker directly</option></select></label>' +
-      '<button class="primary-button" type="submit"' + (chosen.enabled ? '' : ' disabled') +
-      '>Dispatch manually</button></form>' +
+      '<option value="direct"' + (draftDispatchMode === 'direct' ? ' selected' : '') + '>Worker directly</option></select></label>' +
+      '<div class="sa-actions"><button class="primary-button" type="submit"' + (chosen.enabled ? '' : ' disabled') +
+      '>Dispatch manually</button><button type="submit" data-sa-continue-worker' +
+      (chosen.enabled ? '' : ' disabled') + (draftDispatchMode === 'direct' ? ' hidden' : '') +
+      '>Start with one automatic worker</button></div></form>' +
       '<div class="sa-title"><h4>Tickets</h4><button type="button" data-sa-refresh>Refresh</button></div>' +
       '<ul class="sa-tickets">' + (tickets.map(ticket =>
         '<li><div><strong>' + safe(ticket.objective) + '</strong><small>' + safe(ticket.state) +
@@ -185,7 +189,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
           '<button type="button" data-sa-reject-cancel>Cancel</button></div></form>' : '') +
         details + sourcePanel + '</section>' : '';
     host.innerHTML = '<div class="sa-ui">' +
-      '<p class="sa-intro">Native SuperAgent uses existing bots. Imported presets stay Off, and all task execution is manual.</p>' +
+      '<p class="sa-intro">Native SuperAgent uses existing bots. Imported presets stay Off. Dispatch is manual by default; a single read-only worker continuation can be authorized per task.</p>' +
       (loading ? '<p role="status">Loading orchestrations…</p>' : '') +
       (error ? '<p role="alert" class="sa-error">' + safe(error) + '</p>' : '') +
       (feedback ? '<p role="status" class="sa-feedback">' + safe(feedback) + '</p>' : '') +
@@ -209,7 +213,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
       '<option value="">Choose bot</option>' + choices + '</select></label>' +
       '<label>Worker<select name="workerBotId" required><option value="">Choose bot</option>' +
       choices + '</select></label></div><button class="primary-button" type="submit"' +
-      (bots.length < 2 ? ' disabled' : '') + '>Create disabled preset</button></form></section>' +
+      (loading || bots.length < 2 ? ' disabled' : '') + '>Create disabled preset</button></form></section>' +
       active +
       '<section class="sa-pane"><h3>Portable configuration</h3>' +
       '<p>Configuration only: no credentials, memories, conversations, approvals or live tasks.</p>' +
@@ -221,7 +225,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
         preview.unchanged.length + ' unchanged. Imported presets will be disabled.</p>' +
         '<button class="primary-button" type="button" data-sa-import>Confirm import</button>' : '') +
       '</section></div>';
-    host.setAttribute('aria-busy', String(busy));
+    host.setAttribute('aria-busy', String(busy || loading));
   }
   async function refreshTicketDetails(): Promise<void> {
     const id = inspectedTicket;
@@ -284,14 +288,21 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
     try { await action(); } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
     finally { busy = false; render(); }
   }
-  function ask(message: string, action: () => Promise<void>): void {
-    confirm = { message, action }; render();
+  function ask(message: string, action: () => Promise<void>, isContinuation = false): void {
+    confirm = { message, action, isContinuation }; render();
     host.querySelector<HTMLButtonElement>('[data-sa-cancel]')?.focus();
   }
   // Templates populate editable names only; no bot, tool or task is selected.
   host.addEventListener('change', event => {
     const target = event.target;
-    if (!(target instanceof HTMLSelectElement) || !target.hasAttribute('data-sa-template')) return;
+    if (!(target instanceof HTMLSelectElement)) return;
+    if (target.name === 'mode' && target.form?.dataset.saForm === 'run') {
+      draftDispatchMode = target.value === 'direct' ? 'direct' : 'coordinated';
+      const continuation = target.form.querySelector<HTMLButtonElement>('[data-sa-continue-worker]');
+      if (continuation) continuation.hidden = draftDispatchMode === 'direct';
+      return;
+    }
+    if (!target.hasAttribute('data-sa-template')) return;
     draftPresetTemplate = target.value;
     draftPresetName = target.value;
     const field = target.form?.querySelector<HTMLInputElement>('input[name="name"]');
@@ -303,6 +314,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
         target.closest<HTMLFormElement>('form[data-sa-form="create"]')) {
       draftPresetName = target.value;
     }
+    if (target instanceof HTMLTextAreaElement && target.name === 'objective' &&
+        target.form?.dataset.saForm === 'run') {
+      draftObjective = target.value;
+    }
     if (target instanceof HTMLTextAreaElement && target.hasAttribute('data-sa-manifest')) {
       importText = target.value; preview = null; inspected = null;
     }
@@ -310,15 +325,23 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
   host.addEventListener('click', event => {
     const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button') : null;
     if (!target || !host.contains(target) || target.disabled) return;
-    if (target.hasAttribute('data-sa-cancel')) { confirm = null; render(); return; }
+    if (target.hasAttribute('data-sa-cancel')) {
+      const returnToContinuation = confirm?.isContinuation;
+      confirm = null; render();
+      if (returnToContinuation) host.querySelector<HTMLButtonElement>('[data-sa-continue-worker]')?.focus();
+      return;
+    }
     if (target.hasAttribute('data-sa-confirm')) {
       const action = confirm?.action; confirm = null; if (action) void work(action);
       return;
     }
+    // Only the confirmation controls can act while a continuation request is pending.
+    if (confirm?.isContinuation) { event.preventDefault(); return; }
     if (target.dataset.saSelect) {
       if (busy || loading || selected === target.dataset.saSelect) return;
       const next = target.dataset.saSelect;
       selected = next;
+      draftObjective = ''; draftDispatchMode = 'coordinated';
       tickets = [];
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
@@ -439,6 +462,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !host.contains(form)) return;
     event.preventDefault();
+    if (confirm?.isContinuation) return;
     const data = new FormData(form);
     if (form.dataset.saForm === 'thread-link') {
       const ticketId = inspectedTicket;
@@ -479,6 +503,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
       });
     }
     if (form.dataset.saForm === 'create') {
+      if (loading) return;
       const input = { name:String(data.get('name') ?? '').trim(),
         coordinatorBotId:String(data.get('coordinatorBotId') ?? ''),
         workerBotId:String(data.get('workerBotId') ?? '') };
@@ -487,7 +512,14 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
           input.coordinatorBotId === input.workerBotId) throw new Error('Choose two different existing bots.');
         const created = await call<Config>('superagent_create',{ input });
         draftPresetName = ''; draftPresetTemplate = '';
-        selected = created.id; await reload();
+        selected = created.id;
+        await reload();
+        // The create response is authoritative. A list read may briefly lag it;
+        // keep the newly created disabled preset selected until a fresh read.
+        if (!presets.some(config => config.id === created.id)) {
+          presets = [{ ...created, enabled: false }, ...presets];
+          selected = created.id;
+        }
       });
     }
     if (form.dataset.saForm === 'reject') {
@@ -503,11 +535,28 @@ export function mountSuperagent(host: HTMLElement, call: Call): void {
       const selectedConfig = current(), objective = String(data.get('objective') ?? '').trim();
       const command = data.get('mode') === 'direct' ? 'superagent_submit' : 'superagent_submit_coordinated';
       if (!selectedConfig?.enabled || !objective) return;
-      const key = taskKey;
-      void work(async () => {
-        await call(command,{ orchestrationId:selectedConfig.id, objective, requestKey:key });
-        taskKey = crypto.randomUUID(); await reload();
-      });
+      const continueWorker = event instanceof SubmitEvent &&
+        event.submitter?.hasAttribute('data-sa-continue-worker') === true;
+      if (continueWorker && command !== 'superagent_submit_coordinated') return;
+      const key = taskKey, orchestrationId = selectedConfig.id, policyRevision = selectedConfig.policyRevision;
+      const args = { orchestrationId, objective, requestKey:key };
+      const dispatch = async () => {
+        if (continueWorker && (current()?.id !== orchestrationId || !current()?.enabled ||
+            current()?.policyRevision !== policyRevision)) {
+          throw new Error('The preset changed. Review the selected preset and authorize continuation again.');
+        }
+        await call(command, continueWorker ? { ...args, continueWorker:true } : args);
+        taskKey = crypto.randomUUID(); draftObjective = ''; draftDispatchMode = 'coordinated';
+        await reload();
+      };
+      if (continueWorker) {
+        ask('Start ' + botName(selectedConfig.coordinatorBotId) + ' as coordinator and allow ' +
+          botName(selectedConfig.workerBotId) + ' to continue automatically once, after a valid plan? ' +
+          'The worker is read-only: no write actions are authorized and final evidence still requires your approval.',
+          dispatch, true);
+      } else {
+        void work(dispatch);
+      }
     }
   });
   render();

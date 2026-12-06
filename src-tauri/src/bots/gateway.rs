@@ -43,6 +43,18 @@ fn pending() -> &'static Pending {
     PENDING.get_or_init(Default::default)
 }
 
+/// Clears only approvals invalidated by a pooled account switch.
+pub(crate) fn approvals_withdrawn(session_id: &str, request_ids: &[String]) {
+    if let Ok(mut map) = pending().lock() {
+        if let Some(list) = map.get_mut(session_id) {
+            list.retain(|(id, _)| !request_ids.contains(id));
+            if list.is_empty() {
+                map.remove(session_id);
+            }
+        }
+    }
+}
+
 /// What an inbound text asks for, before it is treated as a message to the agent.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
@@ -193,6 +205,38 @@ fn image_attachments(image_ids: &[String]) -> Value {
     json!(image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Attached image"})).collect::<Vec<_>>())
 }
 
+/// Team workers run with full access, so a bot thread that leads a team takes no turn (started
+/// or queued) unless the bot itself is set to Full access; any allowed chat sender drives it.
+pub(crate) const TEAM_NEEDS_FULL_BOT: &str = "This bot's thread leads a team, and team workers run with full access; set the bot to Full access to use a team.";
+
+fn allow_team_turn(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
+    if bot.mode == "full" {
+        return Ok(());
+    }
+    let leads_team = crate::architect::leads_team(store, session_id)?;
+    if leads_team { Err(TEAM_NEEDS_FULL_BOT.into()) } else { Ok(()) }
+}
+
+/// Re-checks [`allow_team_turn`] under the lock that reads the team: a team saved since the early
+/// check must not start its full-access workers from a bot that is not Full. The store lock is not
+/// held through the launch, which awaits. Passing here means no team is saved, so the turn launches
+/// as a plain task; a team saved after this point is refused by that launch's own admission check
+/// (`architect::validate_admission`: "Start this task using its architect team controls.").
+pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str) -> Result<(bool, Option<super::shared_channels::Running>)> {
+    // Both checks run before the promotion, so a refusal or an unreadable team leaves the bot
+    // message or channel assignment queued and only the remembered images need clearing.
+    let is_team = allow_team_turn(store, bot, session_id).and_then(|()| crate::architect::load(store, session_id));
+    let is_team = match is_team {
+        Ok(team) => team.is_some(),
+        Err(error) => {
+            super::failover::clear_images(session_id);
+            return Err(error);
+        }
+    };
+    // The bot message or channel assignment this turn carries is now the one running.
+    Ok((is_team, super::shared_channels::promote_taken(store, session_id, text)))
+}
+
 async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Option<Vec<String>>, sender_id: &str, force_queue: bool) -> Result<()> {
     if crate::feature_controls::get().bots_paused {
         return Err("All bots are paused in Settings > Feature controls.".into());
@@ -202,6 +246,7 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
     if image_ids.len() > 4 {
         return Err("Attach up to four images per message.".into());
     }
+    allow_team_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id)?;
     let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(session_id);
     let team_busy = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -218,18 +263,17 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
         {
             return Ok(());
         }
-        message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, session_id, &text, &image_attachments(&image_ids))?;
+        {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            allow_team_turn(&store, bot, session_id)?;
+            message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+        }
         let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
         return Ok(());
     }
     super::failover::remember_images(session_id, &image_ids);
     super::failover::before_turn(app, bot, session_id);
-    let (is_team, request) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        // The bot message or channel assignment this turn carries is now the one running.
-        let request = super::shared_channels::promote_taken(&store, session_id, &text);
-        (crate::architect::load(&store, session_id)?.is_some(), request)
-    };
+    let (is_team, request) = claim_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text)?;
     let launched = if is_team {
         crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
     } else {
@@ -275,6 +319,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let bot = super::get(&store, &inbound.bot_id)?;
         if inbound.channel_id == crate::superagent::CHANNEL {
+            crate::superagent::require_open_desktop(app)?;
             crate::superagent::guard_gateway_inbound(
                 &store, &bot.id, &inbound.thread, &inbound.sender_id, inbound.trusted,
             )?;
@@ -313,7 +358,12 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             return Ok(session_id);
         }
         Command::Approve(approved, always) => {
-            answer_approval(app, &bot, &session_id, approved, always).await?;
+            if let Err(error) = answer_approval(app, &bot, &session_id, approved, always).await {
+                if error == TEAM_NEEDS_FULL_BOT && inbound.channel_id != crate::superagent::CHANNEL {
+                    reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+                }
+                return Err(error);
+            }
             return Ok(session_id);
         }
         Command::Message => {}
@@ -341,6 +391,9 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     };
     if let Err(error) = start_or_queue(app, &bot, &session_id, turn, inbound.image_ids, &inbound.sender_id, force_queue).await {
         unbrief(app, &session_id, briefed, bot.memory_version);
+        if error == TEAM_NEEDS_FULL_BOT && inbound.channel_id != crate::superagent::CHANNEL {
+            reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+        }
         return Err(error);
     }
     let _ = app.emit("bots-changed", ());
@@ -393,12 +446,29 @@ pub(crate) fn turn_ended(session_id: &str) {
     }
 }
 
+/// Consume native callbacks before normal Council, failover and delivery.
+pub(crate) fn settle_native_turn(store: &Store, session_id: &str, successful: bool) -> Result<bool> {
+    if !crate::superagent::native_session_owned(store, session_id)? {
+        return Ok(false);
+    }
+    let text = latest_reply(store, session_id)?;
+    let text = if text.is_empty() && !successful {
+        "I couldn't finish that. Check PandaCode for details.".to_owned()
+    } else { text };
+    // A replay or an unauthorized late result still belongs to the native lane.
+    crate::superagent::on_run_finished(store, session_id, successful, &text)?;
+    Ok(true)
+}
+
 /// Returns false while the turn's work is still underway on a backup model or on hold, so
 /// channel and bot-to-bot deliveries stay linked until that work really ends.
 pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) -> bool {
     let state = app.state::<AppState>();
     let found = {
-        let Ok(store) = state.store.lock() else { return true };
+        let Ok(store) = state.store.lock() else { return false };
+        if !matches!(crate::superagent::native_session_owned(&store, session_id), Ok(false)) {
+            return false;
+        }
         match owner_of(&store, session_id) {
             Ok(Some((bot, thread))) => Some((bot, thread, latest_reply(&store, session_id).unwrap_or_default())),
             _ => None,
@@ -422,17 +492,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let settled = held.is_none();
     let text = held.unwrap_or(text);
     let text = if text.is_empty() && !successful { "I couldn't finish that. Check PandaCode for details.".to_owned() } else { text };
-    if thread.channel_id == crate::superagent::CHANNEL {
-        // Internal task results are retained by the native ticket gate, never sent
-        // as an external channel reply or an ambient bot notification.
-        if settled {
-            if let Ok(store) = state.store.lock() {
-                if let Err(error) = crate::superagent::on_run_finished(&store, session_id, successful, &text) {
-                    eprintln!("SuperAgent settlement failed: {error}");
-                }
-            }
-        }
-    } else if thread.channel_id == "schedule" {
+    if thread.channel_id == "schedule" {
         if text.trim() == NOTHING || text.trim().is_empty() {
             if let Ok(store) = state.store.lock() {
                 let _ = super::log(&store, &bot.id, "scheduled", "Nothing to report", json!({}));
@@ -450,21 +510,35 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     // Send the next queued message natively, so bot threads keep moving without the window.
     // A failed run holds the queue until the next turn ends cleanly.
     let next = if should_drain_queue(&thread.channel_id, successful) {
-        state.store.lock().ok().and_then(|store| message_queue::list(&store, Some(session_id)).ok())
-            .and_then(|queue| queue.into_iter().next())
-    } else { None };
-    let taken = next.and_then(|entry| state.store.lock().ok().and_then(|store| {
-        let entry = message_queue::take(&store, &entry.id).ok()?;
-        let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
-        Some((entry, delivery))
-    }));
+        state.store.lock().map_err(|e| e.to_string()).and_then(|store| {
+            let Some(entry) = next_queued(&store, &bot, session_id)? else { return Ok(None) };
+            let entry = message_queue::take(&store, &entry.id)?;
+            let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
+            Ok(Some((entry, delivery)))
+        })
+    } else { Ok(None) };
+    if next.as_ref().is_err_and(|error| error == TEAM_NEEDS_FULL_BOT) {
+        if thread.channel_id == "schedule" {
+            notify(app, &bot, TEAM_NEEDS_FULL_BOT).await;
+        } else {
+            reply(app, &bot, &thread.channel_id, &thread.external_id, TEAM_NEEDS_FULL_BOT).await;
+        }
+        if let Ok(store) = state.store.lock() {
+            let _ = super::log(&store, &bot.id, "error", TEAM_NEEDS_FULL_BOT, json!({"sessionId": session_id}));
+        }
+    }
+    let taken = next.ok().flatten();
     if let Some((entry, delivery)) = taken {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
         super::failover::before_turn(app, &bot, session_id);
         let (context, image_ids) = queued_prompt(&entry.attachments);
         super::failover::remember_images(session_id, &image_ids);
         // Queued Team messages must use the native Architect admission path.
         let team = state.store.lock().map_err(|e| e.to_string())
-            .and_then(|store| super::team_state(&store, session_id));
+            .and_then(|store| {
+                allow_team_turn(&store, &bot, session_id)?;
+                super::team_state(&store, session_id)
+            });
         let prompt = format!("{}{context}", entry.text);
         let launched = match team {
             Ok(Some(_)) => crate::architect::architect_start_in_project(
@@ -520,6 +594,12 @@ fn should_drain_queue(channel_id: &str, successful: bool) -> bool {
     successful && channel_id != crate::superagent::CHANNEL
 }
 
+fn next_queued(store: &Store, bot: &Bot, session_id: &str) -> Result<Option<message_queue::QueuedMessage>> {
+    let Some(entry) = message_queue::list(store, Some(session_id))?.into_iter().next() else { return Ok(None) };
+    allow_team_turn(store, bot, session_id)?;
+    Ok(Some(entry))
+}
+
 /// Prompt text and image ids for queued attachments, as the window's composer builds them.
 /// Serve's native queue drain (headless.rs) reuses it for non-bot tasks.
 pub(crate) fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
@@ -547,19 +627,29 @@ async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, appr
     Ok(())
 }
 
-pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str) {
+pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
     let state = app.state::<AppState>();
-    let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
-    let Some((bot, thread)) = found else { return };
-    // No ambient bot approval rule can expand a SuperAgent read-only mandate.
-    if thread.channel_id == crate::superagent::CHANNEL {
-        if let Err(error) = answer(app, session_id, request_id, false).await {
-            eprintln!("SuperAgent approval denial failed: {error}");
+    let route = {
+        state.store.lock().map_err(|error| error.to_string()).and_then(|store| {
+            if crate::superagent::native_session_owned(&store, session_id)? {
+                Ok(None)
+            } else {
+                owner_of(&store, session_id).map(Some)
+            }
+        })
+    };
+    let (bot, thread) = match route {
+        Ok(Some(Some(owner))) => owner,
+        Ok(Some(None)) => return,
+        // A missing or unverified native policy cannot fall back to ambient approval.
+        Ok(None) | Err(_) => {
+            if let Err(error) = answer(app, session_id, request_id, false).await {
+                eprintln!("SuperAgent approval denial failed: {error}");
+            }
+            return;
         }
-        return;
-    }
-    // Allow rules answer without asking; deny rules refuse.
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok());
+    };
+    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
     match decision {
         Some(guard::Decision::Allow) => {
             let _ = answer(app, session_id, request_id, true).await;
@@ -583,7 +673,12 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     if let Ok(store) = state.store.lock() {
         let _ = super::log(&store, &bot.id, "approval", &format!("Asked: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
     }
-    let message = format!("Approval needed: {}\nReply yes, no, or always (allow this kind of action from now on).", text.chars().take(600).collect::<String>());
+    let choices = if crate::providers::is_plan_exit_approval(request_id) {
+        "Reply yes or no."
+    } else {
+        "Reply yes, no, or always (allow this kind of action from now on)."
+    };
+    let message = format!("Approval needed: {}\n{choices}", text.chars().take(600).collect::<String>());
     match thread.channel_id.as_str() {
         super::DESKTOP => {}
         "schedule" => notify(app, &bot, &message).await,
@@ -592,7 +687,24 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let _ = app.emit("bots-changed", ());
 }
 
+/// Plan exits always require a human decision. An Allow rule also asks when
+/// the harness only offers lasting permission.
+fn rule_decision(decision: guard::Decision, lasting_only: bool, request_id: &str) -> guard::Decision {
+    if crate::providers::is_plan_exit_approval(request_id) {
+        return guard::Decision::Ask;
+    }
+    match decision {
+        guard::Decision::Allow if lasting_only => guard::Decision::Ask,
+        decision => decision,
+    }
+}
+
+fn allow_approval(store: &Store, bot: &Bot, session_id: &str, approved: bool) -> Result<()> {
+    if approved { allow_team_turn(store, bot, session_id) } else { Ok(()) }
+}
+
 async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    allow_approval(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, approved)?;
     // Requests answered in the desktop app meanwhile are gone; skip to the oldest live one.
     loop {
         let next = pending().lock().map_err(|e| e.to_string())?.get_mut(session_id).and_then(|list| (!list.is_empty()).then(|| list.remove(0)));
@@ -600,6 +712,7 @@ async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, ap
         if answer(app, session_id, &request_id, approved).await.is_err() {
             continue;
         }
+        let always = always && !crate::providers::is_plan_exit_approval(&request_id);
         if always && approved {
             let state = app.state::<AppState>();
             let added = state.store.lock().map_err(|e| e.to_string()).and_then(|store| guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow"));
@@ -658,6 +771,57 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_team_leading_thread_takes_turns_only_on_a_full_access_bot() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-team-gate-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = super::super::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let mut bot = super::super::create(&store, &input, &root).unwrap();
+        let (session, _) = super::super::thread_session(&store, &bot, "telegram", "chat-1", "Scout · Ana").unwrap();
+        assert!(allow_team_turn(&store, &bot, &session).is_ok(), "no team: unchanged");
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&session]).unwrap();
+        for mode in ["ask", "auto", "review", "plan"] {
+            bot.mode = mode.into();
+            assert_eq!(allow_team_turn(&store, &bot, &session), Err(TEAM_NEEDS_FULL_BOT.into()), "{mode}");
+        }
+        bot.mode = "full".into();
+        assert!(allow_team_turn(&store, &bot, &session).is_ok());
+        // Checked before a turn is started or queued, so nothing runs for a refused message.
+        let source = include_str!("gateway.rs");
+        let start = &source[source.find("async fn start_or_queue(").unwrap()..];
+        let gate = start.find("allow_team_turn(").unwrap();
+        assert!(gate < start.find("message_queue::add(").unwrap() && gate < start.find("architect_start_in_project(").unwrap());
+        // A chat reply approving a pending request is gated too; a denial is not.
+        bot.mode = "ask".into();
+        assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));
+        assert!(allow_approval(&store, &bot, &session, false).is_ok());
+        let answering = &source[source.find("async fn answer_approval(").unwrap()..];
+        assert!(answering.find("allow_approval(").unwrap() < answering.find("answer(app").unwrap());
+        // A queued message the gate holds is not sent; its sender is told once, at the turn end.
+        bot.mode = "ask".into();
+        assert!(next_queued(&store, &bot, &session).unwrap().is_none(), "nothing queued: nothing to tell");
+        let queued = message_queue::add(&store, &session, "next step", &json!([])).unwrap();
+        assert_eq!(next_queued(&store, &bot, &session).unwrap_err(), TEAM_NEEDS_FULL_BOT);
+        bot.mode = "full".into();
+        assert_eq!(next_queued(&store, &bot, &session).unwrap().unwrap().id, queued.id);
+        let finished = &source[source.find("pub(crate) async fn run_finished(").unwrap()..];
+        assert!(finished.contains("is_err_and(|error| error == TEAM_NEEDS_FULL_BOT)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allow_rules_never_grant_a_lasting_permission() {
+        use guard::Decision::{Allow, Ask, Deny};
+        assert!(matches!(rule_decision(Allow, false, "ordinary"), Allow));
+        assert!(matches!(rule_decision(Allow, true, "ordinary"), Ask));
+        assert!(matches!(rule_decision(Deny, true, "ordinary"), Deny));
+        assert!(matches!(rule_decision(Ask, true, "ordinary"), Ask));
+        let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
+        assert!(matches!(rule_decision(Allow, false, &plan_exit), Ask));
+        assert!(matches!(rule_decision(Deny, false, &plan_exit), Ask));
+    }
 
     #[test]
     fn native_superagent_gateway_rejects_bot_wide_commands_and_approval_escalation() {

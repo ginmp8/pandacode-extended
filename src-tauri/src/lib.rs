@@ -171,7 +171,7 @@ impl RunningAgent {
         // Approval cards and ambient bot rules are not task-scoped grants.
         // Recheck durable ownership at the shared native response boundary,
         // including detached or revoked Assignments. Explicit denial is safe.
-        if approved && superagent::read_only_policy(&store, session_id)?.is_some() {
+        if approved && superagent::native_session_owned(&store, session_id)? {
             return Err("policy_unsupported: SuperAgent read-only assignments cannot approve provider effects.".into());
         }
         self.send(RunInput::Approval {
@@ -1824,7 +1824,10 @@ fn prepare_task_run_in_project(
     let mut prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
     if let Some(suffix)=worker_skill_suffix { prompt.push_str(&suffix); }
     let superagent_policy = superagent::read_only_policy(&store, &session_id).map_err(restore)?;
-    let superagent_session = superagent_policy.is_some();
+    let superagent_session = superagent::native_session_owned(&store, &session_id).map_err(restore)?;
+    if superagent_session != superagent_policy.is_some() {
+        return Err("policy_unsupported: native SuperAgent ownership has no matching provider policy.".into());
+    }
     let reviewer_policy = match superagent_policy {
         Some(policy) => Some(policy),
         None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,

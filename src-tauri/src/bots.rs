@@ -1457,6 +1457,27 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful:
     let app = app.clone();
     let session_id = session_id.to_owned();
     tauri::async_runtime::spawn(async move {
+        // Native Tickets own their callback before ordinary Channel Council,
+        // failover, bot activity and shared-channel delivery are considered.
+        let native = {
+            let state = app.state::<AppState>();
+            let Ok(store) = state.store.lock() else { return };
+            gateway::settle_native_turn(&store, &session_id, successful)
+        };
+        match native {
+            Ok(false) => {}
+            Ok(true) => {
+                gateway::turn_ended(&session_id);
+                if successful { failover::completed(&session_id); }
+                else { failover::cancel(&session_id); }
+                let _ = app.emit("bots-changed", ());
+                return;
+            }
+            Err(_) => {
+                eprintln!("Native callback ownership or settlement could not be verified.");
+                return;
+            }
+        }
         let gate = app.state::<AppState>().store.lock().ok()
             .and_then(|store| channel_council_outcome(&store, &session_id).ok())
             .unwrap_or(ChannelCouncilOutcome::Waiting);

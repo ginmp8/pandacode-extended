@@ -5042,6 +5042,15 @@ fn worker_attempt_budget_current(store: &Store, ticket_id: &str, coordinator_id:
     Ok(attempts > 0 && attempts <= limit)
 }
 
+/// Durable task ownership is independent of the current provider permission mode.
+pub(crate) fn native_session_owned(store: &Store, session_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments WHERE session_id=?1)
+            OR EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND channel_id=?2)",
+        params![session_id, CHANNEL], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 /// Only the active, user-admitted read-only assignment is allowed to run.
 /// Leverages the existing provider-level Council isolation (native plan,
 /// tool-host removal, external MCP checks and permission denial), not a prompt.
@@ -5296,7 +5305,7 @@ fn with_prepared_provider_authority<T>(
 /// A settled, revoked or detached task also fails; ordinary cloud sessions
 /// retain the original attach behavior.
 pub(crate) fn guard_cloud_attach(store: &Store, session_id: &str) -> Result<()> {
-    if read_only_policy(store, session_id)?.is_some() {
+    if native_session_owned(store, session_id)? {
         return Err("policy_unsupported: SuperAgent task cannot attach through an unrestricted cloud provider.".into());
     }
     Ok(())
@@ -5370,9 +5379,14 @@ pub(crate) fn guard_dispatch_origin(
     if native_superagent_dispatch {
         require_desktop_execution()?;
     }
-    let task_owned = read_only_policy(store, session_id)?.is_some();
+    let task_owned = native_session_owned(store, session_id)?;
     if task_owned != native_superagent_dispatch {
         return Err("policy_unsupported: SuperAgent session requires its native assignment dispatch route.".into());
+    }
+    // Ownership does not itself authorize launch. The existing read-only
+    // provider boundary remains mandatory until a separate scoped mode exists.
+    if task_owned && read_only_policy(store, session_id)?.is_none() {
+        return Err("policy_unsupported: native SuperAgent dispatch has no enforced provider policy.".into());
     }
     Ok(())
 }
@@ -10084,7 +10098,9 @@ mod tests {
         let initial = headless_dispatch::initial_manual_request(&store, &ticket.id).unwrap().unwrap();
         prepare_initial_coordinator(&mut store, &initial, false).unwrap();
         let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
-        assert!(on_run_finished(&store, &session, true, "Inspect the tests").unwrap());
+        store.message(&session, "user", "Inspect checkout").unwrap();
+        store.message(&session, "assistant", "Inspect the tests").unwrap();
+        assert!(crate::bots::gateway::settle_native_turn(&store, &session, true).unwrap());
         assert!(!on_run_finished(&store, &session, true, "Duplicate callback").unwrap());
         let queued = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(queued.state, "queued");
@@ -17268,6 +17284,42 @@ mod tests {
         assert_eq!(before, after, "rejected deliveries must not create bot conversations");
         stop(&store, &ticket.id).unwrap();
         assert!(guard_gateway_inbound(&store, "worker", &thread, "local-user", true).is_err());
+    }
+
+    #[test]
+    fn native_callback_route_survives_detached_or_remapped_bot_thread() {
+        for remap in [false, true] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Inspect scoped checkout", "callback-routing", false,
+            ).unwrap();
+            assert!(started);
+            let sid = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            assert!(native_session_owned(&store, &sid).unwrap());
+            store.message(&sid, "user", "Inspect").unwrap();
+            store.message(&sid, "assistant", "Private scoped result").unwrap();
+            if remap {
+                store.db.execute(
+                    "UPDATE bot_threads SET channel_id='telegram',external_id='unrelated-chat' WHERE session_id=?1",
+                    [&sid],
+                ).unwrap();
+            } else {
+                store.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&sid]).unwrap();
+            }
+            assert!(native_session_owned(&store, &sid).unwrap());
+            assert!(crate::bots::gateway::settle_native_turn(&store, &sid, true).unwrap());
+            let blocked = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(blocked.state, "blocked");
+            assert!(accept(&store, &ticket.id, blocked.revision).is_err());
+            assert!(crate::bots::gateway::settle_native_turn(&store, &sid, true).unwrap());
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, blocked.revision);
+            assert!(guard_dispatch_origin(&store, &sid, false).is_err());
+            assert!(guard_cloud_attach(&store, &sid).is_err());
+            let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
+            assert!(!native_session_owned(&store, &ordinary.id).unwrap());
+            assert!(!crate::bots::gateway::settle_native_turn(&store, &ordinary.id, true).unwrap());
+        }
     }
 
     #[test]

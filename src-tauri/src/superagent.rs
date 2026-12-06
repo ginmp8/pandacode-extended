@@ -20168,7 +20168,7 @@ mod tests {
             let root = base.join("checkout");
             std::fs::create_dir_all(&root).unwrap();
             store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
-                [root.to_string_lossy().as_ref()]).unwrap();
+                [root.to_string_lossy().into_owned()]).unwrap();
             let cfg = enabled(&store);
             let ordinary = store.create_session("project", "codex", "default", "ask").unwrap();
             record_observed_fixture_write(&store, &ordinary.id, &root);
@@ -20218,7 +20218,7 @@ mod tests {
         let root = base.join("checkout");
         std::fs::create_dir_all(&root).unwrap();
         store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
-            [root.to_string_lossy().as_ref()]).unwrap();
+            [root.to_string_lossy().into_owned()]).unwrap();
         let cfg = enabled(&store);
         let input = QueuedManualDemandInput {
             orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),

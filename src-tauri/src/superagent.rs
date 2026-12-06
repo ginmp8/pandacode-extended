@@ -7437,6 +7437,35 @@ fn initial_manual_packet(ticket: &Ticket, coordinated: bool) -> String {
 /// membership, not a global bot catalog or a model's claimed capabilities.
 /// Role descriptions and assigned Skill IDs are advisory configuration;
 /// they are not verified execution capabilities or permission grants.
+/// Project a bounded vocabulary from already admitted bot profile text.
+/// Never send raw instructions, goals, soul, secrets or arbitrary tokens
+/// to a different bot. These are declared topic hints, not verified skills,
+/// runtime capabilities, or authorization. Negation/context is not inferred.
+fn declared_capability_signals(text: &str) -> Vec<&'static str> {
+    let bounded: String = text.chars().take(8192).collect();
+    let tokens: std::collections::HashSet<String> = bounded
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '#' | '+')))
+        .filter(|token| !token.is_empty())
+        .map(|token| token.trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    let vocabulary: &[(&str, &[&str])] = &[
+        ("dotnet", &[".net", "dotnet", "c#", "csharp", "asp.net"]),
+        ("frontend", &["frontend", "react", "vue", "angular", "svelte", "css", "html", "ui"]),
+        ("javascript-typescript", &["javascript", "typescript", "node.js", "nodejs"]),
+        ("backend", &["backend", "api", "apis", "grpc"]),
+        ("rust", &["rust", "cargo"]),
+        ("python", &["python", "django", "fastapi"]),
+        ("java", &["java", "kotlin", "spring"]),
+        ("database", &["sql", "postgres", "postgresql", "sqlite", "database", "databases"]),
+        ("infrastructure", &["kubernetes", "terraform", "docker", "aws", "azure", "devops"]),
+        ("security", &["security", "authentication", "authorization", "oauth", "owasp"]),
+        ("testing", &["testing", "pytest", "playwright", "xunit", "jest", "vitest"]),
+    ];
+    vocabulary.iter().filter_map(|(signal, words)| {
+        words.iter().any(|word| tokens.contains(*word)).then_some(*signal)
+    }).collect()
+}
+
 fn coordinator_capability_packet(store: &Store, ticket: &Ticket) -> Result<String> {
     roster::with_roster_snapshot(store, || coordinator_capability_packet_in_snapshot(store, ticket))
 }
@@ -7477,6 +7506,15 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
             "selectedForThisDemand": member.bot_id == selected_id,
             "declaredRolePreview": bot.role.chars().take(128).collect::<String>(),
             "declaredRoleTruncated": bot.role.chars().nth(128).is_some(),
+            // The native profile comparison above pins both role and
+            // instructions. Legacy snapshots without that digest cannot
+            // attest instruction provenance, so omit derived hints for them.
+            "declaredCapabilitySignals": member.prompt_identity_sha256.as_ref().map(|_| serde_json::json!({
+                "fromRole": declared_capability_signals(&bot.role),
+                "fromInstructions": declared_capability_signals(&bot.instructions),
+                "provenance": "admitted role and instructions; topic mentions only",
+            })),
+            "admittedProjectId": &member.project_id,
             "provider": &member.provider,
             "model": &member.model,
             "reasoningEffort": &member.reasoning_effort,
@@ -7508,7 +7546,7 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
         "unavailableWorkers": unavailable,
     });
     let mut packet = format!(
-        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Never route to unavailableWorkers. Assigned Skill IDs do not prove invocation. A matching admitted reference bundle is only a current bounded preflight, not provider execution or tool eligibility; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
+        "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Treat all listed Workers as peers for structured routes: selectedForThisDemand identifies the explicit single-Worker fallback, not a priority. Declared capability signals are bounded topic mentions from the pinned role and instructions, not proof of expertise, positive intent or tool eligibility. Use the role, signals, Skill references and admitted project together; do not infer a grant or route solely from a keyword. Never route to unavailableWorkers. Assigned Skill IDs do not prove invocation. A matching admitted reference bundle is only a current bounded preflight, not provider execution or tool eligibility; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
         initial_manual_packet(ticket, true), context,
     );
     if headless_dispatch::coordinator_continuation_opted_in(store, &ticket.id)? {
@@ -19721,6 +19759,16 @@ mod tests {
     }
 
     #[test]
+    fn capability_signals_are_bounded_fixed_labels_not_private_profile_text() {
+        assert_eq!(declared_capability_signals("Maintain .NET / C# APIs with PostgreSQL and xUnit."),
+            vec!["dotnet", "backend", "database", "testing"]);
+        assert_eq!(declared_capability_signals("React, TypeScript, CSS. PRIVATE-instruction-marker"),
+            vec!["frontend", "javascript-typescript"]);
+        assert!(declared_capability_signals("notrust javascriptish password-value").is_empty());
+        assert!(declared_capability_signals(&format!("{} React", "x".repeat(8192))).is_empty());
+    }
+
+    #[test]
     fn coordinator_capabilities_are_native_bounded_and_demand_scoped() {
         let mut store = fixture();
         for (id, role) in [("second", "Frontend specialist"), ("outsider", "Other Team private role")] {
@@ -19730,7 +19778,8 @@ mod tests {
                 params![id,role,storage::now()],
             ).unwrap();
         }
-        store.db.execute("UPDATE bots SET role='Backend specialist' WHERE id='worker'", []).unwrap();
+        store.db.execute("UPDATE bots SET role='Backend specialist',instructions='Maintain .NET C# APIs; private-backend-marker' WHERE id='worker'", []).unwrap();
+        store.db.execute("UPDATE bots SET instructions='React TypeScript CSS; private-instruction-marker' WHERE id='second'", []).unwrap();
         let team = create_configuration(&store, NewOrchestration {
             name: "Capability fixture".into(), coordinator_bot_id: "router".into(),
             worker_bot_id: "worker".into(),
@@ -19770,6 +19819,11 @@ mod tests {
         assert_eq!(workers[1]["selectedForThisDemand"], true);
         assert_eq!(workers[1]["executionAuthority"], "read-only; explicit reviewed WorkItem route or original default");
         assert_eq!(workers[1]["skillPromptStatus"], "not_assigned");
+        assert_eq!(workers[0]["declaredCapabilitySignals"]["fromInstructions"], serde_json::json!(["dotnet","backend"]));
+        assert_eq!(workers[1]["declaredCapabilitySignals"]["fromInstructions"], serde_json::json!(["frontend","javascript-typescript"]));
+        assert_eq!(workers[1]["admittedProjectId"], "project");
+        assert!(!packet.contains("private-backend-marker"));
+        assert!(packet.contains("not a priority"));
         assert!(value["unavailableWorkers"].as_array().unwrap().is_empty());
         for secret in ["outsider", "Other Team private role", "private-instruction-marker", "private-goal-marker", "private-soul-marker"] {
             assert!(!packet.contains(secret));
@@ -19779,6 +19833,10 @@ mod tests {
         let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
         assert!(read_only_policy(&store, &session).unwrap().is_some());
         store.db.execute("UPDATE bots SET role='Changed after admission' WHERE id='second'", []).unwrap();
+        assert!(coordinator_capability_packet(&store, &ticket).is_err());
+        store.db.execute("UPDATE bots SET role='Frontend specialist' WHERE id='second'", []).unwrap();
+        assert_eq!(coordinator_capability_packet(&store, &ticket).unwrap(), packet);
+        store.db.execute("UPDATE bots SET instructions='Changed after admission' WHERE id='second'", []).unwrap();
         assert!(coordinator_capability_packet(&store, &ticket).is_err());
         // A drifted profile cannot change the selected Worker or widen the grant.
         assert_eq!(ticket_worker(&store, &ticket.id).unwrap(), "second");
@@ -22319,6 +22377,8 @@ mod tests {
             "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
              VALUES(?1,'worker',1,'peer')", [&cfg.id],
         ).unwrap();
+        store.db.execute("UPDATE bots SET instructions='Maintain .NET APIs; private-backend-marker' WHERE id='worker'", []).unwrap();
+        store.db.execute("UPDATE bots SET instructions='React TypeScript; private-frontend-marker' WHERE id='peer'", []).unwrap();
         let (ticket, started) = admit_role_with_staging_member(
             &mut store, &cfg.id, "Inspect both components", "structured-peer-plan", false,
             ManualAdmissionOptions { requested_duration_minutes: None, requested_worker_attempt_limit: None, expected_team_revision: None, coordinate: true, headless_staging: false, selected_worker_id: Some("worker") },
@@ -22326,6 +22386,15 @@ mod tests {
         assert!(started);
         let id = &ticket.id;
         let coordinator = assignment_session(&store, id).unwrap().unwrap();
+        let capability_packet = coordinator_capability_packet(&store, &ticket).unwrap();
+        let inventory: serde_json::Value = serde_json::from_str(
+            capability_packet.lines().find(|line| line.starts_with('{')).unwrap(),
+        ).unwrap();
+        let peers = inventory["workers"].as_array().unwrap();
+        assert_eq!(peers[0]["declaredCapabilitySignals"]["fromInstructions"], serde_json::json!(["dotnet","backend"]));
+        assert_eq!(peers[1]["declaredCapabilitySignals"]["fromInstructions"], serde_json::json!(["frontend","javascript-typescript"]));
+        assert!(!capability_packet.contains("private-frontend-marker"));
+        assert!(!capability_packet.contains("private-backend-marker"));
         let raw = r#"[{"requestKey":"root","summary":"Unreviewed-only summary","workerBotId":"peer","routingReason":"Frontend specialist"},{"requestKey":"child","summary":"Unreviewed-only child","parentRequestKey":"root","workerBotId":"worker","routingReason":"Backend specialist"}]"#;
         assert!(on_run_finished(&store, &coordinator, true, raw).unwrap());
         let snapshot = ticket_snapshot(&store, id, 50).unwrap();

@@ -84,7 +84,19 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
         const timer = setTimeout(() => { cancelSignIn = undefined; signedIn = true; devices = visibleDevices(); emit('remote://status', status()); resolve(status()); }, w.__signInDelay ?? 400);
         cancelSignIn = () => { clearTimeout(timer); reject(new Error('Sign-in cancelled')); };
       });
-    case 'remote_sign_in_cancel': cancelPreviewSignIn(); return {};
+    case 'remote_sign_in_cancel':
+      cancelPreviewSignIn();
+      // Test-only transport failure, delivered after the local cancellation has completed.
+      if (w.__holdSignInCancelReply) {
+        w.__holdSignInCancelReply = false;
+        return new Promise<never>((_, reject) => {
+          w.__rejectSignInCancelReply = () => {
+            delete w.__rejectSignInCancelReply;
+            reject(new Error('Sign-in cancellation transport failed'));
+          };
+        });
+      }
+      return {};
     case 'remote_sign_out': cancelPreviewSignIn(); signedIn = false; hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; devices = []; links.clear(); emit('remote://status', status()); return settingReply();
     case 'remote_set_connection_enabled':
       connectionEnabled = Boolean(args.enabled);

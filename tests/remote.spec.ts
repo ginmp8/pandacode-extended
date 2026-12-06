@@ -360,3 +360,34 @@ test('Connect sign-out ignores a delayed reply after signing in again', async ({
   await expect(signOut).toBeVisible();
   await expect(studio).toBeVisible();
 });
+
+for (const replacement of [false, true]) {
+  delayedSignInTest('Connect cancellation transport error ' + (replacement ? 'does not affect a replacement sign-in' : 'is reported for the current attempt'), async ({ page }) => {
+    const panel = await openRemoteSettings(page);
+    await panel.getByRole('checkbox', { name: 'Enable PandaCode Connect' }).check();
+    const signIn = panel.getByRole('button', { name: 'Sign in with GitHub' });
+    const cancel = panel.getByRole('button', { name: 'Cancel', exact: true });
+    const code = panel.getByLabel('Device code');
+    await signIn.click();
+    await expect(code).toHaveText('WDJB-MJHT');
+    await page.evaluate(() => { (window as any).__holdSignInCancelReply = true; });
+    await cancel.click();
+    await page.waitForFunction(() => typeof (window as any).__rejectSignInCancelReply === 'function');
+    await expect(signIn).toBeEnabled();
+    if (replacement) {
+      await signIn.click();
+      await expect(code).toHaveText('WDJB-MJHT');
+    }
+    await page.evaluate(async () => {
+      (window as any).__rejectSignInCancelReply();
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    });
+    if (replacement) {
+      await expect(panel.getByRole('alert')).toHaveCount(0);
+      await expect(code).toHaveText('WDJB-MJHT');
+      await cancel.click();
+    } else {
+      await expect(panel.getByRole('alert')).toHaveText('Sign-in cancellation transport failed');
+    }
+  });
+}

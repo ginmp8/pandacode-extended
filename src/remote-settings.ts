@@ -205,8 +205,11 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     }
   }
   function cancelSignIn(): void {
-    attempt++; code = undefined; signingIn = false; error = ''; render();
-    void host.call('remote_sign_in_cancel').catch(e => fail(e, '[data-sign-in]'));
+    const mine = ++attempt;
+    code = undefined; signingIn = false; error = ''; render();
+    void host.call('remote_sign_in_cancel').catch(e => {
+      if (!disposed && mine === attempt && !status?.signedIn) fail(e, '[data-sign-in]');
+    });
   }
   function setGrant(deviceId: string, scope: string): void {
     error = '';

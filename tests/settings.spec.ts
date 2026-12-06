@@ -355,7 +355,11 @@ test('support details are loaded on demand and copied only by the customer', asy
 });
 
 test('support details recover from a fetch error and offer manual copying when clipboard access fails', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true });
+    const exec = document.execCommand.bind(document);
+    document.execCommand = (command, ...args) => command === 'copy' ? false : exec(command, ...args);
+  });
   await open(page);
   await settings(page);
   await tab(page, 'About').click();

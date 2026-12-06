@@ -2174,6 +2174,14 @@ fn selected_parallel_native_file_receipts_gate_finish_and_terminal_replay() {
         let (started, _) = start_state(&state, &sid, "Review the pinned JSON artifact", None, None).unwrap();
         let request = {
             let store = state.store.lock().unwrap();
+            // A disposable worktree needs its metadata marker before the
+            // native task resolver may freeze its checkout. Keep the
+            // missing-marker denial as an explicit regression.
+            assert!(council_requests::admit_native_task(&store, &sid, &project,
+                "file-task", &artifact).unwrap_err().contains("checkout is unavailable"));
+            std::fs::write(directory.join(".git"), b"gitdir: fixture-metadata\n").unwrap();
+            assert_eq!(store.workspace_root(&project, Some(&sid)).unwrap(),
+                directory.canonicalize().unwrap());
             council_requests::admit_native_task(&store, &sid, &project, "file-task", &artifact).unwrap()
         };
         let assignments = criteria.iter().map(|(id, lens, _, _)| {
@@ -2246,8 +2254,68 @@ fn selected_parallel_native_file_receipts_gate_finish_and_terminal_replay() {
             "file-task", &artifact, &request.request_id).unwrap(), receipt);
         drop(store);
         std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(directory.join(".git")).unwrap();
         std::fs::remove_dir(&directory).unwrap();
     });
+}
+
+#[test]
+fn s3_required_file_receipts_must_agree_across_both_phases() {
+    let mut config = on(9.0, 3, 2);
+    config.strategy = council::CouncilExecutionStrategy::TwoPhase;
+    config.criteria_source = council::CouncilCriteriaSource::User;
+    config.criteria = [
+        ("json", "File valid JSON: proof.json", "reviewed_file_json_valid", None),
+        ("text", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string())),
+    ].into_iter().map(|(id, lens, kind, expected_text)| council::CouncilCriterion {
+        id: id.into(), lens: lens.into(), description: String::new(),
+        required: true, target: 9.0, evidence_required: true,
+        native_evidence: Some(council::CouncilCriterionNativeEvidence {
+            kind: kind.into(), skill_id: String::new(), path: Some("proof.json".into()),
+            expected_sha256: None, expected_text,
+        }),
+    }).collect();
+    config.validate().unwrap();
+    let original = format!("{:x}", sha2::Sha256::digest(b"{\"enabled\":true}\n"));
+    let changed = format!("{:x}", sha2::Sha256::digest(b"{\"enabled\":true,\"extra\":1}\n"));
+    let build = |second_digest: &str| {
+        let mut team = team_with(config.clone(), Vec::new());
+        for round in 1..=2 {
+            for (index, criterion) in config.criteria.iter().enumerate() {
+                let mut reviewer = seat(&format!("file-{round}-{index}"), round, Some(9.7),
+                    SINCE + (round * 2 + index) as i64);
+                reviewer.council.as_mut().unwrap().lens = criterion.lens.clone();
+                reviewer.reviewer_binding = Some(reviewer_security::ReviewerBinding::native(
+                    &team, &reviewer.id, reviewer.created_at, &reviewer.provider,
+                    &reviewer.model, reviewer.council.as_ref().unwrap(),
+                ));
+                let digest = if round == 1 { original.as_str() } else { second_digest };
+                // Construct a persisted receipt fixture with the native schema
+                // and bindings. This exercises the verdict gate, not a live provider.
+                let receipt = reviewer_skill_evidence::NativeCriterionEvidenceReceipt::from_host_file_check(
+                    &team, &reviewer, criterion, digest).unwrap();
+                let binding = reviewer.reviewer_binding.as_mut().unwrap();
+                let evidence = reviewer_skill_evidence::ObservedSkillEvidence {
+                    content_sha256: digest.into(), artifact_revision: binding.artifact_revision.clone(),
+                    invoked: true, check_executed: true, evidence_verified: true,
+                    check_kind: Some(receipt.check_kind.clone()), criterion_receipt: Some(receipt),
+                };
+                binding.skill_evidence.insert(format!("criterion-file:{}", criterion.id), evidence);
+                team.workers.push(reviewer);
+            }
+        }
+        team
+    };
+    let matching = build(&original);
+    assert_eq!(council::status(&matching).unwrap().state, "passed");
+    assert!(finish_refusal(&matching).is_none());
+    let divergent = build(&changed);
+    for criterion in &config.criteria {
+        assert_eq!(council::native_file_criterion_digest(&divergent, criterion, 1).as_deref(), Some(original.as_str()));
+        assert_eq!(council::native_file_criterion_digest(&divergent, criterion, 2).as_deref(), Some(changed.as_str()));
+    }
+    assert_ne!(council::status(&divergent).unwrap().state, "passed");
+    assert!(finish_refusal(&divergent).unwrap().contains("S3 two-phase"));
 }
 
 #[test]

@@ -3150,6 +3150,22 @@ fn two_phase_satisfied(team: &TeamSnapshot, config: &CouncilConfig, view: &Round
     {
         return false;
     }
+    // A text or syntax predicate may succeed for two different byte sequences.
+    // S3 must challenge the first phase's actual artifact, not merely satisfy
+    // the same predicate again on a different revision.
+    for criterion in config.criteria.iter().filter(|criterion|
+        criterion.required && criterion.evidence_required
+            && criterion.native_evidence.as_ref().is_some_and(|check|
+                matches!(check.kind.as_str(), "reviewed_file_sha256"
+                    | "reviewed_file_text_contains" | "reviewed_file_json_valid"
+                    | "reviewed_file_toml_valid")))
+    {
+        if !native_file_criterion_digest(team, criterion, 1).is_some_and(|digest|
+            native_file_criterion_digest(team, criterion, 2).as_deref() == Some(digest.as_str()))
+        {
+            return false;
+        }
+    }
     let mut reviewer_ids = std::collections::HashSet::new();
     let mut session_ids = std::collections::HashSet::new();
     if !independent_review_attempts(team, 2) { return false; }

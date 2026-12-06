@@ -2676,13 +2676,31 @@ pub(crate) fn headless_queue_manual_and_dispatch_with_limits(
     database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
     objective: &str, request_key: &str, coordinated: bool, policy: (i64, Option<i64>, Option<i64>),
 ) -> Result<String> {
+    queue_manual_serve_with_policy(database_path, orchestration_id, worker_bot_id, objective,
+        request_key, coordinated, (policy.0, policy.1, policy.2, false))
+}
+
+/// Explicit local CLI opt-in; only the serve host may consume this continuation.
+pub(crate) fn headless_queue_coordinated_and_continue(
+    database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, policy: (i64, Option<i64>, Option<i64>),
+) -> Result<String> {
+    queue_manual_serve_with_policy(database_path, orchestration_id, worker_bot_id, objective,
+        request_key, true, (policy.0, policy.1, policy.2, true))
+}
+
+fn queue_manual_serve_with_policy(
+    database_path: &std::path::Path, orchestration_id: &str, worker_bot_id: &str,
+    objective: &str, request_key: &str, coordinated: bool,
+    policy: (i64, Option<i64>, Option<i64>, bool),
+) -> Result<String> {
     let mut store = open_headless_transition_store(database_path)?;
     let (ticket, launched) = admit_role_with_observed_issue(
         &mut store, orchestration_id, objective, request_key, true,
         ManualAdmissionOptions { requested_duration_minutes: policy.2, requested_worker_attempt_limit: None, expected_team_revision: None,
             coordinate: coordinated, headless_staging: true, selected_worker_id: Some(worker_bot_id),
         },
-        (None, ObservedDispatch::ManualServe(policy.0, policy.1)),
+        (None, ObservedDispatch::ManualServe(policy.0, policy.1, policy.3)),
     )?;
     debug_assert!(!launched);
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -2701,6 +2719,7 @@ pub(crate) fn headless_queue_manual_and_dispatch_with_limits(
         "dispatchRequest": request,
         "maxWorkerAttempts": max_attempts,
         "mandateExpiresAt": mandate_expires_at,
+        "continueAfterCoordinator": policy.3,
         "allowedTools": [],
         "allowedSideEffects": false,
     })).map_err(|e| e.to_string())
@@ -2717,7 +2736,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>), ManualDesktop(i64, Option<i64>, bool) }
+enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>, bool), ManualDesktop(i64, Option<i64>, bool) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -4387,7 +4406,7 @@ fn admit_role_with_observed_issue(
     intake: (Option<&events::ObservedIssueSelection>, ObservedDispatch),
 ) -> Result<(Ticket, bool)> {
     let (selection, dispatch_observed) = intake;
-    let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true));
+    let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true) | ObservedDispatch::ManualServe(_, _, true));
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision,
         requested_worker_attempt_limit, requested_duration_minutes } = options;
     if continue_after_coordinator && (!coordinate || selected_worker_id.is_none()) {
@@ -4410,7 +4429,7 @@ fn admit_role_with_observed_issue(
         }
     }
     let requested_limit = match dispatch_observed {
-        ObservedDispatch::ManualServe(_, limit) | ObservedDispatch::ManualDesktop(_, limit, _) => limit,
+        ObservedDispatch::ManualServe(_, limit, _) | ObservedDispatch::ManualDesktop(_, limit, _) => limit,
         _ => requested_worker_attempt_limit,
     };
     if matches!(dispatch_observed, ObservedDispatch::ManualServe(..) | ObservedDispatch::ManualDesktop(..))
@@ -4501,7 +4520,7 @@ fn admit_role_with_observed_issue(
                 }
             }
             let same_authority = match dispatch_observed {
-                ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _, _) => {
+                ObservedDispatch::ManualServe(revision, _, _) | ObservedDispatch::ManualDesktop(revision, _, _) => {
                     let admitted_revision: i64 = tx.query_row(
                         "SELECT policy_revision FROM sa_tickets WHERE id=?1",
                         [&ticket.id], |row| row.get(0),
@@ -4589,7 +4608,7 @@ fn admit_role_with_observed_issue(
     if expected_team_revision.is_some_and(|revision| revision != config.policy_revision) {
         return Err("Team revision changed; review the current policy before admitting this Demand.".into());
     }
-    if let ObservedDispatch::ManualServe(revision, _) | ObservedDispatch::ManualDesktop(revision, _, _) = dispatch_observed {
+    if let ObservedDispatch::ManualServe(revision, _, _) | ObservedDispatch::ManualDesktop(revision, _, _) = dispatch_observed {
         if config.policy_revision != revision {
             return Err("Team revision changed; review the current policy before authorizing initial dispatch.".into());
         }
@@ -4702,7 +4721,8 @@ fn admit_role_with_observed_issue(
             headless_dispatch::enqueue_initial_manual(store, &tx, &ticket,
                 matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
             if continue_after_coordinator {
-                headless_dispatch::authorize_coordinator_continuation(store, &tx, &ticket)?;
+                headless_dispatch::authorize_coordinator_continuation(store, &tx, &ticket,
+                    matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
                 coordinator_capability_packet(store, &ticket)?;
             }
         }
@@ -10008,6 +10028,55 @@ mod tests {
         let waiting = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(waiting.state, "waiting_approval");
         assert_eq!(accept(&store, &ticket.id, waiting.revision).unwrap().state, "completed");
+    }
+
+    #[test]
+    fn serve_coordinator_continuation_preserves_host_authority_and_survives_restart() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let policy = (cfg.policy_revision, Some(1), Some(15));
+        let raw = headless_queue_coordinated_and_continue(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "serve-continuation", policy,
+        ).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["continueAfterCoordinator"], true);
+        assert_eq!(receipt["providerDispatchedByCommand"], false);
+        let id = receipt["ticketId"].as_str().unwrap();
+        assert_eq!(headless_queue_coordinated_and_continue(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "serve-continuation", policy,
+        ).unwrap(), raw);
+        assert!(headless_queue_manual_and_dispatch_with_limits(
+            &store.path, &cfg.id, "worker", "Inspect checkout", "serve-continuation", true, policy,
+        ).is_err());
+        let initial = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        assert_eq!(headless_dispatch::pending_for_host(&store, false).unwrap()[0].id, initial.id);
+        prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+        let session = assignment_session(&store, id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &session, true, "Inspect the tests").unwrap());
+        let queued = get_ticket(&store, id).unwrap();
+        assert_eq!(queued.state, "queued");
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        let requests = headless_dispatch::pending_for_host(&store, false).unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].clone();
+        assert!(request.request_key.starts_with("coordinator-next."));
+        let path = store.path.clone();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+        assert_eq!(headless_dispatch::pending_for_host(&store, false).unwrap()[0].id, request.id);
+        let (running, _, recipient, _) = prepare_coordinated_worker_with_request(
+            &mut store, id, queued.revision, false, Some(&request)).unwrap();
+        assert_eq!(recipient, "worker");
+        assert_eq!(running.state, "running");
+        assert!(prepare_coordinated_worker_with_request(
+            &mut store, id, queued.revision, false, Some(&request)).is_err());
+        let worker = assignment_session(&store, id).unwrap().unwrap();
+        assert!(read_only_policy(&store, &worker).unwrap().is_some());
+        assert!(!mandate(&store, id).unwrap().allowed_side_effects);
+        assert!(on_run_finished(&store, &worker, true, "Worker evidence").unwrap());
+        assert_eq!(get_ticket(&store, id).unwrap().state, "waiting_approval");
     }
 
     #[test]

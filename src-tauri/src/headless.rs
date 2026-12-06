@@ -102,7 +102,7 @@ enum Command {
     AcceptCoordinatorPlan { ticket_id: String, expected_revision: i64, request_key: String, assignment_id: String, proposal_sha256: String, continue_on_failure: bool },
     CancelPlannedWorkItem { ticket_id: String, expected_revision: i64,
         item_id: String, request_key: String, include_dependents: bool },
-    QueueSelectedWorkerDemand { orchestration_id: String, worker_bot_id: String, request_key: String, objective_file: PathBuf, coordinated: bool, dispatch_revision: Option<i64>, max_worker_attempts: Option<i64>, max_duration_minutes: Option<i64> },
+    QueueSelectedWorkerDemand { orchestration_id: String, worker_bot_id: String, request_key: String, objective_file: PathBuf, coordinated: bool, dispatch_revision: Option<i64>, max_worker_attempts: Option<i64>, max_duration_minutes: Option<i64>, continue_after_coordinator: bool },
     AcceptTicket { ticket_id: String, expected_revision: i64 },
     RejectTicket { ticket_id: String, expected_revision: i64, reason: String, continue_independent: bool },
     StopTicket { ticket_id: String },
@@ -1046,7 +1046,7 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 }
             }
             if let Command::QueueSelectedWorkerDemand {
-                orchestration_id, worker_bot_id, request_key, objective_file, coordinated, dispatch_revision, max_worker_attempts, max_duration_minutes,
+                orchestration_id, worker_bot_id, request_key, objective_file, coordinated, dispatch_revision, max_worker_attempts, max_duration_minutes, continue_after_coordinator,
             } = &command {
                 // A named secondary Worker is pinned by native Ticket admission,
                 // but this detached command must never start a provider session.
@@ -1054,7 +1054,12 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                     let objective = read_bounded_objective(objective_file)?;
                     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
                     if let Some(revision) = dispatch_revision {
-                        if max_duration_minutes.is_some() {
+                        if *continue_after_coordinator {
+                            crate::superagent::headless_queue_coordinated_and_continue(
+                                &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
+                                &objective, request_key, (*revision, *max_worker_attempts, *max_duration_minutes),
+                            )
+                        } else if max_duration_minutes.is_some() {
                             crate::superagent::headless_queue_manual_and_dispatch_with_limits(
                                 &dir.join("kingcode.sqlite3"), orchestration_id, worker_bot_id,
                                 &objective, request_key, *coordinated, (*revision, *max_worker_attempts, *max_duration_minutes),
@@ -2389,10 +2394,19 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 }
                 let mut max_worker_attempts = None;
                 let mut max_duration_minutes = None;
+                let mut continue_after_coordinator = false;
                 let mut tail = index + 5 + offset;
                 if combined {
                     loop {
                         match args.get(tail).map(String::as_str) {
+                            Some("--continue-after-coordinator") => {
+                                if !coordinated || continue_after_coordinator {
+                                    return Err("Coordinator continuation requires one explicit coordinated Demand opt-in.".into());
+                                }
+                                continue_after_coordinator = true;
+                                tail += 1;
+                                continue;
+                            }
                             Some("--max-worker-attempts") if max_worker_attempts.is_none() => {
                                 max_worker_attempts = Some(args.get(tail + 1)
                                     .and_then(|value| value.parse::<i64>().ok())
@@ -2417,7 +2431,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                     orchestration_id: orchestration_id.clone(),
                     worker_bot_id: worker_bot_id.clone(),
                     request_key: request_key.clone(), objective_file: PathBuf::from(path),
-                    coordinated, dispatch_revision, max_worker_attempts, max_duration_minutes,
+                    coordinated, dispatch_revision, max_worker_attempts, max_duration_minutes, continue_after_coordinator,
                 };
                 ops += 1;
                 index = tail - 1;
@@ -3398,7 +3412,7 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          Worker. Confirm with --dispatch-ticket at the staged revision;
                          only the live serve host may admit the Coordinator.
   --queue-and-dispatch-worker-demand <team-id> <worker-id> <team-revision> <key> <objective-file> [--max-worker-attempts <1..4>] [--max-duration-minutes <1..240>]
-  --queue-and-dispatch-coordinated-demand <team-id> <worker-id> <team-revision> <key> <objective-file> [--max-worker-attempts <1..4>] [--max-duration-minutes <1..240>]
+  --queue-and-dispatch-coordinated-demand <team-id> <worker-id> <team-revision> <key> <objective-file> [--max-worker-attempts <1..4>] [--max-duration-minutes <1..240>] [--continue-after-coordinator]
                          Atomically stage and authorize the initial read-only serve
                          dispatch for the reviewed Team revision; no provider launch by this command.
   --inspect-ticket <id>  Inspect redacted native Ticket/mandate/attempt metadata; exit.
@@ -4456,7 +4470,7 @@ mod tests {
                 worker_bot_id: "secondary-worker".into(),
                 request_key: "request.2".into(),
                 objective_file: PathBuf::from("/tmp/objective.txt"),
-                coordinated: false, dispatch_revision: None, max_worker_attempts: None, max_duration_minutes: None,
+                coordinated: false, dispatch_revision: None, max_worker_attempts: None, max_duration_minutes: None, continue_after_coordinator: false,
             }));
         assert_eq!(parsed("--queue-coordinated-demand team_123 secondary-worker request.2 /tmp/objective.txt"),
             Ok(Command::QueueSelectedWorkerDemand {
@@ -4464,7 +4478,7 @@ mod tests {
                 worker_bot_id: "secondary-worker".into(),
                 request_key: "request.2".into(),
                 objective_file: PathBuf::from("/tmp/objective.txt"),
-                coordinated: true, dispatch_revision: None, max_worker_attempts: None, max_duration_minutes: None,
+                coordinated: true, dispatch_revision: None, max_worker_attempts: None, max_duration_minutes: None, continue_after_coordinator: false,
             }));
         for (flag, coordinated) in [
             ("--queue-and-dispatch-worker-demand", false),
@@ -4476,7 +4490,7 @@ mod tests {
                     worker_bot_id: "secondary-worker".into(),
                     request_key: "request.2".into(),
                     objective_file: PathBuf::from("/tmp/objective.txt"),
-                    coordinated, dispatch_revision: Some(3), max_worker_attempts: None, max_duration_minutes: None,
+                    coordinated, dispatch_revision: Some(3), max_worker_attempts: None, max_duration_minutes: None, continue_after_coordinator: false,
                 }));
         }
         for (flag, coordinated) in [
@@ -4487,7 +4501,7 @@ mod tests {
                 Ok(Command::QueueSelectedWorkerDemand {
                     orchestration_id: "team".into(), worker_bot_id: "worker".into(),
                     request_key: "key".into(), objective_file: PathBuf::from("/tmp/objective.txt"),
-                    coordinated, dispatch_revision: Some(3), max_worker_attempts: Some(1), max_duration_minutes: None,
+                    coordinated, dispatch_revision: Some(3), max_worker_attempts: Some(1), max_duration_minutes: None, continue_after_coordinator: false,
                 }));
         }
         for flag in ["--queue-and-dispatch-worker-demand", "--queue-and-dispatch-coordinated-demand"] {
@@ -4497,11 +4511,21 @@ mod tests {
                         orchestration_id: "team".into(), worker_bot_id: "worker".into(),
                         request_key: "key".into(), objective_file: PathBuf::from("/tmp/objective.txt"),
                         coordinated: flag.contains("coordinated"), dispatch_revision: Some(3),
-                        max_worker_attempts: Some(1), max_duration_minutes: Some(15),
+                        max_worker_attempts: Some(1), max_duration_minutes: Some(15), continue_after_coordinator: false,
                     }));
             }
         }
+        assert_eq!(parsed("--queue-and-dispatch-coordinated-demand team worker 3 key /tmp/objective.txt --continue-after-coordinator --max-duration-minutes 15"),
+            Ok(Command::QueueSelectedWorkerDemand {
+                orchestration_id: "team".into(), worker_bot_id: "worker".into(),
+                request_key: "key".into(), objective_file: PathBuf::from("/tmp/objective.txt"),
+                coordinated: true, dispatch_revision: Some(3), max_worker_attempts: None,
+                max_duration_minutes: Some(15), continue_after_coordinator: true,
+            }));
         for invalid in [
+            "--queue-and-dispatch-worker-demand team worker 3 key /tmp/objective.txt --continue-after-coordinator",
+            "--queue-coordinated-demand team worker key /tmp/objective.txt --continue-after-coordinator",
+            "--queue-and-dispatch-coordinated-demand team worker 3 key /tmp/objective.txt --continue-after-coordinator --continue-after-coordinator",
             "--queue-and-dispatch-worker-demand team worker 3 key /tmp/objective.txt --max-duration-minutes 0",
             "--queue-and-dispatch-worker-demand team worker 3 key /tmp/objective.txt --max-duration-minutes 241",
             "--queue-and-dispatch-worker-demand team worker 3 key /tmp/objective.txt --max-duration-minutes 15 --max-duration-minutes 20",

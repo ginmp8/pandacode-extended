@@ -131,33 +131,53 @@ CREATE TRIGGER IF NOT EXISTS sa_coordinator_continuation_immutable_delete
  BEGIN SELECT RAISE(ABORT,'Coordinator continuation authorization is immutable'); END;
 ";
 
+/// V73: retain legacy Desktop receipts and migrate their exact authority.
+/// New authorizations bind the original dispatch host explicitly.
+pub(crate) const NATIVE_COORDINATOR_CONTINUATION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sa_native_coordinator_continuation (
+ ticket_id TEXT PRIMARY KEY REFERENCES sa_tickets(id) ON DELETE RESTRICT,
+ initial_request_id TEXT NOT NULL UNIQUE REFERENCES sa_headless_dispatch_requests(id) ON DELETE RESTRICT,
+ worker_bot_id TEXT NOT NULL,
+ authorization_id TEXT NOT NULL,
+ desktop_allowed INTEGER NOT NULL CHECK(desktop_allowed IN (0,1))
+);
+INSERT OR IGNORE INTO sa_native_coordinator_continuation(ticket_id,initial_request_id,worker_bot_id,authorization_id,desktop_allowed)
+ SELECT ticket_id,initial_request_id,worker_bot_id,authorization_id,1 FROM sa_coordinator_continuation_opt_in;
+CREATE TRIGGER IF NOT EXISTS sa_native_coordinator_continuation_immutable_update
+ BEFORE UPDATE ON sa_native_coordinator_continuation
+ BEGIN SELECT RAISE(ABORT,'Coordinator continuation authorization is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_native_coordinator_continuation_immutable_delete
+ BEFORE DELETE ON sa_native_coordinator_continuation
+ BEGIN SELECT RAISE(ABORT,'Coordinator continuation authorization is immutable'); END;
+";
+
 const COORDINATOR_NEXT_PREFIX: &str = "coordinator-next.";
 
 pub(super) fn coordinator_continuation_opted_in(store: &Store, ticket_id: &str) -> Result<bool> {
     store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_coordinator_continuation_opt_in WHERE ticket_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM sa_native_coordinator_continuation WHERE ticket_id=?1)",
         [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())
 }
 
 /// Called only in the original trusted manual intake transaction.
 pub(super) fn authorize_coordinator_continuation(
-    store: &Store, tx: &Transaction<'_>, ticket: &Ticket,
+    store: &Store, tx: &Transaction<'_>, ticket: &Ticket, desktop_allowed: bool,
 ) -> Result<()> {
     let initial = initial_manual_request(store, &ticket.id)?
         .ok_or("Coordinator continuation requires its original manual request.")?;
     let changed = tx.execute(
-        "INSERT INTO sa_coordinator_continuation_opt_in(ticket_id,initial_request_id,worker_bot_id,authorization_id)
-         SELECT t.id,r.id,t.worker_bot_id,m.authorization_id
+        "INSERT INTO sa_native_coordinator_continuation(ticket_id,initial_request_id,worker_bot_id,authorization_id,desktop_allowed)
+         SELECT t.id,r.id,t.worker_bot_id,m.authorization_id,?3
          FROM sa_tickets t JOIN sa_mandates m ON m.ticket_id=t.id
          JOIN sa_headless_dispatch_requests r ON r.ticket_id=t.id
-         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
-         WHERE t.id=?1 AND r.id=?2 AND r.state='pending' AND r.kind='retry'
+         LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
+         WHERE (desktop.request_id IS NOT NULL)=?3 AND t.id=?1 AND r.id=?2 AND r.state='pending' AND r.kind='retry'
            AND r.request_key='manual-create.initial' AND r.expected_revision=t.revision
            AND t.state='blocked' AND t.actor='local-user' AND m.actor=t.actor
            AND m.revoked=0 AND m.allowed_tools='[]' AND m.allowed_side_effects=0
            AND EXISTS(SELECT 1 FROM sa_audit a WHERE a.ticket_id=t.id AND a.kind='coordinator_staged')",
-        params![ticket.id,initial.id],
+        params![ticket.id,initial.id,desktop_allowed],
     ).map_err(|e| e.to_string())?;
     if changed != 1 { return Err("Coordinator continuation has no trusted initial admission.".into()); }
     Ok(())
@@ -171,14 +191,15 @@ fn coordinator_continuation_key(
 ) -> Result<String> {
     let origin: Option<(String,String)> = db.query_row(
         "SELECT a.id,a.result
-         FROM sa_coordinator_continuation_opt_in opt
+         FROM sa_native_coordinator_continuation opt
          JOIN sa_tickets t ON t.id=opt.ticket_id AND t.worker_bot_id=opt.worker_bot_id
          JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
          JOIN sa_orchestrations o ON o.id=t.orchestration_id
          JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
-         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
          JOIN sa_assignments a ON a.id=initial.assignment_id AND a.ticket_id=t.id
-         WHERE t.id=?1 AND initial.request_key='manual-create.initial' AND initial.state='admitted'
+         WHERE t.id=?1 AND (desktop.request_id IS NOT NULL)=opt.desktop_allowed
+           AND initial.request_key='manual-create.initial' AND initial.state='admitted'
            AND initial.expected_revision+2=?2 AND a.bot_id=o.coordinator_bot_id
            AND a.attempt=1 AND a.state='finished' AND length(trim(a.result))>0
            AND t.actor='local-user' AND m.actor=t.actor AND m.revoked=0
@@ -1550,8 +1571,9 @@ pub(super) fn pending_for_host(store: &Store, desktop_only: bool) -> Result<Vec<
              OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
                       WHERE d.request_id=sa_headless_dispatch_requests.id)
              OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
-                 EXISTS(SELECT 1 FROM sa_coordinator_continuation_opt_in c
-                     WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id)))
+                 EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
+                     JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=c.initial_request_id
+                     WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1)))
          ORDER BY created_at,id LIMIT 200"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], row).map_err(|e| e.to_string())?;

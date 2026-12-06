@@ -101,6 +101,9 @@ test('delivers the next message when a run finishes and holds after a failure or
   await expect(panel(page)).toContainText('Paused after the run failed');
   expect((await calls(page, 'send_message')).length).toBe(2);
   await page.reload();
+  // Reopen the same task: the initial selection is not part of queue persistence.
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   await expect(panel(page)).toContainText('Paused after restart');
   await expect(rows(page).locator('.queue-text')).toHaveText(['Then this']);
   await panel(page).getByRole('button', { name: 'Resume' }).click();

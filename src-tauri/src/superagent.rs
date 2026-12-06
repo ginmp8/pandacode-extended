@@ -4692,7 +4692,16 @@ fn stop_with_lock_observer_at_revision(
     expected_revision: Option<i64>,
     before_wait: impl FnOnce(),
 ) -> Result<(Ticket,Option<String>)> {
-    let _dispatch_fence = effects::lock_dispatch_before_wait(&store.path, before_wait)?;
+    let dispatch_fence = effects::lock_dispatch_before_wait(&store.path, before_wait)?;
+    stop_locked(store, ticket_id, expected_revision, &dispatch_fence)
+}
+
+fn stop_locked(
+    store: &Store,
+    ticket_id: &str,
+    expected_revision: Option<i64>,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<(Ticket,Option<String>)> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let ticket = get_ticket(store,ticket_id)?;
     if expected_revision.is_some_and(|expected| expected != ticket.revision) {
@@ -6183,25 +6192,35 @@ pub async fn superagent_issue_comment(
     effects::post_issue_comment(&database_path, &intent)
 }
 
+// Match native Council dispatch/finalization: never wait for its fence
+// while holding the shared Store. Collect descendant sessions and revoke
+// authority under the same fence before signalling any provider.
+fn stop_desktop_with_lock_observer(
+    shared: &std::sync::Mutex<Store>,
+    ticket_id: &str,
+    expected_revision: Option<i64>,
+    before_wait: impl FnOnce(),
+) -> Result<(Ticket, Vec<String>)> {
+    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+    let store = shared.lock().map_err(|e| e.to_string())?;
+    let mut sessions = scheduler::sessions_for_root(&store, ticket_id)?;
+    let (ticket, session) = stop_locked(&store, ticket_id, expected_revision, &fence)?;
+    if let Some(session) = session { sessions.push(session); }
+    sessions.sort();
+    sessions.dedup();
+    Ok((ticket, sessions))
+}
+
 #[tauri::command]
 pub async fn superagent_stop(
     window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'_,AppState>,
     ticket_id: String, expected_revision: Option<i64>,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
-    let (ticket,sessions)={
-        let store=state.store.lock().map_err(|e|e.to_string())?;
-        let mut sessions=scheduler::sessions_for_root(&store,&ticket_id)?;
-        // The native dispatch lock validates revision at the same Stop CAS.
-        // An omitted revision keeps the existing caller-compatible Stop path.
-        let (ticket,session)=stop_with_lock_observer_at_revision(
-            &store, &ticket_id, expected_revision, || {},
-        )?;
-        if let Some(session)=session {sessions.push(session);}
-        sessions.sort();
-        sessions.dedup();
-        (ticket,sessions)
-    };
+    let (ticket, sessions) = stop_desktop_with_lock_observer(
+        &state.store, &ticket_id, expected_revision, || {},
+    )?;
     for session in sessions {
         // Revocation is durable before best-effort process cancellation.
         let _=crate::stop_session(app.clone(),app.state::<AppState>(),session).await;
@@ -6337,6 +6356,48 @@ mod tests {
         assert!(stop_with_lock_observer_at_revision(
             &store, &ticket.id, Some(ticket.revision), || {},
         ).is_err(), "a repeated Stop must not duplicate the audit");
+        assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
+    }
+
+    #[test]
+    fn desktop_stop_waits_for_dispatch_fence_without_holding_shared_store() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let team = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &team.id, "Stop while Council owns the dispatch fence",
+            "desktop-stop-fence-order", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let stopper_store = Arc::clone(&shared);
+        let ticket_id = ticket.id.clone();
+        let revision = ticket.revision;
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+        let stopper = std::thread::spawn(move || {
+            stop_desktop_with_lock_observer(&stopper_store, &ticket_id, Some(revision), || {
+                waiting_tx.send(()).unwrap();
+            })
+        });
+
+        // The observer fires only after the real file fence reports WouldBlock.
+        // Under the old order the Council owner cannot acquire Store here.
+        // Release the fence before asserting so the regression cannot hang CI.
+        let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let council_can_lock_store = observed_wait && shared.try_lock().is_ok();
+        drop(fence);
+        let (stopped, sessions) = stopper.join().unwrap().unwrap();
+        assert!(observed_wait, "Stop must serialize with the held dispatch fence");
+        assert!(council_can_lock_store, "Stop must not hold Store while waiting for the Council fence");
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.revision, ticket.revision + 1);
+        assert_eq!(sessions, vec![session.clone()]);
+        let store = shared.lock().unwrap();
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
         assert!(!on_run_finished(&store, &session, true, "Late result").unwrap());
     }
 

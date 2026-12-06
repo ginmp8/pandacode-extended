@@ -92,13 +92,14 @@ function relayOf(endpoint: RelayEndpoint | undefined): Relay {
 
 function finish(host: PreviewRelayHost): Promise<unknown> {
   const w = window as any, relay = pending, codeless = pendingCodeless;
-  if (!relay) return Promise.reject(new Error('Start connecting to PandaOS first.'));
+  if (!relay || waiting) return Promise.reject(new Error('Start connecting to PandaOS first.'));
   return new Promise((resolve, reject) => {
     let timer = 0;
     const settle = (error?: string) => {
+      if (pending !== relay) return;
       window.clearTimeout(timer);
       waiting = undefined; w.__relayApprove = undefined; w.__relayFail = undefined;
-      if (pending === relay) pending = undefined;
+      pending = undefined; currentAttempt = undefined;
       if (error) { host.emit('remote://status', host.status()); reject(new Error(error)); return; }
       active = relay;
       host.switchTo(true);

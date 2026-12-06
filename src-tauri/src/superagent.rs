@@ -6249,8 +6249,12 @@ pub async fn superagent_archive_demand(
     ticket_id: String, expected_revision: i64,
 ) -> Result<()> {
     require_main_window(&window)?;
+    // Native launch registers under Agents -> Store. Keep that ordering and
+    // hold the registry through archive so a live handle cannot slip past it.
+    let agents=state.agents.lock().map_err(|e|e.to_string())?;
+    let live_sessions=agents.keys().cloned().collect::<Vec<_>>();
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    demand_archive::set(&store,&ticket_id,expected_revision,true)
+    demand_archive::set_with_live_sessions(&store,&ticket_id,expected_revision,true,&live_sessions)
 }
 
 #[tauri::command]
@@ -6279,6 +6283,39 @@ pub async fn superagent_revoke_worker_write_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_demand_archive_waits_for_provider_exit_after_revocation() {
+        let mut store=fixture();
+        let team=enabled(&store);
+        let (ticket,launched)=admit(
+            &mut store,&team.id,"Wait for native provider exit",
+            "archive-live-provider",false,
+        ).unwrap();
+        assert!(launched);
+        let session=assignment_session(&store,&ticket.id).unwrap().unwrap();
+        store.status(&session,"running").unwrap();
+        let (stopped,_)=stop(&store,&ticket.id).unwrap();
+        let audit_count=history(&store,&ticket.id,200).unwrap().len();
+        for status in ["running","waiting"] {
+            store.status(&session,status).unwrap();
+            assert!(demand_archive::set(&store,&ticket.id,stopped.revision,true)
+                .unwrap_err().contains("provider has not settled"));
+        }
+        store.status(&session,"interrupted").unwrap();
+        assert!(demand_archive::set_with_live_sessions(
+            &store,&ticket.id,stopped.revision,true,std::slice::from_ref(&session),
+        ).unwrap_err().contains("provider has not settled"));
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().revision,stopped.revision);
+        assert_eq!(history(&store,&ticket.id,200).unwrap().len(),audit_count);
+        assert!(!demand_archive::archived(&store,&ticket.id).unwrap());
+        demand_archive::set_with_live_sessions(
+            &store,&ticket.id,stopped.revision,true,&["unrelated-session".into()],
+        ).unwrap();
+        assert!(demand_archive::archived(&store,&ticket.id).unwrap());
+        assert!(!ticket_snapshot(&store,&ticket.id,50).unwrap().assignments.is_empty());
+        assert!(mandate(&store,&ticket.id).unwrap().revoked);
+    }
+
     #[test]
     fn native_demand_archive_is_reversible_and_preserves_task_history() {
         let mut store=fixture();

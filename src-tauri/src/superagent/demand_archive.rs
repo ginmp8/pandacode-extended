@@ -26,6 +26,13 @@ pub(super) fn archived(store: &Store, ticket_id: &str) -> Result<bool> {
 pub(super) fn set(
     store: &Store, ticket_id: &str, expected_revision: i64, want_archived: bool,
 ) -> Result<()> {
+    set_with_live_sessions(store, ticket_id, expected_revision, want_archived, &[])
+}
+
+pub(super) fn set_with_live_sessions(
+    store: &Store, ticket_id: &str, expected_revision: i64, want_archived: bool,
+    live_sessions: &[String],
+) -> Result<()> {
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let ticket = get_ticket(store, ticket_id)?;
     if ticket.revision != expected_revision {
@@ -68,6 +75,34 @@ pub(super) fn set(
         ).map_err(|e| e.to_string())?;
         if live {
             return Err("Demand has live descendants or sessions; cancel and settle them first.".into());
+        }
+        // Revocation can settle the assignment before the native provider
+        // exits. Preserve visibility for the root and all managed descendants
+        // until both persisted session state and the live registry have settled.
+        let provider_active: bool = tx.query_row(
+            "SELECT EXISTS(
+              SELECT 1 FROM sa_assignments a JOIN sessions s ON s.id=a.session_id
+              WHERE (a.ticket_id=?1
+                OR a.ticket_id IN (SELECT child_ticket_id FROM sa_work_items WHERE ticket_id=?1)
+                OR a.ticket_id IN (SELECT child_ticket_id FROM sa_subagent_nodes WHERE root_ticket_id=?1))
+                AND s.status IN ('running','waiting'))",
+            [ticket_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if provider_active {
+            return Err("Demand provider has not settled; wait for native Stop to finish before archiving.".into());
+        }
+        for session in live_sessions {
+            let owned: bool = tx.query_row(
+                "SELECT EXISTS(
+                  SELECT 1 FROM sa_assignments a
+                  WHERE a.session_id=?2 AND (a.ticket_id=?1
+                    OR a.ticket_id IN (SELECT child_ticket_id FROM sa_work_items WHERE ticket_id=?1)
+                    OR a.ticket_id IN (SELECT child_ticket_id FROM sa_subagent_nodes WHERE root_ticket_id=?1)))",
+                params![ticket_id,session], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if owned {
+                return Err("Demand provider has not settled; wait for native Stop to finish before archiving.".into());
+            }
         }
         let unresolved: bool = tx.query_row(
             "SELECT EXISTS(

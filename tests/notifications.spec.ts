@@ -222,11 +222,11 @@ test('the end of a Council ask withdraws its still-waiting notification', async 
   await page.evaluate(() => { document.hasFocus = () => false; });
   await council(page, true, 1);
   await council(page, false, 2);
-  await page.clock.runFor(6_500);
+  await page.clock.fastForward(6_500);
   expect(await shown(page)).toEqual([]);
   // A new unanswered ask must still flush: silence is not evidence if timers never ran.
   await council(page, true, 3);
-  await page.clock.runFor(6_500);
+  await page.clock.fastForward(6_500);
   const calls = await shown(page);
   expect(calls).toHaveLength(1);
   expect(calls[0].sessionId).toBe('session-1');

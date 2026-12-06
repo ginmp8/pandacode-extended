@@ -19672,6 +19672,9 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
         let file = directory.join("proof.json");
         let original = b"{\"feature\":\"enabled\"}\n";
         std::fs::write(&file, original).unwrap();
+        let foreign = directory.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("proof.json"), original).unwrap();
         let artifact = format!("{:x}", sha2::Sha256::digest(original));
         let (channel_id, deliveries) = {
             let store = Store::open(&path).unwrap();
@@ -19738,6 +19741,9 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                     ).unwrap();
                     let request = council_requests::admit_channel(&store, &delivery_id).unwrap();
                     assert_eq!(request.session_id, sid);
+                    assert_eq!(request.schema_version, 2);
+                    assert!(request.workspace_sha256.as_ref().is_some_and(|pin| pin.len() == 64));
+                    assert!(store.session(&sid).unwrap().worktree_path.is_none());
                     assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
                     (sid, prompt, request)
                 };
@@ -19780,6 +19786,22 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                         let criterion = criteria.iter().find(|(_, name, _, _)| *name == lens.as_str()).unwrap();
                         (coordination::Actor::Worker { id: worker.id.clone(), attempt: worker.attempt }, criterion.0)
                     };
+                    // Identical bytes in another folder do not authorize
+                    // a retained reviewer. Restore the original scope to retry.
+                    {
+                        let store = state.store.lock().unwrap();
+                        store.relink_project(&project.id, &foreign).unwrap();
+                        assert!(!council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                    }
+                    assert!(reviewer_skill_evidence::dispatch_state(
+                        &state, &sid, resumed.generation, &actor, "pandacode_reviewer_file_verify",
+                        json!({"criterionId":criterion_id}),
+                    ).is_err());
+                    {
+                        let store = state.store.lock().unwrap();
+                        store.relink_project(&project.id, &directory).unwrap();
+                        assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                    }
                     let (receipt, _) = reviewer_skill_evidence::dispatch_state(
                         &state, &sid, resumed.generation, &actor, "pandacode_reviewer_file_verify",
                         json!({"criterionId":criterion_id}),
@@ -19841,6 +19863,12 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
             |row| Ok((row.get(0)?,row.get(1)?)),
         ).unwrap();
         assert_eq!(counts, (1, 1));
+        let project_id = store.session(good_session).unwrap().project_id;
+        store.relink_project(&project_id, &foreign).unwrap();
+        assert!(!shared_channels::council_callback_allowed(&store, good_delivery).unwrap());
+        assert!(council_requests::read_terminal_channel(&store, good_request, good_delivery, good_session).is_err());
+        store.relink_project(&project_id, &directory).unwrap();
+        assert_eq!(council_requests::read_terminal_channel(&store, good_request, good_delivery, good_session).unwrap(), receipt);
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), original);
         std::fs::write(&file, b"{\"feature\":\"enabled\",\"extra\":true}\n").unwrap();
         assert!(!shared_channels::council_callback_allowed(&store, good_delivery).unwrap());

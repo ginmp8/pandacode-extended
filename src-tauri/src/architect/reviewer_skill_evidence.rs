@@ -389,6 +389,18 @@ pub(super) fn read_bounded_review_file(root_path: &std::path::Path, relative: &s
     Ok(bytes)
 }
 
+/// Modern Channel review requests own a frozen project/worktree scope.
+/// Ordinary direct reviews retain the existing explicit worktree boundary.
+fn flat_file_workspace(store: &Store, root: &crate::storage::Session) -> Result<std::path::PathBuf> {
+    if let Some(workspace) = super::council_requests::channel_file_workspace(store, &root.id)? {
+        return Ok(workspace);
+    }
+    let checkout = root.worktree_path.as_deref().filter(|path| !path.is_empty())
+        .ok_or("reviewer_file_evidence_unavailable: reviewed checkout unavailable.")?;
+    std::fs::canonicalize(checkout)
+        .map_err(|_| "reviewer_file_evidence_unavailable: reviewed checkout unavailable.".to_string())
+}
+
 /// All required native file criteria pin the assessed bytes, not just a
 /// database revision. Check the live local checkout before honoring a flat
 /// Council's terminal pass, including edits not observed by a native worker.
@@ -406,9 +418,7 @@ pub(super) fn flat_required_file_digests_current(store: &Store, team: &TeamSnaps
     if checks.is_empty() { return true; }
     if config.validate().is_err() { return false; }
     let Ok(root) = store.session(&team.session_id) else { return false };
-    let Some(checkout) = root.worktree_path.as_deref().filter(|path| !path.is_empty())
-        else { return false };
-    let Ok(root_path) = std::fs::canonicalize(checkout) else { return false };
+    let Ok(root_path) = flat_file_workspace(store, &root) else { return false };
     let Some(status) = council::status(team) else { return false };
     checks.into_iter().all(|(criterion, check)| {
         let Some(relative) = check.path.as_deref() else { return false };
@@ -495,11 +505,7 @@ fn dispatch_file_state(
         store.workspace_root(&root.project_id, Some(parent))
             .map_err(|_| "reviewer_file_evidence_unavailable: reviewed checkout unavailable.".to_string())?
     } else {
-        // Preserve the existing direct Council file-check authority boundary.
-        let checkout = root.worktree_path.as_deref().filter(|path| !path.is_empty())
-            .ok_or("reviewer_file_evidence_unavailable: reviewed checkout unavailable.")?;
-        std::fs::canonicalize(checkout)
-            .map_err(|_| "reviewer_file_evidence_unavailable: reviewed checkout unavailable.".to_string())?
+        flat_file_workspace(&store, &root)?
     };
     let bytes = read_bounded_review_file(&root_path, relative)?;
     let digest = format!("{:x}", Sha256::digest(&bytes));

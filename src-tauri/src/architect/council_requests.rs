@@ -88,6 +88,10 @@ pub(crate) struct CouncilTaskReviewRequest {
     pub delivery_cycle_id: String,
     pub objective_sha256: String,
     pub policy_sha256: String,
+    /// V2 freezes the local workspace for native file criteria. Requests
+    /// without file criteria retain the original serialized form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_sha256: Option<String>,
 }
 
 /// Read-only current-cycle projection from the *existing* native Council.
@@ -150,10 +154,26 @@ fn frozen_config(store: &Store, session_id: &str) -> Result<(CouncilConfig, bool
     Ok((config, team.council_since == 0 && team.workers.is_empty(), team.council_since))
 }
 
-fn request_for(scope: &ChannelScope, delivery_id: &str, config: &CouncilConfig, request_id: String) -> Result<CouncilTaskReviewRequest> {
+fn channel_workspace_pin(store: &Store, session_id: &str) -> Result<(std::path::PathBuf, String)> {
+    let session = store.session(session_id)?;
+    let workspace = store.workspace_root(&session.project_id, Some(session_id))
+        .map_err(|_| "council_task_stale: Channel review workspace is unavailable.".to_string())?;
+    let scope = serde_json::to_vec(&(
+        &session.project_id, &session.worktree_path, &session.worktree_branch, &workspace,
+    )).map_err(|e| e.to_string())?;
+    Ok((workspace, digest(&scope)))
+}
+
+fn request_for(store: &Store, scope: &ChannelScope, delivery_id: &str, config: &CouncilConfig, request_id: String) -> Result<CouncilTaskReviewRequest> {
     let policy = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+    let workspace_sha256 = if config.criteria.iter().any(|criterion|
+        criterion.native_evidence.as_ref().is_some_and(|check| matches!(check.kind.as_str(),
+            "reviewed_file_sha256" | "reviewed_file_text_contains" | "reviewed_file_json_valid" | "reviewed_file_toml_valid")))
+    {
+        Some(channel_workspace_pin(store, &scope.session_id)?.1)
+    } else { None };
     Ok(CouncilTaskReviewRequest {
-        schema_version: 1,
+        schema_version: if workspace_sha256.is_some() { 2 } else { 1 },
         request_id,
         delivery_id: delivery_id.to_owned(),
         session_id: scope.session_id.clone(),
@@ -163,6 +183,7 @@ fn request_for(scope: &ChannelScope, delivery_id: &str, config: &CouncilConfig, 
         delivery_cycle_id: scope.delivery_cycle_id.clone(),
         objective_sha256: digest(scope.objective.as_bytes()),
         policy_sha256: digest(&policy),
+        workspace_sha256,
     })
 }
 
@@ -175,7 +196,7 @@ pub(crate) fn admit_channel(store: &Store, delivery_id: &str) -> Result<CouncilT
         "SELECT request_id,session_id,context_json FROM extended_council_task_requests WHERE delivery_id=?1",
         [delivery_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let candidate = request_for(&scope, delivery_id, &config, storage::id())?;
+    let candidate = request_for(store, &scope, delivery_id, &config, storage::id())?;
     if let Some((issued_id, issued_session, raw)) = existing {
         let previous: CouncilTaskReviewRequest = serde_json::from_str(&raw)
             .map_err(|_| "council_task_denied: stored request is invalid.")?;
@@ -241,7 +262,7 @@ fn validated_channel_request(
     if !matches_cycle {
         return Err("council_task_stale: Channel delivery is bound to another native Council cycle.".into());
     }
-    let current = request_for(&scope, delivery_id, &config, recorded.request_id.clone())?;
+    let current = request_for(store, &scope, delivery_id, &config, recorded.request_id.clone())?;
     if current != recorded {
         return Err("council_task_stale: source, objective, cycle or policy has changed.".into());
     }
@@ -262,6 +283,45 @@ pub(crate) fn channel_request_is_current(store: &Store, delivery_id: &str, sessi
     issued.as_deref().is_some_and(|request_id| {
         validated_channel_request(store, request_id, delivery_id, session_id).is_ok()
     })
+}
+
+/// Resolve a modern Channel file check only inside its frozen native request.
+pub(super) fn channel_file_workspace(store: &Store, session_id: &str) -> Result<Option<std::path::PathBuf>> {
+    let thread: Option<String> = store.db.query_row(
+        "SELECT external_id FROM bot_threads WHERE session_id=?1 AND channel_id='desktop'
+         AND external_id LIKE 'channel-council:%'",
+        [session_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some(thread) = thread else {
+        let required: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
+             JOIN extended_council_task_request_required r ON r.delivery_id=d.id
+             WHERE d.session_id=?1)",
+            [session_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if required { return Err("council_task_denied: Channel thread ownership is missing.".into()); }
+        return Ok(None);
+    };
+    let delivery_id = thread.strip_prefix("channel-council:")
+        .ok_or("council_task_denied: Channel thread identity is invalid.")?;
+    let scope = channel_scope(store, delivery_id)?;
+    if scope.session_id != session_id {
+        return Err("council_task_denied: Channel workspace owner does not match.".into());
+    }
+    // A historical delivery with no native request keeps its original explicit
+    // worktree boundary; it cannot acquire project-folder authority here.
+    if !channel_request_required(store, delivery_id)? { return Ok(None); }
+    let request_id: String = store.db.query_row(
+        "SELECT request_id FROM extended_council_task_requests WHERE delivery_id=?1 AND session_id=?2",
+        params![delivery_id, session_id], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?
+        .ok_or("council_task_denied: admitted native request is missing.")?;
+    let request = validated_channel_request(store, &request_id, delivery_id, session_id)?;
+    let (workspace, pin) = channel_workspace_pin(store, session_id)?;
+    if request.workspace_sha256.as_deref() != Some(pin.as_str()) {
+        return Err("council_task_stale: Channel review workspace changed.".into());
+    }
+    Ok(Some(workspace))
 }
 
 /// Native-only scoped read; callers must know this request's exact delivery

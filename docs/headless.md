@@ -42,7 +42,9 @@ to answer noninteractive reads). macOS always uses the same 0600 file.
 When adding something new that the frontend does after a run or on a timer with real
 effects, give serve mode a native twin in `headless.rs` — see the checklist at the bottom.
 
-### SuperAgent watchdog recovery boundaries
+### Historical SuperAgent watchdog recovery boundaries
+
+The SuperAgent watchdog now runs only in the desktop app. The serve behavior described below is historical; no SuperAgent scheduler or Worker is started by serve.
 
 The owning `serve` process checks a bounded batch of active native assignments
 every 30 seconds. Besides the absolute attempt budget, it interrupts and revokes
@@ -554,7 +556,11 @@ native twin in serve mode (`headless.rs`), or server behavior silently diverges:
 - [ ] queue events (`queue-changed` emitters call `headless::queue_changed`)
 
 
-## Headless SuperAgent preset administration (Extended)
+## Historical SuperAgent CLI reference (disabled)
+
+**SuperAgent is desktop-only.** The commands documented in this historical section are rejected before runtime setup; use the open PandaCode desktop app instead. No new SuperAgent Demand, continuation, Worker, scheduler, or source polling runs in `serve`. Ordinary PandaCode Connect and bot configuration commands remain available. Existing CLI-origin receipts remain historical and are not converted into Desktop authorization. The desktop owns recovery, watchdog, and dispatch.
+
+### Former preset administration
 
 The local operator can explicitly export or import the same portable
 configuration-only companion manifest used by the desktop UI:

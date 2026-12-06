@@ -3713,7 +3713,7 @@ fn watchdog_expired_assignments(store: &Store, now: i64) -> Result<Vec<String>> 
 fn collect_watchdog_settlements(
     store: &Store, now: i64, sessions: &mut Vec<String>, errors: &mut Vec<String>,
 ) -> Result<()> {
-    // Only the owning serve process calls this. Inspect every live assignment:
+    // Only the owning desktop runtime calls this. Inspect every live assignment:
     // limiting the SQL page before filtering healthy entries could starve a
     // later revoked assignment forever. No automatic retry is permitted; the
     // same ticket revision guard is used at settlement.
@@ -5230,6 +5230,7 @@ fn with_prepared_provider_authority<T>(
     resolve_skill: impl FnOnce() -> Result<Option<String>>,
     launch: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    require_desktop_execution()?;
     use crate::architect::reviewer_security::ReviewerToolPolicy;
     if !config.reviewer_boundary
         || config.reviewer_policy.as_ref() != Some(&ReviewerToolPolicy::NativeReadOnly)
@@ -5364,6 +5365,9 @@ pub(crate) fn guard_gateway_inbound(
 pub(crate) fn guard_dispatch_origin(
     store: &Store, session_id: &str, native_superagent_dispatch: bool,
 ) -> Result<()> {
+    if native_superagent_dispatch {
+        require_desktop_execution()?;
+    }
     let task_owned = read_only_policy(store, session_id)?.is_some();
     if task_owned != native_superagent_dispatch {
         return Err("policy_unsupported: SuperAgent session requires its native assignment dispatch route.".into());
@@ -8437,6 +8441,7 @@ async fn dispatch_worker_native(
     expected_revision: i64, coordinated: bool,
     request: Option<&headless_dispatch::DispatchRequest>,
 ) -> Result<Ticket> {
+    require_desktop_execution()?;
     let (ticket, thread, worker_id, context) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
@@ -8571,6 +8576,7 @@ async fn dispatch_initial_coordinator(
     app: &tauri::AppHandle, state: &AppState, ticket_id: &str, expected_revision: i64,
     request: Option<&headless_dispatch::DispatchRequest>,
 ) -> Result<Ticket> {
+    require_desktop_execution()?;
     let (ticket, coordinator_id, packet, thread) = {
         let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
             .keys().cloned().collect();
@@ -8635,14 +8641,22 @@ fn resolve_pending_dispatch_route(
 /// Poll only explicit local-operator intents. Pending requests expire; an
 /// admitted request never launches again, even after host restart. Ordinary
 /// queue drains, GitHub events and provider text cannot create these intents.
-async fn dispatch_pending_local(app: &tauri::AppHandle, desktop_only: bool) -> Result<()> {
+fn require_desktop_execution() -> Result<()> {
+    if crate::headless::active() {
+        return Err("SuperAgent is desktop-only; no native execution in serve.".into());
+    }
+    Ok(())
+}
+
+async fn dispatch_pending_local(app: &tauri::AppHandle) -> Result<()> {
+    require_desktop_execution()?;
     let state = app.state::<AppState>();
     if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         return Ok(());
     }
     let requests = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        headless_dispatch::pending_for_host(&store, desktop_only)?
+        headless_dispatch::pending_for_host(&store, true)?
     };
     for request in requests {
         if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
@@ -8679,16 +8693,57 @@ async fn dispatch_pending_local(app: &tauri::AppHandle, desktop_only: bool) -> R
     Ok(())
 }
 
-/// Both host lifecycles use the same bounded durable queue consumer. Desktop
-/// only consumes explicit Desktop plan authorizations, not CLI-only requests.
-pub(crate) fn start_dispatch_poll(app: tauri::AppHandle, desktop_only: bool) {
+/// The desktop owns the durable queue consumer and the native watchdog.
+pub(crate) fn start_dispatch_poll(app: tauri::AppHandle) {
+    if require_desktop_execution().is_err() {
+        return;
+    }
+    let watchdog = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let state = watchdog.state::<AppState>();
+            if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                break;
+            }
+            // Lock ordering matches admission: running agents first, then Store.
+            // Stop invalid task-owned provider handles on the next bounded tick.
+            let running_sessions = match state.agents.lock() {
+                Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
+                Err(error) => {
+                    eprintln!("Desktop SuperAgent running session inspection failed: {error}");
+                    continue;
+                }
+            };
+            let (cancellations, errors) = match state.store.lock() {
+                Ok(store) => headless_watchdog_tick(
+                    &store, &running_sessions, crate::storage::now(),
+                ),
+                Err(error) => {
+                    eprintln!("Desktop SuperAgent watchdog store lock failed: {error}");
+                    continue;
+                }
+            };
+            for error in errors {
+                eprintln!("Desktop SuperAgent watchdog failed: {error}");
+            }
+            for session_id in cancellations {
+                println!("Desktop: stopping revoked or expired SuperAgent assignment {session_id}");
+                if let Err(error) = crate::stop_session(
+                    watchdog.clone(), watchdog.state::<AppState>(), session_id,
+                ).await {
+                    eprintln!("Desktop SuperAgent session stop failed: {error}");
+                }
+            }
+        }
+    });
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if app.state::<AppState>().shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 break;
             }
-            if dispatch_pending_local(&app, desktop_only).await.is_err() {
+            if dispatch_pending_local(&app).await.is_err() {
                 eprintln!("SuperAgent dispatch intent processing failed; inspect native Ticket activity.");
             }
         }

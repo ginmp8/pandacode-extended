@@ -241,8 +241,22 @@ fn initialize_detached_superagent_controls(dir: &std::path::Path) {
     crate::feature_controls::setup();
 }
 
+/// Only ordinary PandaCode Connect and bot configuration commands may run in serve.
+fn validate_host_command(command: &Command) -> Result<(), String> {
+    if matches!(command, Command::Serve | Command::SignIn { .. } | Command::SignOut
+        | Command::FullAccess { .. } | Command::ExportBots { .. } | Command::SyncBots { .. }) {
+        Ok(())
+    } else {
+        Err("SuperAgent is desktop-only. Open PandaCode to manage or run Demands.".into())
+    }
+}
+
 /// Builds the app with no window and runs it until an explicit exit. Never returns.
 fn serve(command: Command, import: Option<PathBuf>) -> ! {
+    if let Err(error) = validate_host_command(&command) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     let app = tauri::Builder::default()
         .setup(move |app| {
             if detached_superagent_controls_required(&command) {
@@ -1469,48 +1483,6 @@ fn start_services(app: tauri::AppHandle) {
             if line != last {
                 println!("{line}");
                 last = line;
-            }
-        }
-    });
-    crate::superagent::start_dispatch_poll(app.clone(), false);
-    let watchdog = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let state = watchdog.state::<AppState>();
-            if state.shutdown.load(Ordering::SeqCst) != 0 {
-                break;
-            }
-            // Lock ordering matches admission: running agents first, then Store.
-            // A separate one-shot CLI can revoke a Ticket in the same SQLite
-            // database but cannot reach this process's provider handle directly.
-            // Stop those still-running native sessions on the next bounded tick.
-            let running_sessions = match state.agents.lock() {
-                Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
-                Err(error) => {
-                    eprintln!("serve: SuperAgent running session inspection failed: {error}");
-                    continue;
-                }
-            };
-            let (cancellations, errors) = match state.store.lock() {
-                Ok(store) => crate::superagent::headless_watchdog_tick(
-                    &store, &running_sessions, crate::storage::now(),
-                ),
-                Err(error) => {
-                    eprintln!("serve: SuperAgent watchdog store lock failed: {error}");
-                    continue;
-                }
-            };
-            for error in errors {
-                eprintln!("serve: SuperAgent watchdog failed: {error}");
-            }
-            for session_id in cancellations {
-                println!("serve: stopping revoked or expired SuperAgent assignment {session_id}");
-                if let Err(error) = crate::stop_session(
-                    watchdog.clone(), watchdog.state::<AppState>(), session_id,
-                ).await {
-                    eprintln!("serve: SuperAgent session stop failed: {error}");
-                }
             }
         }
     });
@@ -3254,7 +3226,7 @@ fn parse_ticket_revision(value: &str) -> Result<i64, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>] [--preview-orchestrations <file> | --import-orchestrations <file> <review-digest> | --export-orchestrations <file>] [--create-orchestration <json-file> | --inspect-orchestrations | --list-tickets | --list-tickets-page [--before <created-ms> <ticket-id>] | --list-ticket-activity <id> [--before <audit-id>] | --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>] | --inspect-team-usage <team-id> | --inspect-demand-usage <team-id> <ticket-id> | --list-review-inbox [--before <ms> <ticket-id>] | --list-team-review-inbox <team-id> [--before <ms> <ticket-id>] | --list-recovery-inbox [--before <priority> <ms> <ticket-id>] | --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>] | --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>] | --inspect-team-readiness <id> | --preflight-demand <team-id> <direct|coordinated> <objective-file> | --preflight-worker-demand <team-id> <worker-bot-id> <objective-file> | --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file> | --inspect-team-roster <id> | --inspect-source-health <id> | --set-source-mode <id> <revision> <off|observe> | --observe-source <id> | --observe-team-sources <team-id> | --observe-check-run <id> <check-run-id> | --observe-linked-pr-checks <source-id> <ticket-id> <pull:123> | --queue-demand <team-id> <request-key> <objective-file> | --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file> | --dispatch-ticket <id> <revision> <request-key> | --dispatch-plan <id> <revision> <request-key> | --dispatch-plan-continue-on-failure <id> <revision> <request-key> | --retry-planned-item <id> <revision> <request-key> <previous-assignment-id> | --cancel-dispatch-ticket <id> <request-revision> <request-key> | --inspect-ticket <id> | --inspect-ticket-graph <id> | --inspect-coordinator-plan <id> | --accept-coordinator-plan <id> <revision> <request-key> <assignment-id> <proposal-sha256> | --accept-coordinator-plan-continue-on-failure <id> <revision> <request-key> <assignment-id> <proposal-sha256> | --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only] | --inspect-ticket-source <id> | --link-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123> | --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123> | --accept-ticket <id> <revision> | --reject-ticket <id> <revision> <reason> | --reject-ticket-and-continue <id> <revision> <reason> | --stop-ticket <id> | --stop-ticket-at-revision <id> <revision> | --plan-work-item <ticket-id> <revision> <key> <summary-file> [--parent-work-item <item-id>] | --plan-work-items <ticket-id> <revision> <plan-file> | --plan-and-dispatch <ticket-id> <revision> <request-key> <plan-file> | --plan-and-dispatch-continue-on-failure <ticket-id> <revision> <request-key> <plan-file> | --cancel-planned-work-item <ticket-id> <revision> <item-id> <key> | --cancel-planned-work-branch <ticket-id> <revision> <item-id> <key> | --archive-demand <id> <revision> | --restore-demand <id> <revision> | --quarantine-detached-ticket <id> <revision> | --quarantine-revoked-ticket <id> <revision> | --quarantine-expired-ticket <id> <revision> | --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256> | --quarantine-terminal-orphan <id> <revision> | --quarantine-inactive-orphan <id> <revision> | --delete-empty-orchestration <id> <revision> | --disable-orchestration <id> <revision> | --enable-orchestration <id> <revision> | --rename-orchestration <id> <revision> <name> | --duplicate-orchestration <id> <revision> <name> | --set-team-strategy <id> <revision> <strategy> <purpose-file>]
+Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--sync-bots <sources.json>]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -3270,257 +3242,7 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --export-bots <file>   Write every bot's configuration (no secrets) to a JSON file and exit.
   --sync-bots <file>     Fetch pinned GitHub manifests from a source registry, back up,
                          import once, report results and exit (does not start serving).
-  --preview-orchestrations <file>
-                         Validate disabled presets and print the review digest without importing.
-  --import-orchestrations <file> <review-digest>
-                         Import disabled presets using the exact current preview digest and a
-                         verified config-only backup; exit without starting tasks.
-  --export-orchestrations <file>
-                         Export portable SuperAgent presets without tickets or secrets; exit.
-  --create-orchestration <json-file>
-                          Create one disabled Team with ordered Workers, optional
-                          Reviewers and future-task policy from bounded local JSON.
-                          No provider, task grant, GitHub Auto or effect is started.
-  --dispatch-ticket <id> <revision> <request-key>
-                         Queue one explicit, five-minute local dispatch intent for the live
-                         serve host. No provider launch in the detached CLI; inspect receipt
-                         and Ticket state. Admission remains native, read-only and revisioned.
-  --dispatch-plan <id> <revision> <request-key>
-                         Authorize sequential dispatch of the current reviewed coordinated
-                         read-only WorkItem plan. Every result still needs human acceptance;
-                         no automatic retries or write grant.
-  --dispatch-plan-continue-on-failure <id> <revision> <request-key>
-                         Same reviewed plan, explicitly allowing a previously unattempted
-                         independent item after a settled provider failure. Never retries
-                         the failed item or accepts its result; all other gates remain.
-  --retry-planned-item <id> <revision> <request-key> <previous-assignment-id>
-                         Authorize retry of one selected failed or rejected WorkItem attempt.
-                         After human acceptance, the reviewed plan can continue with new
-                         ready items. No automatic retries on failure or write grant.
-                         Receipt key is prefixed plan-retry. for inspection and cancellation.
-  --cancel-dispatch-ticket <id> <request-revision> <request-key>
-                         Reject the exact pending dispatch intent without starting a provider.
-                         Admitted reservations require native Ticket Stop or recovery.
-  --inspect-orchestrations
-                         List native orchestration status without modifying live tasks; exit.
-  --list-tickets         Legacy first 200 redacted native SuperAgent Tickets (JSON array).
-  --list-tickets-page [--before <created-ms> <ticket-id>]
-                         Inspect every Ticket through stable creation-order pages
-                         (200 per page, JSON nextCursor). Read-only; no recovery.
-  --list-ticket-activity <id> [--before <audit-id>]
-                          Page 100 redacted native Ticket audit events by immutable ID.
-                          Event details remain private; never replay or recover; exit.
-  --inspect-team-usage <team-id>
-                         Inspect observed Team tokens and estimated costs (JSON); read-only.
-  --inspect-demand-usage <team-id> <ticket-id> [--assignment <assignment-id>]
-                         Inspect native Demand or exact Assignment usage within its Team; read-only.
-                         Unknown logs or prices are not zero costs.
-  --list-team-member-activity <team-id> <bot-id> [--before <created-ms> <assignment-id>] [--demand <ticket-id>]
-                          Page native Team-scoped assignments without recovery or provider
-                          dispatch; use nextCursor to inspect additional history.
-                          Optional Demand must belong to the selected Team and bot.
-  --list-review-inbox [--before <ms> <ticket-id>]
-                         Page pending human/Council decisions across Teams using
-                         nextCursor; redact objectives; never approve; exit.
-  --list-team-review-inbox <team-id> [--before <ms> <ticket-id>]
-                          Page native pending decisions for one Team only. No Council
-                          verdict, provider launch, recovery, task grant or approval.
-  --list-recovery-inbox [--before <priority> <ms> <ticket-id>]
-                         Page native recovery/decision Tickets across Teams by stable priority
-                         then update time and ID; no provider or remote replay; exit.
-  --list-team-recovery-inbox <team-id> [--before <priority> <ms> <ticket-id>]
-                         Page the same native recovery/decision Tickets for one Team,
-                         scoped before cursor validation and pagination. No replay; exit.
-  --list-unresolved-effects [--before <ms> <ticket-id> <effect-key>]
-                         Page unresolved native effect receipts across all Tickets,
-                         including older ones; never retry or acknowledge remotely; exit.
-  --list-demands <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>]
-                         Filter by each Ticket's admitted native Project before paging;
-                         search/project flags may follow --before in either order; redacted.
-  --list-team-unresolved-effects <team-id> [--before <ms> <ticket-id> <effect-key>]
-                         Page the read-only, revisioned pending/uncertain effect receipts
-                         belonging to one native Team. No provider call or replay.
-  --list-team-demands <id> <state> [--before <ms> <ticket-id>] [--search <fragment>] [--project <id>]
-                         Page up to 200 native Demands for one Team and exact Ticket state
-                         (or all). Project filters use admitted Tickets, not current Teams;
-                         nextCursor pages without exposing evidence or starting recovery; exit.
-  --inspect-team-roster <id>
-                         Inspect ordered native Team members, configured models, harnesses and
-                         assigned Skill IDs without provider admission or Library trust scanning.
-  --inspect-team-readiness <id>
-                         Inspect a Team's read-only native manual admission preflight;
-                         live sessions and policy must be rechecked on actual admission.
-  --preflight-demand <team-id> <direct|coordinated> <objective-file>
-                         Validate the exact bounded UTF-8 objective against native manual policy.
-                         Prints no objective, issues no Mandate, creates no Ticket, launches no provider.
-                         Detached occupancy is unknown; actual admission must recheck.
-  --preflight-worker-demand <team-id> <worker-bot-id> <objective-file>
-                         Check one configured Worker against native multi-member policy.
-                         Read-only; no Ticket, Mandate or provider launch.
-                         Detached occupancy is unknown; actual admission must recheck.
-  --preflight-coordinated-demand <team-id> <worker-bot-id> <objective-file>
-                         Check Coordinator-first admission with the exact requested Worker.
-                         Read-only; no Ticket, Mandate or provider launch.
-                         Detached occupancy is unknown; actual admission must recheck.
-  --inspect-source-health <id>
-                         Inspect native source cursor, stored receipts and policy without
-                         GitHub access, writes or restart recovery; exit.
-  --inspect-source-decisions <id> [--page | --before <sequence> <delivery-id>]
-                          Read 50 source-scoped decisions. Legacy command returns an array;
-                          --page returns nextCursor, --before follows the exact keyset.
-                          No GitHub polling, startup recovery, worker admission or writes; exit.
-  --create-source <team-id> <owner/repo> <actor> <event-kind>
-                         Register an exact GitHub source in Off through native Team storage;
-                         repeat safely without enabling an existing source.
-  --list-team-sources <team-id>
-                         Read the Team's native source policies/cursors; no GitHub request.
-  --set-source-mode <id> <revision> <off|observe>
-                         Enable or immediately revoke a native GitHub Observe source with
-                         optimistic policy revision; no GitHub call or task execution; exit.
-  --observe-source <id> Authenticated one-shot GitHub Observe poll for an activated source; exit.
-                         No Auto, inferred task, webhook or external write.
-  --observe-team-sources <team-id>
-                         Observe enabled Events and explicitly linked PR Checks (max 12 links).
-                         Off and unlinked Checks sources are skipped without requests;
-                         failures exit nonzero; earlier receipts remain durable.
-  --observe-check-run <id> <check-run-id>
-                         Verify one completed GitHub Checks API result for an Observe source;
-                         record a durable receipt, never approve a Ticket or invoke Auto.
-  --observe-linked-pr-checks <source-id> <ticket-id> <pull:123>
-                         Read at most 100 authenticated Checks for the explicitly linked
-                         PR head, store deduplicated Observe receipts and skip pending runs.
-                         Incomplete/ambiguous windows fail; this never approves work.
-   --preflight-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <objective-file>
-   --preflight-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <objective-file>
-  --queue-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
-  --queue-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
-  --queue-and-dispatch-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
-  --queue-and-dispatch-coordinated-observed-issue <team-id> <worker-id> <source-id> <source-revision> <delivery-id> <team-revision> <key> <objective-file>
-                         Explicitly stage a read-only Demand from an attested Observe
-                         issue/PR opened, reopened or assigned receipt and a local objective.
-                         The and-dispatch variants also persist an explicit initial
-                         dispatch intent for the live serve host. No automatic Observe launch.
-  --queue-demand <team-id> <request-key> <objective-file>
-                         Persist a blocked, read-only manual Ticket from a local UTF-8 file
-                         (max 16 KiB). Does not grant tools or dispatch a provider.
-  --queue-worker-demand <team-id> <worker-bot-id> <request-key> <objective-file>
-                         Stage a named configured Team Worker without choosing the
-                         first Worker implicitly. No provider/tool grant or launch;
-                         native Desktop retry independently rechecks the Ticket.
-  --queue-coordinated-demand <team-id> <worker-bot-id> <request-key> <objective-file>
-                         Stage an initial read-only Coordinator Demand with a selected
-                         Worker. Confirm with --dispatch-ticket at the staged revision;
-                         only the live serve host may admit the Coordinator.
-  --queue-and-dispatch-worker-demand <team-id> <worker-id> <team-revision> <key> <objective-file> [--max-worker-attempts <1..4>] [--max-duration-minutes <1..240>]
-  --queue-and-dispatch-coordinated-demand <team-id> <worker-id> <team-revision> <key> <objective-file> [--max-worker-attempts <1..4>] [--max-duration-minutes <1..240>] [--continue-after-coordinator]
-                         Atomically stage and authorize the initial read-only serve
-                         dispatch for the reviewed Team revision; no provider launch by this command.
-  --inspect-ticket <id>  Inspect redacted native Ticket/mandate/attempt metadata; exit.
-  --inspect-coordinator-plan <id>
-                         Inspect the exact validated pending Coordinator proposal without dispatch or recovery.
-  --accept-coordinator-plan <id> <revision> <request-key> <assignment-id> <proposal-sha256>
-                         Explicitly confirm the inspected proposal and atomically save its WorkItems
-                         and read-only dispatch intent. Human evidence acceptance remains required.
-                         Stale/repeated confirmations require fresh inspection; no provider starts here.
-  --accept-coordinator-plan-continue-on-failure <id> <revision> <request-key> <assignment-id> <proposal-sha256>
-                         Same exact proposal, with explicit consent to continue only unattempted,
-                         independent items after a settled provider failure. No automatic retry,
-                         evidence acceptance, write grant or dependent-item bypass.
-  --inspect-ticket-graph <id>
-                         Inspect bounded native Ticket/attempt topology without task
-                         objectives, results, inferred subagents or Council verdicts; exit.
-  --inspect-ticket-effects <id> [--before <ms> <effect-key>] [--unresolved-only]
-                         Page 100 native effect receipt keys, payload digests and
-                         states, optionally unresolved only; never replay or mark applied; exit.
-  --inspect-ticket-source <id> [--page | --before <ms> <source-id> <delivery-id>]
-                          Read 50 linked receipts with native keyset pagination;
-                          --page returns nextCursor, --before continues from that cursor.
-                          No GitHub polling, task execution or startup recovery; exit.
-  --list-ticket-source-links <ticket-id>
-                         Inspect exact native source/thread associations for one Ticket,
-                         including links without events. No provider, GitHub call,
-                         task authority or startup recovery; exit.
-  --link-source-thread <source-id> <ticket-id> <issue:123|pull:123>
-                          Add an exact operator-asserted source/Ticket context link through
-                          native policy; no provider, grant, GitHub call or task launch.
-  --link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123>
-                         Explicitly assert that an existing Ticket's linked Issue is related to
-                         a PR in the same Team/repository; never authenticate a GitHub relationship,
-                         grant authority or run a provider.
-  --verify-link-issue-pull <source-id> <ticket-id> <issue:123> <pull:123>
-                         Verify GitHub Issue/PR object identity and base repository
-                         using native gh, then link operator-asserted context.
-                         Neither a relationship nor task execution is authorized.
-  --unlink-source-thread <source-id> <ticket-id> <issue:123|pull:123>
-                         Revoke only this explicit Ticket/GitHub context link, retain immutable
-                         receipts and audit, without starting a worker or provider; exit.
-  --plan-and-dispatch <id> <revision> <request-key> <plan-file>
-  --plan-and-dispatch-continue-on-failure <id> <revision> <request-key> <plan-file>
-                         Atomically save the initial reviewed plan and authorize sequential read-only dispatch.
-                         Human acceptance remains required; no provider starts in this command.
-  --accept-ticket <id> <revision>
-                         Accept current worker evidence at the expected Ticket revision; exit.
-  --reject-ticket <id> <revision> <reason>
-                         Reject current worker evidence with a required reason; quote it if it has spaces.
-  --reject-ticket-and-continue <id> <revision> <reason>
-                         Reject current evidence and explicitly permit the next independent
-                         new item of the same reviewed plan, if native policy permits.
-                         Never retries the rejected item or approves its evidence.
-  --stop-ticket <id>    Emergency revoke of a Ticket mandate without a prior revision.
-  --stop-ticket-at-revision <id> <revision>
-                         Revoke only the observed Ticket revision, with no change on mismatch.
-  --archive-demand <id> <revision>
-                         Hide a settled Demand without deleting its audit or effects. Requires
-                         exact Ticket revision and no running Assignment or unresolved effects.
-  --restore-demand <id> <revision>
-                         Restore the archived Demand to native history with revision protection.
-  --quarantine-detached-ticket <id> <revision>
-                         Interrupt a running Ticket whose sole active Assignment lost its
-                         provider session or exact native task thread; never replay effects.
-  --quarantine-revoked-ticket <id> <revision>
-                         Contain a linked running Assignment whose native authority is invalid;
-                         recheck the fault, revoke without replay, and verify the live host.
-  --quarantine-pending-effect <id> <revision> <effect-key> <payload-sha256>
-                         Quarantine one exact pending effect; its remote outcome is unknown.
-  --quarantine-expired-ticket <id> <revision>
-                         Revoke one expired or invalid-clock running native assignment;
-                         the live server handles provider cancellation. No replay.
-  --quarantine-orphan-ticket <id> <revision>
-                          Quarantine a structurally orphaned running Ticket;
-                          no provider or external-effect replay.
-  --quarantine-inactive-orphan <id> <revision>
-                         Interrupt a queued, blocked or review/approval-waiting Ticket
-                         with an orphaned native attempt; revoke without replay.
-  --quarantine-terminal-orphan <id> <revision>
-                         Quarantine orphaned native attempts on terminal Tickets;
-                         do not launch providers or replay external effects.
-  --delete-empty-orchestration <id> <revision>
-                         Delete only a disabled Team without Tickets or sources.
-  --disable-orchestration <id> <revision>
-                         Turn a Team Off and atomically revoke its mandates;
-                         live provider calls may finish but native authority stays revoked.
-  --enable-orchestration <id> <revision>
-                         Explicitly enable a valid Team for future manual Demands;
-                         no provider, Ticket or grant starts automatically.
-  --duplicate-orchestration <id> <revision> <new-name>
-                         Clone native roles, retry policy and strategy into an Off Team.
-                         Never copy Tickets, source subscriptions or task grants.
-  --rename-orchestration <id> <revision> <name>
-                         Explicit local, revision-guarded Team rename only while disabled
-                         and all Tickets/effects are settled; does not change bots, roles
-                         or task authorization. Quote names with spaces.
-  --set-team-roster <id> <revision> <roster-json-file>
-                         Replace the disabled Team's ordered Workers and optional
-                         Reviewers through the desktop-equivalent native CAS;
-                         no provider launch, new bot or grant. Max 16 KiB JSON.
-  --set-team-attempt-limit <id> <revision> <1..4>
-                         Set future Worker retry budget on a disabled, settled Team;
-                         does not retry an existing Demand.
-  --set-team-strategy <id> <revision> <strategy> <purpose-file>
-                         Set future Demand strategy and purpose using native revision guards.
-                         The Team must be disabled and all Tickets/effects settled.
-                         The UTF-8 purpose file is local and limited to 400 characters;
-                         no bot permissions or model selection are changed."
+  SuperAgent is desktop-only. Open PandaCode to manage or run Demands."
         .into()
 }
 
@@ -3535,6 +3257,42 @@ mod tests {
     /// The command half of a parse, for tests that don't care about the import path.
     fn parsed(flags: &str) -> Result<Command, String> {
         parse(&argv(flags)).map(|(command, _)| command)
+    }
+
+    #[test]
+    fn serve_rejects_superagent_commands_before_runtime_setup() {
+        for flags in ["", "--sign-in", "--sign-out", "--full-access", "--no-full-access",
+            "--export-bots /tmp/bots.json", "--sync-bots /tmp/sources.json"] {
+            assert!(validate_host_command(&parsed(flags).unwrap()).is_ok(), "{flags}");
+        }
+        for flags in ["--inspect-orchestrations", "--list-tickets",
+            "--queue-and-dispatch-coordinated-demand team worker 3 key /tmp/objective.txt --continue-after-coordinator",
+            "--queue-and-dispatch-worker-demand team worker 3 key /tmp/objective.txt",
+            "--dispatch-ticket ticket 1 key", "--accept-ticket ticket 1",
+            "--stop-ticket ticket", "--enable-orchestration team 1"] {
+            assert!(validate_host_command(&parsed(flags).unwrap()).unwrap_err().contains("desktop-only"), "{flags}");
+        }
+    }
+
+    #[test]
+    fn serve_native_assignment_origin_fails_closed() {
+        const CHILD: &str = "PANDACODE_TEST_SA_DESKTOP_ORIGIN";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "headless::tests::serve_native_assignment_origin_fails_closed", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        SERVE.store(true, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sa-desktop-only-{}", crate::storage::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::storage::Store::open(&dir.join("kingcode.sqlite3")).unwrap();
+        let error = crate::superagent::guard_dispatch_origin(&store, "missing", true).unwrap_err();
+        assert!(error.contains("desktop-only"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

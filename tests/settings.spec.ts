@@ -835,3 +835,22 @@ test('Extended Feature controls remain accessible in redesigned Settings', async
     await expect(controls.getByRole('checkbox', { name, exact: true })).toBeVisible();
   }
 });
+
+test('Tool health presents lifetime counts and a normalized last error', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.tool-failure-stats.v1', JSON.stringify([{
+      key: 'git', label: 'Shell · git', kind: 'shell', runs: 4, failures: 1, blocked: 1,
+      lastError: 'Exit code 7', lastErrorAt: Date.now(), lastRunAt: Date.now(), days: [],
+    }]));
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tools', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tool health', exact: true }).click();
+  const health = page.getByRole('tabpanel', { name: 'Tool health' });
+  await expect(health.getByText(/Totals cover all recorded runs since the last reset/)).toBeVisible();
+  await expect(health.getByText(/Daily history is retained for 30 days/)).toBeVisible();
+  await expect(health.getByRole('columnheader', { name: 'Last error' })).toHaveCSS('font-weight', '500');
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toContainText('Exit code 7');
+  await expect(health.getByRole('cell', { name: '25%' })).toBeVisible();
+});

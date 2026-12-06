@@ -84,6 +84,7 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
@@ -6840,6 +6841,8 @@ function onAgent(event: AgentEvent): void {
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
   noteStreamEvent(event.sessionId);
+  // Managed workers share the tool-health history even though they have no sidebar task.
+  if (event.kind === 'tool' && event.tool && event.tool.status !== 'running') recordTool(event.tool, event.sessionId);
   const s = state.sessions.find(item => item.id === event.sessionId);
   if (event.kind === 'done') cancelSession(event.sessionId);
   if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);

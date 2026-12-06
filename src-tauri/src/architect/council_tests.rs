@@ -2122,6 +2122,130 @@ fn required_file_digest_is_host_executed_bounded_and_task_bound() {
 
 
 
+
+#[test]
+fn selected_parallel_native_file_receipts_gate_finish_and_terminal_replay() {
+    crate::providers::with_test_executable_override("codex", || {
+        let (state, sid) = state_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("proof.json");
+        let original = b"{\"feature\":\"enabled\"}\n";
+        let changed = b"{\"feature\":\"enabled\",\"extra\":true}\n";
+        std::fs::write(&file, original).unwrap();
+        let artifact = format!("{:x}", sha2::Sha256::digest(original));
+        let checkout = directory.path().to_string_lossy().into_owned();
+        let criteria = [
+            ("text-proof", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string())),
+            ("json-proof", "File valid JSON: proof.json", "reviewed_file_json_valid", None),
+        ];
+        let project = {
+            let store = state.store.lock().unwrap();
+            let project = store.session(&sid).unwrap().project_id;
+            store.db.execute("UPDATE sessions SET worktree_path=?2 WHERE id=?1",
+                rusqlite::params![&sid, &checkout]).unwrap();
+            for bot in ["file-review-a", "file-review-b"] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                    rusqlite::params![bot, project, storage::now()],
+                ).unwrap();
+            }
+            let mut config = on(9.0, 3, 0);
+            config.reviewer_bot_ids = vec!["file-review-a".into(), "file-review-b".into()];
+            config.criteria_source = council::CouncilCriteriaSource::User;
+            config.criteria = criteria.iter().map(|(id, lens, kind, fragment)| council::CouncilCriterion {
+                description: String::new(), id: (*id).into(), lens: (*lens).into(),
+                required: true, target: 9.0, evidence_required: true,
+                native_evidence: Some(council::CouncilCriterionNativeEvidence {
+                    kind: (*kind).into(), skill_id: String::new(), path: Some("proof.json".into()),
+                    expected_sha256: None, expected_text: fragment.clone(),
+                }),
+            }).collect();
+            config.validate().unwrap();
+            assert_eq!(config.mode(), "m2");
+            let mut root = load(&store, &sid).unwrap().unwrap();
+            root.config.council = Some(config);
+            root.status = "ready".into();
+            root.round = 0;
+            save(&store, &mut root).unwrap();
+            project
+        };
+        let (started, _) = start_state(&state, &sid, "Review the pinned JSON artifact", None, None).unwrap();
+        let request = {
+            let store = state.store.lock().unwrap();
+            council_requests::admit_native_task(&store, &sid, &project, "file-task", &artifact).unwrap()
+        };
+        let assignments = criteria.iter().map(|(id, lens, _, _)| {
+            let mut assignment = reviewer_assignment(id, lens);
+            assignment["councilReviewerSource"] = json!("direct_bot");
+            assignment
+        }).collect::<Vec<_>>();
+        call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments": assignments})).unwrap();
+        let mut sessions = std::collections::HashSet::new();
+        let mut bots = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+            let (run, _) = claim(&state, action);
+            assert!(run.config.reviewer_boundary);
+            assert_eq!(run.config.mode, "plan");
+            assert_eq!(run.config.reviewer_policy, Some(reviewer_security::ReviewerToolPolicy::NativeReadOnly));
+            assert_ne!(run.config.session_id, sid);
+            assert!(sessions.insert(run.config.session_id.clone()));
+            let (actor, criterion_id) = {
+                let store = state.store.lock().unwrap();
+                let root = load(&store, &sid).unwrap().unwrap();
+                let worker = root.workers.iter().find(|worker| worker.session_id == run.config.session_id).unwrap();
+                assert!(bots.insert(worker.reviewer_binding.as_ref().unwrap().reviewer_bot_id.clone().unwrap()));
+                let lens = &worker.council.as_ref().unwrap().lens;
+                let criterion = criteria.iter().find(|(_, name, _, _)| *name == lens.as_str()).unwrap();
+                (coordination::Actor::Worker { id: worker.id.clone(), attempt: worker.attempt }, criterion.0)
+            };
+            let (receipt, _) = reviewer_skill_evidence::dispatch_state(&state, &sid, started.generation,
+                &actor, "pandacode_reviewer_file_verify", json!({"criterionId":criterion_id})).unwrap();
+            assert_eq!(receipt["contentSha256"], artifact);
+            // Only the model response is a fixture; native host checks, dispatch,
+            // callback admission, scoring and terminal receipt use production paths.
+            finish(&state, &run, "Reviewed the native file evidence.\nCouncil score: 9.7/10", true);
+        }
+        assert_eq!(bots.len(), 2);
+        assert!(bots.contains("file-review-a") && bots.contains("file-review-b"));
+        // Both predicates still hold for changed bytes; neither old receipt
+        // may authorize those bytes even if the model scores were unchanged.
+        std::fs::write(&file, changed).unwrap();
+        let denied = dispatch_state(&state, &sid, started.generation, "pandacode_finish_team",
+            json!({"summary":"Finish with stale bytes"}), &std::sync::atomic::AtomicBool::new(false));
+        assert!(denied.unwrap_err().contains("council_artifact_stale"));
+        {
+            let store = state.store.lock().unwrap();
+            assert_ne!(load(&store, &sid).unwrap().unwrap().status, "completed");
+            assert!(council_requests::record_native_terminal(&store, &sid, &project,
+                "file-task", &artifact, &request.request_id).is_err());
+        }
+        std::fs::write(&file, original).unwrap();
+        let (settled, _) = dispatch_state(&state, &sid, started.generation, "pandacode_finish_team",
+            json!({"summary":"Finish with the original artifact"}), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(settled["completed"], true);
+        let store = state.store.lock().unwrap();
+        let receipt = council_requests::record_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).unwrap();
+        assert_eq!(receipt.outcome, "passed");
+        assert_eq!(receipt.artifact_sha256, artifact);
+        assert_eq!(council_requests::record_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).unwrap(), receipt);
+        std::fs::write(&file, changed).unwrap();
+        assert!(council_requests::read_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).is_err());
+        assert!(council_requests::record_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(council_requests::read_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).is_err());
+        std::fs::write(&file, original).unwrap();
+        assert_eq!(council_requests::read_native_terminal(&store, &sid, &project,
+            "file-task", &artifact, &request.request_id).unwrap(), receipt);
+    });
+}
+
 #[test]
 fn required_project_json_syntax_uses_host_bytes_not_reviewer_claims() {
     let (state, sid) = state_fixture();

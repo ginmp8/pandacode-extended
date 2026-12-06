@@ -725,7 +725,7 @@ fn refresh_council(store: &Store, team: &mut TeamSnapshot) {
         if let Some(status) = &mut projected {
             status.state = "blocked".into();
             status.stale = true;
-            status.notice = Some("Required file SHA-256 no longer matches the reviewed checkout; previous scores cannot authorize delivery.".into());
+            status.notice = Some("Required file bytes no longer match native reviewer evidence; previous scores cannot authorize delivery.".into());
         }
     }
     if projected.as_ref().is_some_and(|status| status.state == "accepted") {
@@ -3425,6 +3425,14 @@ fn dispatch_as(
                 refresh_council(&store, &mut team);
                 if let Some(refusal) = council::finish_refusal(&team) {
                     return Err(refusal);
+                }
+                // The pure scorer reads frozen receipts, not the live checkout.
+                // Do not finish successfully when refresh revoked file evidence.
+                // Council-off and explicit user acceptance keep their own paths.
+                if council::status(&team).is_some_and(|status| status.state == "passed")
+                    && !reviewer_skill_evidence::flat_required_file_digests_current(&store, &team)
+                {
+                    return Err("council_artifact_stale: Required file bytes no longer match native reviewer evidence.".into());
                 }
                 // A composed M3 Council cannot finish from forged snapshots that
                 // have no matching native reviewer authority. An explicit user

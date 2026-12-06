@@ -389,7 +389,7 @@ fn read_bounded_review_file(root_path: &std::path::Path, relative: &str) -> Resu
     Ok(bytes)
 }
 
-/// Explicit required SHA-256 criteria pin the assessed bytes, not just a
+/// All required native file criteria pin the assessed bytes, not just a
 /// database revision. Check the live local checkout before honoring a flat
 /// Council's terminal pass, including edits not observed by a native worker.
 /// The existing native callback and criterion receipt gates remain mandatory.
@@ -399,18 +399,21 @@ pub(super) fn flat_required_file_digests_current(store: &Store, team: &TeamSnaps
     if !config.nested_bot_reviewers.is_empty() { return true; }
     let checks = config.criteria.iter().filter(|criterion| {
         criterion.required && criterion.evidence_required
-    }).filter_map(|criterion| criterion.native_evidence.as_ref())
-        .filter(|check| check.kind == FILE_SHA256).collect::<Vec<_>>();
+    }).filter_map(|criterion| criterion.native_evidence.as_ref()
+        .filter(|check| matches!(check.kind.as_str(), FILE_SHA256 | FILE_TEXT_CONTAINS
+            | FILE_JSON_VALID | FILE_TOML_VALID))
+        .map(|check| (criterion, check))).collect::<Vec<_>>();
     if checks.is_empty() { return true; }
     if config.validate().is_err() { return false; }
     let Ok(root) = store.session(&team.session_id) else { return false };
     let Some(checkout) = root.worktree_path.as_deref().filter(|path| !path.is_empty())
         else { return false };
     let Ok(root_path) = std::fs::canonicalize(checkout) else { return false };
-    checks.into_iter().all(|check| {
-        let (Some(relative), Some(expected)) =
-            (check.path.as_deref(), check.expected_sha256.as_deref())
-        else { return false };
+    let Some(status) = council::status(team) else { return false };
+    checks.into_iter().all(|(criterion, check)| {
+        let Some(relative) = check.path.as_deref() else { return false };
+        let Some(expected) = council::native_file_criterion_digest(team, criterion, status.round)
+            else { return false };
         read_bounded_review_file(&root_path, relative).is_ok_and(|bytes|
             format!("{:x}", Sha256::digest(&bytes)) == expected)
     })

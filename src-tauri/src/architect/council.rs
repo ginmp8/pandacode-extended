@@ -2038,40 +2038,7 @@ pub(super) fn native_criterion_check_verified(
         || check.kind == "reviewed_file_json_valid"
         || check.kind == "reviewed_file_toml_valid"
     {
-        let expected = check.expected_sha256.as_deref();
-        if check.kind == "reviewed_file_sha256" && expected.is_none() { return false; }
-        let reviewers = in_round(team, round)
-            .filter(|(worker, seat)| counts(worker, seat)
-                && worker.status == "completed" && seat.score.is_some()
-                && same_lens(&seat.lens, &criterion.lens))
-            .collect::<Vec<_>>();
-        // All seats checking the same file in one immutable round must have
-        // observed the same bytes, even when different contents satisfy the
-        // same text or syntax predicate. Individual valid receipts cannot
-        // establish a shared revision if their digests disagree.
-        let mut agreed_digest: Option<String> = None;
-        return !reviewers.is_empty() && reviewers.into_iter().all(|(worker, _)| {
-            if !worker.read_only || worker.abandoned || worker.wrote_at != 0 || !worker.files.is_empty() {
-                return false;
-            }
-            worker.reviewer_binding.as_ref().is_some_and(|binding| {
-                binding.validate(team, worker).is_ok()
-                    && binding.skill_evidence.get(&format!("criterion-file:{}", criterion.id))
-                        .is_some_and(|record| {
-                            record.content_sha256.len() == 64
-                                && record.content_sha256.bytes().all(|ch|
-                                    ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-                                && expected.is_none_or(|digest| record.content_sha256 == digest)
-                                && record.artifact_revision == binding.artifact_revision
-                                && record.invoked && record.check_executed && record.evidence_verified
-                                && record.check_kind.as_deref() == Some(check.kind.as_str())
-                                && record.criterion_receipt.as_ref().is_some_and(|receipt|
-                                    receipt.valid_file_for(team, worker, criterion, &record.content_sha256))
-                                && agreed_digest.get_or_insert_with(|| record.content_sha256.clone())
-                                    .as_str() == record.content_sha256.as_str()
-                        })
-            })
-        });
+        return native_file_criterion_digest(team, criterion, round).is_some();
     }
     if check.kind != "pinned_input_integrity"
         || !same_lens(&criterion.lens, &format!("Pinned input integrity: {}", check.skill_id))
@@ -2102,6 +2069,50 @@ pub(super) fn native_criterion_check_verified(
             }))
     })
 }
+/// Return the agreed digest only when every matching native file receipt is valid.
+pub(super) fn native_file_criterion_digest(
+    team: &TeamSnapshot, criterion: &CouncilCriterion, round: usize,
+) -> Option<String> {
+    let check = criterion.native_evidence.as_ref()?;
+    if !matches!(check.kind.as_str(), "reviewed_file_sha256" | "reviewed_file_text_contains"
+        | "reviewed_file_json_valid" | "reviewed_file_toml_valid") { return None; }
+    let expected = check.expected_sha256.as_deref();
+    if check.kind == "reviewed_file_sha256" && expected.is_none() { return None; }
+    let reviewers = in_round(team, round)
+        .filter(|(worker, seat)| counts(worker, seat)
+            && worker.status == "completed" && seat.score.is_some()
+            && same_lens(&seat.lens, &criterion.lens))
+        .collect::<Vec<_>>();
+    // All seats checking the same file in one immutable round must have
+    // observed the same bytes, even when different contents satisfy the
+    // same text or syntax predicate. Individual valid receipts cannot
+    // establish a shared revision if their digests disagree.
+    let mut agreed_digest: Option<String> = None;
+    let verified = !reviewers.is_empty() && reviewers.into_iter().all(|(worker, _)| {
+        if !worker.read_only || worker.abandoned || worker.wrote_at != 0 || !worker.files.is_empty() {
+            return false;
+        }
+        worker.reviewer_binding.as_ref().is_some_and(|binding| {
+            binding.validate(team, worker).is_ok()
+                && binding.skill_evidence.get(&format!("criterion-file:{}", criterion.id))
+                    .is_some_and(|record| {
+                        record.content_sha256.len() == 64
+                            && record.content_sha256.bytes().all(|ch|
+                                ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+                            && expected.is_none_or(|digest| record.content_sha256 == digest)
+                            && record.artifact_revision == binding.artifact_revision
+                            && record.invoked && record.check_executed && record.evidence_verified
+                            && record.check_kind.as_deref() == Some(check.kind.as_str())
+                            && record.criterion_receipt.as_ref().is_some_and(|receipt|
+                                receipt.valid_file_for(team, worker, criterion, &record.content_sha256))
+                            && agreed_digest.get_or_insert_with(|| record.content_sha256.clone())
+                                .as_str() == record.content_sha256.as_str()
+                    })
+        })
+    });
+    if verified { agreed_digest } else { None }
+}
+
 /// Every matching seat must meet the stricter per-criterion target (never the mean).
 fn criterion_blockers(team: &TeamSnapshot, config: &CouncilConfig, round: usize) -> Vec<String> {
     config.criteria.iter().filter(|criterion| criterion.required)

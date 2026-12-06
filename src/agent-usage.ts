@@ -93,7 +93,8 @@ function accountHeading(id: string, name: string): string {
 }
 function pricingNote(ledger: Ledger): string {
   const when = ledger.pricing.fetchedAt ? new Date(ledger.pricing.fetchedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  return { live: `Prices: LiteLLM public price list, updated ${when}.`, saved: `Prices: saved LiteLLM price list from ${when}.`, bundled: 'Prices: the list bundled with PandaCode (offline).' }[ledger.pricing.source];
+  const prices = { live: `Prices: LiteLLM public price list, updated ${when}.`, saved: `Prices: saved LiteLLM price list from ${when}.`, bundled: 'Prices: the list bundled with PandaCode (offline).' }[ledger.pricing.source];
+  return ledger.sources.includes('opencode') ? `${prices} OpenCode costs come from its local records when available.` : prices;
 }
 
 /** Keeps keyboard focus on the same control when a section re-renders. */
@@ -220,7 +221,7 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     if (ledgerError) return { kind: 'error', message: ledgerError };
     if (!ledger) return { kind: 'pending' };
     if (summaryCache?.ledger !== ledger || summaryCache.range !== range) summaryCache = { ledger, range, summary: summarize(ledger, range) };
-    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources.filter(source => source.files > 0).map(source => source.provider), pricing: pricingNote(ledger) };
+    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources, pricing: pricingNote(ledger) };
   }
   function agentLimits(): AgentLimit[] {
     return installed.map(provider => {

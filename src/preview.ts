@@ -8,6 +8,7 @@ import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
 import { isPreviewableFile } from './file-links';
 import { DISMISS_BATCH } from './thread-errors';
+import { normalizeProjectDisplayName, projectTitle } from './project-title';
 import type { CommandPanel, GoalState } from './command-center';
 import { createPreviewArchitect } from './preview-architect';
 import { namedTeamSetup } from './team-mode';
@@ -1119,16 +1120,17 @@ function installMachineChildren(): void {
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
   if (command !== 'tray_snapshot') return undefined;
+  const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();
   return {
     running: [
-      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: 'PandaCode', provider: 'claude', at: minutes(4) },
-      { id: 'tray-running-2', title: 'Build search indexing', project: 'website', provider: 'codex', at: minutes(27) },
+      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: project('project-2', 'PandaCode'), provider: 'claude', at: minutes(4) },
+      { id: 'tray-running-2', title: 'Build search indexing', project: project('project-1', 'website'), provider: 'codex', at: minutes(27) },
     ],
     waiting: [{ id: 'tray-waiting', title: 'Run the database migration', project: 'api', provider: 'opencode', at: minutes(12) }],
     finished: [
       { id: 'tray-done', title: 'Review the API changes', project: 'api', provider: 'kimi', at: minutes(8) },
-      { id: 'tray-failed', title: 'Fix flaky login test', project: 'PandaCode', provider: 'codex', at: minutes(65), failed: true },
+      { id: 'tray-failed', title: 'Fix flaky login test', project: project('project-2', 'PandaCode'), provider: 'codex', at: minutes(65), failed: true },
     ],
     usage: [
       { provider: 'claude', status: 'ready', plan: 'Max', stale: false, checkedAt: now, windows: [{ label: '5 hours', usedPercent: 42, resetsAt: hours(2.17) }, { label: 'Weekly', usedPercent: 83, resetsAt: hours(70) }] },
@@ -2267,6 +2269,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'add_project': { const p = { id: crypto.randomUUID(), name: args.path.split('/').pop() || 'Project', path: args.path }; projects.push(p); result = p; break; }
     case 'remove_project': architect.remove(sessions.filter(s => s.projectId === args.projectId).map(s => s.id)); projects = projects.filter(p => p.id !== args.projectId); break;
+    case 'rename_project': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      project.displayName = normalizeProjectDisplayName(String(args.name ?? '')) ?? undefined;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
     case 'relink_project': {
       const project = projects.find(p => p.id === args.projectId);
       if (!project) throw new Error('Project not found.');

@@ -2,6 +2,7 @@
 //! check out the viewer's branch, then start an ordinary task there.
 use super::host::{name_param, text_param};
 use crate::{github_hub, storage::Project, workspace, AppState, Result};
+use super::methods::files::project_display_name;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -338,7 +339,11 @@ fn supervise(mut command: Command, repo: &str, destination: &Path, timeout: Dura
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let existed = destination.exists();
-    let mut child = command.spawn().map_err(|e| format!("Could not run the GitHub CLI: {e}"))?;
+    let mut child = command.spawn().map_err(|e| if crate::providers::tool_path("gh").is_none() {
+        "The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".to_string()
+    } else {
+        format!("Could not run the GitHub CLI: {e}")
+    })?;
     let stderr = child.stderr.take().ok_or("Could not read the GitHub CLI.")?;
     let (sender, percents) = mpsc::channel();
     let reader = std::thread::spawn(move || read_progress(stderr, sender));
@@ -682,7 +687,8 @@ fn prepare(state: &AppState, project: &Project, cloned: bool, worktree: bool, wa
         }
         (false, false) => {
             let reserved = reserve_in_place(&project.id, || busy_in_place(state, &project.id))?;
-            if let Some(reason) = ready_in_place(&root, &project.name, &branch, reserved.is_none(), trust)? {
+            let project_name = project_display_name(project);
+            if let Some(reason) = ready_in_place(&root, project_name, &branch, reserved.is_none(), trust)? {
                 let made = remote_worktree(&root, &branch, trust)?;
                 return Ok((branch, Some(made), Some(worktree_note(&reason)), None));
             }
@@ -778,11 +784,12 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     cancel.commit()?;
     let state = app.state::<AppState>();
     let task = create_task(&*state.store.lock().map_err(|e| e.to_string())?, &project.id, &start)?;
+    let project_name = project_display_name(&project);
     // A local run may have started in the main checkout since the reservation was taken.
     // ponytail: local runs don't consult the reservation, so a run starting between this check
     // and `send_message` registering the agent still shares it; gate local admission if it bites.
     if reserved.is_some() && busy_in_place(&state, &project.id).unwrap_or(true) {
-        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), &project.name, "", "", false, true).unwrap_or_default()));
+        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), project_name, "", "", false, true).unwrap_or_default()));
     }
     let worktree = worktree || made.1.is_some() || note.is_some();
     if worktree {
@@ -801,13 +808,16 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
-    if let Err(error) = sent {
-        return Ok(made_but_not_sent(&task.id, error));
-    }
-    Ok(match note {
-        Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
-        None => json!({"sessionId": task.id}),
-    })
+    let mut reply = match sent {
+        Err(error) => made_but_not_sent(&task.id, error),
+        Ok(()) => match note {
+            Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
+            None => json!({"sessionId": task.id}),
+        },
+    };
+    reply["projectId"] = json!(project.id);
+    reply["projectName"] = json!(project_name);
+    Ok(reply)
 }
 
 /// Round 11: the reply of a start whose task (or chat) was made but whose first message did
@@ -845,7 +855,7 @@ mod tests {
     }
 
     fn project(id: &str) -> Project {
-        Project { id: id.into(), name: id.into(), path: format!("/p/{id}"), added_order: 0 }
+        Project { id: id.into(), name: id.into(), display_name: None, path: format!("/p/{id}"), added_order: 0 }
     }
 
     #[test]
@@ -1036,7 +1046,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let missing = base.join("missing");
         let folders = [&main, &linked, &included, &bare, &sub, &missing];
-        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
+        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), display_name: None, path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
         assert_eq!(config_path(&main).as_deref(), Some(main.join(".git/config")).as_deref());
         assert!(config_path(&linked).is_some_and(|path| path == main.join(".git").join("config") || path.canonicalize().ok() == main.join(".git/config").canonicalize().ok()));
         assert_eq!(config_path(&sub), None);

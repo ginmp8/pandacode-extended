@@ -1,5 +1,9 @@
 # PandaCode Extended 0.12.0 — incremental development cycle
 
+## 2026-12-06 — Inherited project display names (candidate)
+
+The 0.3.173 fork's display-name feature is integrated into the candidate source: rename or clear an in-app project label without renaming the folder, with native storage/IPC, Settings, remote replies and tray consumers. Extended schema 38 and existing controls are retained. Two original helper tests and supplementary SQLite checks passed; full native and browser CI remains pending. The upstream application baseline remains 0.3.172 until the complete 0.3.173 delta is reconciled; Extended 0.12.0 remains a draft.
+
 ## 2026-12-04 — Mobile dependency follow-up
 
 The current cycle retains cross-spawn 7.1.2 and advances minimatch to 11.0.10 to address the new mobile audit finding. The cross-spawn regression now asserts the documented 7.x null success-error contract without removing its behavior checks. Candidate mobile CI remains pending; see [dependency tracking](dependency-security.md). App identity and planned distribution version are unchanged.

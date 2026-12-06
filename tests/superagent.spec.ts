@@ -72,7 +72,7 @@ test('Orchestrations keeps the reference page and five-step wizard layout', asyn
 async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
-  withOtherTeam?: boolean;
+  withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -99,7 +99,8 @@ async function mountNativeFixture(page: Page, options: {
     };
     let mode=opts.mode ?? 'approval';
     let archivedTicket=false;
-    const otherCfg={...cfg,id:'team-2',name:'Other Private Team',ticketCount:1};
+    const otherCfg={...cfg,id:'team-2',name:'Other Private Team',ticketCount:1,
+      blockedCount:opts.omitOtherBlockedCount ? undefined : cfg.blockedCount};
     const otherTicket=opts.withOtherTeam ? {
       id:'demand-other',orchestrationId:'team-2',objective:'Private demand from another Team',
       state:'completed',revision:1,evidence:null,
@@ -931,7 +932,7 @@ test('native bot Conversations identifies SuperAgent threads and never calls the
 
 test('Orchestrations reference Teams cards use native counters, avatars and status states',async({page})=>{
   await page.goto('/?bots=sample');
-  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,withOtherTeam:true});
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,withOtherTeam:true,omitOtherBlockedCount:true});
   const teams=host.getByRole('region',{name:'Saved Teams'});
   await expect(host.getByRole('group',{name:'Native workspace metrics'})).toBeVisible();
   const first=teams.locator('.sa-team-card').filter({hasText:'Native Team'});
@@ -939,14 +940,27 @@ test('Orchestrations reference Teams cards use native counters, avatars and stat
   await expect(first.locator('.sa-ux-avatar-stack .bot-avatar').first()).toBeVisible();
   await expect(first.locator('[data-native-tone="success"]')).toContainText('Enabled');
   await expect(teams.locator('.sa-team-card')).toHaveCount(2);
-  // Native Team metadata does not provide a blocked count in this fixture.
-  // Never silently convert an unknown aggregate into zero.
-  await expect(host.getByRole('group',{name:'Native workspace metrics'}))
-    .toContainText('Counts unavailable');
+  // One Team has no native blocked count. Never turn an unknown aggregate into zero.
+  const metrics=host.getByRole('group',{name:'Native workspace metrics'});
+  await expect(metrics).toContainText('Counts unavailable');
+  const blocked=metrics.locator('.sa-ux-metric').filter({hasText:'Needs attention'});
+  await expect(blocked.locator('.sa-ux-metric-value')).toHaveText('—');
+  const running=metrics.locator('.sa-ux-metric').filter({hasText:'Running Demands'});
+  await expect(running.locator('.sa-ux-metric-value')).toHaveText('1');
   await expect(host.getByRole('button',{name:'New Team',exact:true})).toBeVisible();
   await host.getByRole('button',{name:'Team workspace',exact:true}).click();
   await expect(host.getByRole('region',{name:'Team overview'})).toBeVisible();
   await expect(host.locator('.sa-enable-toggle')).toHaveAttribute('aria-pressed','true');
+});
+
+test('known native Team counts retain the actual zero',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,withOtherTeam:true});
+  const metrics=host.getByRole('group',{name:'Native workspace metrics'});
+  const blocked=metrics.locator('.sa-ux-metric').filter({hasText:'Needs attention'});
+  await expect(blocked.locator('.sa-ux-metric-value')).toHaveText('0');
+  await expect(blocked).toContainText('Native Team counters');
+  await expect(metrics).not.toContainText('Counts unavailable');
 });
 
 test('reference Team board preserves native WorkItems and worker conversation evidence',async({page})=>{

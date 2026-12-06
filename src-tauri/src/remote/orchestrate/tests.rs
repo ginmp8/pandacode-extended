@@ -626,10 +626,15 @@ fn startup_gives_back_wakes_cut_off_by_a_quit() {
 
 #[test]
 fn an_unread_answer_in_memory_is_delivered_by_recovery() {
-    let (store, _, _) = store();
-    let session = format!("task-{}", uuid::Uuid::new_v4());
+    let (other_store, _, foreign) = store();
+    let (store, _, session) = store();
     assert!(links::restore_answer(&session, "The user answered.".into()));
-    assert!(recover_wakes(&store, &Default::default()).unwrap().contains(&session));
+    assert!(links::restore_answer(&foreign, "Another store's answer.".into()));
+    let wakes = recover_wakes(&store, &Default::default()).unwrap();
+    assert!(wakes.contains(&session));
+    assert!(!wakes.contains(&foreign), "a foreign store cannot wake this task");
+    assert!(recover_wakes(&other_store, &Default::default()).unwrap().contains(&foreign));
+    links::take_answer(&foreign);
     let running: std::collections::HashSet<String> = [session.clone()].into();
     assert!(!recover_wakes(&store, &running).unwrap().contains(&session), "not while it runs");
     links::take_answer(&session);

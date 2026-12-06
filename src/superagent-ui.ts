@@ -492,20 +492,22 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       return botAvatarHtml(bot?.avatar ?? '',bot?.name ?? 'Missing bot',
         'sa-ux-avatar',bot?.color ?? '');
     };
-    const allCountsAvailable=presets.every(item=>typeof item.runningCount==='number' &&
-      typeof item.blockedCount==='number');
+    const validCount=(count:number|undefined):boolean=>
+      typeof count==='number' && Number.isSafeInteger(count) && count>=0;
+    const runningCountsAvailable=presets.every(item=>validCount(item.runningCount));
+    const blockedCountsAvailable=presets.every(item=>validCount(item.blockedCount));
     const reviewHuman=reviewQueue.filter(item=>item.state==='waiting_approval');
     const reviewCouncil=reviewQueue.filter(item=>item.state==='waiting_review');
     const teamsMetrics=nativeMetricStrip([
       {label:'Configured Teams',value:presets.length},
-      {label:'Running Demands',value:allCountsAvailable
+      {label:'Running Demands',value:runningCountsAvailable
         ? presets.reduce((sum,item)=>sum+(item.runningCount ?? 0),0) : '—',
-        note:allCountsAvailable?'Native Team counters':'Counts unavailable'},
+        note:runningCountsAvailable?'Native Team counters':'Counts unavailable'},
       {label:'Human decisions',value:reviewQueueLoaded?reviewHuman.length:'—',
         tone:'warning',note:reviewQueueLoaded?'Loaded native queue':'Open Review inbox to load'},
-      {label:'Needs attention',value:allCountsAvailable
+      {label:'Needs attention',value:blockedCountsAvailable
         ? presets.reduce((sum,item)=>sum+(item.blockedCount ?? 0),0) : '—',
-        tone:'danger',note:allCountsAvailable?'Native Team counters':'Counts unavailable'},
+        tone:'danger',note:blockedCountsAvailable?'Native Team counters':'Counts unavailable'},
     ]);
     const list = visibleTeams.map(item => {
       const members=[item.coordinatorBotId,...(item.workerBotIds?.length
@@ -1699,7 +1701,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         (!presets.length ? ' disabled' : '') + '>' + icon(glyph) +
         '<span>' + label + '</span></button>').join('') +
       '</nav>';
-    const directory = '<div class="sa-section-head"><div><h2>Your Teams</h2>' +
+    const directory = '<div class="sa-section-head"><div><h2>Teams</h2>' +
       '<p>Each Team is a reusable SuperAgent made from existing PandaCode bots.</p></div>' +
       (presets.length ? '<button class="primary-button" type="button" data-sa-builder-open>' +
         icon('plus') + ' New Team</button>' : '') + '</div>' +

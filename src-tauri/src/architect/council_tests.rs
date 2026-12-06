@@ -19658,6 +19658,199 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
     }
 }
 
+
+#[test]
+fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() {
+    use crate::bots::{self, shared_channels, ChannelCouncilOutcome};
+
+    crate::providers::with_test_executable_override("codex", || {
+        let directory = std::env::temp_dir().join(format!(
+            "pandacode-m2-channel-restart-{}", uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("state.sqlite");
+        let file = directory.join("proof.json");
+        let original = b"{\"feature\":\"enabled\"}\n";
+        std::fs::write(&file, original).unwrap();
+        let artifact = format!("{:x}", sha2::Sha256::digest(original));
+        let (channel_id, deliveries) = {
+            let store = Store::open(&path).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            for bot_id in ["channel-executor", "channel-review-a", "channel-review-b"] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                    rusqlite::params![bot_id, project.id, storage::now()],
+                ).unwrap();
+            }
+            let members = ["channel-executor", "channel-review-a", "channel-review-b"]
+                .map(str::to_owned);
+            let channel = shared_channels::create(&store, "native-m2", &members).unwrap();
+            let mut config = on(9.0, 3, 0);
+            config.reviewer_bot_ids = members[1..].to_vec();
+            config.criteria_source = council::CouncilCriteriaSource::User;
+            let criteria = [
+                ("text-proof", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string())),
+                ("json-proof", "File valid JSON: proof.json", "reviewed_file_json_valid", None),
+            ];
+            config.criteria = criteria.iter().map(|(id, lens, kind, fragment)| council::CouncilCriterion {
+                description: String::new(), id: (*id).into(), lens: (*lens).into(),
+                required: true, target: 9.0, evidence_required: true,
+                native_evidence: Some(council::CouncilCriterionNativeEvidence {
+                    kind: (*kind).into(), skill_id: String::new(), path: Some("proof.json".into()),
+                    expected_sha256: None, expected_text: fragment.clone(),
+                }),
+            }).collect();
+            config.validate().unwrap();
+            assert_eq!(config.mode(), "m2");
+            let state = AppState {
+                store: Arc::new(std::sync::Mutex::new(store)),
+                agents: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                shutdown: std::sync::atomic::AtomicU8::new(0),
+            };
+            let mut deliveries = Vec::new();
+            // The first delivery has its original callback report replaced.
+            // The second, independent delivery must still settle on recovery.
+            for index in 0..2 {
+                let message_id = storage::id();
+                let delivery_id = storage::id();
+                let objective = format!("Review frozen JSON artifact {artifact}; delivery {index}");
+                let (sid, prompt, request) = {
+                    let store = state.store.lock().unwrap();
+                    store.db.execute(
+                        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                         VALUES(?1,?2,'user',?3,'in_progress',?4)",
+                        rusqlite::params![message_id, channel.id, objective, storage::now()],
+                    ).unwrap();
+                    store.db.execute(
+                        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+                         VALUES(?1,?2,?3,?4)",
+                        rusqlite::params![message_id, serde_json::to_string(&config).unwrap(),
+                            serde_json::to_string(&vec!["channel-executor"]).unwrap(), storage::now()],
+                    ).unwrap();
+                    let (sid, prompt) = shared_channels::provision_council_test_delivery(
+                        &store, &channel.id, &message_id, "channel-executor", &objective, &delivery_id,
+                    ).unwrap();
+                    store.db.execute(
+                        "UPDATE bot_shared_channel_deliveries SET status='in_progress',created_at=?2 WHERE id=?1",
+                        rusqlite::params![delivery_id, index],
+                    ).unwrap();
+                    let request = council_requests::admit_channel(&store, &delivery_id).unwrap();
+                    assert_eq!(request.session_id, sid);
+                    assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
+                    (sid, prompt, request)
+                };
+                let (started, _) = start_state(&state, &sid, &prompt, None, None).unwrap();
+                let assignments = criteria.iter().map(|(id, lens, _, _)| {
+                    let mut assignment = reviewer_assignment(id, lens);
+                    assignment["councilReviewerSource"] = json!("direct_bot");
+                    assignment
+                }).collect::<Vec<_>>();
+                call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments": assignments})).unwrap();
+                // Stop before either queued reviewer can settle. Resuming the
+                // same native cycle must revoke the old generation, not its task.
+                let stopped = control_state(&state, &sid, "stop").unwrap();
+                let old_session = stopped.workers[0].session_id.clone();
+                let resumed = control_state(&state, &sid, "resume").unwrap();
+                assert_ne!(started.generation, resumed.generation);
+                assert_eq!(started.council_since, resumed.council_since);
+                completed_state(&state, &old_session, Some(&Admission {
+                    parent: sid.clone(), generation: started.generation,
+                }), true, false, &mut |_| {});
+                let mut reviewer_ids = std::collections::HashSet::new();
+                let mut reviewer_sessions = std::collections::HashSet::new();
+                for _ in 0..2 {
+                    let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+                    let (run, _) = claim(&state, action);
+                    assert!(run.config.reviewer_boundary);
+                    assert_eq!(run.config.mode, "plan");
+                    assert_eq!(run.config.reviewer_policy, Some(reviewer_security::ReviewerToolPolicy::NativeReadOnly));
+                    assert_ne!(run.config.session_id, sid);
+                    assert!(reviewer_sessions.insert(run.config.session_id.clone()));
+                    let (actor, criterion_id) = {
+                        let store = state.store.lock().unwrap();
+                        let root = load(&store, &sid).unwrap().unwrap();
+                        let worker = root.workers.iter().find(|worker| worker.session_id == run.config.session_id).unwrap();
+                        let binding = worker.reviewer_binding.as_ref().unwrap();
+                        let bot_id = binding.reviewer_bot_id.clone().unwrap();
+                        assert_ne!(bot_id, "channel-executor");
+                        assert!(reviewer_ids.insert(bot_id));
+                        let lens = &worker.council.as_ref().unwrap().lens;
+                        let criterion = criteria.iter().find(|(_, name, _, _)| *name == lens.as_str()).unwrap();
+                        (coordination::Actor::Worker { id: worker.id.clone(), attempt: worker.attempt }, criterion.0)
+                    };
+                    let (receipt, _) = reviewer_skill_evidence::dispatch_state(
+                        &state, &sid, resumed.generation, &actor, "pandacode_reviewer_file_verify",
+                        json!({"criterionId":criterion_id}),
+                    ).unwrap();
+                    assert_eq!(receipt["contentSha256"], artifact);
+                    // Only provider text is a fixture. Admission, read-only
+                    // policy, file evidence, scoring and callback are native.
+                    finish(&state, &run, "Reviewed native file evidence.\nCouncil score: 9.7/10", true);
+                    let store = state.store.lock().unwrap();
+                    assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
+                }
+                assert_eq!(reviewer_ids, members[1..].iter().cloned().collect::<std::collections::HashSet<_>>());
+                let settled = call(&state, &sid, "pandacode_finish_team",
+                    json!({"summary":"Independent native file reviews completed"})).unwrap();
+                assert_eq!(settled["completed"], true);
+                {
+                    let store = state.store.lock().unwrap();
+                    store.message(&sid, "assistant", &format!("Result {index}")).unwrap();
+                    assert_eq!(bots::channel_council_outcome(&store, &sid).unwrap(), ChannelCouncilOutcome::Approved);
+                    if index == 0 {
+                        let reviewer = reviewer_sessions.iter().next().unwrap();
+                        store.db.execute(
+                            "UPDATE messages SET content='Substituted report.\nCouncil score: 9.7/10'
+                             WHERE id=(SELECT MAX(id) FROM messages WHERE session_id=?1 AND role='assistant')",
+                            [reviewer],
+                        ).unwrap();
+                        assert!(matches!(bots::channel_council_outcome(&store, &sid).unwrap(),
+                            ChannelCouncilOutcome::Denied(_)));
+                    }
+                }
+                deliveries.push((delivery_id, sid, request.request_id));
+            }
+            (channel.id, deliveries)
+        };
+        // Drop the original application state and reopen the physical DB
+        // before attempting either terminal Channel settlement.
+        let store = Store::open(&path).unwrap();
+        for _ in 0..2 { shared_channels::reconcile_in_progress(&store).unwrap(); }
+        let status = |id: &str| store.db.query_row(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id=?1",
+            [id], |row| row.get::<_, String>(0),
+        ).unwrap();
+        let (bad_delivery, bad_session, bad_request) = &deliveries[0];
+        let (good_delivery, good_session, good_request) = &deliveries[1];
+        assert_eq!(status(bad_delivery), "failed");
+        assert_eq!(status(good_delivery), "completed");
+        assert!(council_requests::read_terminal_channel(&store, bad_request, bad_delivery, bad_session).is_err());
+        let receipt = council_requests::read_terminal_channel(&store, good_request, good_delivery, good_session).unwrap();
+        assert_eq!(receipt.outcome, "passed");
+        assert_eq!(receipt.request_id, *good_request);
+        assert_eq!(receipt.delivery_id, *good_delivery);
+        assert_eq!(receipt.session_id, *good_session);
+        assert!(!shared_channels::council_callback_allowed(&store, bad_delivery).unwrap());
+        assert!(shared_channels::council_callback_allowed(&store, good_delivery).unwrap());
+        let counts: (i64, i64) = store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM extended_council_task_receipts WHERE delivery_id IN (?1,?2)),
+                    (SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id=?3 AND kind='reply')",
+            rusqlite::params![bad_delivery, good_delivery, channel_id],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 1));
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), original);
+        std::fs::write(&file, b"{\"feature\":\"enabled\",\"extra\":true}\n").unwrap();
+        assert!(!shared_channels::council_callback_allowed(&store, good_delivery).unwrap());
+        std::fs::write(&file, original).unwrap();
+        assert_eq!(council_requests::read_terminal_channel(&store, good_request, good_delivery, good_session).unwrap(), receipt);
+        drop(store);
+        std::fs::remove_dir_all(&directory).unwrap();
+    });
+}
+
 #[test]
 fn child_s2_criterion_trigger_uses_the_native_normalized_lens_and_target() {
     let mut config = on(9.0, 3, 0);

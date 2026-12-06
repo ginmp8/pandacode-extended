@@ -990,6 +990,24 @@ pub(super) fn provision_channel_delivery(
         Ok((channel, bot, prompt, thread))
 }
 
+// Expose the real native admission to cross-module integration tests without
+// broadening the production Channel provisioning interface.
+#[cfg(test)]
+pub(crate) fn provision_council_test_delivery(
+    store: &Store, channel_id: &str, message_id: &str, bot_id: &str,
+    text: &str, delivery_id: &str,
+) -> Result<(String, String)> {
+    let (_, _, prompt, _) = provision_channel_delivery(
+        store, channel_id, message_id, bot_id, text,
+        ChannelDeliveryAdmission { created_at: crate::storage::now(), depth: 0 }, delivery_id,
+    )?;
+    let session = store.db.query_row(
+        "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+        [delivery_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok((session, prompt))
+}
+
 /// `created_at` is shared by every delivery of one post or retry, so a failure early in a
 /// post's fan-out never counts as superseded by its sibling (see `message_status`).
 pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: &str, message_id: &str, bot_id: &str, text: &str, created_at: i64, depth: u8) -> Result<()> {

@@ -352,7 +352,30 @@ fn terminal_evidence_digest(
     {
         return Err("council_task_stale: native M2 cycle changed.".into());
     }
-    let rounds = super::native_reviewer_authority_rounds(config.strategy, native.status.round);
+    let pins = native_m2_terminal_report_pins(store, &team, native.status.round)?;
+    let bound = serde_json::to_vec(&("native-m2-terminal-reports-v1", digest(evidence), pins))
+        .map_err(|e| e.to_string())?;
+    Ok(digest(&bound))
+}
+
+/// Validate the same callback identities before a Channel claims its terminal
+/// transition. Missing or substituted reports must be a denied verdict, not
+/// an error during receipt insertion that aborts unrelated restart recovery.
+pub(crate) fn native_channel_terminal_reports_current(store: &Store, team: &super::TeamSnapshot) -> bool {
+    let Some(config) = team.config.council.as_ref() else { return false };
+    if config.mode() != "m2" { return true; }
+    team.council_status.as_ref().is_some_and(|status|
+        native_m2_terminal_report_pins(store, team, status.round).is_ok())
+}
+
+type NativeTerminalReportIdentity = (usize, String, String, i64, String);
+
+fn native_m2_terminal_report_pins(
+    store: &Store, team: &super::TeamSnapshot, terminal_round: usize,
+) -> Result<Vec<NativeTerminalReportIdentity>> {
+    let config = team.config.council.as_ref()
+        .ok_or("council_task_stale: native M2 policy disappeared.")?;
+    let rounds = super::native_reviewer_authority_rounds(config.strategy, terminal_round);
     let mut pins = Vec::new();
     for worker in &team.workers {
         let Some(seat) = worker.council.as_ref() else { continue };
@@ -374,9 +397,7 @@ fn terminal_evidence_digest(
         return Err("council_task_stale: native M2 reviewer proof is incomplete.".into());
     }
     pins.sort_unstable();
-    let bound = serde_json::to_vec(&("native-m2-terminal-reports-v1", digest(evidence), pins))
-        .map_err(|e| e.to_string())?;
-    Ok(digest(&bound))
+    Ok(pins)
 }
 
 fn current_terminal(

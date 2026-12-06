@@ -1,5 +1,9 @@
 # Extended 0.12.0 — known issues and acceptance gaps
 
+## 2026-12-06 — Current compilation and external integrity acceptance
+
+Exact parent [PR CI 47682803515](https://github.com/ginmp8/pandacode-extended/actions/runs/47682803515) reports Rust E0308 in `web_server.rs` after the Colab/AXe reconciliation. The slice-based repair preserves the 42 desktop-only commands; Rust and ONNX CI must confirm it. Composer context readout isolated tests passed 7/7; native and browser validation are pending. The separate external PandaOS bundle check still fails with unchanged external pin. No tests or security gates relaxed; app baseline 0.3.172 remains unchanged.
+
 ## 2026-12-05 — Current native and browser acceptance
 
 At parent `1d78706063dcecaf0012d4fc284fe65e6441de1e`, [PR CI](https://github.com/ginmp8/pandacode-extended/actions/runs/47574606181) has 13 successful jobs, one failure and two running at inspection. Node 1,900 passed (two skipped), release 126/126, Linux Rust and both dedicated Connect jobs passed. WebKit browser assertions passed 263/263; the separate external PandaOS bundle equality test failed (28/29 drift tests passed). Chromium remains in progress; earlier queue-reload and side-thread effort failures are not declared resolved. Native sign-in start, sign-out/error and credential ordering remain open, as does warm MCP policy snapshot consistency; no speculative native patch or weakened gate. App 0.3.172 and Extended 0.12.0 DRAFT unchanged. See [parity contract](../upstream/parity-contract.md).

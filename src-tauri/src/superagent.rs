@@ -6333,6 +6333,10 @@ pub async fn superagent_issue_comment(
     comment: String,
 ) -> Result<effects::EffectStatus> {
     require_main_window(&window)?;
+    let still_current = || state.shutdown.load(std::sync::atomic::Ordering::SeqCst) == 0;
+    if !still_current() {
+        return Err("SuperAgent desktop is shutting down.".into());
+    }
     let intent = effects::prepare_issue_comment(
         &ticket_id,
         expected_revision,
@@ -6350,9 +6354,9 @@ pub async fn superagent_issue_comment(
             return Err("GitHub issue-comment authorization was not confirmed by the local user.".into());
         }
         let store = effects::open_effect_store(&database_path)?;
-        effects::authorize(&store, &intent)?;
+        effects::authorize_guarded(&store, &intent, &still_current)?;
     }
-    effects::post_issue_comment(&database_path, &intent)
+    effects::post_issue_comment(&database_path, &intent, &still_current)
 }
 
 // Match native Council dispatch/finalization: never wait for its fence

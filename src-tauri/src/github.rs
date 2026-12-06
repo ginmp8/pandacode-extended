@@ -142,6 +142,18 @@ fn gh_command(root: &Path, args: &[&str]) -> Command {
 pub(crate) fn run_gh(root: &Path, args: &[&str], timeout: Duration) -> Result<Capture, String> {
     run_gh_limited(root, args, OUTPUT_LIMIT, timeout)
 }
+/// SuperAgent-only effect runner. Ordinary Connect and GitHub calls retain
+/// their existing behavior. A revoked runtime cannot keep a CLI process alive.
+pub(crate) fn run_gh_guarded(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    still_current: impl Fn() -> bool,
+) -> Result<Capture, String> {
+    checked(crate::workspace::run_process_guarded(
+        gh_command(root, args), "GitHub CLI", OUTPUT_LIMIT, timeout, still_current,
+    )?)
+}
 fn run_gh_limited(
     root: &Path,
     args: &[&str],

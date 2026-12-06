@@ -670,16 +670,42 @@ pub(crate) fn has_exact_grant(store: &Store, intent: &IssueCommentIntent) -> Res
     Ok(present)
 }
 
-pub(crate) fn authorize(store: &Store, intent: &IssueCommentIntent) -> Result<()> {
-    authorize_with_lock_observer(store, intent, || {})
+fn require_current(still_current: &impl Fn() -> bool) -> Result<()> {
+    if !still_current() {
+        return Err("SuperAgent desktop execution ended; the GitHub effect is no longer authorized.".into());
+    }
+    Ok(())
 }
 
+pub(crate) fn authorize_guarded(
+    store: &Store, intent: &IssueCommentIntent, still_current: &impl Fn() -> bool,
+) -> Result<()> {
+    authorize_guarded_with_lock_observer(store, intent, still_current, || {})
+}
+
+#[cfg(test)]
+pub(crate) fn authorize(store: &Store, intent: &IssueCommentIntent) -> Result<()> {
+    authorize_guarded(store, intent, &|| true)
+}
+
+#[cfg(test)]
 fn authorize_with_lock_observer(
     store: &Store,
     intent: &IssueCommentIntent,
     before_wait: impl FnOnce(),
 ) -> Result<()> {
+    authorize_guarded_with_lock_observer(store, intent, &|| true, before_wait)
+}
+
+fn authorize_guarded_with_lock_observer(
+    store: &Store,
+    intent: &IssueCommentIntent,
+    still_current: &impl Fn() -> bool,
+    before_wait: impl FnOnce(),
+) -> Result<()> {
+    require_current(still_current)?;
     let _dispatch_fence = lock_dispatch_before_wait(&store.path, before_wait)?;
+    require_current(still_current)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let scope = active_scope(&tx, intent)?;
     let existing: Option<String> = tx
@@ -693,6 +719,7 @@ fn authorize_with_lock_observer(
     match existing {
         Some(digest) if digest == intent.payload_sha256 => {
             exact_grant(&tx, intent)?;
+            require_current(still_current)?;
             tx.commit().map_err(|e| e.to_string())?;
             return Ok(());
         }
@@ -733,6 +760,7 @@ fn authorize_with_lock_observer(
         params![intent.ticket_id, detail, now],
     )
     .map_err(|e| e.to_string())?;
+    require_current(still_current)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1018,16 +1046,31 @@ fn reconcile_unresolved(
 pub(crate) fn post_issue_comment(
     database_path: &Path,
     intent: &IssueCommentIntent,
+    still_current: &impl Fn() -> bool,
 ) -> Result<EffectStatus> {
-    let mut run_gh = |root: &Path, args: &[&str], timeout| github::run_gh(root, args, timeout);
-    post_issue_comment_with(database_path, intent, &mut run_gh)
+    let mut run_gh = |root: &Path, args: &[&str], timeout| {
+        github::run_gh_guarded(root, args, timeout, still_current)
+    };
+    post_issue_comment_guarded_with(database_path, intent, still_current, || {}, &mut run_gh)
 }
 
+#[cfg(test)]
 fn post_issue_comment_with(
     database_path: &Path,
     intent: &IssueCommentIntent,
     run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> std::result::Result<crate::workspace::Capture, String>,
 ) -> Result<EffectStatus> {
+    post_issue_comment_guarded_with(database_path, intent, &|| true, || {}, run_gh)
+}
+
+fn post_issue_comment_guarded_with(
+    database_path: &Path,
+    intent: &IssueCommentIntent,
+    still_current: &impl Fn() -> bool,
+    before_wait: impl FnOnce(),
+    run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> std::result::Result<crate::workspace::Capture, String>,
+) -> Result<EffectStatus> {
+    require_current(still_current)?;
     let store = open_effect_store(database_path)?;
     let project_id = {
         let tx = store
@@ -1038,6 +1081,7 @@ fn post_issue_comment_with(
         tx.commit().map_err(|e| e.to_string())?;
         project_id
     };
+    require_current(still_current)?;
     match reserve(&store, intent)? {
         Reservation::AlreadyApplied => status(&store, intent, "already-applied"),
         Reservation::AlreadyPending => status(&store, intent, "dispatch-in-progress"),
@@ -1056,9 +1100,11 @@ fn post_issue_comment_with(
             let body_flag = github::flag("body", &intent.comment_body);
             let mut attempted = false;
             let dispatch = (|| -> Result<std::result::Result<crate::workspace::Capture, String>> {
-                let _fence = lock_dispatch(database_path)?;
+                let _fence = lock_dispatch_before_wait(database_path, before_wait)?;
+                require_current(still_current)?;
                 let scope = validate_pending_dispatch(&store, intent)?;
                 let root = store.workspace_root(&scope.project_id, Some(&scope.session_id))?;
+                require_current(still_current)?;
                 attempted = true;
                 let remote_result = run_gh(
                     &root,
@@ -1315,7 +1361,7 @@ mod tests {
     use std::{
         process::{Command, Stdio},
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
             Arc,
         },
@@ -2060,6 +2106,81 @@ mod tests {
         assert_eq!(status.readback_state.as_deref(), Some("exact"));
         assert_eq!(writes.load(Ordering::SeqCst), 0, "bot reset must prevent a later write");
         assert_eq!(reads.load(Ordering::SeqCst), 1, "revocation permits readback of the existing receipt");
+    }
+
+    #[test]
+    fn desktop_effect_authorization_waiting_for_fence_is_denied_after_shutdown() {
+        let (store, id) = fixture();
+        let intent = make_intent(&id, "shutdown while authorizing");
+        let path = store.path.clone();
+        drop(store);
+        let fence = lock_dispatch(&path).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let worker_live = Arc::clone(&live);
+        let worker_path = path.clone();
+        let worker_intent = intent.clone();
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(0);
+        let worker = thread::spawn(move || {
+            let store = open_effect_store(&worker_path)?;
+            authorize_guarded_with_lock_observer(
+                &store, &worker_intent, &|| worker_live.load(Ordering::SeqCst),
+                || waiting_tx.send(()).unwrap(),
+            )
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        live.store(false, Ordering::SeqCst);
+        drop(fence);
+        assert!(worker.join().unwrap().is_err());
+        let store = open_effect_store(&path).unwrap();
+        assert!(!has_exact_grant(&store, &intent).unwrap());
+    }
+
+    #[test]
+    fn desktop_effect_waiting_for_fence_cannot_write_after_shutdown_or_replay() {
+        let (store, id) = fixture();
+        let intent = make_intent(&id, "shutdown while waiting");
+        authorize(&store, &intent).unwrap();
+        let path = store.path.clone();
+        drop(store);
+        let fence = lock_dispatch(&path).unwrap();
+        let live = Arc::new(AtomicBool::new(true));
+        let worker_live = Arc::clone(&live);
+        let worker_path = path.clone();
+        let worker_intent = intent.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+        let (waiting_tx, waiting_rx) = mpsc::sync_channel(0);
+        let worker = thread::spawn(move || {
+            let mut fake_gh = move |_: &Path, _: &[&str], _: Duration| {
+                worker_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(capture_json(serde_json::json!({"comments": []})))
+            };
+            post_issue_comment_guarded_with(
+                &worker_path, &worker_intent, &|| worker_live.load(Ordering::SeqCst),
+                || waiting_tx.send(()).unwrap(), &mut fake_gh,
+            )
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        live.store(false, Ordering::SeqCst);
+        drop(fence);
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let store = open_effect_store(&path).unwrap();
+        let receipt = status(&store, &intent, "test").unwrap();
+        assert_eq!(receipt.state, "uncertain");
+        assert_eq!(receipt.uncertainty_reason.as_deref(), Some("dispatch_not_started"));
+        drop(store);
+
+        // A later explicit invocation may reconcile this exact receipt, never
+        // repeat the remote write that was denied by the previous runtime.
+        let mut fake_gh = |_: &Path, args: &[&str], _: Duration| {
+            assert!(!is_issue_comment_write(args));
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(capture_json(serde_json::json!({"comments": []})))
+        };
+        let reconciled = post_issue_comment_with(&path, &intent, &mut fake_gh).unwrap();
+        assert_eq!(reconciled.state, "uncertain");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

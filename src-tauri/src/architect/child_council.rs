@@ -3381,6 +3381,7 @@ pub(super) fn admit_leaves(store: &Store, root: &TeamSnapshot) -> Result<bool> {
     require_live_root_session(store, &root.session_id)?;
     require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;
     crate::bots::shared_channels::validate_delivery_council(store, &root.session_id, config)?;
+    super::council_requests::require_active_channel_request(store, &root.session_id)?;
     if !root_artifact_revision(store, root, false)? {
         // Only a completely unstarted reservation roster may establish the
         // first pin. Reentrant finish cannot rebind already admitted leaves.
@@ -3707,6 +3708,7 @@ pub(super) fn authorize_leaf(store: &Store, sid: &str, admission: &Admission) ->
     // Membership and delivery authority can change after a leaf was admitted.
     // Revalidate at the provider/callback boundary, not only at reservation.
     crate::bots::shared_channels::validate_delivery_council(store, &root_sid, config)?;
+    super::council_requests::require_active_channel_request(store, &root_sid)?;
     require_current_child_reservation_roster(store, &root, config.nested_bot_reviewers.len())?;
     let mut authorized = None;
     for choice in &config.nested_bot_reviewers {

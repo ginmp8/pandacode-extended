@@ -285,6 +285,27 @@ pub(crate) fn channel_request_is_current(store: &Store, delivery_id: &str, sessi
     })
 }
 
+/// Before starting or issuing a native child reviewer, revalidate the durable
+/// request while the delivery is still active. An ordinary direct task or a
+/// historical unmarked Channel delivery keeps its existing admission path.
+pub(super) fn require_active_channel_request(store: &Store, session_id: &str) -> Result<()> {
+    let mut query = store.db.prepare(
+        "SELECT d.id FROM bot_shared_channel_deliveries d
+         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')
+         AND (EXISTS(SELECT 1 FROM extended_council_task_request_required r WHERE r.delivery_id=d.id)
+              OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id))
+         LIMIT 2",
+    ).map_err(|e| e.to_string())?;
+    let rows = query.query_map([session_id], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let deliveries = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    match deliveries.as_slice() {
+        [] => Ok(()),
+        [delivery_id] if channel_request_is_current(store, delivery_id, session_id) => Ok(()),
+        _ => Err("council_task_stale: active Channel review request is missing, changed or ambiguous.".into()),
+    }
+}
+
 /// Resolve a modern Channel file check only inside its frozen native request.
 pub(super) fn channel_file_workspace(store: &Store, session_id: &str) -> Result<Option<std::path::PathBuf>> {
     let thread: Option<String> = store.db.query_row(

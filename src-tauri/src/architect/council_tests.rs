@@ -19660,6 +19660,102 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
 
 
 #[test]
+fn nested_channel_requires_current_request_before_child_reservation_and_leaf_authority() {
+    use crate::bots::shared_channels;
+
+    crate::providers::with_test_executable_override("codex", || {
+        let checkout = std::env::temp_dir().join(format!("nested-channel-request-{}", uuid::Uuid::new_v4()));
+        let foreign = checkout.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(checkout.join("proof.txt"), b"proof").unwrap();
+        std::fs::write(foreign.join("proof.txt"), b"proof").unwrap();
+        let store = Store::open(&checkout.join("state.sqlite")).unwrap();
+        let project = store.add_project(&checkout).unwrap();
+        let members = ["nested-executor", "nested-security", "nested-architecture"].map(str::to_owned);
+        for bot in &members {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,?2,'codex','default','plan',?3,?3)",
+                rusqlite::params![bot, project.id, storage::now()],
+            ).unwrap();
+        }
+        let channel = shared_channels::create(&store, "native-nested-request", &members).unwrap();
+        let mut config = on(9.0, 3, 0);
+        config.nested_bot_reviewers = members[1..].iter().map(|bot| council::CouncilNestedReviewer {
+            escalation_policy: Default::default(),
+            bot_id: bot.clone(), child_reviewers: 2, child_target: 9.0, child_max_rounds: 2,
+        }).collect();
+        config.criteria_source = council::CouncilCriteriaSource::User;
+        config.criteria = vec![council::CouncilCriterion {
+            description: String::new(), id: "proof".into(), lens: "File contains: proof.txt".into(),
+            required: true, target: 9.0, evidence_required: true,
+            native_evidence: Some(council::CouncilCriterionNativeEvidence {
+                kind: "reviewed_file_text_contains".into(), skill_id: String::new(),
+                path: Some("proof.txt".into()), expected_sha256: None, expected_text: Some("proof".into()),
+            }),
+        }];
+        config.validate().unwrap();
+        assert_eq!(config.mode(), "m4");
+        let message = storage::id();
+        let delivery = storage::id();
+        let objective = "Review the original workspace";
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES(?1,?2,'user',?3,'in_progress',?4)",
+            rusqlite::params![message, channel.id, objective, storage::now()],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+             VALUES(?1,?2,?3,?4)",
+            rusqlite::params![message, serde_json::to_string(&config).unwrap(),
+                serde_json::to_string(&vec![&members[0]]).unwrap(), storage::now()],
+        ).unwrap();
+        let (sid, prompt) = shared_channels::provision_council_test_delivery(
+            &store, &channel.id, &message, &members[0], objective, &delivery,
+        ).unwrap();
+        store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1", [&delivery]).unwrap();
+        store.relink_project(&project.id, &foreign).unwrap();
+        let state = AppState {
+            store: Arc::new(std::sync::Mutex::new(store)),
+            agents: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        };
+        assert!(start_state(&state, &sid, &prompt, None, None).err()
+            .expect("stale Channel workspace must deny child reservation").contains("council_task_stale"));
+        {
+            let store = state.store.lock().unwrap();
+            let count: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='council_child'",
+                [&sid], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 0);
+            store.relink_project(&project.id, &checkout).unwrap();
+        }
+        let (started, _) = start_state(&state, &sid, &prompt, None, None).unwrap();
+        let (pending, _) = dispatch_state(
+            &state, &sid, started.generation, "pandacode_finish_team",
+            json!({"summary":"Require native child review"}), &std::sync::atomic::AtomicBool::new(false),
+        ).unwrap();
+        assert_eq!(pending["completed"], false);
+        let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+            let before = serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap();
+            store.db.execute("DELETE FROM extended_council_task_requests WHERE delivery_id=?1", [&delivery]).unwrap();
+            assert!(council_requests::channel_request_required(&store, &delivery).unwrap());
+            assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap_err()
+                .contains("council_task_stale"));
+            assert_eq!(serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap(), before);
+            assert!(!shared_channels::council_callback_allowed(&store, &delivery).unwrap());
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&checkout);
+    });
+}
+
+#[test]
 fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() {
     use crate::bots::{self, shared_channels, ChannelCouncilOutcome};
 
@@ -19747,6 +19843,23 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                     assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
                     (sid, prompt, request)
                 };
+                // A project relink before the first native turn must not
+                // consume the request or establish a different artifact scope.
+                {
+                    let store = state.store.lock().unwrap();
+                    store.relink_project(&project.id, &foreign).unwrap();
+                }
+                assert!(start_state(&state, &sid, &prompt, None, None).err()
+                    .expect("a stale workspace must not start a native Council")
+                    .contains("council_task_stale"));
+                {
+                    let store = state.store.lock().unwrap();
+                    let unchanged = load(&store, &sid).unwrap().unwrap();
+                    assert_eq!(unchanged.council_since, 0);
+                    assert!(unchanged.workers.is_empty());
+                    store.relink_project(&project.id, &directory).unwrap();
+                    assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                }
                 let (started, _) = start_state(&state, &sid, &prompt, None, None).unwrap();
                 let assignments = criteria.iter().map(|(id, lens, _, _)| {
                     let mut assignment = reviewer_assignment(id, lens);

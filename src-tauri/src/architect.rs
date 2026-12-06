@@ -2170,6 +2170,10 @@ pub(crate) fn start_state(
         apply_setup(&store, &mut team, &setup)?;
         save(&store, &mut team)?;
     }
+    // Validate the persisted pre-start request before binding its new cycle or
+    // reserving children. A relinked project must not become their initial
+    // frozen checkout. Pending setup changes above are still transactional.
+    council_requests::require_active_channel_request(&store, session_id)?;
     team.status = "running".into();
     team.round = 1;
     team.generation += 1;

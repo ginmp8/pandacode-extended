@@ -18716,6 +18716,29 @@ fn nested_m5_unforced_s2_low_root_score_admits_only_authenticated_fresh_root_rev
             .unwrap().council.as_mut().unwrap().score = Some(10.0);
         assert!(!eligible_hierarchical_s2_root_escalation(&store, &forged),
             "a forged score cannot authorize an on-demand second wave");
+        let first_worker = root.workers.iter().find(|worker|
+            worker.council.as_ref().is_some_and(|seat| seat.round == 1)).unwrap();
+        assert!(root.native_m2_report_pins.contains_key(&first_worker.id));
+        let (message, original): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+            [&first_worker.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, "Substituted root report.\nCouncil score: 8.5/10"],
+        ).unwrap();
+        let error = child_council::bind_root_s2_trigger(&store, &root, true).unwrap_err();
+        assert!(error.contains("council_root_s2_stale"), "{error}");
+        let key = format!("native-council-root-s2-trigger:{}", root.council_since);
+        let exists: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_requests WHERE parent_session_id=?1 AND key=?2)",
+            rusqlite::params![&sid, &key], |row| row.get(0),
+        ).unwrap();
+        assert!(!exists, "a substituted report cannot create the first escalation receipt");
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, original],
+        ).unwrap();
     }
     let admitted = call(&state, &sid, "pandacode_dispatch_workers", second).unwrap();
     assert_eq!(admitted["queued"], true);

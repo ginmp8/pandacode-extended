@@ -4536,10 +4536,16 @@ fn completed_with_agents(
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
-                        let pin_native_report = team.workers[index].council.is_some()
-                            && (root_report_boundary.is_some()
-                                || team.config.council.as_ref().is_some_and(|config| config.mode() == "m2"));
-                        // A settled selected or nested leaf callback has one immutable report identity.
+                        let pin_native_report = team.workers[index].council.as_ref().is_some_and(|seat|
+                            root_report_boundary.is_some()
+                                || team.config.council.as_ref().is_some_and(|config| {
+                                    config.mode() == "m2"
+                                        || (config.strategy == council::CouncilExecutionStrategy::Escalated
+                                            && !config.force_escalation
+                                            && !config.nested_bot_reviewers.is_empty()
+                                            && seat.round == 1)
+                                }));
+                        // Selected, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
                         if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)

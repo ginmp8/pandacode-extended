@@ -1435,7 +1435,7 @@ fn child_report_pin(store: &Store, leaf: &Worker) -> Option<VerifiedChildReportP
 fn callback_bound_child_report_pin(
     store: &Store, child: &TeamSnapshot, leaf: &Worker,
 ) -> Option<VerifiedChildReportPin> {
-    // Every nested root mode uses the bounded native report contract.
+    // Hierarchical root and child callbacks use the bounded native report contract.
     let current = super::council_requests::native_m2_report_pin(
         store, child.council_since, leaf, true,
     ).ok()?;
@@ -1836,7 +1836,9 @@ pub(super) fn bind_root_s2_trigger(
     if reasons.is_empty() {
         return Err("council_root_s2_revoked: original escalation trigger is no longer present.".into());
     }
-    let mut pins = first.into_iter().map(|worker| child_report_pin(store, worker))
+    // The first receipt must bind the original callback, not merely the
+    // currently stored transcript with the same score or trigger reason.
+    let mut pins = first.into_iter().map(|worker| callback_bound_child_report_pin(store, root, worker))
         .collect::<Option<Vec<_>>>()
         .ok_or("council_root_s2_stale: original native report is unavailable.")?;
     pins.sort_by(|left, right| left.worker_id.cmp(&right.worker_id));

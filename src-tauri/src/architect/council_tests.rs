@@ -15209,6 +15209,16 @@ fn assert_nested_m5_root_and_child_callbacks(strategy: council::CouncilExecution
     let (started, _) = start_state(
         &state, &sid, "Review the frozen artifact with independent root and child", None, None,
     ).unwrap();
+    let (project, artifact, request) = {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        // The caller digest correlates the task; actual file verification is separate.
+        let artifact = "5".repeat(64);
+        let request = council_requests::admit_native_task(
+            &store, &sid, &project, "nested-m5-root-child-native", &artifact,
+        ).unwrap();
+        (project, artifact, request)
+    };
     call(&state, &sid, "pandacode_dispatch_workers", json!({
         "assignments": [reviewer_assignment("automatic-root", "correctness")]
     })).unwrap();
@@ -15237,6 +15247,9 @@ fn assert_nested_m5_root_and_child_callbacks(strategy: council::CouncilExecution
         let before = load(&store, &sid).unwrap().unwrap();
         assert!(!verified_council_pass(&store, &before),
             "native root scores and child callbacks cannot replace composite receipts");
+        assert!(council_requests::record_native_terminal(
+            &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+        ).is_err(), "unsettled native sources must not issue a terminal task receipt");
     }
     let (finished, _) = dispatch_state(
         &state, &sid, started.generation, "pandacode_finish_team",
@@ -15249,6 +15262,23 @@ fn assert_nested_m5_root_and_child_callbacks(strategy: council::CouncilExecution
     assert_eq!(saved.council_status.as_ref().unwrap().state, "passed");
     assert_eq!(saved.council_status.as_ref().unwrap().lowest, Some(9.5));
     assert!(verified_council_pass(&store, &saved));
+    let terminal = council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+    ).unwrap();
+    assert_eq!(terminal.outcome, "passed");
+    assert_eq!(terminal.reviewed_round, Some(1));
+    assert_eq!(terminal.lowest_verified_score, 9.5);
+    assert_eq!(terminal.artifact_sha256, artifact);
+    assert_eq!(terminal.request_id, request.request_id);
+    assert_eq!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+    ).unwrap(), terminal);
+    assert_eq!(council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+    ).unwrap(), terminal, "terminal task settlement must be idempotent");
+    assert!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &"0".repeat(64), &request.request_id,
+    ).is_err(), "another artifact cannot reuse this receipt");
     // Preserved historical scores cannot authorize paused, stopped or archived
     // roots; restoring the original lifecycle must revalidate native receipts.
     for status in ["paused", "stopped", "failed"] {
@@ -15344,6 +15374,12 @@ fn assert_nested_m5_root_and_child_callbacks(strategy: council::CouncilExecution
     ).unwrap();
     assert!(!verified_council_pass(&store, &saved),
         "revoking a root native grant after completion must revoke the composite pass");
+    assert!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+    ).is_err(), "revoked native authority must invalidate a previously issued task receipt");
+    assert!(council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m5-root-child-native", &artifact, &request.request_id,
+    ).is_err(), "revoked authority cannot issue another receipt");
     assert!(authenticated_hierarchical_status(&store, &saved).is_none(),
         "read-only S1/S2 status must not display Passed for a revoked root grant");
     let mut projected = saved.clone();
@@ -17303,6 +17339,16 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
     }
     let (started, _) = start_state(&state, &sid,
         "Review with two independent child Council waves", None, None).unwrap();
+    let (project, artifact, request) = {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        // The caller digest correlates the task; actual file verification is separate.
+        let artifact = "4".repeat(64);
+        let request = council_requests::admit_native_task(
+            &store, &sid, &project, "nested-m4-forced-s2-native", &artifact,
+        ).unwrap();
+        (project, artifact, request)
+    };
     let (pending, _) = dispatch_state(&state, &sid, started.generation,
         "pandacode_finish_team", json!({"summary":"Admit first child review wave"}),
         &std::sync::atomic::AtomicBool::new(false)).unwrap();
@@ -17330,6 +17376,9 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
                 && child.verified_child_receipt.is_some()
                 && child.verified_escalation_receipt.is_none()));
         assert!(!verified_council_pass(&store, &root));
+        assert!(council_requests::record_native_terminal(
+            &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+        ).is_err(), "unsettled native sources must not issue a terminal task receipt");
     }
     // A repeated finish request while S2 leaves are pending is idempotent:
     // no new native sessions, grants or votes may be created.
@@ -17389,6 +17438,23 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
     assert_eq!(saved.council_status.as_ref().unwrap().round, 2);
     assert_eq!(saved.council_status.as_ref().unwrap().lowest, Some(9.6));
     assert!(verified_council_pass(&store, &saved));
+    let terminal = council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+    ).unwrap();
+    assert_eq!(terminal.outcome, "passed");
+    assert_eq!(terminal.reviewed_round, Some(2));
+    assert_eq!(terminal.lowest_verified_score, 9.6);
+    assert_eq!(terminal.artifact_sha256, artifact);
+    assert_eq!(terminal.request_id, request.request_id);
+    assert_eq!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+    ).unwrap(), terminal);
+    assert_eq!(council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+    ).unwrap(), terminal, "terminal task settlement must be idempotent");
+    assert!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &"0".repeat(64), &request.request_id,
+    ).is_err(), "another artifact cannot reuse this receipt");
     let inspection = council_inspection_state(&store, &sid).unwrap().unwrap();
     assert_eq!(inspection.usage.unique_attempts, 0,
         "composite children are not synthetic independent root workers");
@@ -17412,6 +17478,12 @@ fn nested_m4_forced_s2_passes_only_after_two_authenticated_child_waves() {
     ).unwrap();
     assert!(!verified_council_pass(&store, &saved),
         "removing one authenticated child receipt must revoke the final S2 verdict");
+    assert!(council_requests::read_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+    ).is_err(), "revoked native authority must invalidate a previously issued task receipt");
+    assert!(council_requests::record_native_terminal(
+        &store, &sid, &project, "nested-m4-forced-s2-native", &artifact, &request.request_id,
+    ).is_err(), "revoked authority cannot issue another receipt");
 }
 
 #[test]

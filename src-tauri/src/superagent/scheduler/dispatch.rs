@@ -482,6 +482,7 @@ fn ready(store:&Store)->Result<Vec<ReadyItem>> {
 
 pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     if crate::feature_controls::get().bots_paused {return Ok(0)}
+    let Some(epoch)=crate::tray::open_epoch() else {return Ok(0)};
     let candidates={
         let state=app.state::<AppState>();
         let _fence=superagent::effects::lock_shared_dispatch(&state.store)?;
@@ -627,7 +628,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     // after their parent released the protected checkout/Assignment.
     let nested=superagent::subagents::advance(app).await?;
     // Never borrow ordinary turn-end test privileges for SuperAgent.
-    let tested=test_runner::advance(app).await?;
+    let tested=test_runner::advance(app,epoch).await?;
     Ok(progressed+nested+tested)
 }
 

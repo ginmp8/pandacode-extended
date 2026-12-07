@@ -780,7 +780,8 @@ struct Outcome {
 
 /// Native state + live effect gate; a receipt is reserved once and never
 /// re-executed blindly after a crash, timeout or uncertain outcome.
-fn reserve(store:&Store)->Result<Option<Reserved>> {
+fn reserve(store:&Store,epoch:crate::tray::OpenEpoch)->Result<Option<Reserved>> {
+    if crate::tray::open_epoch()!=Some(epoch) {return Ok(None);}
     let now=storage::now();
     let mut stmt=store.db.prepare(
         "SELECT grant.ticket_id,grant.command,grant.checkout_root,
@@ -904,7 +905,7 @@ fn reserve(store:&Store)->Result<Option<Reserved>> {
                  VALUES(?1,'demand_test_started',?2,?3)",
                 params![root,format!("Native {command}; pinned WorkItems and Git snapshot"),now],
             ).map_err(|e|e.to_string())?;
-            tx.commit().map_err(|e|e.to_string())?;
+            if !crate::tray::commit_test_epoch(epoch,tx)? {return Ok(None);}
             return Ok(Some(Reserved{root,command,checkout,manifest,snapshot,expires,plan,db_path:store.path.clone()}));
         }
     }
@@ -1084,8 +1085,27 @@ fn failure_diagnostic(stdout:&[u8],stderr:&[u8])->String {
     "unclassified_failure".into()
 }
 
-fn execute(job:&Reserved)->Outcome {
+// At most one physical native test is executing. Close waits on this lane
+// only after releasing the dispatch fence and committing receipt revocation.
+// An old queued blocking task can acquire the lane later but cannot spawn.
+static DESKTOP_TEST_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn wait_for_desktop_test_process()->Result<()> {
+    let _execution=DESKTOP_TEST_PROCESS.lock().map_err(|error|error.to_string())?;
+    Ok(())
+}
+
+fn execute(job:&Reserved,epoch:crate::tray::OpenEpoch)->Outcome {
     let blank=digest(b"");
+    let Ok(_execution)=DESKTOP_TEST_PROCESS.lock() else {
+        return Outcome{state:"uncertain",code:None,stdout:blank.clone(),stderr:blank,
+            category:"desktop_test_lane_unavailable",diagnostic:"not_executed".into()};
+    };
+    let epoch_current=||crate::tray::open_epoch()==Some(epoch);
+    if !epoch_current() {
+        return Outcome{state:"uncertain",code:None,stdout:blank.clone(),stderr:blank,
+            category:"desktop_epoch_ended",diagnostic:"not_executed".into()};
+    }
     let Some(timeout)=bounded_test_timeout(storage::now(),job.expires) else {
         return Outcome{state:"uncertain",code:None,stdout:blank.clone(),stderr:blank,
             category:"expired_or_uncertain",diagnostic:"not_executed".into()};
@@ -1101,7 +1121,7 @@ fn execute(job:&Reserved)->Outcome {
     };
     match crate::workspace::run_process_guarded(
         cmd,"Demand test",64*1024,timeout,
-        ||test_effect_live(&read_only.db,job),
+        ||epoch_current() && test_effect_live(&read_only.db,job),
     ) {
         Ok(output)=>Outcome {
             state:if output.status.success() {"passed"} else {"failed"},
@@ -1325,7 +1345,7 @@ fn block_unrepairable_full(
 /// failed test that may be repaired or replayed. Preserve the uncertain run
 /// and make only its originally pinned Full Access Demand inconclusive.
 fn finalize_uncertain_full(
-    db:&rusqlite::Connection,job:&Reserved,now:i64,
+    db:&rusqlite::Connection,root:&str,plan:&str,snapshot:&str,now:i64,
 )->Result<bool> {
     let moved=db.execute(
         "UPDATE sa_tickets SET state='inconclusive',revision=revision+1,
@@ -1344,26 +1364,64 @@ fn finalize_uncertain_full(
                AND json_extract(snapshot.snapshot_json,'$.policy.autonomy') IN ('full','full_auto')
                AND run.state='uncertain' AND run.snapshot_sha256=?3
                AND run.plan_sha256=?2 AND run.finished_at IS NOT NULL)",
-        params![job.root,job.plan,job.snapshot,now],
+        params![root,plan,snapshot,now],
     ).map_err(|e|e.to_string())?;
     if moved==0 {return Ok(false);}
     let blocked=db.execute(
         "UPDATE sa_demand_plans SET state='blocked',updated_at=?2
          WHERE ticket_id=?1 AND state='active' AND plan_sha256=?3",
-        params![job.root,now,job.plan],
+        params![root,now,plan],
     ).map_err(|e|e.to_string())?;
     if blocked!=1 {return Err("Uncertain native test plan could not be blocked.".into());}
     db.execute(
         "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1 AND revoked=0",
-        [&job.root],
+        [&root],
     ).map_err(|e|e.to_string())?;
     db.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'native_test_inconclusive',
             'Native test effect was uncertain; original Full Access mandate revoked',?2)",
-        params![job.root,now],
+        params![root,now],
     ).map_err(|e|e.to_string())?;
     Ok(true)
+}
+
+/// The caller owns the native dispatch fence and close transaction. Retire
+/// only running test receipts; historical passed/failed/uncertain receipts
+/// and unrelated roots are not rewritten. A process may already have run,
+/// so interruption is never evidence of a non-execution or a passing test.
+pub(crate) fn interrupt_desktop_test_runs_locked(
+    db:&rusqlite::Connection,now:i64,
+)->Result<usize> {
+    let running={
+        let mut stmt=db.prepare(
+            "SELECT ticket_id,plan_sha256,snapshot_sha256 FROM sa_demand_test_runs
+             WHERE state='running' ORDER BY ticket_id",
+        ).map_err(|error|error.to_string())?;
+        let rows=stmt.query_map([],|row|Ok((
+            row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+        ))).map_err(|error|error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error|error.to_string())?
+    };
+    let mut interrupted=0;
+    for (root,plan,snapshot) in running {
+        let changed=db.execute(
+            "UPDATE sa_demand_test_runs SET state='uncertain',finished_at=?4
+             WHERE ticket_id=?1 AND plan_sha256=?2 AND snapshot_sha256=?3
+               AND state='running'",
+            params![root,plan,snapshot,now],
+        ).map_err(|error|error.to_string())?;
+        if changed!=1 {return Err("Desktop test receipt changed during interruption.".into());}
+        db.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'desktop_native_test_interrupted',
+                'Desktop closed; native test execution outcome unknown, no replay',?2)",
+            params![root,now],
+        ).map_err(|error|error.to_string())?;
+        finalize_uncertain_full(db,&root,&plan,&snapshot,now)?;
+        interrupted+=1;
+    }
+    Ok(interrupted)
 }
 
 /// A test started against one immutable set of accepted native Worker
@@ -1384,7 +1442,8 @@ fn run_worker_proofs_current(
     }
 }
 
-fn settle(store:&Store,job:&Reserved,result:Outcome)->Result<()> {
+fn settle(store:&Store,job:&Reserved,result:Outcome,epoch:crate::tray::OpenEpoch)->Result<()> {
+    if crate::tray::open_epoch()!=Some(epoch) {return Ok(());}
     let now=storage::now();
     // Use the same effect-time authorization predicate at settlement.
     // A changed plan, grant, active assignment or tool scope must never
@@ -1439,24 +1498,27 @@ fn settle(store:&Store,job:&Reserved,result:Outcome)->Result<()> {
         } else if state=="uncertain" {
             // A live process may have exited without attributable evidence.
             // Never retry it silently or leave a nonterminal Full Access root.
-            finalize_uncertain_full(&tx,job,now)?;
+            finalize_uncertain_full(&tx,&job.root,&job.plan,&job.snapshot,now)?;
         }
     }
-    tx.commit().map_err(|e|e.to_string())
+    // The close transaction is responsible for a stale receipt. Never let
+    // a result pass the last epoch check and then commit after Close/Exit.
+    crate::tray::commit_test_epoch(epoch,tx)?;
+    Ok(())
 }
 
 /// The scheduler reserves before the external effect and settles under the
 /// existing native dispatch fence. No renderer/model can invoke this directly.
-pub(super) async fn advance(app:&tauri::AppHandle)->Result<usize> {
+pub(super) async fn advance(app:&tauri::AppHandle,epoch:crate::tray::OpenEpoch)->Result<usize> {
     let reserved={
         let state=app.state::<AppState>();
         let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        reserve(&store)?
+        reserve(&store,epoch)?
     };
     let Some(job)=reserved else {return Ok(0)};
     let for_process=job.clone();
-    let outcome=tauri::async_runtime::spawn_blocking(move ||execute(&for_process))
+    let outcome=tauri::async_runtime::spawn_blocking(move ||execute(&for_process,epoch))
         .await.unwrap_or_else(|_|{
             // A worker panic is not a test failure with a repairable exit code.
             // Settle as uncertain under the native fence; no process replay.
@@ -1467,7 +1529,7 @@ pub(super) async fn advance(app:&tauri::AppHandle)->Result<usize> {
     let state=app.state::<AppState>();
     let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    settle(&store,&job,outcome)?;
+    settle(&store,&job,outcome,epoch)?;
     Ok(1)
 }
 
@@ -1707,8 +1769,8 @@ mod tests {
                 snapshot:"snapshot".into(),expires:100,
                 plan:"plan".into(),db_path:std::path::PathBuf::new(),
             };
-            assert_eq!(finalize_uncertain_full(&db,&job,11).unwrap(),expect);
-            assert!(!finalize_uncertain_full(&db,&job,12).unwrap());
+            assert_eq!(finalize_uncertain_full(&db,&job.root,&job.plan,&job.snapshot,11).unwrap(),expect);
+            assert!(!finalize_uncertain_full(&db,&job.root,&job.plan,&job.snapshot,12).unwrap());
             let (ticket,plan,revoked):(String,String,i64)=db.query_row(
                 "SELECT t.state,p.state,m.revoked FROM sa_tickets t
                  JOIN sa_demand_plans p ON p.ticket_id=t.id
@@ -1728,6 +1790,67 @@ mod tests {
         assert_eq!(db.query_row(
             "SELECT state FROM sa_demand_test_runs WHERE ticket_id='auto'",
             [],|row|row.get::<_,String>(0)).unwrap(),"uncertain");
+    }
+
+    #[test]
+    fn desktop_close_retires_running_test_once_without_rewriting_history() {
+        let mut db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE sa_tickets(id TEXT PRIMARY KEY,state TEXT,
+               revision INTEGER,active_assignment_id TEXT,policy_revision INTEGER,updated_at INTEGER);
+             CREATE TABLE sa_demand_plans(ticket_id TEXT PRIMARY KEY,state TEXT,
+               plan_sha256 TEXT,ticket_revision INTEGER,team_version INTEGER,
+               policy_revision INTEGER,updated_at INTEGER);
+             CREATE TABLE sa_ticket_team_snapshots(ticket_id TEXT,source_kind TEXT,
+               team_version INTEGER,policy_revision INTEGER,snapshot_json TEXT);
+             CREATE TABLE sa_demand_test_runs(ticket_id TEXT PRIMARY KEY,state TEXT,
+               plan_sha256 TEXT,snapshot_sha256 TEXT,finished_at INTEGER,worker_proofs_sha256 TEXT);
+             CREATE TABLE sa_mandates(ticket_id TEXT PRIMARY KEY,revoked INTEGER);
+             CREATE TABLE sa_audit(ticket_id TEXT,kind TEXT,detail TEXT,at INTEGER);
+             INSERT INTO sa_tickets VALUES ('active','queued',2,NULL,3,1);
+             INSERT INTO sa_demand_plans VALUES ('active','active','plan',2,1,3,1);
+             INSERT INTO sa_ticket_team_snapshots VALUES
+               ('active','native',1,3,'{\"policy\":{\"autonomy\":\"full\"}}');
+             INSERT INTO sa_demand_test_runs VALUES
+               ('active','running','plan','snapshot',NULL,'proof'),
+               ('passed','passed','prior','hash',7,'proof'),
+               ('failed','failed','prior','hash',8,'proof'),
+               ('uncertain','uncertain','prior','hash',9,'proof');
+             INSERT INTO sa_mandates VALUES ('active',0);",
+        ).unwrap();
+        {
+            let tx=db.transaction().unwrap();
+            assert_eq!(interrupt_desktop_test_runs_locked(&tx,10).unwrap(),1);
+            tx.rollback().unwrap();
+        }
+        assert_eq!(db.query_row("SELECT state FROM sa_demand_test_runs WHERE ticket_id='active'",
+            [],|row|row.get::<_,String>(0)).unwrap(),"running");
+        {
+            let tx=db.transaction().unwrap();
+            assert_eq!(interrupt_desktop_test_runs_locked(&tx,11).unwrap(),1);
+            tx.commit().unwrap();
+        }
+        assert_eq!(interrupt_desktop_test_runs_locked(&db,12).unwrap(),0);
+        let (state,finished):(String,i64)=db.query_row(
+            "SELECT state,finished_at FROM sa_demand_test_runs WHERE ticket_id='active'",
+            [],|row|Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert_eq!((state.as_str(),finished),("uncertain",11));
+        assert!(!retry_allowed(&db,"active","new snapshot","new proofs").unwrap());
+        assert_eq!(db.query_row("SELECT state FROM sa_tickets WHERE id='active'",
+            [],|row|row.get::<_,String>(0)).unwrap(),"inconclusive");
+        assert_eq!(db.query_row("SELECT revoked FROM sa_mandates WHERE ticket_id='active'",
+            [],|row|row.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM sa_audit WHERE kind='desktop_native_test_interrupted'",
+            [],|row|row.get::<_,i64>(0)).unwrap(),1);
+        for (id,state,finished) in [("passed","passed",7),("failed","failed",8),
+            ("uncertain","uncertain",9)] {
+            let value:(String,i64)=db.query_row(
+                "SELECT state,finished_at FROM sa_demand_test_runs WHERE ticket_id=?1",
+                [id],|row|Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            assert_eq!((value.0.as_str(),value.1),(state,finished));
+        }
     }
 
     #[test]

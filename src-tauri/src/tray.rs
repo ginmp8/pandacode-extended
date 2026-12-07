@@ -131,13 +131,43 @@ impl MainLifetime {
 // Window operations run on the UI loop; only the exact retirement callback
 // acknowledges a close off that loop. No window or Store operation holds this lock.
 static MAIN_LIFETIME: Mutex<MainLifetime> = Mutex::new(MainLifetime::new());
+// Separate from the in-memory lifetime and physical spawn leases. Only the
+// final SQLite commit may hold this gate; prepare the transaction and acquire
+// Store/dispatch locks first. Close/Exit acquire it before invalidating an epoch.
+static DESKTOP_COMMIT_GATE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn mark_main_exiting() {
+    let _commit = lock(&DESKTOP_COMMIT_GATE);
     crate::providers::with_desktop_provider_launch_lease(|| lock(&MAIN_LIFETIME).exit());
 }
 
 fn mark_main_closed() -> Option<CloseRequest> {
+    let _commit = lock(&DESKTOP_COMMIT_GATE);
     crate::providers::with_desktop_provider_launch_lease(|| lock(&MAIN_LIFETIME).close())
+}
+
+/// Publish a prepared native test reservation or settlement only in its
+/// original epoch. The lifetime mutex is not held across SQLite I/O and no
+/// provider launch lease is taken here. A stale transaction rolls back.
+pub(crate) fn commit_test_epoch(
+    expected: OpenEpoch,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    commit_epoch_under(&DESKTOP_COMMIT_GATE, expected, open_epoch, tx)
+}
+
+fn commit_epoch_under(
+    gate: &Mutex<()>,
+    expected: OpenEpoch,
+    current: impl FnOnce() -> Option<OpenEpoch>,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    let _commit = gate.lock().map_err(|error| error.to_string())?;
+    if current() != Some(expected) {
+        return Ok(false);
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Visitor is limited to a nonblocking in-memory publication. Do not await,
@@ -655,6 +685,36 @@ mod tests {
         assert!(!lifetime.finish_drain(close));
         assert_eq!(lifetime.close(), None);
         assert_eq!(lifetime.open_epoch(), None);
+    }
+
+    #[test]
+    fn desktop_test_commit_rejects_original_epoch_after_close_and_reopen() {
+        let mut lifetime = MainLifetime::new();
+        show_fixture(&mut lifetime);
+        let original = lifetime.open_epoch().unwrap();
+        let gate = Mutex::new(());
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE receipts(value TEXT);").unwrap();
+
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('before close')", []).unwrap();
+        assert!(commit_epoch_under(&gate, original, || lifetime.open_epoch(), tx).unwrap());
+
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('stale settlement')", []).unwrap();
+        let closed = lifetime.close().unwrap();
+        show_fixture(&mut lifetime);
+        assert!(lifetime.finish_drain(closed));
+        assert!(!commit_epoch_under(&gate, original, || lifetime.open_epoch(), tx).unwrap());
+        let current = lifetime.open_epoch().unwrap();
+        assert_ne!(original, current);
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('new epoch')", []).unwrap();
+        assert!(commit_epoch_under(&gate, current, || lifetime.open_epoch(), tx).unwrap());
+        let values: i64 = db.query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get(0)).unwrap();
+        assert_eq!(values, 2);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM receipts WHERE value='stale settlement'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

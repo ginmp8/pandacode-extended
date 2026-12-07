@@ -154,6 +154,7 @@ fn interrupt_desktop_attempts_with_observers(
         let mut retired = Vec::new();
         retired.extend(council_adapter::interrupt_desktop_reviews_locked(&store, &tx, now)?);
         council_adapter::interrupt_pending_desktop_reviews_locked(&tx, now)?;
+        scheduler::test_runner::interrupt_desktop_test_runs_locked(&tx, now)?;
         for attempt in active {
             if interrupt_native_attempt(
                 &tx, &attempt, now, "desktop_interrupted",
@@ -183,6 +184,11 @@ fn interrupt_desktop_attempts_with_observers(
             }
         }
     }
+    drop(agents);
+    // The test runner is not a registered bot session. Its exact reserved
+    // receipt is already uncertain, and its old epoch cancels the child.
+    // Join the physical execution lane outside Store, Agents and the fence.
+    scheduler::test_runner::wait_for_desktop_test_process()?;
     Ok(())
 }
 

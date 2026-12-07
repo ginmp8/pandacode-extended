@@ -10589,6 +10589,22 @@ mod tests {
             let mut store=fixture();
             let root=std::env::temp_dir().join(format!("sa-scoped-test-{}-{}",case,storage::id()));
             std::fs::create_dir_all(&root).unwrap();
+            // Test-owned disposable repository only: no production provider or
+            // untrusted project script is executed by this controlled fixture.
+            std::fs::write(root.join("package.json"),
+                r#"{"private":true,"scripts":{"test":"node verify.cjs"}}"#).unwrap();
+            std::fs::write(root.join("verify.cjs"), r#"
+const fs = require("node:fs");
+const actual = fs.readFileSync("evidence.txt", "utf8");
+const expected = fs.readFileSync("expected.txt", "utf8");
+if (actual !== expected) {
+    console.error("scoped file mismatch");
+    process.exit(7);
+}
+console.log("scoped file verified");
+"#).unwrap();
+            std::fs::write(root.join("expected.txt"),
+                if exit == 0 {"native file evidence"} else {"unexpected"}).unwrap();
             store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",[root.to_string_lossy().into_owned()]).unwrap();
             let cfg=enabled(&store);
             let input=QueuedManualDemandInput{
@@ -10614,12 +10630,12 @@ mod tests {
             let worker=assignment_session(&store,&ticket.id).unwrap().unwrap();
             let cwd=store.workspace_root("project",Some(&worker)).unwrap();
             let assistant=std::sync::Mutex::new(String::new());
-            let record=|id:&str,status:&str,code:Option<i64>,native:bool,where_:&std::path::Path| {
+            let record=|id:&str,status:&str,code:Option<i64>,native:bool,where_:&std::path::Path,output:&str| {
                 let mut event=crate::event(&worker,"tool","Command");
                 event.tool=Some(crate::providers::ToolActivity{
                     id:id.into(),name:"Command".into(),status:status.into(),
                     input:format!("npm test\nWorking directory: {}",where_.display()),
-                    output:"controlled fixture output".into(),write_paths:Some(vec![]),
+                    output:output.into(),write_paths:Some(vec![]),
                 });
                 if native {
                     event.data=Some(serde_json::json!({
@@ -10629,19 +10645,36 @@ mod tests {
                 }
                 crate::save_agent_activity(&store,&assistant,&mut event,None).unwrap();
             };
-            record("baseline","running",None,true,&cwd);
-            record("baseline","completed",Some(0),true,&cwd);
+            record("baseline","running",None,true,&cwd,"controlled fixture output");
+            record("baseline","completed",Some(0),true,&cwd,"controlled fixture output");
             scoped_write::apply_fixture(&store,&worker,"native file evidence").unwrap();
             assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
-            record("text-only","running",None,false,&cwd);
-            record("text-only","completed",Some(0),false,&cwd);
-            record("no-start","completed",Some(0),true,&cwd);
+            record("text-only","running",None,false,&cwd,"controlled fixture output");
+            record("text-only","completed",Some(0),false,&cwd,"controlled fixture output");
+            record("no-start","completed",Some(0),true,&cwd,"controlled fixture output");
             assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
-            record("actual","running",None,true,&cwd);
-            record("actual",if exit==0 {"completed"} else {"failed"},Some(exit),true,&cwd);
+            record("actual","running",None,true,&cwd,"controlled fixture output");
+            // Execute the exact authorized test against the file created by
+            // the native scoped effect; carry the actual process result into
+            // the existing controlled native-event persistence fixture.
+            let result=std::process::Command::new("npm.cmd")
+                .arg("test").current_dir(&root)
+                .env("npm_config_offline","true")
+                .env("npm_config_update_notifier","false")
+                .output().expect("Run the controlled npm test fixture");
+            assert_eq!(result.status.code(),Some(exit as i32));
+            let output=format!("{}{}",String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            assert!(output.contains(if exit==0 {"scoped file verified"} else {"scoped file mismatch"}),"{output}");
+            record("actual",if result.status.success() {"completed"} else {"failed"},
+                result.status.code().map(i64::from),true,&cwd,&output);
+            let receipt=scoped_write::summary(&store,&ticket.id).unwrap().unwrap().test.unwrap();
+            assert_eq!(receipt.exit_code,Some(exit));
+            assert_eq!(receipt.output_sha256.as_deref(),
+                Some(format!("{:x}",<sha2::Sha256 as sha2::Digest>::digest(output.as_bytes())).as_str()));
             assert_eq!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap(),exit==0);
             if conflict {
-                record("actual","failed",Some(9),true,&cwd);
+                record("actual","failed",Some(9),true,&cwd,"controlled fixture output");
                 assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
             }
             if exit==0 && !conflict {

@@ -205,7 +205,7 @@ fn issue_task_client_capability_for_dispatch(
         Err(error) => {
             // Do not leave an admitted worker running if its client capability
             // could not be bound and returned to the caller.
-            let _ = fail_launch(store, &ticket.id, &error);
+            let _ = fail_launch(store, ticket, &error);
             Err(error)
         }
     }
@@ -1384,7 +1384,11 @@ pub(crate) fn guard_run_admission(
     Ok(())
 }
 
-fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
+fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
+    // A late dispatch failure owns only the assignment it attempted to launch.
+    let ticket_id = ticket.id.as_str();
+    let assignment_id = ticket.active_assignment_id.as_deref()
+        .ok_or("SuperAgent launch failure has no original assignment.")?;
     // A failed gateway launch must release the worker lease, change the ticket
     // and retain its audit receipt atomically. An audit/storage failure cannot
     // leave a partially failed assignment or silently permit a second worker.
@@ -1393,9 +1397,9 @@ fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
     let detail = reason.chars().take(500).collect::<String>();
     let assignment = tx.execute(
         "UPDATE sa_assignments SET state='failed',updated_at=?2,result=?3
-         WHERE id=(SELECT active_assignment_id FROM sa_tickets
+         WHERE id=?4 AND id=(SELECT active_assignment_id FROM sa_tickets
                    WHERE id=?1 AND state='running') AND state='running'",
-        params![ticket_id, now, &detail],
+        params![ticket_id, now, &detail, assignment_id],
     ).map_err(|e| e.to_string())?;
     if assignment != 1 {
         return Err("SuperAgent launch failure no longer owns an active assignment.".into());
@@ -1403,8 +1407,8 @@ fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
     let ticket = tx.execute(
         "UPDATE sa_tickets SET state='blocked',active_assignment_id=NULL,
          revision=revision+1,updated_at=?2
-         WHERE id=?1 AND state='running' AND active_assignment_id IS NOT NULL",
-        params![ticket_id, now],
+         WHERE id=?1 AND state='running' AND active_assignment_id=?3",
+        params![ticket_id, now, assignment_id],
     ).map_err(|e| e.to_string())?;
     if ticket != 1 {
         return Err("SuperAgent ticket changed before launch failure settlement.".into());
@@ -2035,7 +2039,7 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
     ).await;
     if let Err(error) = delivered {
         if let Ok(store)=state.store.lock() {
-            if desktop_continuation_open(&app) { let _=fail_launch(&store,&ticket.id,&error); }
+            if desktop_continuation_open(&app) { let _=fail_launch(&store,&ticket,&error); }
         }
         return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
     }
@@ -2276,7 +2280,7 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
     }).await;
     if let Err(error) = delivered {
         if let Ok(store) = state.store.lock() {
-            if desktop_continuation_open(&app) { let _ = fail_launch(&store,&ticket.id,&error); }
+            if desktop_continuation_open(&app) { let _ = fail_launch(&store,&ticket,&error); }
         }
         return Err(format!("Coordinator dispatch failed; ticket {} retained: {error}",ticket.id));
     }
@@ -2331,7 +2335,7 @@ async fn launch_prepared_coordinated_worker(
                 current.active_assignment_id == ticket.active_assignment_id
             })
             {
-                let _ = fail_launch(&store, &ticket.id, &error);
+                let _ = fail_launch(&store, ticket, &error);
             }
         }
         return Err(format!("Worker dispatch failed; ticket {} retained: {error}",ticket.id));
@@ -2514,7 +2518,7 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
     }).await;
     if let Err(error)=delivered {
         if let Ok(store)=state.store.lock() {
-            if desktop_continuation_open(&app) { let _=fail_launch(&store,&ticket.id,&error); }
+            if desktop_continuation_open(&app) { let _=fail_launch(&store,&ticket,&error); }
         }
         return Err(format!("Retry dispatch failed; ticket {} retained: {error}",ticket.id));
     }
@@ -3901,12 +3905,12 @@ mod tests {
         let mut store=fixture();
         let cfg=enabled(&store);
         let (first,_)=admit(&mut store,&cfg.id,"Recover once","recover-1",false).unwrap();
-        fail_launch(&store,&first.id,"provider unavailable").unwrap();
+        fail_launch(&store,&first,"provider unavailable").unwrap();
         let (retried,_,_)=retry_blocked(&mut store,&first.id,false).unwrap();
         assert_eq!(retried.state,"running");
         let sid=assignment_session(&store,&first.id).unwrap().unwrap();
         assert!(read_only_policy(&store,&sid).unwrap().is_some());
-        fail_launch(&store,&first.id,"provider unavailable again").unwrap();
+        fail_launch(&store,&retried,"provider unavailable again").unwrap();
         assert!(retry_blocked(&mut store,&first.id,false).is_err());
         let allowed:i64=store.db.query_row(
             "SELECT allowed_side_effects FROM sa_mandates WHERE ticket_id=?1",
@@ -4017,7 +4021,7 @@ mod tests {
              WHEN NEW.kind='launch_failed'
              BEGIN SELECT RAISE(ABORT,'injected launch audit failure'); END;"
         ).unwrap();
-        assert!(fail_launch(&store, &ticket.id, "temporary provider failure").is_err());
+        assert!(fail_launch(&store, &ticket, "temporary provider failure").is_err());
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
         assert_eq!(assignment_session(&store, &ticket.id).unwrap(), Some(session.clone()));
         assert!(read_only_policy(&store, &session).unwrap().is_some());
@@ -4026,10 +4030,10 @@ mod tests {
         ).unwrap();
         assert_eq!(pending, "running");
         store.db.execute_batch("DROP TRIGGER reject_sa_launch_audit").unwrap();
-        fail_launch(&store, &ticket.id, "temporary provider failure").unwrap();
+        fail_launch(&store, &ticket, "temporary provider failure").unwrap();
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "blocked");
         assert!(assignment_session(&store, &ticket.id).unwrap().is_none());
-        assert!(fail_launch(&store, &ticket.id, "stale duplicate").is_err());
+        assert!(fail_launch(&store, &ticket, "stale duplicate").is_err());
         let failures: i64 = store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='launch_failed'",
             [&ticket.id], |r| r.get(0),
@@ -4038,6 +4042,19 @@ mod tests {
         let (retried, _, _) = retry_blocked(&mut store, &ticket.id, false).unwrap();
         assert_eq!(retried.state, "running");
         assert_ne!(assignment_session(&store, &ticket.id).unwrap(), Some(session));
+        let retry_session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(fail_launch(&store, &ticket, "late original dispatch failure").is_err());
+        let still_running = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(still_running.state, "running");
+        assert_eq!(still_running.active_assignment_id, retried.active_assignment_id);
+        assert_eq!(still_running.revision, retried.revision);
+        assert_eq!(assignment_session(&store, &ticket.id).unwrap(), Some(retry_session.clone()));
+        assert!(read_only_policy(&store, &retry_session).unwrap().is_some());
+        let failures: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='launch_failed'",
+            [&ticket.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(failures, 1);
     }
 
     #[test]
@@ -4080,7 +4097,7 @@ mod tests {
         ).unwrap();
         assert!(launched);
         let first_session = assignment_session(&store, &ticket.id).unwrap().unwrap();
-        fail_launch(&store, &ticket.id, "provider unavailable").unwrap();
+        fail_launch(&store, &ticket, "provider unavailable").unwrap();
         let (_, _, _) = retry_blocked(&mut store, &ticket.id, false).unwrap();
         let second_session = assignment_session(&store, &ticket.id).unwrap().unwrap();
         assert_ne!(first_session, second_session);
@@ -4213,7 +4230,7 @@ mod tests {
         let (ticket, _) = admit_role(
             &mut store,&cfg.id,"Refuse bypass","coord-fail",false,true,
         ).unwrap();
-        fail_launch(&store,&ticket.id,"Coordinator unavailable").unwrap();
+        fail_launch(&store,&ticket,"Coordinator unavailable").unwrap();
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"blocked");
         assert!(retry_blocked(&mut store,&ticket.id,false).is_err());
         assert!(prepare_coordinated_worker(&mut store,&ticket.id,false).is_err());
@@ -4258,7 +4275,7 @@ mod tests {
         assert!(guard_run_admission(
             &store, &superagent_session, std::slice::from_ref(&ordinary.id),
         ).is_err());
-        fail_launch(&store, &ticket.id, "leave the project untouched").unwrap();
+        fail_launch(&store, &ticket, "leave the project untouched").unwrap();
         assert!(guard_run_admission(&store, &ordinary.id, &[]).is_ok());
         assert!(guard_run_admission(&store, &ordinary_session, &[]).is_ok());
         assert!(guard_run_admission(&store, &superagent_session, &[]).is_err());
@@ -4558,7 +4575,7 @@ mod tests {
             params![blocked.id,unrelated_session.id,storage::now()],
         );
         assert!(bypass.is_err());
-        fail_launch(&store, &coordinated.id, "coordinator stopped").unwrap();
+        fail_launch(&store, &coordinated, "coordinator stopped").unwrap();
         let (retried, _, worker) = retry_blocked(&mut store, &blocked.id, false).unwrap();
         assert_eq!(retried.state, "running");
         assert_eq!(worker, "other-worker");
@@ -4602,7 +4619,7 @@ mod tests {
         assert!(guard_run_admission(&store, &ordinary_coordinator.id, &[]).is_err());
         assert!(guard_run_admission(&store, &ordinary_worker.id, &[]).is_err());
 
-        fail_launch(&store, &ticket.id, "original coordinator session disappeared").unwrap();
+        fail_launch(&store, &ticket, "original coordinator session disappeared").unwrap();
         assert!(guard_run_admission(&store, &ordinary_coordinator.id, &[]).is_ok());
         assert!(guard_run_admission(&store, &ordinary_worker.id, &[]).is_ok());
     }
@@ -4885,7 +4902,7 @@ mod tests {
         ).unwrap();
         assert!(launched);
         let first_capability = issue_task_client_capability(&store, &first_attempt).unwrap();
-        fail_launch(&store, &first_attempt.id, "provider unavailable").unwrap();
+        fail_launch(&store, &first_attempt, "provider unavailable").unwrap();
 
         let (retry, _, _) = retry_blocked(&mut store, &first_attempt.id, false).unwrap();
         let retry_capability = issue_task_client_capability(&store, &retry).unwrap();
@@ -4927,7 +4944,7 @@ mod tests {
         assert_eq!(original_assignment, None,
             "the blocked admission durably records that no assignment was created");
 
-        fail_launch(&store, &occupier.id, "Release the worker for the explicit retry").unwrap();
+        fail_launch(&store, &occupier, "Release the worker for the explicit retry").unwrap();
         let (retry, _, _) = retry_blocked(&mut store, &blocked.id, false).unwrap();
         let retry_assignment_id: String = store.db.query_row(
             "SELECT id FROM sa_assignments WHERE ticket_id=?1 AND state='running'",

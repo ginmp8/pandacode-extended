@@ -1411,15 +1411,16 @@ pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, Ap
 }
 
 pub(crate) fn accept_superagent_review(
-    app: &tauri::AppHandle, state: &AppState, session_id: &str,
+    app: &tauri::AppHandle, state: &AppState, session_id: &str, epoch: crate::tray::OpenEpoch,
 ) -> Result<TeamSnapshot> {
-    let team = accept_superagent_review_state(state,session_id)?;
+    validate_superagent_review_acceptance(state,session_id)?;
+    let team = council::accept_superagent_in_epoch(state,session_id,epoch)?;
     emit(app,&team);
     wake(app.clone());
     Ok(team)
 }
 
-fn accept_superagent_review_state(state: &AppState, session_id: &str) -> Result<TeamSnapshot> {
+fn validate_superagent_review_acceptance(state: &AppState, session_id: &str) -> Result<()> {
     {
         let store = state.store.lock().map_err(|error| error.to_string())?;
         let team = load(&store,session_id)?.ok_or("Native Council team is missing.")?;
@@ -1430,14 +1431,15 @@ fn accept_superagent_review_state(state: &AppState, session_id: &str) -> Result<
             return Err("Only a complete, current, below-target native Council round can be accepted with a reason.".into());
         }
     }
-    council::accept(state,session_id)
+    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn accept_superagent_review_for_test(
     state: &AppState, session_id: &str,
 ) -> Result<TeamSnapshot> {
-    accept_superagent_review_state(state,session_id)
+    validate_superagent_review_acceptance(state,session_id)?;
+    council::accept(state,session_id)
 }
 /// Complete an explicitly reasoned Shared Channel acceptance through the same
 /// native Council state transition used by direct tasks.

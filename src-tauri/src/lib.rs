@@ -2895,9 +2895,9 @@ async fn launch_operation_admitted(
         drop(registry);
         // Persist a just-finished native Council reviewer result before its
         // SuperAgent callback inspects the native score and skill receipts.
-        if native_current() {
+        if let Some(run) = native_desktop.filter(|run| run.is_current()) {
             if let Err(error) =
-                superagent::council_adapter::finalize_after_native_run_from_app(&app, &session_id)
+                superagent::council_adapter::finalize_after_native_run_from_app(&app, &session_id, run.epoch)
             {
                 eprintln!("SuperAgent Council finalization failed: {error}");
             }
@@ -2923,8 +2923,8 @@ async fn launch_operation_admitted(
                         false
                     }
                 };
-                if settled && native_current() {
-                    if let Err(error) = superagent::council_adapter::start_after_worker_completion(&app,&session_id) {
+                if let Some(run) = native_desktop.filter(|run| settled && run.is_current()) {
+                    if let Err(error) = superagent::council_adapter::start_after_worker_completion(&app,&session_id,run.epoch) {
                         eprintln!("SuperAgent Council dispatch failed: {error}");
                     }
                 }

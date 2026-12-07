@@ -6606,10 +6606,11 @@ pub async fn superagent_accept_council(
     if crate::feature_controls::get().bots_paused {
         return Err("Bots are globally paused; SuperAgent Council acceptance is denied.".into());
     }
-    let accepted = council_adapter::accept_and_finalize_human(
-        state.inner(), &ticket_id, expected_revision, reason,
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
+    let accepted = council_adapter::accept_and_finalize_human_in_epoch(
+        state.inner(), &ticket_id, expected_revision, reason, epoch,
         |native_session_id| {
-            crate::architect::accept_superagent_review(&app, state.inner(), native_session_id)
+            crate::architect::accept_superagent_review(&app, state.inner(), native_session_id, epoch)
                 .map(|_| ())
         },
     )?;

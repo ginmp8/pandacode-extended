@@ -2545,15 +2545,20 @@ fn required_project_toml_syntax_uses_host_bytes_not_reviewer_claims() {
 
 #[test]
 fn required_text_fragment_uses_bounded_native_host_receipts_not_model_claims() {
-    assert_required_text_fragment_receipts(false);
+    assert_required_text_fragment_receipts(false, false);
 }
 
 #[test]
 fn required_text_fragment_rejects_individually_valid_receipts_for_different_bytes() {
-    assert_required_text_fragment_receipts(true);
+    assert_required_text_fragment_receipts(true, false);
 }
 
-fn assert_required_text_fragment_receipts(divergent_bytes: bool) {
+#[test]
+fn required_text_fragment_revokes_prior_receipt_when_file_becomes_unavailable() {
+    assert_required_text_fragment_receipts(false, true);
+}
+
+fn assert_required_text_fragment_receipts(divergent_bytes: bool, missing_after_attestation: bool) {
     let (state, sid) = state_fixture();
     let folder = std::env::temp_dir().join(format!("native-council-text-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -2703,14 +2708,20 @@ fn assert_required_text_fragment_receipts(divergent_bytes: bool) {
     assert_eq!(council::status(&verified).unwrap().state, "fixing",
         "a model claim cannot replace host-issued evidence");
 
-    // Rechecking an already-attested seat after observing changed bytes
-    // must durably invalidate the original proof, not overwrite or restore it.
-    // The changed file also fails the original predicate.
-    std::fs::write(&path, b"feature: disabled\n").unwrap();
+    // A host-observed loss of the required file or changed bytes must
+    // durably revoke the earlier proof, even if the original file returns.
+    let expected_status = if missing_after_attestation {
+        std::fs::remove_file(&path).unwrap();
+        "artifact_content_unavailable"
+    } else {
+        // The changed file also fails the original predicate.
+        std::fs::write(&path, b"feature: disabled\n").unwrap();
+        "artifact_content_changed"
+    };
     let (response, changed) = reviewer_skill_evidence::dispatch_state(
         &state, &sid, generation, &first, "pandacode_reviewer_file_verify",
         json!({"criterionId":"text-proof"})).unwrap();
-    assert_eq!(response["status"], "artifact_content_changed");
+    assert_eq!(response["status"], expected_status);
     assert_eq!(response["nativeTextMatchVerified"], false);
     assert!(changed.is_some());
     let mut revoked = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();

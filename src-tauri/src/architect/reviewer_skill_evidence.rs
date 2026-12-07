@@ -514,14 +514,20 @@ fn dispatch_file_state(
         super::council_requests::require_active_channel_request(&store, parent)?;
         flat_file_workspace(&store, &root)?
     };
-    let bytes = read_bounded_review_file(&root_path, relative)?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let bytes = read_bounded_review_file(&root_path, relative);
+    let digest = bytes.as_ref().ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)));
     if let Some(previous) = binding.skill_evidence.get(&key)
-        .filter(|previous| previous.content_sha256 != digest)
+        .filter(|previous| digest.as_deref() != Some(previous.content_sha256.as_str()))
     {
         // Preserve the original receipt for provenance but revoke its
-        // verification bit. Do this before testing the new bytes so even a
-        // failed predicate cannot leave an earlier receipt eligible to pass.
+        // verification bit when a subsequent authorized observation finds
+        // different bytes or cannot read the required file. Restoration
+        // must not silently revive the observed-invalid review revision.
+        let (status, note) = if digest.is_some() {
+            ("artifact_content_changed", "Contradictory file bytes invalidated the existing receipt. A fresh native review round is required.")
+        } else {
+            ("artifact_content_unavailable", "The required file became unavailable or unsafe to read. A fresh native review round is required.")
+        };
         let mut invalidated = previous.clone();
         invalidated.evidence_verified = false;
         let revision = binding.artifact_revision.clone();
@@ -533,13 +539,15 @@ fn dispatch_file_state(
             "nativeTextMatchVerified": false,
             "nativeJsonSyntaxVerified": false,
             "nativeTomlSyntaxVerified": false,
-            "status": "artifact_content_changed",
-            "note": "Contradictory file bytes invalidated the existing receipt. A fresh native review round is required."
+            "status": status,
+            "note": note
         });
         team.workers[index].reviewer_binding.as_mut().unwrap().skill_evidence.insert(key, invalidated);
         save(&store, &mut team)?;
         return Ok((response, Some(team)));
     }
+    let bytes = bytes?;
+    let digest = digest.ok_or("reviewer_file_evidence_unavailable: required file unavailable.")?;
     if check.kind == FILE_SHA256 && digest != expected {
         return Err("reviewer_file_evidence_unverified: file SHA-256 differs from the required digest.".into());
     }

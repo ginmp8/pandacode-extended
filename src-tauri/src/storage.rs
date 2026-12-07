@@ -2185,7 +2185,9 @@ impl Store {
     /// delayed provider frame after its native assignment settles or is revoked.
     /// Check inside the upsert so a detached database writer cannot race the
     /// assignment fence. Ordinary sessions and unstructured tool logs remain
-    /// unchanged. A command observation is still not independent test proof.
+    /// unchanged. Once recorded, the first terminal preview is immutable; only
+    /// an actual contradictory native result may change its outcome to Conflict.
+    /// A command observation is still not independent test proof.
     pub fn tool_message(&self, sid: &str, tool_id: &str, content: &str) -> Result<()> {
         if tool_id.is_empty() || tool_id.len() > 512 || content.len() > 96 * 1024 {
             return Err("Tool activity exceeded its storage limit.".into());
@@ -2211,7 +2213,23 @@ impl Store {
                     AND m.revoked=0
               )
           )
-          ON CONFLICT(session_id,tool_id) DO UPDATE SET content=excluded.content",
+          ON CONFLICT(session_id,tool_id) DO UPDATE SET content=CASE
+              WHEN EXISTS (SELECT 1 FROM sa_assignments WHERE session_id=?1)
+                AND CASE WHEN json_valid(messages.content) THEN
+                    json_extract(messages.content,'$.type')='tool_activity'
+                    AND json_extract(messages.content,'$.name')='Command'
+                    AND json_type(messages.content,'$.nativeCommandOutcome')='object'
+                  ELSE 0 END
+              THEN CASE WHEN json_valid(excluded.content) THEN
+                  CASE WHEN json_extract(excluded.content,'$.type')='tool_activity'
+                    AND json_extract(excluded.content,'$.name')='Command'
+                    AND json_extract(excluded.content,'$.nativeCommandOutcome.kind')='conflict'
+                    AND json_extract(messages.content,'$.nativeCommandOutcome.kind')='exitCode'
+                  THEN json_set(messages.content,'$.nativeCommandOutcome',
+                    json_extract(excluded.content,'$.nativeCommandOutcome'))
+                  ELSE messages.content END
+                ELSE messages.content END
+              ELSE excluded.content END",
                 params![sid, content, now(), tool_id],
             )
             .map_err(|e| e.to_string())?;

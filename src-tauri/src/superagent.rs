@@ -20673,7 +20673,11 @@ mod tests {
         record(&ordinary.id, "run:result", Some(0), "Unrelated ordinary output");
         record(&session, "run:text-only", None, "Exit code: 0");
         record(&session, "run:result", Some(7), "PRIVATE_OUTPUT");
-        record(&session, "run:result", None, "PRIVATE_OUTPUT");
+        // A sparse callback cannot rewrite the first native terminal preview.
+        record(&session, "run:result", None, "Sparse replacement output");
+        // Even a non-Command update with the same native tool identity
+        // cannot remove the terminal observation from an active Worker.
+        store.tool_message(&session, "run:result", "legacy tool update").unwrap();
         record(&session, "run:conflict", Some(0), "First result");
         record(&session, "run:conflict", Some(1), "Conflicting result");
         record(&session, "run:conflict", Some(0), "Replayed result");
@@ -20701,6 +20705,12 @@ mod tests {
         // Late native terminal callbacks must not rewrite a settled failure,
         // promote an earlier unstructured record, or introduce new evidence.
         record(&session, "run:result", Some(0), "Late replacement output");
+        // A malformed/renamed late tool frame has no structured outcome in
+        // its new payload. The storage fence must also protect the old row.
+        store.tool_message(&session, "run:result", "late legacy tool update").unwrap();
+        store.tool_message(&session, "run:conflict",
+            r#"{"type":"tool_activity","name":"Other","status":"completed"}"#,
+        ).unwrap();
         record(&session, "run:text-only", Some(0), "Late terminal result");
         record(&session, "run:late-new", Some(0), "Late new result");
         record(&ordinary.id, "run:result", Some(0), "Ordinary updated output");

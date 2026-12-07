@@ -173,13 +173,15 @@ jobs:
   council-channel-browser:
     # The bot workflow grep does not cover the complete Channel Council matrix.
     # Run all Channel tests in isolated shards, retaining the existing gates.
-    name: Shared Channel Council (Playwright, shard ${{ matrix.shard }}/2)
+    # Four shards keep the complete suite within the unchanged job timeout;
+    # cancelled shards otherwise lose failure diagnostics and unrun tests.
+    name: Shared Channel Council (Playwright, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -191,7 +193,7 @@ jobs:
       - name: Exercise every Shared Channel UI and Council configuration
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/bots-channels.spec.ts --workers=1 --shard=${{ matrix.shard }}/2
+            npx playwright test tests/bots-channels.spec.ts --workers=1 --shard=${{ matrix.shard }}/4
 
       - name: Collect bounded failed Channel diagnostics
         if: ${{ failure() }}

@@ -1179,6 +1179,43 @@ fn an_approved_council_with_no_text_still_posts_one_truthful_final_result() {
         assert_eq!(view.session_id, session_id,
             "restoring exact ownership restores the original native report route");
     };
+    // A source message can retain its ID and opt-in while being moved to
+    // another Channel. Neither the old callback nor the inspector may treat
+    // a matching delivery sidecar as sufficient ownership.
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_messages SET channel_id=?2 WHERE id=?1",
+        params![message_id, foreign_channel.id],
+    ).unwrap();
+    assert_owner_denied();
+    f.store.db.execute(
+        "UPDATE bot_shared_channel_messages SET channel_id=?2 WHERE id=?1",
+        params![message_id, channel.id],
+    ).unwrap();
+    assert_owner_restored();
+
+    // The native request is also stale if the originating opt-in is changed
+    // or lost, even when the root team and stored terminal proof still match.
+    let mut changed_policy = council.clone();
+    changed_policy.target = 8.0;
+    f.store.db.execute(
+        "UPDATE extended_channel_council_requests SET council_json=?2 WHERE message_id=?1",
+        params![message_id, serde_json::to_string(&changed_policy).unwrap()],
+    ).unwrap();
+    assert_owner_denied();
+    f.store.db.execute(
+        "UPDATE extended_channel_council_requests SET council_json=?2 WHERE message_id=?1",
+        params![message_id, serde_json::to_string(&council).unwrap()],
+    ).unwrap();
+    assert_owner_restored();
+    f.store.db.execute_batch("SAVEPOINT missing_original_opt_in").unwrap();
+    f.store.db.execute(
+        "DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [&message_id],
+    ).unwrap();
+    assert_owner_denied();
+    f.store.db.execute_batch("ROLLBACK TO missing_original_opt_in; RELEASE missing_original_opt_in").unwrap();
+    assert_owner_restored();
+
     let thread_id = format!("channel-council:{delivery_id}");
     for (column, foreign, original) in [
         ("bot_id", foreign_bot.id.as_str(), executor.id.as_str()),

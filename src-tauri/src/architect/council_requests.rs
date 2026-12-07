@@ -122,6 +122,7 @@ fn channel_scope(store: &Store, delivery_id: &str) -> Result<ChannelScope> {
     store.db.query_row(
         "SELECT d.session_id,d.channel_id,d.message_id,d.bot_id,c.cycle_id,c.objective
          FROM bot_shared_channel_deliveries d
+         JOIN bot_shared_channel_messages m ON m.id=d.message_id AND m.channel_id=d.channel_id
          JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
            AND c.channel_id=d.channel_id
            AND c.source_message_id=d.message_id
@@ -165,6 +166,12 @@ fn channel_workspace_pin(store: &Store, session_id: &str) -> Result<(std::path::
 }
 
 fn request_for(store: &Store, scope: &ChannelScope, delivery_id: &str, config: &CouncilConfig, request_id: String) -> Result<CouncilTaskReviewRequest> {
+    // The task-local configuration is not itself evidence of the original
+    // Channel opt-in. Admission, replay, inspection and settlement must agree
+    // with the originating message policy even for historical deliveries.
+    if !crate::bots::shared_channels::channel_council_policy_matches(store, &scope.source_message_id, config)? {
+        return Err("council_task_stale: original Channel opt-in differs from the native Council policy.".into());
+    }
     let policy = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     let workspace_sha256 = if config.criteria.iter().any(|criterion|
         criterion.native_evidence.as_ref().is_some_and(|check| matches!(check.kind.as_str(),
@@ -362,10 +369,12 @@ pub(super) fn channel_file_workspace(store: &Store, session_id: &str) -> Result<
 /// Native-only scoped read; callers must know this request's exact delivery
 /// and session, which are revalidated against persisted ownership and pins.
 pub(crate) fn inspect_channel(store: &Store, request_id: &str, delivery_id: &str, session_id: &str) -> Result<CouncilTaskInspection> {
-    let recorded = validated_channel_request(store, request_id, delivery_id, session_id)?;
-    let native = super::council_inspection_state(store, session_id)?
-        .ok_or("council_task_denied: native task inspection is unavailable.")?;
-    Ok(CouncilTaskInspection { request: recorded, native })
+    native_task_snapshot(store, || {
+        let recorded = validated_channel_request(store, request_id, delivery_id, session_id)?;
+        let native = super::council_inspection_state(store, session_id)?
+            .ok_or("council_task_denied: native task inspection is unavailable.")?;
+        Ok(CouncilTaskInspection { request: recorded, native })
+    })
 }
 
 
@@ -1021,7 +1030,7 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
 /// first read makes a write upgrade fail rather than persist stale proof.
 /// A caller already inside a transaction owns its commit/rollback boundary.
 /// This is database consistency, not an attestation of filesystem bytes.
-fn native_task_snapshot<T>(store: &Store, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn native_task_snapshot<T>(store: &Store, operation: impl FnOnce() -> Result<T>) -> Result<T> {
     if !store.db.is_autocommit() {
         return operation();
     }

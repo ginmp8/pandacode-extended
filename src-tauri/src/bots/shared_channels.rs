@@ -260,6 +260,14 @@ pub(super) fn council_request(store: &Store, message_id: &str) -> Result<Option<
     }).transpose()
 }
 
+/// Historical inspection requires the original opt-in policy, but unlike
+/// active dispatch it does not require the delivery to still be running.
+pub(crate) fn channel_council_policy_matches(
+    store: &Store, message_id: &str, expected: &crate::architect::CouncilConfig,
+) -> Result<bool> {
+    Ok(council_request(store, message_id)?.is_some_and(|request| &request.council == expected))
+}
+
 /// A surviving delivery or isolated thread is evidence of a Council opt-in,
 /// even when recovery has lost the original request or native cycle sidecar.
 /// Absence of one record must not silently authorize an ordinary retry.
@@ -625,6 +633,15 @@ pub(super) fn inspect_channel_delivery_native(
     store: &Store, channel_id: &str, delivery_id: &str,
     expected_projection: Option<(&str, &str)>,
 ) -> Result<crate::architect::CouncilInspection> {
+    crate::architect::council_requests::native_task_snapshot(store, || {
+        inspect_channel_delivery_in_snapshot(store, channel_id, delivery_id, expected_projection)
+    })
+}
+
+fn inspect_channel_delivery_in_snapshot(
+    store: &Store, channel_id: &str, delivery_id: &str,
+    expected_projection: Option<(&str, &str)>,
+) -> Result<crate::architect::CouncilInspection> {
     // The local user may inspect an archived channel's historical Council,
     // but its delivery must have originated in this exact channel.
     shared_channel(store, channel_id)?;
@@ -693,6 +710,12 @@ pub(crate) fn inspect_channel_delivery(
 
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
 pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
+    // Keep the Channel's ownership, opt-in, native proof and transcript on
+    // one database snapshot, including reads from a separate WAL connection.
+    crate::architect::council_requests::native_task_snapshot(store, || detail_in_snapshot(store, id, limit))
+}
+
+fn detail_in_snapshot(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
     let limit = limit.clamp(1, 10_000);
     let channel = shared_channel(store, id)?;
     let mut messages = Vec::new();

@@ -27,6 +27,14 @@ async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<
 }
 
 async function showBots(page: Page): Promise<void> {
+  // Channel scenarios exercise the real Channel controls, not the sidebar toggle.
+  // Start in the persisted Bots view to avoid spending their timeout on unrelated
+  // navigation; never overwrite an explicit preference on a later reload.
+  await page.addInitScript(() => {
+    if (localStorage.getItem('pandacode.sidebarView') === null) {
+      localStorage.setItem('pandacode.sidebarView', 'bots');
+    }
+  });
   await page.goto('/?bots=sample');
   const bar = page.locator('.sidebar-bots-bar');
   if (await bar.getAttribute('aria-pressed') !== 'true') await bar.click();

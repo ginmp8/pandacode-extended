@@ -1964,53 +1964,62 @@ mod tests {
     }
 
     #[test]
-    fn headless_restart_reconciliation_reuses_existing_grant_without_reauthorizing() {
+    fn headless_denial_preserves_receipt_and_native_restart_reconciles_without_replay() {
         let (store, id) = fixture();
-        let intent = make_intent(&id, "headless body");
+        let body = "restart body";
+        let intent = make_intent(&id, body);
         authorize(&store, &intent).unwrap();
         assert_eq!(reserve(&store, &intent).unwrap(), Reservation::Reserved);
         let path = store.path.clone();
         drop(store);
 
         let reopened = Store::open(&path).unwrap();
+        assert!(has_exact_grant(&reopened, &intent).unwrap());
+        let before = status(&reopened, &intent, "snapshot").unwrap();
+        assert_eq!(before.state, "uncertain");
         assert_eq!(unresolved_count(&reopened, &id).unwrap(), 1);
-        drop(reopened);
 
-        let mut dispatched = false;
-        let output = superagent::headless_issue_comment_with_dispatch(
+        let error = superagent::headless_issue_comment(
             &path,
             &id,
-            0,
-            "owner/repo",
-            7,
-            "github:comment:7",
-            "headless body",
-            None,
-            |_, dispatched_intent| {
-                dispatched = true;
-                assert_eq!(dispatched_intent, &intent);
-                Ok(EffectStatus {
-                    ticket_id: id.clone(),
-                    ticket_revision: 0,
-                    repository: "owner/repo".into(),
-                    issue_number: 7,
-                    effect_key: "github:comment:7".into(),
-                    payload_sha256: intent.payload_sha256.clone(),
-                    state: "uncertain".into(),
-                    reconciliation: "readback-unavailable".into(),
-                    uncertainty_reason: Some("readback_unavailable".into()),
-                    readback_state: Some("unavailable".into()),
-                    remote_comment_id: None,
-                    remote_comment_url: None,
-                    remote_comment_author: None,
-                })
-            },
+            intent.expected_revision,
+            &intent.repository,
+            intent.issue_number,
+            &intent.effect_key,
+            body,
+            Some(intent.payload_sha256.as_str()),
         )
+        .unwrap_err();
+        assert!(error.contains("desktop-only"), "{error}");
+        let after_headless = status(&reopened, &intent, "snapshot").unwrap();
+        assert_eq!(
+            serde_json::to_value(&after_headless).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+        );
+        drop(reopened);
+
+        let (mut reads, mut writes) = (0, 0);
+        let result = post_issue_comment_with(&path, &intent, &mut |_, args, _| {
+            if is_issue_comment_write(args) {
+                writes += 1;
+            } else {
+                assert_eq!(args.get(..2), Some(&["issue", "view"][..]));
+                assert!(args.contains(&"--json=comments"));
+                reads += 1;
+            }
+            Err("GitHub readback unavailable".into())
+        })
         .unwrap();
-        assert!(dispatched, "an exact pending grant must reach the read-only dispatcher after restart");
-        let output: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(output["state"], "uncertain");
+        assert_eq!((reads, writes), (1, 0), "restart must only read back");
+        assert_eq!(result.state, "uncertain");
+        assert_eq!(result.reconciliation, "readback-unavailable");
+
         let after = open_effect_store(&path).unwrap();
+        let evidence = status(&after, &intent, "snapshot").unwrap();
+        assert!(has_exact_grant(&after, &intent).unwrap());
+        assert_eq!(evidence.state, "uncertain");
+        assert_eq!(evidence.uncertainty_reason.as_deref(), Some("readback_unavailable"));
+        assert_eq!(evidence.readback_state.as_deref(), Some("unavailable"));
         assert_eq!(unresolved_count(&after, &id).unwrap(), 1);
     }
 

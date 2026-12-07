@@ -616,7 +616,7 @@ mod tests {
             let (ticket,session_id,grant) = {
                 let mut store = self.store();
                 let (ticket,_,_,_) = super::prepare_coordinated_worker_with_write_grant(
-                    &mut store,&queued.id,false,queued.revision,paths,
+                    &mut store,&queued.id,false,queued.revision,paths,super::AdmissionCommit::Fixture(true),
                 ).unwrap();
                 let session_id = super::assignment_session(&store,&ticket.id).unwrap().unwrap();
                 let grant = summary_for_ticket(&store,&ticket.id).unwrap();
@@ -715,7 +715,7 @@ mod tests {
             let mut store=fixture.store();
             let old_snapshot=super::super::ticket_team_snapshot(&store,&old_ticket.id).unwrap();
             let (running,_,_,_)=super::super::prepare_coordinated_worker_inner(
-                &mut store,&old_ticket.id,false,None,Some(&paths),
+                &mut store,&old_ticket.id,false,None,Some(&paths),super::super::AdmissionCommit::Fixture(true),
             ).unwrap();
             let session_id=super::super::assignment_session(&store,&running.id).unwrap().unwrap();
             let grant=summary_for_ticket(&store,&running.id).unwrap();
@@ -997,7 +997,7 @@ mod tests {
         {
             let mut store = fixture.store();
             let error = super::prepare_coordinated_worker_with_write_grant(
-                &mut store,&queued.id,false,queued.revision,&allowed_paths(),
+                &mut store,&queued.id,false,queued.revision,&allowed_paths(),super::AdmissionCommit::Fixture(true),
             ).unwrap_err();
             assert!(error.contains("policy_unsupported"),"{error}");
         }

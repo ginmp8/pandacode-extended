@@ -258,7 +258,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue,epoch:crate::tray::OpenEp
         };
         let (ticket,launch)=superagent::admit_role_with_auto_intake(
             &mut store,&item.orchestration_id,&objective,&request_key,
-            &config.worker_bot_id,&link,
+            &config.worker_bot_id,&link,superagent::AdmissionCommit::Desktop(epoch),
         )?;
         if !launch {None} else {
             // The Coordinator is not dispatched until both immutable native

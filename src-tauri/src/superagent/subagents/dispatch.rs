@@ -272,17 +272,13 @@ pub(crate) async fn advance(app:&tauri::AppHandle,epoch:crate::tray::OpenEpoch)-
                     busy {None}
                 else {
                     let key=format!("subagent.{}",item.id);
-                    let (child,launch)=super::super::admit_role_with_selected(
-                        &mut store,&root.orchestration_id,&item.objective,
-                        &key,false,false,false,Some(&item.worker),
+                    let link=superagent::SubagentAdmissionLink {
+                        root_ticket_id:&item.root,parent_ticket_id:&item.parent,node_id:&item.id,
+                    };
+                    let (child,launch)=superagent::admit_role_with_subagent(
+                        &mut store,&root.orchestration_id,&item.objective,&key,&item.worker,
+                        &link,superagent::AdmissionCommit::Desktop(epoch),
                     )?;
-                    let changed=store.db.execute(
-                        "UPDATE sa_subagent_nodes SET child_ticket_id=?2,
-                         state=?3,updated_at=?4
-                         WHERE id=?1 AND state='pending' AND child_ticket_id IS NULL",
-                        params![item.id,child.id,if launch {"running"} else {"blocked"},storage::now()],
-                    ).map_err(|e|e.to_string())?;
-                    if changed!=1{return Err("Concurrent descendant admission conflict.".into())}
                     if launch {Some(child)} else {None}
                 }
             }

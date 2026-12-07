@@ -778,9 +778,9 @@ pub async fn superagent_start_demand(
         }
         let busy=super::active_manual_conflict(&store,&active,
             &config.coordinator_bot_id,&config.project_id)?;
-        let (ticket,launch)=super::admit_role_with_selected(
-            &mut store,&orchestration_id,&objective,&request_key,busy,true,false,
-            Some(&config.worker_bot_id),
+        let (ticket,launch)=super::admit_desktop(
+            &mut store,&orchestration_id,&objective,&request_key,busy,true,
+            Some(&config.worker_bot_id),epoch,
         )?;
         if let Some((team_version,policy_revision,project_id))=&initial {
             if launch {

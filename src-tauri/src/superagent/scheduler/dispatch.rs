@@ -574,6 +574,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
                     let (child,launch)=superagent::admit_role_with_work_item(
                         &mut store,&root.orchestration_id,&item.objective,
                         &request_key,&item.worker,paths.as_deref(),&item.root,&item.id,
+                        superagent::AdmissionCommit::Desktop(epoch),
                     )?;
                     // The child ID, native lease and immutable WorkItem
                     // association are already committed as one transaction.

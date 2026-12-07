@@ -2603,8 +2603,9 @@ pub(crate) fn headless_queue_demand(
     objective: &str, request_key: &str,
 ) -> Result<String> {
     let mut store = open_headless_transition_store(database_path)?;
-    let (ticket, launched) = admit_role_with_staging(
+    let (ticket, launched) = admit_role_with_grant_inner(
         &mut store, orchestration_id, objective, request_key, true, false, true,
+        None, None, None, None, None, AdmissionCommit::HeadlessStaging,
     )?;
     debug_assert!(!launched);
     serde_json::to_string_pretty(&serde_json::json!({
@@ -3452,6 +3453,7 @@ fn manual_preflight(
 
 /// Native manual request with a stable dedup key. A blocked request remains
 /// auditable and must be explicitly retried; no background inference or launch.
+#[cfg(test)]
 fn admit(store: &mut Store, config_id: &str, objective: &str, request_key: &str, busy: bool) -> Result<(Ticket, bool)> {
     admit_role(store, config_id, objective, request_key, busy, false)
 }
@@ -3459,6 +3461,7 @@ fn admit(store: &mut Store, config_id: &str, objective: &str, request_key: &str,
 /// A coordinated manual request first reserves a native, read-only session for
 /// the existing coordinator bot. Its output is advice, not a grant or a task
 /// completion; the selected worker is admitted only by a separate native action.
+#[cfg(test)]
 fn admit_role(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, busy: bool, coordinate: bool,
@@ -3468,6 +3471,7 @@ fn admit_role(
 
 // A detached operator can stage a blocked Ticket but cannot reserve a provider
 // session. This preserves the existing manual admission API and its tests.
+#[cfg(test)]
 fn admit_role_with_staging(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, busy: bool, coordinate: bool, headless_staging: bool,
@@ -3481,6 +3485,7 @@ fn admit_role_with_staging(
 /// admitted Team. This does not make the legacy single-Worker manual API
 /// permissive, and grants no tool or GitHub write authority.
 #[expect(clippy::too_many_arguments, reason = "Preserve the exact native admission flags and worker selection contract.")]
+#[cfg(test)]
 fn admit_role_with_selected(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, busy: bool, coordinate: bool, headless_staging: bool,
@@ -3488,6 +3493,48 @@ fn admit_role_with_selected(
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant(store,config_id,objective,request_key,busy,coordinate,
         headless_staging,selected_worker,None)
+}
+
+/// The only production paths to a durable admission are the original
+/// desktop epoch or deliberately blocked headless staging.
+#[derive(Clone, Copy)]
+enum AdmissionCommit {
+    Desktop(crate::tray::OpenEpoch),
+    HeadlessStaging,
+    #[cfg(test)]
+    Fixture(bool),
+}
+
+impl AdmissionCommit {
+    fn finish(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        let committed = match self {
+            Self::Desktop(epoch) => crate::tray::commit_desktop_if_current(
+                || crate::tray::open_epoch() == Some(epoch), tx,
+            )?,
+            Self::HeadlessStaging => {
+                tx.commit().map_err(|error| error.to_string())?;
+                true
+            }
+            #[cfg(test)]
+            Self::Fixture(current) => crate::tray::commit_desktop_if_current(|| current, tx)?,
+        };
+        if !committed {
+            return Err("SuperAgent desktop admission changed before durable commit.".into());
+        }
+        Ok(())
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "Keep the original desktop epoch and native selection explicit.")]
+fn admit_desktop(
+    store: &mut Store, config_id: &str, objective: &str,
+    request_key: &str, busy: bool, coordinate: bool,
+    selected_worker: Option<&str>, epoch: crate::tray::OpenEpoch,
+) -> Result<(Ticket, bool)> {
+    admit_role_with_grant_inner(
+        store,config_id,objective,request_key,busy,coordinate,false,
+        selected_worker,None,None,None,None,AdmissionCommit::Desktop(epoch),
+    )
 }
 
 /// Exact, authenticated GitHub event identity. The payload is not authority;
@@ -3505,21 +3552,40 @@ struct WorkItemAdmissionLink<'a> {
     item_id: &'a str,
 }
 
+/// Immutable parent/node identity for a deferred descendant reservation.
+struct SubagentAdmissionLink<'a> {
+    root_ticket_id: &'a str,
+    parent_ticket_id: &'a str,
+    node_id: &'a str,
+}
+
+fn admit_role_with_subagent(
+    store: &mut Store, config_id: &str, objective: &str,
+    request_key: &str, selected_worker: &str,
+    link: &SubagentAdmissionLink<'_>, boundary: AdmissionCommit,
+) -> Result<(Ticket, bool)> {
+    admit_role_with_grant_inner(
+        store,config_id,objective,request_key,false,false,false,
+        Some(selected_worker),None,None,None,Some(link),boundary,
+    )
+}
+
 /// Keep the existing admission transaction as the sole writer of the Auto
 /// Ticket, its provider session, authenticated source association and audit.
 fn admit_role_with_auto_intake(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str,
-    link: &AutoIntakeLink<'_>,
+    link: &AutoIntakeLink<'_>, boundary: AdmissionCommit,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(store,config_id,objective,request_key,
-        false,true,false,Some(selected_worker),None,Some(link),None)
+        false,true,false,Some(selected_worker),None,Some(link),None,None,boundary)
 }
 
 /// App-managed exact-file writes are available only with a separately
 /// confirmed immutable WorkItem scope. No coordinator or legacy call
 /// acquires a write capability by choosing a different Worker.
 #[expect(clippy::too_many_arguments, reason = "Preserve native admission flags and exact path-grant parameters.")]
+#[cfg(test)]
 fn admit_role_with_grant(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, busy: bool, coordinate: bool, headless_staging: bool,
@@ -3527,7 +3593,8 @@ fn admit_role_with_grant(
     authorized_paths: Option<&[String]>,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(store,config_id,objective,request_key,
-        busy,coordinate,headless_staging,selected_worker,authorized_paths,None,None)
+        busy,coordinate,headless_staging,selected_worker,authorized_paths,None,None,None,
+        AdmissionCommit::Fixture(true))
 }
 
 /// Native DAG admission reuses the same one-transaction Ticket/session/mandate
@@ -3537,12 +3604,12 @@ fn admit_role_with_grant(
 fn admit_role_with_work_item(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str, authorized_paths: Option<&[String]>,
-    root_ticket_id: &str, item_id: &str,
+    root_ticket_id: &str, item_id: &str, boundary: AdmissionCommit,
 ) -> Result<(Ticket, bool)> {
     let link = WorkItemAdmissionLink { root_ticket_id, item_id };
     admit_role_with_grant_inner(
         store, config_id, objective, request_key, false, false, false,
-        Some(selected_worker), authorized_paths, None, Some(&link),
+        Some(selected_worker), authorized_paths, None, Some(&link), None, boundary,
     )
 }
 
@@ -3553,7 +3620,21 @@ fn admit_role_with_grant_inner(
     selected_worker: Option<&str>, authorized_paths: Option<&[String]>,
     auto_link: Option<&AutoIntakeLink<'_>>,
     work_item_link: Option<&WorkItemAdmissionLink<'_>>,
+    subagent_link: Option<&SubagentAdmissionLink<'_>>,
+    boundary: AdmissionCommit,
 ) -> Result<(Ticket, bool)> {
+    if matches!(boundary, AdmissionCommit::HeadlessStaging) && !headless_staging {
+        return Err("Detached admission may only stage a blocked Ticket.".into());
+    }
+    if let Some(link) = subagent_link {
+        if auto_link.is_some() || work_item_link.is_some() || coordinate
+            || headless_staging || busy || authorized_paths.is_some()
+            || selected_worker.is_none()
+            || request_key != format!("subagent.{}", link.node_id)
+        {
+            return Err("Descendant admission requires an exact native node and Worker.".into());
+        }
+    }
     if let Some(link) = work_item_link {
         // The exact native WorkItem, not the model or an arbitrary request key,
         // selects its source/root and the only Worker allowed to run it.
@@ -3655,6 +3736,19 @@ fn admit_role_with_grant_inner(
             ).map_err(|e|e.to_string())?;
             if !linked {
                 return Err("Existing WorkItem Ticket has no atomic parent association; manual recovery required.".into());
+            }
+        }
+        if let Some(link)=subagent_link {
+            let linked: bool=store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_subagent_nodes
+                 WHERE id=?1 AND root_ticket_id=?2 AND parent_ticket_id=?3
+                   AND child_ticket_id=?4 AND worker_bot_id=?5
+                   AND state<>'pending')",
+                params![link.node_id,link.root_ticket_id,link.parent_ticket_id,
+                    ticket.id,selected_worker], |row|row.get(0),
+            ).map_err(|e|e.to_string())?;
+            if !linked {
+                return Err("Existing descendant Ticket lacks its atomic node association; manual recovery required.".into());
             }
         }
         return Ok((ticket, false));
@@ -3854,7 +3948,20 @@ fn admit_role_with_grant_inner(
             return Err("WorkItem root changed or lost native authority during child admission.".into());
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(link)=subagent_link {
+        let changed=tx.execute(
+            "UPDATE sa_subagent_nodes SET child_ticket_id=?4,state=?5,updated_at=?6
+             WHERE id=?1 AND root_ticket_id=?2 AND parent_ticket_id=?3
+               AND worker_bot_id=?7 AND objective=?8
+               AND state='pending' AND child_ticket_id IS NULL",
+            params![link.node_id,link.root_ticket_id,link.parent_ticket_id,ticket_id,
+                if blocked {"blocked"} else {"running"},now,chosen_worker,objective],
+        ).map_err(|e|e.to_string())?;
+        if changed!=1 || !subagents::lineage_active(store,&ticket_id)? {
+            return Err("Descendant node changed or lost native authority during admission.".into());
+        }
+    }
+    boundary.finish(tx)?;
     Ok((get_ticket(store, &ticket_id)?, !blocked))
 }
 
@@ -5853,7 +5960,9 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
         }
         let cfg=configuration(&store,&orchestration_id)?;
         let busy=active_manual_conflict(&store,&active,&cfg.worker_bot_id,&cfg.project_id)?;
-        let (ticket,launch)=admit(&mut store,&orchestration_id,&objective,&request_key,busy)?;
+        let (ticket,launch)=admit_desktop(
+            &mut store,&orchestration_id,&objective,&request_key,busy,false,None,epoch,
+        )?;
         (ticket,launch,cfg.worker_bot_id)
     };
     if !launch { return Ok(ticket); }
@@ -5917,12 +6026,12 @@ fn retry_blocked(
     store: &mut Store, ticket_id: &str, busy: bool,
 ) -> Result<(Ticket, String, String)> {
     let fence = effects::lock_dispatch(&store.path)?;
-    retry_blocked_locked(store, ticket_id, busy, &fence)
+    retry_blocked_locked(store, ticket_id, busy, &fence, || true)
 }
 
 fn retry_blocked_locked(
     store: &mut Store, ticket_id: &str, busy: bool,
-    _dispatch_fence: &effects::DispatchFence,
+    _dispatch_fence: &effects::DispatchFence, still_current: impl FnOnce() -> bool,
 ) -> Result<(Ticket, String, String)> {
     ensure_active_assignment_session_delete_guard(&store.db)?;
 
@@ -6021,7 +6130,9 @@ fn retry_blocked_locked(
          VALUES(?1,'manual_retry','user-requested original native bot-mode worker attempt',?2)",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
+    if !crate::tray::commit_desktop_if_current(still_current, tx)? {
+        return Err("SuperAgent desktop admission changed before durable retry.".into());
+    }
     Ok((get_ticket(store,ticket_id)?,thread,worker.id))
 }
 
@@ -6033,10 +6144,11 @@ fn ticket_worker(store: &Store, ticket_id: &str) -> Result<String> {
 /// Admit the selected existing worker only after a successful, current
 /// read-only coordinator turn. A coordinator may recommend work but cannot
 /// select another bot, mutate permissions, or expand the immutable mandate.
+#[cfg(test)]
 fn prepare_coordinated_worker(
     store: &mut Store, ticket_id: &str, busy: bool,
 ) -> Result<(Ticket, String, String, String)> {
-    prepare_coordinated_worker_inner(store,ticket_id,busy,None,None)
+    prepare_coordinated_worker_inner(store,ticket_id,busy,None,None,AdmissionCommit::Fixture(true))
 }
 
 fn prepare_coordinated_worker_with_write_grant(
@@ -6045,13 +6157,14 @@ fn prepare_coordinated_worker_with_write_grant(
     busy: bool,
     expected_revision: i64,
     allowed_paths: &[String],
+    boundary: AdmissionCommit,
 ) -> Result<(Ticket, String, String, String)> {
     if !crate::workspace::scoped_writes_supported() {
         return Err("policy_unsupported: this platform cannot securely pin checkout ancestors during atomic replacement; scoped worker writes are disabled.".into());
     }
     write_grants::validate_paths(allowed_paths)?;
     prepare_coordinated_worker_inner(
-        store,ticket_id,busy,Some(expected_revision),Some(allowed_paths),
+        store,ticket_id,busy,Some(expected_revision),Some(allowed_paths),boundary,
     )
 }
 
@@ -6061,6 +6174,7 @@ fn prepare_coordinated_worker_inner(
     busy: bool,
     expected_revision: Option<i64>,
     allowed_paths: Option<&[String]>,
+    boundary: AdmissionCommit,
 ) -> Result<(Ticket, String, String, String)> {
     ensure_active_assignment_session_delete_guard(&store.db)?;
 
@@ -6184,7 +6298,7 @@ fn prepare_coordinated_worker_inner(
          VALUES(?1,'worker_admitted','manual dispatch after coordinator evidence',?2)",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
+    boundary.finish(tx)?;
     Ok((get_ticket(store,ticket_id)?,thread,worker.id,plan))
 }
 
@@ -6208,7 +6322,9 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
         }
         let cfg = configuration(&store, &orchestration_id)?;
         let busy = active_manual_conflict(&store,&active,&cfg.coordinator_bot_id,&cfg.project_id)?;
-        let (ticket,launch) = admit_role(&mut store,&orchestration_id,&objective,&request_key,busy,true)?;
+        let (ticket,launch) = admit_desktop(
+            &mut store,&orchestration_id,&objective,&request_key,busy,true,None,epoch,
+        )?;
         let capability_context = bots::discovery::team_planning_context(&store,&orchestration_id)
             .unwrap_or_else(|_| "\n\nTeam capability metadata unavailable; do not infer missing details.".into());
         (ticket,launch,cfg.coordinator_bot_id,capability_context)
@@ -6249,7 +6365,9 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
         let ticket = get_ticket(&store, &ticket_id)?;
         let cfg = configuration(&store, &ticket.orchestration_id)?;
         let busy = active_manual_conflict(&store, &active, &worker, &cfg.project_id)?;
-        prepare_coordinated_worker(&mut store,&ticket_id,busy)?
+        prepare_coordinated_worker_inner(
+            &mut store,&ticket_id,busy,None,None,AdmissionCommit::Desktop(epoch),
+        )?
     };
     let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id, channel_id: CHANNEL.into(), thread,
@@ -6325,7 +6443,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
         let busy = active.iter().any(|sid| bots::owner_of(&store,sid).ok().flatten()
             .is_some_and(|(bot,_)|bot.id==worker));
         prepare_coordinated_worker_with_write_grant(
-            &mut store,&ticket_id,busy,expected_revision,&allowed_paths,
+            &mut store,&ticket_id,busy,expected_revision,&allowed_paths,AdmissionCommit::Desktop(epoch),
         )?
     };
     let authorized = allowed_paths.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n");
@@ -6396,7 +6514,7 @@ fn desktop_retry_with_lock_observer(
     shared: &std::sync::Mutex<Store>, ticket_id: &str,
     active_sessions: impl FnOnce() -> Result<Vec<String>>,
     before_wait: impl FnOnce(),
-    still_current: impl FnOnce() -> bool,
+    still_current: impl Fn() -> bool,
 ) -> Result<(Ticket, String, String, String)> {
     let fence = desktop_manual_fence(shared, before_wait)?;
     let active = active_sessions()?;
@@ -6407,7 +6525,7 @@ fn desktop_retry_with_lock_observer(
     let cfg = configuration(&store, &ticket.orchestration_id)?;
     let mode = ticket_team_snapshot(&store, ticket_id)?.policy.autonomy;
     let busy = active_manual_conflict(&store, &active, &bot_id, &cfg.project_id)?;
-    let (ticket, thread, worker_id) = retry_blocked_locked(&mut store, ticket_id, busy, &fence)?;
+    let (ticket, thread, worker_id) = retry_blocked_locked(&mut store, ticket_id, busy, &fence, still_current)?;
     Ok((ticket, thread, worker_id, mode))
 }
 
@@ -9695,6 +9813,161 @@ mod tests {
         assert!(ticket_snapshot(&store, &ticket.id, 201).is_err());
     }
 
+    fn admission_counts(store: &Store) -> (i64,i64,i64,i64,i64) {
+        store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM sa_tickets),
+                    (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM sa_assignments),
+                    (SELECT COUNT(*) FROM sa_mandates),
+                    (SELECT COUNT(*) FROM sa_audit)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap()
+    }
+
+    #[test]
+    fn native_desktop_admission_retry_and_coordinated_commit_reject_stale_epoch() {
+        let mut store=fixture();
+        let cfg=enabled(&store);
+        let before=admission_counts(&store);
+        assert_eq!(admit_role_with_grant_inner(
+            &mut store,&cfg.id,"Stale initial","epoch-initial",false,false,false,
+            None,None,None,None,None,AdmissionCommit::Fixture(false),
+        ).unwrap_err(),"SuperAgent desktop admission changed before durable commit.");
+        assert_eq!(admission_counts(&store),before);
+        let (blocked,launched)=admit(&mut store,&cfg.id,"Blocked","epoch-retry",true).unwrap();
+        assert!(!launched);
+        let before=admission_counts(&store);
+        {
+            let fence=effects::lock_dispatch(&store.path).unwrap();
+            assert_eq!(retry_blocked_locked(&mut store,&blocked.id,false,&fence,|| false)
+                .unwrap_err(),"SuperAgent desktop admission changed before durable retry.");
+        }
+        assert_eq!(admission_counts(&store),before);
+        assert_eq!(get_ticket(&store,&blocked.id).unwrap().state,"blocked");
+
+        let (root,launched)=admit_role(&mut store,&cfg.id,"Plan","epoch-coordinated",false,true).unwrap();
+        assert!(launched);
+        let session=assignment_session(&store,&root.id).unwrap().unwrap();
+        assert!(on_run_finished(&store,&session,true,"Plan ready").unwrap());
+        let before=admission_counts(&store);
+        let root_before=get_ticket(&store,&root.id).unwrap();
+        assert_eq!(root_before.state,"queued");
+        assert_eq!(prepare_coordinated_worker_inner(
+            &mut store,&root.id,false,None,None,AdmissionCommit::Fixture(false),
+        ).unwrap_err(),"SuperAgent desktop admission changed before durable commit.");
+        assert_eq!(admission_counts(&store),before);
+        let root_after=get_ticket(&store,&root.id).unwrap();
+        assert_eq!(root_after.state,root_before.state);
+        assert_eq!(root_after.revision,root_before.revision);
+        assert!(root_after.active_assignment_id.is_none());
+        assert_eq!(prepare_coordinated_worker(&mut store,&root.id,false).unwrap().0.state,"running");
+    }
+
+    #[test]
+    fn native_descendant_link_and_original_epoch_commit_atomically() {
+        let mut store=fixture();
+        add_worker(&store,"worker-two");
+        let cfg=create_configuration(&store,NewOrchestration{
+            name:"Atomic descendant".into(),coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        let roles=roster::set(&store,&cfg.id,cfg.policy_revision,&roster::RosterInput{
+            worker_bot_ids:vec!["worker".into(),"worker-two".into()],
+            reviewer_bot_ids:vec![],council_required:Some(false),
+        }).unwrap();
+        let cfg=change_enabled(&store,&cfg.id,roles.policy_revision,true).unwrap();
+        let (root,launched)=admit_role_with_selected(
+            &mut store,&cfg.id,"Root objective","atomic-descendant-root",
+            false,true,false,Some("worker"),
+        ).unwrap();
+        assert!(launched);
+        let session=assignment_session(&store,&root.id).unwrap().unwrap();
+        assert!(on_run_finished(&store,&session,true,"Plan ready").unwrap());
+        let root=get_ticket(&store,&root.id).unwrap();
+        assert_eq!(root.state,"queued");
+        let now=storage::now();
+        store.db.execute(
+            "INSERT INTO sa_demand_plans
+             (ticket_id,ticket_revision,team_version,policy_revision,plan_sha256,
+              state,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'active',?6,?6)",
+            params![root.id,root.revision,cfg.team_version,cfg.policy_revision,"a".repeat(64),now],
+        ).unwrap();
+        let item_id=storage::id();
+        store.db.execute(
+            "INSERT INTO sa_work_items
+             (id,ticket_id,item_key,ordinal,objective,worker_bot_id,state,created_at,updated_at)
+             VALUES(?1,?2,'parent',0,'Parent work','worker','pending',?3,?3)",
+            params![item_id,root.id,now],
+        ).unwrap();
+        let (parent,launched)=admit_role_with_work_item(
+            &mut store,&cfg.id,"Parent work",&format!("work.{item_id}"),"worker",
+            None,&root.id,&item_id,AdmissionCommit::Fixture(true),
+        ).unwrap();
+        assert!(launched);
+        let assignment=parent.active_assignment_id.clone().unwrap();
+        let session=assignment_session(&store,&parent.id).unwrap().unwrap();
+        assert!(on_run_finished(&store,&session,true,"Parent evidence").unwrap());
+        assert_eq!(get_ticket(&store,&parent.id).unwrap().state,"waiting_approval");
+        store.db.execute(
+            "INSERT INTO sa_subagent_policies
+             (root_ticket_id,team_version,policy_revision,root_ticket_revision,
+              max_depth,max_children,max_total,created_at)
+             VALUES(?1,?2,?3,?4,2,2,4,?5)",
+            params![root.id,cfg.team_version,cfg.policy_revision,root.revision,now],
+        ).unwrap();
+        let node=storage::id();
+        store.db.execute(
+            "INSERT INTO sa_subagent_nodes(id,root_ticket_id,parent_ticket_id,
+                parent_assignment_id,item_key,objective,worker_bot_id,depth,
+                request_sha256,state,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,'child','Child work','worker-two',1,?5,'pending',?6,?6)",
+            params![node,root.id,parent.id,assignment,"b".repeat(64),now],
+        ).unwrap();
+        let link=SubagentAdmissionLink{root_ticket_id:&root.id,parent_ticket_id:&parent.id,node_id:&node};
+        let key=format!("subagent.{node}");
+        let before=admission_counts(&store);
+        let node_state=|store:&Store| store.db.query_row(
+            "SELECT state,child_ticket_id,updated_at FROM sa_subagent_nodes WHERE id=?1",
+            [&node], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?)),
+        ).unwrap();
+        let original=node_state(&store);
+        assert_eq!(admit_role_with_subagent(
+            &mut store,&cfg.id,"Child work",&key,"worker-two",&link,AdmissionCommit::Fixture(false),
+        ).unwrap_err(),"SuperAgent desktop admission changed before durable commit.");
+        assert_eq!(admission_counts(&store),before);
+        assert_eq!(node_state(&store),original);
+        store.db.execute_batch(
+            "CREATE TRIGGER deny_child_link BEFORE UPDATE OF child_ticket_id
+             ON sa_subagent_nodes WHEN NEW.child_ticket_id IS NOT NULL
+             BEGIN SELECT RAISE(IGNORE); END;",
+        ).unwrap();
+        assert_eq!(admit_role_with_subagent(
+            &mut store,&cfg.id,"Child work",&key,"worker-two",&link,AdmissionCommit::Fixture(true),
+        ).unwrap_err(),"Descendant node changed or lost native authority during admission.");
+        assert_eq!(admission_counts(&store),before);
+        assert_eq!(node_state(&store),original);
+        store.db.execute_batch("DROP TRIGGER deny_child_link").unwrap();
+        let (child,launched)=admit_role_with_subagent(
+            &mut store,&cfg.id,"Child work",&key,"worker-two",&link,AdmissionCommit::Fixture(true),
+        ).unwrap();
+        assert!(launched);
+        let after=admission_counts(&store);
+        assert_eq!(after.0,before.0+1);
+        assert_eq!(after.1,before.1+1);
+        assert_eq!(after.2,before.2+1);
+        assert_eq!(after.3,before.3+1);
+        assert!(after.4>before.4);
+        assert_eq!(node_state(&store).0,"running");
+        assert_eq!(node_state(&store).1.as_deref(),Some(child.id.as_str()));
+        let (same,relaunched)=admit_role_with_subagent(
+            &mut store,&cfg.id,"Child work",&key,"worker-two",&link,AdmissionCommit::Fixture(true),
+        ).unwrap();
+        assert_eq!(same.id,child.id);
+        assert!(!relaunched);
+        assert_eq!(admission_counts(&store),after);
+    }
+
     #[test]
     fn native_work_item_child_link_failure_rolls_back_ticket_and_provider_authority() {
         let mut store=fixture();
@@ -9734,7 +10007,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'injected link failure'); END;",
         ).unwrap();
         assert!(admit_role_with_work_item(
-            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,
+            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,AdmissionCommit::Fixture(true),
         ).is_err(),"A failed WorkItem association must reject the whole admission");
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_tickets",[],|r|r.get::<_,i64>(0),
@@ -9745,7 +10018,7 @@ mod tests {
         ).unwrap(),0,"No child Assignment may retain provider authority");
         store.db.execute_batch("DROP TRIGGER deny_work_item_link").unwrap();
         let (child,launched)=admit_role_with_work_item(
-            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,
+            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,AdmissionCommit::Fixture(true),
         ).unwrap();
         assert!(launched);
         let (linked,state):(String,String)=store.db.query_row(
@@ -9755,7 +10028,7 @@ mod tests {
         assert_eq!(linked,child.id);
         assert_eq!(state,"running");
         let (replayed,relaunched)=admit_role_with_work_item(
-            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,
+            &mut store,&cfg.id,"Do bounded work",&key,"worker",None,&root.id,&item_id,AdmissionCommit::Fixture(true),
         ).unwrap();
         assert!(!relaunched,"Idempotent WorkItem replay must not dispatch twice");
         assert_eq!(replayed.id,child.id);
@@ -10814,7 +11087,7 @@ mod tests {
         ).unwrap();
         assert!(admit_role_with_auto_intake(
             &mut store,&team.id,"Implement approved issue","github-auto.test",
-            "worker",&link,
+            "worker",&link,AdmissionCommit::Fixture(true),
         ).is_err(),"Auto association failure must abort the native Ticket transaction");
         assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_tickets",[],
             |r|r.get::<_,i64>(0)).unwrap(),0);
@@ -10824,7 +11097,7 @@ mod tests {
 
         let (ticket,launched)=admit_role_with_auto_intake(
             &mut store,&team.id,"Implement approved issue","github-auto.test",
-            "worker",&link,
+            "worker",&link,AdmissionCommit::Fixture(true),
         ).unwrap();
         assert!(launched);
         let associated:String=store.db.query_row(
@@ -10841,7 +11114,7 @@ mod tests {
         assert_eq!(count,1);
         let (same,launched)=admit_role_with_auto_intake(
             &mut store,&team.id,"Implement approved issue","github-auto.test",
-            "worker",&link,
+            "worker",&link,AdmissionCommit::Fixture(true),
         ).unwrap();
         assert_eq!(same.id,ticket.id);
         assert!(!launched,"identical replay must not dispatch another Coordinator");
@@ -12898,7 +13171,7 @@ mod tests {
         let queued = get_ticket(&store,&coordinated.id).unwrap();
 
         let error = prepare_coordinated_worker_with_write_grant(
-            &mut store,&queued.id,false,queued.revision,&["src/allowed.txt".into()],
+            &mut store,&queued.id,false,queued.revision,&["src/allowed.txt".into()],AdmissionCommit::Fixture(true),
         ).unwrap_err();
 
         assert!(error.contains("policy_unsupported"),"{error}");

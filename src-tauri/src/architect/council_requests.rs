@@ -436,6 +436,34 @@ pub(super) fn flat_terminal_report_pins_required(
         || (mode == "m1" && strategy != council::CouncilExecutionStrategy::Parallel)
 }
 
+/// Task-bound parallel automatic review uses the native callback boundary even
+/// though ordinary M1/S1 chat retains its legacy completion behavior.
+pub(super) fn task_bound_parallel_automatic(store: &Store, team: &super::TeamSnapshot) -> bool {
+    if !team.config.council.as_ref().is_some_and(|config|
+        config.mode() == "m1" && config.strategy == council::CouncilExecutionStrategy::Parallel)
+        || team.council_since <= 0
+    { return false; }
+    let cycle = format!("{}:{}", team.session_id, team.council_since);
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM architect_requests
+             WHERE parent_session_id=?1 AND kind='council_native_task'
+               AND CASE WHEN json_valid(content) THEN (
+                   json_type(content,'$.request.cycleId') IS NOT 'text'
+                   OR json_extract(content,'$.request.cycleId')=''
+                   OR json_extract(content,'$.request.cycleId')=?2
+               ) ELSE 1 END)
+         OR EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
+             WHERE (d.session_id=?1
+                 OR EXISTS(SELECT 1 FROM extended_council_task_requests r
+                           WHERE r.delivery_id=d.id AND r.session_id=?1)
+                 OR EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=?1 AND t.channel_id='desktop'
+                           AND t.external_id='channel-council:' || d.id))
+               AND (EXISTS(SELECT 1 FROM extended_council_task_request_required r WHERE r.delivery_id=d.id)
+                 OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id)))",
+        params![&team.session_id, cycle], |row| row.get(0),
+    ).unwrap_or(true)
+}
+
 /// The scalar verdict alone cannot distinguish two different native flat reports
 /// with the same score. Bind exact terminal review waves to the receipt,
 /// including message identity and full report bytes. Never expose report text.
@@ -445,7 +473,7 @@ fn terminal_evidence_digest(
     store: &Store, native: &council::CouncilInspection, evidence: &[u8],
 ) -> Result<String> {
     let mode = native.mode;
-    if !flat_terminal_report_pins_required(mode, native.strategy) || !native.verified_pass {
+    if !matches!(mode, "m1" | "m2" | "m3") || !native.verified_pass {
         return Ok(digest(evidence));
     }
     let team = super::load(store, &native.session_id)?
@@ -460,6 +488,7 @@ fn terminal_evidence_digest(
     }
     let pins = native_flat_terminal_report_pins(store, &team, native.status.round)?;
     let namespace = match mode {
+        "m1" if native.strategy == council::CouncilExecutionStrategy::Parallel => "native-m1-task-parallel-terminal-reports-v1",
         "m1" => "native-m1-opt-in-terminal-reports-v1",
         "m2" => "native-m2-terminal-reports-v1",
         "m3" => "native-m3-terminal-reports-v1",
@@ -475,7 +504,8 @@ fn terminal_evidence_digest(
 /// an error during receipt insertion that aborts unrelated restart recovery.
 pub(crate) fn native_channel_terminal_reports_current(store: &Store, team: &super::TeamSnapshot) -> bool {
     let Some(config) = team.config.council.as_ref() else { return false };
-    if !flat_terminal_report_pins_required(config.mode(), config.strategy) { return true; }
+    if !flat_terminal_report_pins_required(config.mode(), config.strategy)
+        && !task_bound_parallel_automatic(store, team) { return true; }
     team.council_status.as_ref().is_some_and(|status|
         native_flat_terminal_report_pins(store, team, status.round).is_ok())
 }

@@ -19388,9 +19388,14 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                     let store = state.store.lock().unwrap();
                     let project = store.session(&sid).unwrap().project_id;
                     let artifact = "e".repeat(64);
+                    let before = load(&store, &sid).unwrap().unwrap();
+                    assert!(!council_requests::task_bound_parallel_automatic(&store, &before),
+                        "ordinary chat must retain its existing gate before task admission");
                     let request = council_requests::admit_native_task(
                         &store, &sid, &project, "root-matrix-task", &artifact,
                     ).unwrap();
+                    assert_eq!(council_requests::task_bound_parallel_automatic(&store, &before),
+                        mode == "m1" && strategy == council::CouncilExecutionStrategy::Parallel);
                     (project, artifact, request)
                 };
                 let waves = if strategy == council::CouncilExecutionStrategy::Parallel { 1 } else { 2 };
@@ -19458,9 +19463,7 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                     // A terminal receipt must authenticate the report that
                     // settled the native callback, not whichever report happens
                     // to have the same score at first receipt issuance.
-                    if (mode != "m1" || strategy != council::CouncilExecutionStrategy::Parallel)
-                        && round == waves
-                    {
+                    if round == waves {
                         assert_eq!(settlement.as_ref().unwrap().0["completed"], true);
                         for reviewer in &reviewer_sessions {
                             let store = state.store.lock().unwrap();
@@ -19546,7 +19549,7 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                         ).unwrap(), receipt, "{mode}/{strategy:?}: receipt must be idempotent");
 
 
-                        if mode != "m1" || strategy != council::CouncilExecutionStrategy::Parallel {
+                        {
                             for reviewer in &reviewer_sessions {
                                 // The same numeric score and severity flags do not
                                 // prove this is the report that originally settled.
@@ -19618,10 +19621,9 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                             }
                         }
 
-                        // Only original M1/S1 retains its legacy completion
-                        // gate. Every opt-in automatic wave, including phase
-                        // one, must retain its independent native authority.
-                        if mode != "m1" || strategy != council::CouncilExecutionStrategy::Parallel {
+                        // All task-bound waves, including parallel automatic
+                        // review, must retain independent native authority.
+                        {
                             assert_native_root_reviewer_checkout(
                                 &store, &sid, &project, "root-matrix-task", &artifact,
                                 &request.request_id, &receipt,

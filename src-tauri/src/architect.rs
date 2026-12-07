@@ -701,12 +701,12 @@ fn refresh_council(store: &Store, team: &mut TeamSnapshot) {
             );
         }
     }
-    // Selected M2, composed M3 and opt-in automatic S2/S3 scores are not
-    // approval authority until native grants and callbacks are reauthenticated.
-    if team.config.council.as_ref().is_some_and(|config| {
+    // Selected M2, composed M3, opt-in automatic S2/S3 and task-bound M1/S1
+    // scores require current native grants and original callbacks.
+    if (team.config.council.as_ref().is_some_and(|config| {
         matches!(config.mode(), "m2" | "m3")
             || (config.mode() == "m1" && config.strategy != council::CouncilExecutionStrategy::Parallel)
-    })
+    }) || council_requests::task_bound_parallel_automatic(store, team))
         && projected.as_ref().is_some_and(|status| status.state == "passed")
         && !(mixed_native_authority_current(store, team)
             && selected_direct_native_authority_current(store, team))
@@ -813,8 +813,9 @@ fn native_reviewer_has_exclusive_owner(
 fn require_composed_root_reviewer_authority(
     store: &Store, team: &TeamSnapshot, worker: &Worker,
 ) -> Result<()> {
-    if worker.council.is_none() || !team.config.council.as_ref()
+    if worker.council.is_none() || !(team.config.council.as_ref()
         .is_some_and(|config| config.requires_bounded_report())
+        || council_requests::task_bound_parallel_automatic(store, team))
     {
         return Ok(());
     }
@@ -908,10 +909,10 @@ fn distinct_root_review_waves(team: &TeamSnapshot, rounds: &[usize]) -> bool {
 fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
     let Some(config) = team.config.council.as_ref() else { return false };
     let mode = config.mode();
-    // M1 parallel retains the original compatibility gate. Opt-in S2/S3
-    // must authenticate every scored automatic wave, just like composed
-    // modes: a cached score alone is not a native callback.
-    if mode == "m1" && config.strategy != council::CouncilExecutionStrategy::Parallel {
+    // Ordinary M1 parallel retains the legacy gate; task-bound M1 and
+    // opt-in S2/S3 must authenticate their independent native callbacks.
+    if mode == "m1" && (config.strategy != council::CouncilExecutionStrategy::Parallel
+        || council_requests::task_bound_parallel_automatic(store, team)) {
         let Some(status) = council::status(team) else { return false };
         if status.state != "passed" || status.stale || status.round == 0 {
             return false;
@@ -4566,6 +4567,7 @@ fn completed_with_agents(
                             && (root_report_boundary.is_some()
                                 || team.config.council.as_ref().is_some_and(|config| {
                                     council_requests::flat_terminal_report_pins_required(config.mode(), config.strategy)
+                                        || council_requests::task_bound_parallel_automatic(&store, &team)
                                         || (config.strategy == council::CouncilExecutionStrategy::Escalated
                                             && !config.nested_bot_reviewers.is_empty())
                                 }));

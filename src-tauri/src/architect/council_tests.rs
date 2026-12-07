@@ -19817,6 +19817,24 @@ fn nested_channel_requires_current_request_before_child_reservation_and_leaf_aut
             assert_eq!(serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap(), before);
             assert!(!shared_channels::council_callback_allowed(&store, &delivery).unwrap());
         }
+        let paused = control_state(&state, &sid, "pause").unwrap();
+        let child_before = {
+            let store = state.store.lock().unwrap();
+            serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap()
+        };
+        assert!(control_state(&state, &sid, "recover")
+            .expect_err("a missing Channel request must deny child recovery")
+            .contains("council_task_stale"));
+        assert!(control_state(&state, &sid, "resume")
+            .expect_err("a missing Channel request must deny root resume")
+            .contains("council_task_stale"));
+        assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(),
+            serde_json::to_value(&paused).unwrap());
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap(), child_before);
+            assert!(!shared_channels::council_callback_allowed(&store, &delivery).unwrap());
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&checkout);
     });
@@ -19967,6 +19985,19 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                 // same native cycle must revoke the old generation, not its task.
                 let stopped = control_state(&state, &sid, "stop").unwrap();
                 let old_session = stopped.workers[0].session_id.clone();
+                {
+                    let store = state.store.lock().unwrap();
+                    store.relink_project(&project.id, &foreign).unwrap();
+                }
+                assert!(control_state(&state, &sid, "resume")
+                    .expect_err("a revoked workspace must not requeue native reviewers")
+                    .contains("council_task_stale"));
+                assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(),
+                    serde_json::to_value(&stopped).unwrap());
+                {
+                    let store = state.store.lock().unwrap();
+                    store.relink_project(&project.id, &directory).unwrap();
+                }
                 let resumed = control_state(&state, &sid, "resume").unwrap();
                 assert_ne!(started.generation, resumed.generation);
                 assert_eq!(started.council_since, resumed.council_since);

@@ -2361,6 +2361,10 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                 if parent.archived || parent.task_stage == "completed" {
                     return Err(SETTLED_PARENT.into());
                 }
+                // Resume must not requeue work under a revoked task-bound
+                // Channel request. Ordinary direct tasks and Council-off
+                // deliveries have no such request and retain their old path.
+                council_requests::require_active_channel_request(&store, session_id)?;
                 // A restarted child has no live native review authority. Do
                 // not silently resume a root whose required child receipts
                 // and reviewer sessions can no longer be authenticated.

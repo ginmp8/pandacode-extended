@@ -770,6 +770,9 @@ pub(super) fn recover_interrupted_children(store: &Store, root: &TeamSnapshot) -
         .map_err(|reason| format!("child_council_recovery_denied: {reason}"))?;
     crate::bots::shared_channels::validate_delivery_council(store, &root.session_id, config)?;
     let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    // The original task request is independent of the child roster. Recovery
+    // must not replace any reservation after its Channel authority is revoked.
+    super::council_requests::require_active_channel_request(store, &root.session_id)?;
     // Recovery issues fresh grants, so authenticate the complete frozen roster
     // before replacing even one reservation. Unexpected keys are conflicts
     // regardless of request kind, just as in Resume and the terminal gate.

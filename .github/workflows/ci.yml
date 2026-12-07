@@ -229,6 +229,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  council-channel-focused:
+    # Separate boot navigation from the late evidence Refresh timeout.
+    name: Shared Channel focused boot and evidence refresh (Playwright)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+        id: channel_browser_install
+      - name: Exercise deterministic boot queue interleaving and control
+        run: |
+          PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
+            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'boot queue read'
+      - name: Exercise foreign-root evidence refresh in a separate invocation
+        if: ${{ !cancelled() && steps.channel_browser_install.outcome == 'success' }}
+        run: |
+          PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
+            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'Channel native inspection never replaces its bound delivery with a foreign root result'
+
   customize-skills-browser:
     # Run the Skills regressions independently, even when an unrelated Bots test fails.
     name: Customize Skills UI (Playwright)

@@ -585,6 +585,7 @@ let sidebarDragging = false, orderingBusy = false;
 let projectsListed = false;
 /** Startup still running: a New task pressed now waits for it, or it would find no projects and boot would then select another thread over it. */
 let bootPending: Promise<void> | undefined;
+let deferredBootChannelTask: { sessionId?: string; projectId: string } | undefined;
 let sectionHold: { id: string; section: HeldSection } | undefined, completedOpen = readOpen(localStorage, COMPLETED_OPEN_KEY);
 const collapsedSections = readCollapsed(localStorage, COLLAPSED_SECTIONS_KEY);
 /** Settled lists its newest rows first, then pages in more on request. */
@@ -7086,6 +7087,7 @@ function activateSharedChannel(channelId: string): void {
 /** Leave the channel before showing any task, preserving its draft and discarding late refreshes. */
 function leaveSharedChannel(): void {
   if (!state.sharedChannelId) return;
+  deferredBootChannelTask = undefined;
   sharedChannelSettingsIntent++;
   const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
   if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
@@ -7096,8 +7098,17 @@ function leaveSharedChannel(): void {
   syncChannelWorkingLabel();
 }
 function closeSharedChannel(): void {
+  const deferred = deferredBootChannelTask;
   leaveSharedChannel();
+  // Startup may have left the default task unopened to respect an explicit
+  // Channel selection. Restore it only when leaving that Channel context.
+  const restore = deferred && !state.sessionId && state.projectId === deferred.projectId ? deferred : undefined;
+  if (restore?.sessionId && !deletedSessions.has(restore.sessionId)
+    && state.sessions.some(task => task.id === restore.sessionId && task.projectId === restore.projectId && !task.archived)) {
+    run(selectSession(restore.sessionId)); renderBots(); return;
+  }
   render(); renderInspector(); renderBots();
+  if (restore) run(refreshInspector());
 }
 function sharedChannelUi(): SharedChannelUiOptions {
   return { call, bots: sidebarBots, modal, closeModal, changed: () => reloadBotProjects(false), openChannel: activateSharedChannel, notify };
@@ -8088,15 +8099,22 @@ async function boot(): Promise<void> {
   if (state.projectFilter && !state.projects.some(p => p.id === state.projectFilter)) setProjectFilter('');
   const savedProject = localStorage.getItem('pandacode.project');
   const recent = state.sessions.find(s => !s.archived);
-  activateProject(state.projects.find(p => p.id === savedProject)?.id ?? recent?.projectId ?? state.projects[0]?.id ?? '');
+  const channelSelectedDuringBoot = Boolean(state.sharedChannelId);
+  if (!channelSelectedDuringBoot || !state.sessionId) activateProject(state.projects.find(p => p.id === savedProject)?.id ?? recent?.projectId ?? state.projects[0]?.id ?? '');
   const first = state.sessions.find(s => !s.archived && s.projectId === state.projectId);
   // selectSession bumps the generation before its first await; a later bump means the user picked a task meanwhile.
-  const selecting = first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
-  if (selecting) await selecting; else { render(); await refreshInspector(); }
+  if (channelSelectedDuringBoot && !state.sessionId) {
+    deferredBootChannelTask = { sessionId: first?.id, projectId: state.projectId };
+  }
+  const selecting = !channelSelectedDuringBoot && first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
+  if (selecting) await selecting; else if (!channelSelectedDuringBoot) { render(); await refreshInspector(); }
+  else renderNavigation();
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
   if (!preview && !state.providers.some(p => p.installed)) notify('Open Settings to check your installed agent CLIs.');
+  // Only the browser preview exposes a positive boot-completion test barrier.
+  if (preview) document.documentElement.dataset.previewBootComplete = 'true';
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
 mountUpdatePill($('#update-status') as HTMLButtonElement, startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify }));

@@ -1896,7 +1896,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'tray_seen': result = null; break;
     case 'clear_usage_limit': { const s = session(args.sessionId); s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false; result = null; break; }
-    case 'queue_list': result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
+    case 'queue_list': {
+      // Hold only the boot read, never an individual session's queue request.
+      const w = window as Window & { __previewBootQueueGate?: () => Promise<void> };
+      if (!args.sessionId && w.__previewBootQueueGate) await w.__previewBootQueueGate();
+      result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
+    }
     case 'queue_add': {
       session(args.sessionId);
       const text = String(args.text ?? ''), list = Array.isArray(args.attachments) ? args.attachments : [];

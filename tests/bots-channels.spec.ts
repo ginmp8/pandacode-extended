@@ -91,6 +91,58 @@ test.describe('shared bot channels', () => {
     expect(iconModules, 'unused SVG URL modules must not compete with Channel rendering').toEqual([]);
   });
 
+  // Freeze only the unscoped startup queue read. The real preview still serves
+  // all sidebar, Channel, task, and inspector requests normally.
+  async function holdBootQueue(page: Page): Promise<void> {
+    await page.addInitScript(() => {
+      const w = window as Window & { __previewBootQueueGate?: () => Promise<void>;
+        __previewBootQueueStarted?: boolean; __releasePreviewBootQueue?: () => void };
+      localStorage.setItem('pandacode.project', 'project-1');
+      const gate = new Promise<void>(resolve => { w.__releasePreviewBootQueue = resolve; });
+      w.__previewBootQueueGate = () => { w.__previewBootQueueStarted = true; return gate; };
+    });
+    await showBots(page);
+    await expect.poll(() => page.evaluate(() => (window as any).__previewBootQueueStarted)).toBe(true);
+    await expect(page.locator('html')).not.toHaveAttribute('data-preview-boot-complete', 'true');
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+  }
+
+  async function releaseBootQueue(page: Page): Promise<void> {
+    await page.evaluate(() => (window as any).__releasePreviewBootQueue());
+    // Positive completion barrier: assertions cannot pass simply because the
+    // delayed default openThread has not run yet.
+    await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
+  }
+
+  test('a Channel selected during the boot queue read survives default task restoration', async ({ page }) => {
+    await holdBootQueue(page);
+    const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
+    const changes = page.locator('#inspector-content .changes-view');
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
+    await expect(channel.locator('.bc-history')).toBeVisible();
+    await expect(changes).toHaveCount(0);
+    await releaseBootQueue(page);
+    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
+    await expect(channel.locator('.bc-history')).toBeVisible();
+    await expect(changes).toHaveCount(0);
+    await expect(page.locator('#inspector-toggle')).not.toHaveClass(/\bactive\b/);
+    // Leaving the Channel must still restore the ordinary project task and its
+    // inspector; merely skipping default task initialization is not sufficient.
+    await page.getByRole('button', { name: 'Back to conversation' }).click();
+    await expect(channel).toHaveCount(0);
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+    await expect(changes).toBeVisible();
+  });
+
+  test('the boot queue read restores the ordinary default without Channel intent', async ({ page }) => {
+    await holdBootQueue(page);
+    await releaseBootQueue(page);
+    await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveCount(0);
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+    await expect(page.locator('#inspector-content .changes-view')).toBeVisible();
+  });
+
   test('does not mount project Changes behind a Channel and restores Changes on return', async ({ page }) => {
     test.setTimeout(60_000);
     await showBots(page);

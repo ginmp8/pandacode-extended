@@ -427,16 +427,25 @@ pub(super) fn native_m2_report_pin(
     })
 }
 
-/// The scalar verdict alone cannot distinguish two different native flat M2/M3 reports
-/// with the same score. Bind the exact terminal review waves to the receipt,
+/// Original automatic M1/S1 keeps its compatibility gate. Opt-in automatic
+/// strategies, like M2/M3, require immutable callback reports in every scored wave.
+pub(super) fn flat_terminal_report_pins_required(
+    mode: &str, strategy: council::CouncilExecutionStrategy,
+) -> bool {
+    matches!(mode, "m2" | "m3")
+        || (mode == "m1" && strategy != council::CouncilExecutionStrategy::Parallel)
+}
+
+/// The scalar verdict alone cannot distinguish two different native flat reports
+/// with the same score. Bind exact terminal review waves to the receipt,
 /// including message identity and full report bytes. Never expose report text.
-/// Historical scalar-only M2/M3 receipts cannot prove their original reports;
+/// Historical scalar-only receipts in these modes cannot prove original reports;
 /// they remain stored but must not authorize a new effect.
 fn terminal_evidence_digest(
     store: &Store, native: &council::CouncilInspection, evidence: &[u8],
 ) -> Result<String> {
     let mode = native.mode;
-    if !matches!(mode, "m2" | "m3") || !native.verified_pass {
+    if !flat_terminal_report_pins_required(mode, native.strategy) || !native.verified_pass {
         return Ok(digest(evidence));
     }
     let team = super::load(store, &native.session_id)?
@@ -445,12 +454,17 @@ fn terminal_evidence_digest(
         .ok_or("council_task_stale: native flat Council policy disappeared.")?;
     if team.council_since != native.cycle_started_at
         || team.revision != native.team_revision || config.mode() != mode
+        || config.strategy != native.strategy
     {
         return Err("council_task_stale: native flat Council cycle changed.".into());
     }
     let pins = native_flat_terminal_report_pins(store, &team, native.status.round)?;
-    let namespace = if mode == "m2" { "native-m2-terminal-reports-v1" }
-        else { "native-m3-terminal-reports-v1" };
+    let namespace = match mode {
+        "m1" => "native-m1-opt-in-terminal-reports-v1",
+        "m2" => "native-m2-terminal-reports-v1",
+        "m3" => "native-m3-terminal-reports-v1",
+        _ => return Err("council_task_stale: unsupported flat Council report binding.".into()),
+    };
     let bound = serde_json::to_vec(&(namespace, digest(evidence), pins))
         .map_err(|e| e.to_string())?;
     Ok(digest(&bound))
@@ -461,7 +475,7 @@ fn terminal_evidence_digest(
 /// an error during receipt insertion that aborts unrelated restart recovery.
 pub(crate) fn native_channel_terminal_reports_current(store: &Store, team: &super::TeamSnapshot) -> bool {
     let Some(config) = team.config.council.as_ref() else { return false };
-    if !matches!(config.mode(), "m2" | "m3") { return true; }
+    if !flat_terminal_report_pins_required(config.mode(), config.strategy) { return true; }
     team.council_status.as_ref().is_some_and(|status|
         native_flat_terminal_report_pins(store, team, status.round).is_ok())
 }
@@ -491,7 +505,15 @@ fn native_flat_terminal_report_pins(
         pins.push((seat.round, worker.id.clone(), worker.session_id.clone(),
             current.message_id, current.report_sha256));
     }
-    if pins.len() != rounds.len() * config.needed() {
+    // Automatic M1 can legitimately admit more than its minimum quorum.
+    // Its native gate already verifies wave completeness and lens coverage.
+    // Do not force the selected-bot exact count onto automatic reviewers.
+    let incomplete = if config.mode() == "m1" {
+        pins.iter().filter(|pin| pin.0 == terminal_round).count() < config.needed()
+    } else {
+        pins.len() != rounds.len() * config.needed()
+    };
+    if incomplete {
         return Err("council_task_stale: native flat Council reviewer proof is incomplete.".into());
     }
     pins.sort_unstable();

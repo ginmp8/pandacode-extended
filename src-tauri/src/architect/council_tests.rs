@@ -19414,7 +19414,9 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                     // A terminal receipt must authenticate the report that
                     // settled the native callback, not whichever report happens
                     // to have the same score at first receipt issuance.
-                    if matches!(mode, "m2" | "m3") && round == waves {
+                    if (mode != "m1" || strategy != council::CouncilExecutionStrategy::Parallel)
+                        && round == waves
+                    {
                         assert_eq!(settlement.as_ref().unwrap().0["completed"], true);
                         for reviewer in &reviewer_sessions {
                             let store = state.store.lock().unwrap();
@@ -19500,7 +19502,7 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                         ).unwrap(), receipt, "{mode}/{strategy:?}: receipt must be idempotent");
 
 
-                        if matches!(mode, "m2" | "m3") {
+                        if mode != "m1" || strategy != council::CouncilExecutionStrategy::Parallel {
                             for reviewer in &reviewer_sessions {
                                 // The same numeric score and severity flags do not
                                 // prove this is the report that originally settled.
@@ -19627,6 +19629,22 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                                     "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
                                     [&reviewer.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
                                 ).unwrap();
+                                // A same-score replacement with unchanged escalation flags
+                                // is still not the original callback, including in earlier waves.
+                                store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                                    rusqlite::params![report_id, "Replaced native report without new claims.\nCouncil score: 9.7/10"]).unwrap();
+                                assert!(!council_requests::native_channel_terminal_reports_current(&store, &snapshot),
+                                    "{mode}/{strategy:?}: every scored wave must retain its original report");
+                                if mode == "m1" {
+                                    assert!(!verified_council_pass(&store, &snapshot),
+                                        "opt-in automatic Council must revoke a substituted native report");
+                                }
+                                assert!(council_requests::read_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).is_err(), "{mode}/{strategy:?}: same-score replacement in any wave must revoke receipt");
+                                store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+                                    rusqlite::params![report_id, &original]).unwrap();
                                 for (severity, category) in [("high", "security"), ("low", "conflict")] {
                                     let changed = format!(
                                         "Council findings JSON: {}\nCouncil score: 9.7/10",

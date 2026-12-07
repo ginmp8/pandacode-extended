@@ -939,8 +939,9 @@ fn mixed_native_authority_current(store: &Store, team: &TeamSnapshot) -> bool {
                 && binding.validate(team, worker).is_ok()
                 && reviewer_security::validate_recorded_root_authority(store, team, binding).is_ok()
                 && native_root_reviewer_session_is_current(store, &team.session_id, worker)
-                && worker.council.as_ref().is_some_and(|seat|
-                    council::scored_report_is_current_for_boundary(store, &worker.session_id, seat, config.requires_bounded_report()))
+                && council_requests::native_m2_report_pin(
+                    store, team.council_since, worker, config.requires_bounded_report(),
+                ).is_ok_and(|pin| team.native_m2_report_pins.get(&worker.id) == Some(&pin))
         });
     }
     if !matches!(mode, "m3" | "m5" | "m6" | "m7") { return true; }
@@ -4559,12 +4560,12 @@ fn completed_with_agents(
                         let pin_native_report = team.workers[index].council.is_some()
                             && (root_report_boundary.is_some()
                                 || team.config.council.as_ref().is_some_and(|config| {
-                                    matches!(config.mode(), "m2" | "m3")
+                                    council_requests::flat_terminal_report_pins_required(config.mode(), config.strategy)
                                         || (config.strategy == council::CouncilExecutionStrategy::Escalated
                                             && !config.force_escalation
                                             && !config.nested_bot_reviewers.is_empty())
                                 }));
-                        // Selected, mixed flat, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
+                        // Opt-in automatic, selected, mixed flat, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
                         if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)

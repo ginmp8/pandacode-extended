@@ -250,7 +250,8 @@ test('Pi plan mode blocks Windows 8.3 short names resolving to sensitive files o
         throw err;
       }
       // Windows 8.3 short names and some reparse points report isSymbolicLink() === false.
-      return { isSymbolicLink: () => false };
+      const isFile = p.toLowerCase().endsWith('app.js');
+      return { isSymbolicLink: () => false, isFile: () => isFile, isDirectory: () => !isFile, nlink: 1, dev: 1 };
     },
     realpathSync,
   };
@@ -283,4 +284,123 @@ test('Pi plan refuses a case-only sibling on case-sensitive filesystems', () => 
     fs.writeFileSync(path.join(sibling, 'plain.txt'), 'outside');
     assert.equal(isSafePlanReadTool('read', { path: '../Project/plain.txt' }, cwd), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Pi plan rejects provider path aliases while retaining ordinary reads', async () => {
+  const root = fs.mkdtempSync(path.join(TMP_BASE, 'pandacode-pi-path-alias-'));
+  const cwd = path.join(root, 'project');
+  const outside = path.join(root, 'outside', 'plain.txt');
+  fs.mkdirSync(path.join(cwd, 'src', 'nested'), { recursive: true });
+  fs.mkdirSync(path.dirname(outside), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'plain.txt'), 'ordinary');
+  fs.writeFileSync(outside, 'synthetic outside marker');
+  try {
+    const accepted = [];
+    for (const [toolName, input] of [
+      ['read', { path: `@${outside}` }],
+      ['grep', { path: `@${outside}`, pattern: 'marker' }],
+      ['find', { path: `@${path.dirname(outside)}`, pattern: '*.txt' }],
+      ['ls', { path: `@${path.dirname(outside)}` }],
+    ]) {
+      if (!(await permission('plan', toolName, false, { cwd, input })).result?.block) accepted.push(`at-prefix ${toolName}`);
+    }
+    if (process.platform !== 'win32') {
+      fs.symlinkSync(outside, path.join(cwd, 'ordinary file'));
+      fs.symlinkSync(outside, path.join(cwd, 'plain\\alias'));
+      fs.symlinkSync(outside, path.join(cwd, 'quote\u2019s file'));
+      fs.symlinkSync(path.join(cwd, 'src', 'nested'), path.join(cwd, 'link'));
+      for (const [label, raw] of [
+        ['unicode-space', 'ordinary\u00a0file'],
+        ['posix-backslash', 'plain\\alias'],
+        ['read-fallback', "quote's file"],
+        ['lexical-parent', 'link/../../outside/plain.txt'],
+      ]) {
+        if (!(await permission('plan', 'read', false, { cwd, input: { path: raw } })).result?.block) accepted.push(label);
+      }
+    }
+    assert.deepEqual(accepted, [], 'provider-specific path aliases must not escape the checked target');
+    for (const raw of ['plain.txt', 'src/../plain.txt', path.join(cwd, 'plain.txt')]) {
+      assert.equal((await permission('plan', 'read', false, { cwd, input: { path: raw } })).result, undefined);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pi Plan rejects search trees with unvalidated descendants and implicit roots', async () => {
+  const root = fs.mkdtempSync(path.join(TMP_BASE, 'pandacode-plan-tree-'));
+  const cwd = path.join(root, 'project');
+  const src = path.join(cwd, 'src');
+  fs.mkdirSync(path.join(src, 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'app.js'), 'fixture');
+  fs.writeFileSync(path.join(src, 'nested', 'app.js'), 'fixture');
+  const tools = [
+    ['grep', { pattern: 'fixture', path: 'src' }],
+    ['find', { pattern: '*.js', path: 'src' }],
+    ['ls', { path: 'src' }],
+  ];
+  const refused = [];
+  const checkBlocked = async (label) => {
+    for (const [toolName, input] of tools) {
+      if (!(await permission('plan', toolName, false, { cwd, input })).result?.block) refused.push(`${label}: ${toolName}`);
+    }
+  };
+  try {
+    for (const [toolName, input] of tools) {
+      assert.equal((await permission('plan', toolName, false, { cwd, input })).result, undefined, `clean tree ${toolName}`);
+      const { path: _path, ...implicit } = input;
+      if (!(await permission('plan', toolName, false, { cwd, input: implicit })).result?.block) refused.push(`implicit root: ${toolName}`);
+    }
+    for (const input of [
+      { directory: 'src', pattern: 'fixture' },
+      { path: 'src', files: ['src/app.js'], pattern: 'fixture' },
+      { path: 'src/*', pattern: 'fixture' },
+      { path: 'src', pattern: 'fixture', glob: 'nested/*.js' },
+    ]) {
+      if (!(await permission('plan', 'grep', false, { cwd, input })).result?.block) refused.push('unsupported search shape');
+    }
+    const restricted = path.join(src, 'nested', '.env');
+    fs.writeFileSync(restricted, 'synthetic fixture');
+    await checkBlocked('restricted descendant');
+    fs.rmSync(restricted);
+    if (process.platform !== 'win32') {
+      const outside = path.join(root, 'outside');
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, 'marker.txt'), 'synthetic fixture');
+      const link = path.join(src, 'nested', 'alias');
+      fs.symlinkSync(outside, link);
+      await checkBlocked('linked descendant');
+      fs.rmSync(link);
+      fs.linkSync(path.join(outside, 'marker.txt'), link);
+      await checkBlocked('hard-linked descendant');
+      if (!(await permission('plan', 'read', false, { cwd, input: { path: 'src/nested/alias' } })).result?.block) refused.push('hard-linked direct read');
+      fs.rmSync(link);
+    }
+    const tooDeep = path.join(src, ...Array(34).fill('d'));
+    fs.mkdirSync(tooDeep, { recursive: true });
+    await checkBlocked('unbounded depth');
+    fs.rmSync(path.join(src, 'd'), { recursive: true });
+    const crowded = path.join(src, 'crowded');
+    fs.mkdirSync(crowded);
+    for (let i = 0; i < 2048; i++) fs.writeFileSync(path.join(crowded, `file-${i}.txt`), '');
+    await checkBlocked('entry budget');
+    fs.rmSync(crowded, { recursive: true });
+    const input = { path: 'src', pattern: 'fixture' };
+    const denied = { ...fs, opendirSync: () => { throw new Error('Access denied'); } };
+    assert.equal(isSafePlanReadTool('grep', input, cwd, os.homedir(), { fsOps: denied }), false);
+    const otherDevice = { ...fs, lstatSync: (p) => {
+      const stat = fs.lstatSync(p);
+      if (p === fs.realpathSync(src)) stat.dev += 1;
+      return stat;
+    } };
+    assert.equal(isSafePlanReadTool('grep', input, cwd, os.homedir(), { fsOps: otherDevice }), false);
+    assert.equal((await permission('plan', 'read', false, { cwd, input: { path: 'src/app.js' } })).result, undefined);
+    assert.deepEqual(refused, [], 'unsafe or unsupported search roots must fail closed');
+    for (const [toolName, input] of tools) {
+      assert.equal((await permission('plan', toolName, false, { cwd, input })).result, undefined, `clean tree restored ${toolName}`);
+      assert.equal((await permission('ask', toolName, false, { cwd, input })).result, undefined, `ordinary mode ${toolName}`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

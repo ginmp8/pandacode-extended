@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 // PandaCode app tools that only read state stay available in Plan mode; every other app tool is blocked.
 const PLAN_APP_TOOLS = new Set([
@@ -52,6 +53,8 @@ const SAFE_NON_PATH_KEYS = new Set([
 ]);
 const MAX_PATHS = 200;
 const MAX_PATH_LEN = 4096;
+const MAX_SEARCH_ENTRIES = 2048;
+const MAX_SEARCH_DEPTH = 32;
 
 function splitDrive(normalized) {
   if (normalized.length >= 2 && normalized[1] === ':') {
@@ -225,6 +228,36 @@ function resolveComponentWise(raw, baseResolved, homeDir, { platform = process.p
   return { drive, parts };
 }
 
+// Preflight only: this limits the provider's supported search roots at the tool
+// call boundary, not filesystem isolation against concurrent workspace changes.
+function isSafeSearchTree(root, cwdResolved, homeParts, platform, fsOps, device) {
+  let remaining = MAX_SEARCH_ENTRIES;
+  function visit(resolved, depth) {
+    if (--remaining < 0 || depth > MAX_SEARCH_DEPTH) return false;
+    if (!isWithinCwd(resolved, cwdResolved) || !isSafeResolved(resolved, homeParts)) return false;
+    const target = buildFsPath(resolved.drive, resolved.parts);
+    if (target.length > MAX_PATH_LEN) return false;
+    const stat = fsOps.lstatSync(target);
+    if (stat.isSymbolicLink()) return false;
+    if (stat.dev !== device) return false;
+    const canonical = parseAbsoluteRaw(canonicalizePath(target, platform, fsOps));
+    if (!canonical || canonical.drive !== resolved.drive
+      || canonical.parts.length !== resolved.parts.length
+      || !canonical.parts.every((part, i) => part === resolved.parts[i])) return false;
+    if (stat.isFile()) return stat.nlink === 1;
+    if (!stat.isDirectory()) return false;
+    // Stream entries so an oversized directory cannot allocate an unbounded list.
+    const dir = fsOps.opendirSync(target);
+    try {
+      for (let entry; (entry = dir.readSync()) !== null;) {
+        if (entry.name.includes('\\') || !visit({ drive: resolved.drive, parts: [...resolved.parts, entry.name] }, depth + 1)) return false;
+      }
+    } finally { dir.closeSync(); }
+    return true;
+  }
+  try { return visit(root, 0); } catch { return false; }
+}
+
 export function isSafePlanReadTool(
   toolName,
   input,
@@ -237,8 +270,12 @@ export function isSafePlanReadTool(
   if (typeof homeDir !== 'string' || homeDir.length === 0) return false;
 
   let cwdReal;
+  let device;
   try {
     cwdReal = canonicalizePath(cwd, platform, fsOps);
+    const cwdStat = fsOps.lstatSync(cwdReal);
+    if (!cwdStat.isDirectory() || !Number.isFinite(cwdStat.dev)) return false;
+    device = cwdStat.dev;
   } catch {
     return false;
   }
@@ -321,19 +358,46 @@ export function isSafePlanReadTool(
     return false;
   }
 
-  if (toolName === 'read' && rawPaths.length === 0) return false;
-  if (rawPaths.length > MAX_PATHS) return false;
+  // Only the explicit single path is supported by the checked tool contract.
+  // Alias-only, implicit, multiple and wildcard roots may select another target.
+  if (rawPaths.length !== 1 || typeof args.path !== 'string' || rawPaths[0] !== args.path) return false;
+  if (/[*?{}\[\]]/.test(args.path)) return false;
+  if (rawGlobs.some(glob => /[\\/:@]/.test(glob) || glob.startsWith('~'))) return false;
 
   const env = { platform, fsOps };
   const searchRoots = [];
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   for (const raw of rawPaths) {
+    // Provider path aliases and platform-specific separators can select a different
+    // file from the one checked by the bridge. Require unambiguous input.
+    if (raw.startsWith('@') || /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/.test(raw)
+      || (platform !== 'win32' && raw.includes('\\'))) return false;
     const resolved = resolveComponentWise(raw, cwdResolved, homeReal, env);
     if (!resolved) return false;
     if (!isWithinCwd(resolved, cwdResolved) || !isSafeResolved(resolved, homeParts)) return false;
-    searchRoots.push(resolved);
+
+    // Pi resolves lexical parent components before filesystem access. Check that
+    // target as well as the component-wise resolution, using the original cwd.
+    const expanded = raw === '~' ? homeDir
+      : raw.startsWith('~/') || (platform === 'win32' && raw.startsWith('~\\'))
+        ? pathApi.join(homeDir, raw.slice(2)) : raw;
+    const lexical = resolveComponentWise(pathApi.resolve(cwd, expanded), cwdResolved, homeReal, env);
+    if (!lexical || !isWithinCwd(lexical, cwdResolved) || !isSafeResolved(lexical, homeParts)) return false;
+    if (toolName === 'read') {
+      // A missing exact path may trigger provider-specific filename fallbacks.
+      try {
+        const exact = parseAbsoluteRaw(canonicalizePath(buildFsPath(lexical.drive, lexical.parts), platform, fsOps));
+        if (!exact || !isWithinCwd(exact, cwdResolved) || !isSafeResolved(exact, homeParts)) return false;
+        for (const checked of [resolved, exact]) {
+          const stat = fsOps.lstatSync(buildFsPath(checked.drive, checked.parts));
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.dev !== device) return false;
+        }
+      } catch { return false; }
+    }
+    searchRoots.push(resolved, lexical);
   }
 
-  const globRoots = searchRoots.length > 0 ? searchRoots : [cwdResolved];
+  const globRoots = searchRoots;
   for (const pattern of rawGlobs) {
     if (EVASIVE_GLOB_RE.test(pattern)) return false;
     for (const root of globRoots) {
@@ -360,6 +424,15 @@ export function isSafePlanReadTool(
     }
   }
 
+  if (toolName !== 'read') {
+    const checked = new Set();
+    for (const root of searchRoots) {
+      const target = buildFsPath(root.drive, root.parts);
+      if (checked.has(target)) continue;
+      if (!isSafeSearchTree(root, cwdResolved, homeParts, platform, fsOps, device)) return false;
+      checked.add(target);
+    }
+  }
   return true;
 }
 

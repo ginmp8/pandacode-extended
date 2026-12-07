@@ -2328,13 +2328,22 @@ mod tests {
             };
             architect::validate_admission(&store, &started, Some(&started_admission)).unwrap();
 
-            // A substituted ordinary root never authorizes signaling any session.
+            // Normal writes cannot substitute an already-bound root. Simulate
+            // corrupted storage only inside a rollback-only fixture transaction,
+            // so the independent runtime binding check is exercised as well.
             let tx = store.db.unchecked_transaction().unwrap();
-            tx.execute("UPDATE sa_council_requests SET native_session_id=?2 WHERE assignment_id=?1",
-                params![&assignment, &ordinary]).unwrap();
+            let substitution = "UPDATE sa_council_requests SET native_session_id=?2 WHERE assignment_id=?1";
+            let rejected = tx.execute(substitution, params![&assignment, &ordinary]).unwrap_err();
+            assert!(rejected.to_string().contains("SuperAgent Council request identity is immutable"), "{rejected}");
+            tx.execute("DROP TRIGGER sa_council_request_identity_immutable", []).unwrap();
+            tx.execute(substitution, params![&assignment, &ordinary]).unwrap();
             assert!(interrupt_desktop_reviews_locked(&store, &tx, storage::now()).unwrap().is_empty());
             assert_eq!(architect::load(&store, &ordinary).unwrap().unwrap().generation, 1);
             tx.rollback().unwrap();
+            assert_eq!(request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap()
+                .native_session_id.as_deref(), Some(native.as_str()));
+            let rejected = store.db.execute(substitution, params![&assignment, &ordinary]).unwrap_err();
+            assert!(rejected.to_string().contains("SuperAgent Council request identity is immutable"), "{rejected}");
 
             // A native seat without the exact persisted worker/session owner
             // must never authorize signaling that session.

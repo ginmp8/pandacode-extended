@@ -2576,6 +2576,10 @@ async fn launch_operation_admitted(
                 "Team tools could not be initialized. No unrestricted tool fallback was used."
                     .into(),
             )
+        } else if let Some(run) = native_desktop {
+            providers::run_with_desktop_tools(
+                config, sink, rx, host, reached_harness.clone(), run.epoch, stopped.clone(),
+            ).await
         } else {
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };

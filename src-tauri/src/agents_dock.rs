@@ -577,11 +577,7 @@ pub async fn agents_dock_open_task(
         store.session(&session_id)?;
     }
     on_main_thread(app, move |app| {
-        let main = app
-            .get_webview_window("main")
-            .ok_or("Workspace window is unavailable.")?;
-        main.show().map_err(|error| error.to_string())?;
-        main.set_focus().map_err(|error| error.to_string())?;
+        let main = crate::tray::show_main_on_ui(&app)?;
         main.emit(
             "overlay-open-task",
             serde_json::json!({ "sessionId": session_id }),

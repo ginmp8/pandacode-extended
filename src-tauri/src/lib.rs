@@ -4188,6 +4188,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             api.prevent_exit();
             return;
         }
+        tray::mark_main_exiting();
         let state = app.state::<AppState>();
         if state.shutdown.load(Ordering::SeqCst) == 2 {
             return;
@@ -4234,6 +4235,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        tray::mark_main_exiting();
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         app.state::<file_preview::FilePreviews>().shutdown();
         // VMs PandaCode started release their memory when it quits.

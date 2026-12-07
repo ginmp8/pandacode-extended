@@ -30,6 +30,70 @@ static ANCHOR: Mutex<Option<(Rect, f64)>> = Mutex::new(None);
 /// Clicking the icon blurs the open popover first; that click must not reopen it.
 static BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Main workspace visibility is distinct from minimization and process lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainPhase {
+    Closed,
+    Open,
+    Exiting,
+}
+
+struct MainLifetime {
+    phase: MainPhase,
+    generation: u64,
+}
+
+impl MainLifetime {
+    const fn new() -> Self {
+        Self { phase: MainPhase::Closed, generation: 0 }
+    }
+
+    fn advance(&mut self) -> u64 {
+        self.generation = self.generation.checked_add(1).expect("main window generation exhausted");
+        self.generation
+    }
+
+    fn open_epoch(&self) -> Option<u64> {
+        (self.phase == MainPhase::Open).then_some(self.generation)
+    }
+
+    // Called only after the native window was successfully shown.
+    fn shown(&mut self) -> Option<u64> {
+        if self.phase == MainPhase::Exiting {
+            return None;
+        }
+        if self.phase != MainPhase::Open {
+            self.advance();
+            self.phase = MainPhase::Open;
+        }
+        self.open_epoch()
+    }
+
+    fn close(&mut self) -> Option<u64> {
+        if self.phase == MainPhase::Exiting {
+            return None;
+        }
+        self.phase = MainPhase::Closed;
+        Some(self.advance())
+    }
+
+    fn may_hide(&self, generation: u64) -> bool {
+        self.phase == MainPhase::Closed && self.generation == generation
+    }
+
+    fn exit(&mut self) {
+        self.phase = MainPhase::Exiting;
+    }
+}
+
+// UI-thread transitions serialize show, close, and delayed hide. The mutex
+// also makes the visibility generation available to native lifecycle code.
+static MAIN_LIFETIME: Mutex<MainLifetime> = Mutex::new(MainLifetime::new());
+
+pub(crate) fn mark_main_exiting() {
+    lock(&MAIN_LIFETIME).exit();
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -96,16 +160,54 @@ fn rebuild(app: &AppHandle) {
 fn on_menu(app: &AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         "show" => show(app),
-        "quit" => app.exit(0),
+        "quit" => quit(app),
         _ => {}
     }
 }
 
+/// Must run on the UI thread, as must the CloseRequested handler.
+pub(crate) fn show_main_on_ui(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if lock(&MAIN_LIFETIME).phase == MainPhase::Exiting {
+        return Err("PandaCode is exiting.".into());
+    }
+    let window = app.get_webview_window("main")
+        .ok_or("The workspace window is unavailable.")?;
+    // Preserve the tray's best-effort unminimize/focus behavior on platforms
+    // that do not support every window operation. Only show admits a generation.
+    if let Err(error) = window.unminimize() {
+        eprintln!("Could not unminimize PandaCode: {error}");
+    }
+    window.show().map_err(|error| error.to_string())?;
+    // Successful visibility, not focus or provider recovery, opens a generation.
+    lock(&MAIN_LIFETIME).shown().ok_or("PandaCode is exiting.")?;
+    if let Err(error) = window.set_focus() {
+        eprintln!("Could not focus PandaCode: {error}");
+    }
+    Ok(window)
+}
+
+fn show_with(app: &AppHandle, after: impl FnOnce(&WebviewWindow) -> Result<(), String> + Send + 'static) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = show_main_on_ui(&handle).and_then(|window| after(&window)) {
+            eprintln!("Could not open PandaCode: {error}");
+        }
+    }) {
+        eprintln!("Could not schedule PandaCode window: {error}");
+    }
+}
+
 pub fn show(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    show_with(app, |_| Ok(()));
+}
+
+fn quit(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        mark_main_exiting();
+        handle.exit(0);
+    }) {
+        eprintln!("Could not schedule PandaCode quit: {error}");
     }
 }
 
@@ -123,20 +225,37 @@ fn close_quits(linux: bool, has_tray: bool) -> bool {
 /// Linux always quits: a tray icon can exist yet be invisible (GNOME without an appindicator
 /// extension, many Wayland compositors), which would leave agents running with no way back.
 pub(crate) fn hide_on_close(window: &WebviewWindow) {
+    // Setup observes the initial native window, not a resumed provider.
+    if !crate::headless::active() && window.is_visible().unwrap_or(false) {
+        let _ = lock(&MAIN_LIFETIME).shown();
+    }
     let main = window.clone();
     window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = lock(&MAIN_LIFETIME).close();
+            return;
+        }
         let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
         api.prevent_close();
+        let Some(generation) = lock(&MAIN_LIFETIME).close() else { return };
         if main_close_quits(main.app_handle()) {
+            mark_main_exiting();
             main.app_handle().exit(0);
         } else if cfg!(target_os = "macos") && main.is_fullscreen().unwrap_or(false) {
             // Hiding a window in native fullscreen leaves its black Space behind.
-            // ponytail: a fixed wait for the exit animation; a reopen inside it is hidden again.
+            // A later successful show invalidates this close before its deferred hide.
             let _ = main.set_fullscreen(false);
             let main = main.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(FULLSCREEN_EXIT).await;
-                let _ = main.hide();
+                let handle = main.app_handle().clone();
+                let _ = handle.run_on_main_thread(move || {
+                    // Check and hide in the same UI-thread closure, never on the timer thread.
+                    let may_hide = lock(&MAIN_LIFETIME).may_hide(generation);
+                    if may_hide {
+                        let _ = main.hide();
+                    }
+                });
             });
         } else {
             let _ = main.hide();
@@ -299,8 +418,9 @@ fn snapshot(sessions: &[Session], projects: &HashMap<String, String>, unseen: &B
 pub(crate) fn tray_open(app: AppHandle, session_id: String) {
     lock(&UNSEEN).remove(&session_id);
     hide(&app);
-    show(&app);
-    let _ = app.emit_to("main", "tray-open-session", session_id);
+    show_with(&app, move |window| {
+        window.emit("tray-open-session", session_id).map_err(|error| error.to_string())
+    });
     refresh(&app);
 }
 
@@ -322,7 +442,7 @@ pub(crate) fn tray_hide(app: AppHandle) {
 
 #[tauri::command]
 pub(crate) fn tray_quit(app: AppHandle) {
-    app.exit(0);
+    quit(&app);
 }
 
 /// Fits the window to its content; the page scrolls inside past `MAX_HEIGHT`.
@@ -370,6 +490,35 @@ fn refresh_usage(app: &AppHandle, refresh_now: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopened_main_window_invalidates_deferred_fullscreen_hide() {
+        let mut lifetime = MainLifetime::new();
+        assert_eq!(lifetime.open_epoch(), None);
+        let first = lifetime.shown().unwrap();
+        let close = lifetime.close().unwrap();
+        assert_eq!(lifetime.open_epoch(), None);
+        assert!(lifetime.may_hide(close));
+        let reopened = lifetime.shown().unwrap();
+        assert_ne!(first, reopened);
+        assert!(!lifetime.may_hide(close));
+        assert_eq!(lifetime.shown(), Some(reopened));
+        let next_close = lifetime.close().unwrap();
+        assert!(!lifetime.may_hide(close));
+        assert!(lifetime.may_hide(next_close));
+    }
+
+    #[test]
+    fn main_window_exit_is_terminal_even_with_a_pending_hide_or_show() {
+        let mut lifetime = MainLifetime::new();
+        lifetime.shown().unwrap();
+        let close = lifetime.close().unwrap();
+        lifetime.exit();
+        assert!(!lifetime.may_hide(close));
+        assert_eq!(lifetime.shown(), None);
+        assert_eq!(lifetime.close(), None);
+        assert_eq!(lifetime.open_epoch(), None);
+    }
 
     #[test]
     fn tray_position_centers_under_icon_and_clamps() {

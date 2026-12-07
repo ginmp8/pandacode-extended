@@ -1117,16 +1117,18 @@ pub async fn overlay_open_task(
         let store = state.store.lock().map_err(|e| e.to_string())?;
         open_target(&store, &session_id, subagent_id.as_deref(), live_child)?
     };
-    hide(&app)?;
-    let window = app
-        .get_webview_window("main")
-        .ok_or("The workspace window is unavailable.")?;
-    window.unminimize().map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
-    window.set_focus().map_err(|e| e.to_string())?;
-    window
-        .emit("overlay-open-task", target)
-        .map_err(|e| e.to_string())
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = (|| {
+            hide(&handle)?;
+            let window = crate::tray::show_main_on_ui(&handle)?;
+            window.emit("overlay-open-task", target).map_err(|e| e.to_string())
+        })();
+        let _ = tx.send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

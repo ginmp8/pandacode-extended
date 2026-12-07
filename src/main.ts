@@ -2577,8 +2577,14 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
   for (const view of views) view.node.remove();
 }
 /** Keep saved pool notes from the hidden streaming tail, including a run opened midway through. */
-function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
-  let boundary = -1; messages.forEach((message, index) => { if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index; });
+function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = false): Message[] {
+  const terminalChange = current.pendingChanges?.id;
+  let boundary = -1;
+  for (const [index, message] of messages.entries()) {
+    // A live /btw reply owns its current turn even once that turn's Changes has been saved.
+    if (sidePanel && message.role === 'changes' && ((terminalChange && message.turnChanges?.id === terminalChange) || message.createdAt > current.startedAt)) break;
+    if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index;
+  }
   const pending = [...current.accountSwitches], saved: LiveAccountSwitch[] = [];
   for (const message of messages.slice(boundary + 1)) {
     const detail = message.role === 'system' ? accountSwitchDetail(message.content) : null;
@@ -2593,9 +2599,9 @@ function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
   current.accountSwitches = notes;
   return messages.slice(0, boundary + 1);
 }
-function visibleMessages(sessionId = state.sessionId, messages = state.messages): Message[] {
+function visibleMessages(sessionId = state.sessionId, messages = state.messages, sidePanel = false): Message[] {
   const current = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
-  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current) : messages.slice();
+  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current, sidePanel) : messages.slice();
 }
 function renderStream(): void {
   if (!transcriptVisible() || wakeHolds.has(state.sessionId)) { updateWorkTimer(); return; }
@@ -4643,7 +4649,7 @@ const btwPanel = new BtwPanel({
   mainRunning: () => isRunning(),
   draft: sideId => state.drafts.get(sideId) ?? '',
   setDraft: (sideId, text) => { if (text) state.drafts.set(sideId, text); else state.drafts.delete(sideId); },
-  visible: (sideId, messages) => visibleMessages(sideId, messages),
+  visible: (sideId, messages) => visibleMessages(sideId, messages, true),
   renderRows: (log, region, side, visible, all, follow) => {
     const toolViews = captureTools(log), groupViews = captureToolGroups(log), turnViews = captureTurns(log), changeViews = captureChangeCards(log);
     const switches = captureAccountSwitches(log);
@@ -4665,7 +4671,7 @@ const btwPanel = new BtwPanel({
     const side = shown ?? btwDraftTask();
     if (!side) return `<div class="composer-tools"></div><button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})">${icon('arrow')}</button>`;
     // A pick made while /btw creates the side thread could miss it, so the pickers wait.
-    const running = isRunning(side.id), busy = configuringSessions.has(side.id) || btwSending.has(state.sessionId);
+    const running = isRunning(side.id), busy = configuringSessions.has(side.id) || btwSending.has(state.sessionId) || finishingStreams.has(side.id);
     const send = running
       ? `${teams.get(side.id) ? '' : `<button type="button" class="steer-button" data-btw="steer" title="Send into the side thread's running turn (${shortcut('Enter')})" aria-label="Steer the side thread">${icon('spark')}<span>Steer</span></button>`}<button type="button" class="send-button stop-button" data-action="stop" title="Stop the side thread" aria-label="Stop side thread">${icon('stop')}</button>`
       : `<button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})" ${busy ? 'disabled' : ''}>${icon('arrow')}</button>`;
@@ -4839,7 +4845,7 @@ async function deliverBtw(main: Session, text: string, expectedSideId?: string):
   if (expectedSideId && linked?.sideId !== expectedSideId) throw new Error('This side thread changed before the message was sent. Retry in the current side thread.');
   const link = linked ?? await createBtw(main, text);
   const side = state.sessions.find(task => task.id === link.sideId)!;
-  if (isRunning(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
+  if (isRunning(side.id) || finishingStreams.has(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
   // Running from here on: no second send can pass the check above, and a failure below tears down only this run.
   stream(side.id).status = 'Starting agent'; side.status = 'running';
   const showing = () => state.sessionId === main.id && state.inspectorTab === 'btw';
@@ -4884,17 +4890,23 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   finishing.error = undefined; finishing.stream.revision++;
   if (sessionId === state.sessionId) renderStream();
   try {
-    await reloadSessions(); const generation = state.generation;
+    // A shown side thread starts loading its saved history alongside session refresh.
+    // Keep its live turn until both are ready; a switch to the full thread needs its own page.
+    const sidePage = sessionId !== state.sessionId && sessionId === btwPanel.shownId()
+      ? latestMessagePage(sessionId) : Promise.resolve(undefined);
+    const [, earlyPage] = await Promise.all([reloadSessions(), sidePage]);
+    const generation = state.generation;
     if (!current()) return;
-    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); btwPanel.refresh(); return; }
-    const saved = await latestMessagePage(sessionId);
+    if (sessionId !== state.sessionId && sessionId !== btwPanel.shownId()) { finishingStreams.delete(sessionId); return; }
+    const saved = (sessionId !== state.sessionId ? earlyPage : undefined) ?? await latestMessagePage(sessionId);
     if (!current()) return;
     // The saved reply draws from the cache in the swap's own task, so the card is measured as it will stay.
     const reply = [...saved.messages].reverse().find(message => message.role === 'assistant')?.content;
     if (reply && !markdownCache.get(reply)) await (markdownCache.settle(reply) ?? markdownHtml(reply)).catch(() => undefined);
     if (!current()) return;
     finishingStreams.delete(sessionId);
-    if (sessionId !== state.sessionId || generation !== state.generation) { btwPanel.refresh(); return; }
+    btwPanel.finish(sessionId, saved);
+    if (sessionId !== state.sessionId || generation !== state.generation) return;
     setMessagePage(saved); state.messagesLoading = false; state.messagesError = ''; mirrorPrompts.delete(sessionId);
     // The composer lets go of the steer row's space (held since the run ended) in the task the saved card arrives,
     // whose bridge absorbs it (handOffCard), so a pinned thread does not move at the swap.
@@ -4904,6 +4916,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   } catch (error) {
     if (!current()) return;
     finishing.error = errorText(error); finishing.stream.revision++;
+    if (sessionId === btwPanel.shownId()) btwPanel.refresh();
     if (sessionId === state.sessionId) { renderStream(); renderComposer(); }
   }
 }

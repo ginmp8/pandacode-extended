@@ -23,12 +23,26 @@ async function prepareBtwPage(page: Page) {
       if (command === 'get_messages' && args.sessionId === window.__slowSide) await new Promise(resolve => setTimeout(resolve, 400));
       if (command === 'list_sessions' && window.__holdBtwReload) { window.__holdBtwReload = false; await new Promise(resolve => { window.__releaseBtwReload = resolve; }); }
       if (command === 'resolve_slash_command' && window.__holdBtwSlash) await new Promise(resolve => { window.__releaseBtwSlash = resolve; });
+      if (command === 'get_messages' && window.__holdNextSideLoad && args.sessionId !== window.__mainId) {
+        window.__holdNextSideLoad = false;
+        const snapshot = structuredClone(messages[args.sessionId] ?? []);
+        await new Promise(resolve => { window.__releaseSideLoad = resolve; });
+        window.__staleSideLoadReleased = true;
+        return { messages: snapshot, hasOlder: false };
+      }
       switch (command) {`);
     await route.fulfill({ response, body: body + `
 window.__btwNote = (sessionId, text) => { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'note', text, data: { accountPool: { connectionId: null } } }); };\nwindow.__btwEmit = emit; window.__btwSession = session; window.__btwSaveConnection = previewSaveConnection; window.__btwInvoke = invoke;
 window.__btwBindMainAccount = sessionId => { previewConnections.tasks[sessionId] = previewConnections.connections[0].id; previewConnections.pools = ['claude']; };
 window.__btwAccountSnapshot = () => structuredClone(previewConnections);
 window.__btwFinish = (sessionId, text) => { const task = session(sessionId); task.status = 'idle'; messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'done', text: '' }); };
+window.__btwSaveChanges = (sessionId, text) => {
+  messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() });
+  const turnChanges = { id: 'changes-' + id, files: [{ path: 'src/app.ts', status: 'modified', additions: 1, deletions: 0 }], additions: 1, deletions: 0, truncated: false, concurrent: false };
+  const messageId = ++id;
+  messages[sessionId].push({ id: messageId, sessionId, role: 'changes', content: '', createdAt: Date.now(), turnChanges });
+  emit('agent-event', { sessionId, kind: 'turn_changes', text: '', data: { messageId, turnChanges } });
+};
 window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id === id), 1); emit('sessions-changed', null); };
 window.__btwSnapshot = () => {
   const main = window.__mainId;
@@ -290,6 +304,50 @@ test('a saved side reply replaces the live reply when session refresh finishes l
   await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
 });
+
+for (const reorder of [false, true]) {
+  test(`a terminal Changes row swaps to one saved /btw answer${reorder ? ' despite a reordered history load' : ' after done'}`, async ({ page }) => {
+    const previous = await openSide(page);
+    await page.evaluate(reorder => { (window as any).__holdSide = true; (window as any).__holdNextSideLoad = reorder; }, reorder);
+    await side(page).fill('Follow-up');
+    await side(page).press('Enter');
+    await expect.poll(() => calls(page, 'send_message').then(list => list.length)).toBe(3);
+    const reply = 'Only one final answer.';
+    if (reorder) {
+      // A reload from before the reply was saved returns after the final handoff.
+      await page.evaluate(sessionId => (window as any).__btwEmit('agent-event', { sessionId, kind: 'turn_changes', text: '' }), previous);
+      await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseSideLoad)).toBe('function');
+    }
+    const copies = log(page).getByText(reply, { exact: true });
+    await page.evaluate(({ sessionId, text }) => (window as any).__btwEmit('agent-event', { sessionId, kind: 'text', text }), { sessionId: previous, text: reply });
+    await expect(copies).toHaveCount(1);
+    await log(page).evaluate((node, text) => {
+      const counts: number[] = (window as any).__btwAnswerCounts = [];
+      new MutationObserver(() => counts.push(node.textContent!.split(text).length - 1)).observe(node, { childList: true, subtree: true, characterData: true });
+    }, reply);
+    const reads = (await calls(page, 'get_messages')).length;
+    await page.evaluate(({ sessionId, text }) => (window as any).__btwSaveChanges(sessionId, text), { sessionId: previous, text: reply });
+    await expect.poll(() => calls(page, 'get_messages').then(list => list.length)).toBeGreaterThan(reads);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(answers(page)).toHaveCount(1);
+    await expect(copies).toHaveCount(1);
+    await page.evaluate(sessionId => {
+      const w = window as any;
+      w.__slowSide = sessionId;
+      w.__btwSession(sessionId).status = 'idle';
+      w.__btwEmit('agent-event', { sessionId, kind: 'done', text: '' });
+    }, previous);
+    await expect(answers(page)).toHaveCount(2);
+    if (reorder) {
+      await page.evaluate(() => (window as any).__releaseSideLoad());
+      await expect.poll(() => page.evaluate(() => (window as any).__staleSideLoadReleased)).toBe(true);
+    }
+    await expect(copies).toHaveCount(1);
+    await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__btwAnswerCounts as number[])).toEqual(expect.arrayContaining([1]));
+    expect(await page.evaluate(() => [...new Set((window as any).__btwAnswerCounts)])).toEqual([1]);
+  });
+}
 
 test('a worktree task forks its side thread and hides the copied transcript', async ({ page }) => {
   await page.evaluate(() => { const w = window as any; w.__btwSession(w.__mainId).worktreePath = '/tmp/orbit-worktree'; w.__btwEmit('sessions-changed', null); });
@@ -729,4 +787,70 @@ test('account switch in a live side thread stays compact and keeps its open focu
   await saved.locator('summary').focus(); await page.keyboard.press('Enter');
   await expect(saved.locator('p')).toBeVisible(); await expect(saved.locator('p')).toHaveText(prose);
   await expect(page.locator('#transcript .message-error, #transcript .tool-trace')).toHaveCount(0);
+});
+
+// Bound the renderer-to-host contract independently from the main window's live stream state.
+base('mounted side transcript recovers from a rejected reconnect history read', async ({ page }) => {
+  await page.goto('/');
+  const outcome = await page.evaluate(async () => {
+    const { BtwPanel } = await import(new URL('/src/btw-panel.ts', location.href).href);
+    const target = document.createElement('aside');
+    document.body.append(target);
+    const reports: string[] = [];
+    const reads: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+    let streaming = false;
+    const session = { id: 'reconnect-fixture', title: 'Fixture', provider: 'codex' };
+    const widget = new BtwPanel({
+      side: () => ({ session, hiddenThrough: 0 }),
+      call: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+      running: () => streaming, streaming: () => streaming,
+      waiting: () => false, mainRunning: () => false, draft: () => '',
+      visible: (_id: string, rows: unknown[]) => rows,
+      renderRows: (_log: HTMLElement, region: HTMLElement, _side: unknown, rows: Array<{ content: string }>) => {
+        region.parentElement!.querySelectorAll('.rook-fixture-row').forEach(row => row.remove());
+        for (const item of rows) {
+          const row = document.createElement('div');
+          row.className = 'rook-fixture-row';
+          row.textContent = item.content;
+          region.before(row);
+        }
+      },
+      paintStream: (region: HTMLElement) => { region.textContent = 'Later live reply'; },
+      menuBusy: () => false, aboveHtml: () => '', toolsHtml: () => '',
+      mountPickers: () => () => undefined, bindActions: () => undefined,
+      report: (error: Error) => reports.push(error.message),
+    });
+    const saved = (id: number, content: string) => ({ messages: [{ id, content, role: 'assistant' }] });
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    try {
+      widget.show(target);
+      reads[0].resolve(saved(1, 'Previously loaded'));
+      await frame();
+      widget.event(session.id, 'done');
+      widget.event(session.id, 'done');
+      reads[1].reject(new Error('Obsolete history error'));
+      await frame();
+      const obsoleteWasIgnored = reports.length === 0;
+      reads[2].reject(new Error('Current history error'));
+      await frame();
+      streaming = true;
+      widget.event(session.id, 'text');
+      await frame();
+      return {
+        obsoleteWasIgnored,
+        reports,
+        previous: target.querySelector('.rook-fixture-row')?.textContent,
+        live: target.querySelector('.btw-stream-region')?.textContent,
+      };
+    } finally {
+      widget.dispose();
+      target.remove();
+    }
+  });
+  expect(outcome).toEqual({
+    obsoleteWasIgnored: true,
+    reports: ['Current history error'],
+    previous: 'Previously loaded',
+    live: 'Later live reply',
+  });
 });

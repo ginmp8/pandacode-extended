@@ -631,6 +631,22 @@ fn authenticated_hierarchical_status(
     if !mixed_native_authority_current(store, team) {
         return None;
     }
+    // Every scored native root callback in unforced hierarchical S2 must
+    // retain its original report, including clean first waves and fresh
+    // second waves. A same-score replacement cannot authorize a terminal.
+    if config.strategy == council::CouncilExecutionStrategy::Escalated
+        && !config.force_escalation
+        && team.workers.iter().filter(|worker| {
+            worker.created_at >= team.council_since && !worker.abandoned
+                && worker.council.as_ref().is_some_and(|seat| seat.score.is_some())
+        }).any(|worker| {
+            !council_requests::native_m2_report_pin(
+                store, team.council_since, worker, config.requires_bounded_report(),
+            ).is_ok_and(|pin| team.native_m2_report_pins.get(&worker.id) == Some(&pin))
+        })
+    {
+        return None;
+    }
     if config.strategy == council::CouncilExecutionStrategy::Escalated
         && config.force_escalation
     {
@@ -4536,16 +4552,15 @@ fn completed_with_agents(
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
-                        let pin_native_report = team.workers[index].council.as_ref().is_some_and(|seat|
-                            root_report_boundary.is_some()
+                        let pin_native_report = team.workers[index].council.is_some()
+                            && (root_report_boundary.is_some()
                                 || team.config.council.as_ref().is_some_and(|config| {
                                     config.mode() == "m2"
                                         || (config.strategy == council::CouncilExecutionStrategy::Escalated
                                             && !config.force_escalation
-                                            && !config.nested_bot_reviewers.is_empty()
-                                            && seat.round == 1)
+                                            && !config.nested_bot_reviewers.is_empty())
                                 }));
-                        // Selected, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
+                        // Selected, nested leaf and every unforced hierarchical S2 root callback retain one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
                         if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)

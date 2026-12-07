@@ -17775,10 +17775,51 @@ fn run_nested_child_triggered_s2_with_root_sources(mode: &str, root_triggered: b
         Some(if root_triggered { 9.8 } else { 9.7 }));
     assert!(verified_council_pass(&store, &saved));
     let assignment = format!("{mode}-triggered-s2-native");
+    let mut original_reports = Vec::new();
+    for worker in saved.workers.iter().filter(|worker| worker.council.is_some()) {
+        assert!(saved.native_m2_report_pins.contains_key(&worker.id),
+            "every native root wave must retain its original callback pin");
+        let (message, original): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+            [&worker.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let score = worker.council.as_ref().unwrap().score.unwrap();
+        let substituted = format!("Substituted root report.\nCouncil score: {score}/10");
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, &substituted],
+        ).unwrap();
+        assert!(!verified_council_pass(&store, &saved));
+        assert!(council_requests::record_native_terminal(
+            &store, &sid, &project, &assignment, &artifact, &task.request_id,
+        ).is_err(), "a same-score root report replacement must not create a task terminal");
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, &original],
+        ).unwrap();
+        assert!(verified_council_pass(&store, &saved));
+        original_reports.push((message, original, substituted));
+    }
     let terminal = council_requests::record_native_terminal(
         &store, &sid, &project, &assignment, &artifact, &task.request_id,
     ).unwrap();
     assert_eq!(terminal.outcome, "passed");
+    for (message, original, substituted) in original_reports {
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, substituted],
+        ).unwrap();
+        assert!(council_requests::read_native_terminal(
+            &store, &sid, &project, &assignment, &artifact, &task.request_id,
+        ).is_err(), "a replaced root report cannot retain terminal authority");
+        store.db.execute(
+            "UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, original],
+        ).unwrap();
+        assert_eq!(council_requests::read_native_terminal(
+            &store, &sid, &project, &assignment, &artifact, &task.request_id,
+        ).unwrap(), terminal);
+    }
     // The terminal records the root review round, not the independent child S2 wave.
     // Fresh child leaves have already been checked above as native round two.
     let expected_round = if root_triggered { 2 } else { 1 };

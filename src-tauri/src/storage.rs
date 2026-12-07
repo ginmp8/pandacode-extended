@@ -2181,6 +2181,11 @@ impl Store {
     }
 
     /// Keep tool start/progress/result snapshots in one ordered transcript row.
+    /// A task-owned command outcome cannot be inserted or rewritten by a
+    /// delayed provider frame after its native assignment settles or is revoked.
+    /// Check inside the upsert so a detached database writer cannot race the
+    /// assignment fence. Ordinary sessions and unstructured tool logs remain
+    /// unchanged. A command observation is still not independent test proof.
     pub fn tool_message(&self, sid: &str, tool_id: &str, content: &str) -> Result<()> {
         if tool_id.is_empty() || tool_id.len() > 512 || content.len() > 96 * 1024 {
             return Err("Tool activity exceeded its storage limit.".into());
@@ -2188,7 +2193,24 @@ impl Store {
         self.db
             .execute(
                 "INSERT INTO messages(session_id,role,content,created_at,tool_id)
-          VALUES (?1,'tool',?2,?3,?4)
+          SELECT ?1,'tool',?2,?3,?4
+          WHERE NOT (
+              CASE WHEN json_valid(?2) THEN
+                  CASE WHEN json_extract(?2,'$.type')='tool_activity'
+                      AND json_extract(?2,'$.name')='Command'
+                      AND json_type(?2,'$.nativeCommandOutcome')='object'
+                      THEN 1 ELSE 0 END
+              ELSE 0 END = 1
+              AND EXISTS (SELECT 1 FROM sa_assignments WHERE session_id=?1)
+              AND NOT EXISTS (
+                  SELECT 1 FROM sa_assignments a
+                  JOIN sa_tickets t ON t.id=a.ticket_id
+                  JOIN sa_mandates m ON m.ticket_id=t.id
+                  WHERE a.session_id=?1 AND a.state='running'
+                    AND t.state='running' AND t.active_assignment_id=a.id
+                    AND m.revoked=0
+              )
+          )
           ON CONFLICT(session_id,tool_id) DO UPDATE SET content=excluded.content",
                 params![sid, content, now(), tool_id],
             )

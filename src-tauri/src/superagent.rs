@@ -20558,11 +20558,33 @@ mod tests {
         assert!(on_run_finished(&store, &session, true, "Advisory result").unwrap());
         let current = get_ticket(&store, &ticket.id).unwrap();
         assert_eq!(current.state, "waiting_approval");
+        // Late native terminal callbacks must not rewrite a settled failure,
+        // promote an earlier unstructured record, or introduce new evidence.
+        record(&session, "run:result", Some(0), "Late replacement output");
+        record(&session, "run:text-only", Some(0), "Late terminal result");
+        record(&session, "run:late-new", Some(0), "Late new result");
+        record(&ordinary.id, "run:result", Some(0), "Ordinary updated output");
+        let ordinary_content: String = store.db.query_row(
+            "SELECT content FROM messages WHERE session_id=?1 AND tool_id='run:result'",
+            [&ordinary.id], |row| row.get(0),
+        ).unwrap();
+        assert!(ordinary_content.contains("Ordinary updated output"));
+        let after = ticket_snapshot(&store, &ticket.id, 20).unwrap();
+        assert_eq!(after.native_command_observations.len(), 2);
+        let failure = after.native_command_observations.iter()
+            .find(|item| item.tool_id == "run:result").unwrap();
+        assert_eq!(failure.outcome, crate::NativeCommandOutcome::ExitCode(7));
+        assert_eq!(failure.output_preview_sha256, work_items::evidence_digest("PRIVATE_OUTPUT"));
+        assert_eq!(after.ticket.revision, current.revision);
         let path = store.path.clone();
         drop(store);
         let reopened = Store::open_read_only(&path).unwrap();
         let persisted = ticket_snapshot(&reopened, &ticket.id, 20).unwrap();
         assert_eq!(persisted.native_command_observations.len(), 2);
+        assert!(persisted.native_command_observations.iter()
+            .any(|item| item.tool_id == "run:result"
+                && item.outcome == crate::NativeCommandOutcome::ExitCode(7)
+                && item.output_preview_sha256 == work_items::evidence_digest("PRIVATE_OUTPUT")));
         assert!(persisted.native_command_observations.iter()
             .any(|item| item.outcome == crate::NativeCommandOutcome::Conflict));
         assert_eq!(persisted.ticket.state, "waiting_approval");

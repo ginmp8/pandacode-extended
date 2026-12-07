@@ -215,7 +215,7 @@ export function formPrompt(template: string | undefined, fields: { name: string;
 }
 
 /** Fills `{key}` from a custom view's state. */
-export const interpolate = (text: string, state: Record<string, string>) => text.replace(/\{([\w-]+)\}/g, (match, key: string) => state[key] ?? match).slice(0, LIMITS.prompt);
+export const interpolate = (text: string, state: Record<string, string>) => text.replace(/\{([\w-]+)\}/g, (match, key: string) => (Object.prototype.hasOwnProperty.call(state, key) ? state[key] : match)).slice(0, LIMITS.prompt);
 
 /* ---------- rendering ---------- */
 
@@ -505,7 +505,7 @@ async function custom(spec: Extract<View, { type: 'custom' }>, baseCss: string):
   const base = document.createElement('style'); base.textContent = baseCss + CUSTOM_BASE;
   const own = document.createElement('style'); own.textContent = spec.css;
   root.append(base, own, await cleanCustom(spec.html));
-  const state = { ...spec.state };
+  const state: Record<string, string> = Object.assign(Object.create(null), spec.state);
   const bind = () => { for (const node of root.querySelectorAll<HTMLElement>('[data-ui-bind]')) node.textContent = state[node.dataset.uiBind ?? ''] ?? ''; };
   const find = (selector: string) => { try { return root.querySelectorAll<HTMLElement>(selector); } catch { return []; } };
   bind();

@@ -446,3 +446,86 @@ test('KaTeX clips .katex-mathml inside <pandacode-ui> shadow DOM and host/nested
   expect(await tightUi.locator('pandacode-code').evaluate(el => getComputedStyle(el.shadowRoot!.querySelector('button')!).borderRadius)).toBe('2px');
   await expect(page.locator('#tight-probe pandacode-ui').nth(1).locator('.gu-pending')).toHaveCSS('border-radius', '6px');
 });
+
+test('markdownHtml strips dialog and top-layer invoker attributes from untrusted Markdown', async ({ page }) => {
+  const payload = '<dialog open closedby="any">Spoof</dialog><div popover="manual">Pop</div><a href="https://example.com" popovertarget="x" popovertargetaction="show" command="show-modal" commandfor="x" closedby="any">Link</a>';
+  const inspect = (source: string) => page.evaluate(async raw => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const html = await markdownHtml(raw, false);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const topLayerAttrs = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
+    const anchor = tpl.content.querySelector('a');
+    return {
+      dialogs: tpl.content.querySelectorAll('dialog').length,
+      flaggedAttrs: topLayerAttrs.filter(attr => tpl.content.querySelector(`[${attr}]`) !== null),
+      anchorHref: anchor?.getAttribute('href') ?? null,
+      anchorText: anchor?.textContent ?? null,
+      text: (tpl.content.textContent ?? '').trim(),
+    };
+  }, source);
+
+  // Default Enriched Markdown path escapes raw HTML so no dialog or top-layer attributes enter the DOM.
+  const primary = await inspect(payload);
+  expect(primary.dialogs).toBe(0);
+  expect(primary.flaggedAttrs).toEqual([]);
+
+  // Fallback (`marked`) path passes raw HTML through `PURIFY`, which must strip `<dialog>` and every top-layer attribute while preserving the safe `<a>` link.
+  await page.route('**/src/vendor/enriched-markdown/md4c.js*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: 'export default async () => { window.__fallbackUsed = true; throw new Error("No WebAssembly"); };',
+  }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const fallback = await inspect(payload);
+  expect(await page.evaluate(() => (window as any).__fallbackUsed)).toBe(true);
+  expect(fallback).toEqual({
+    dialogs: 0,
+    flaggedAttrs: [],
+    anchorHref: 'https://example.com',
+    anchorText: 'Link',
+    text: 'SpoofPopLink',
+  });
+});
+
+test('custom views use null-prototype state so constructor/toString never resolve Object.prototype methods', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    state: { picked: 'calm' },
+    html: '<span data-ui-bind="constructor" id="b-ctor"></span>'
+      + '<span data-ui-bind="toString" id="b-str"></span>'
+      + '<span data-ui-bind="picked" id="b-ok"></span>'
+      + '<button data-ui-prompt="Prompt {constructor} {toString} {picked}">Use state</button>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  await expect(custom.locator('#b-ok')).toHaveText('calm');
+  await expect(custom.locator('#b-ctor')).toHaveText('');
+  await expect(custom.locator('#b-str')).toHaveText('');
+  await custom.getByRole('button', { name: 'Use state' }).click();
+  await expect(page.locator('#prompt')).toHaveValue('Prompt {constructor} {toString} calm');
+});
+
+test('markdownHtml PURIFY strips dangerous SVG and embed tags while keeping KaTeX math rendering', async ({ page }) => {
+  await page.route('**/src/vendor/enriched-markdown/md4c.js*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: 'export default async () => { throw new Error("No WebAssembly"); };',
+  }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const result = await page.evaluate(async () => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const html = await markdownHtml(
+      '<svg><foreignObject><p>x</p></foreignObject><animate attributeName="x"/><animateMotion/><animateTransform/><set/><image href="x"/><feImage/><use href="#a"/></svg>'
+      + '<picture><source srcset="x.png"/></picture><track src="a.vtt"/><object data="x"></object><embed src="x"/><base href="https://evil.test"/><link rel="stylesheet" href="x"/><meta charset="utf-8"/><script>alert(1)</script>'
+      + '<p>Safe text</p>',
+      false,
+    );
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const forbidden = ['foreignobject', 'animate', 'animatemotion', 'animatetransform', 'set', 'image', 'feimage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'];
+    return {
+      found: forbidden.filter(tag => tpl.content.querySelector(tag) !== null),
+      text: (tpl.content.textContent ?? '').trim(),
+    };
+  });
+  expect(result.found).toEqual([]);
+  expect(result.text).toContain('Safe text');
+});

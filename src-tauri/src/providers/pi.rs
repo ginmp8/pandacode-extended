@@ -7,6 +7,7 @@ impl Bridge {
     pub(super) fn configure(
         command: &mut Command,
         mode: &str,
+        cwd: &Path,
         server: Option<&mcp_host::Server>,
     ) -> Result<Self, String> {
         let directory = std::env::temp_dir().join(format!("pandacode-pi-{}", uuid::Uuid::new_v4()));
@@ -21,6 +22,7 @@ impl Bridge {
             .map(mcp_host::Server::pi_config)
             .unwrap_or_else(|| json!({}));
         config["mode"] = json!(mode);
+        config["cwd"] = json!(cwd.to_string_lossy());
         command
             .arg("--extension")
             .arg(path)
@@ -911,4 +913,20 @@ mod tests {
         let path = executable("omp").expect("omp is installed");
         assert!(!models(&path, "omp").await.unwrap().is_empty());
     }
+
+    #[test]
+    fn bridge_configure_passes_cwd_and_mode_in_env_json() {
+        let cwd = Path::new("/tmp/pandacode-pi-cwd-test");
+        let mut command = Command::new("pi");
+        let _bridge = Bridge::configure(&mut command, "plan", cwd, None).unwrap();
+        let raw_env = command
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "PANDACODE_PI_BRIDGE").then(|| v.unwrap().to_string_lossy().into_owned()))
+            .expect("PANDACODE_PI_BRIDGE env must be set");
+        let parsed: Value = serde_json::from_str(&raw_env).unwrap();
+        assert_eq!(parsed["mode"], "plan");
+        assert_eq!(parsed["cwd"], cwd.to_string_lossy().as_ref());
+    }
+
 }

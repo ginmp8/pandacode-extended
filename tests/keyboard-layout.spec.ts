@@ -222,3 +222,21 @@ test.describe('keyboard layouts', () => {
     expect(await key(terminal, { key: 'я', code: 'KeyZ', ctrlKey: true })).toBe(false);
   });
 });
+
+test('interface zoom ignores both IME composition signals', async ({ page }) => {
+  await open(page);
+  const html = page.locator('html');
+  await expect(html).toHaveCSS('--ui-scale', '1');
+  for (const mod of modifiers) {
+    for (const ime of imeStates) {
+      for (const shortcut of ['=', '+', '-', '0']) {
+        expect(await key(prompt(page), { key: shortcut, ...mod, ...ime })).toBe(false);
+        await expect(html).toHaveCSS('--ui-scale', '1');
+      }
+    }
+    expect(await key(prompt(page), { key: '=', ...mod })).toBe(true);
+    await expect(html).toHaveCSS('--ui-scale', '1.1');
+    expect(await key(prompt(page), { key: '0', ...mod })).toBe(true);
+    await expect(html).toHaveCSS('--ui-scale', '1');
+  }
+});

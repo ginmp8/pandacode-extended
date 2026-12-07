@@ -1,5 +1,6 @@
 import './ui-size.css';
 import { nativeDesktop } from './bridge';
+import { isImeKey } from './dom';
 import { commandKey } from './platform';
 
 /* Interface size. In the app it zooms the whole webview, like Safari's ⌘+, so icons, spacing and
@@ -56,7 +57,7 @@ export function uiSizeControls(): string {
 
 export function initializeUiSizing(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing || event.defaultPrevented) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || isImeKey(event) || event.defaultPrevented) return;
     const direction = event.key === '+' || event.key === '=' ? 1 : event.key === '-' ? -1 : 0;
     if (!direction && event.key !== '0') return;
     if (!nativeDesktop && !navigator.webdriver) return;

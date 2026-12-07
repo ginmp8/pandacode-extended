@@ -169,7 +169,7 @@ export default function MoodboardsScreen() {
               {tile > 0 && board.images.map(image => <Tile key={image.id} device={device} target={target} board={board} image={image} width={Math.floor(tile)} onOpen={show} />)}
             </View>
           ) : <Text style={[type.footnote, styles.empty, { color: colors.muted }]}>No images on this board yet.</Text>}
-          {canOffer && canAdd && <AddPhoto device={device} board={board} done={reload} />}
+          {canOffer && canAdd && <AddPhoto device={device} board={board} done={async () => { await reload(); }} />}
         </CardTitled>
       ))}
       {value.truncated && <Text style={[type.footnote, { color: colors.faint }]}>More boards are on the computer.</Text>}

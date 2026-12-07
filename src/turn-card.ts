@@ -50,9 +50,33 @@ export function replyHtml(content: string, key: string, actions = '', live = fal
 
 const clampHeight = (body: HTMLElement): number => parseFloat(getComputedStyle(body).fontSize) * LINE_HEIGHT * REPLY_LINES;
 const sizes = new WeakMap<Element, number>();
+const pendingResizes = new Map<Element, ResizeObserverEntry>();
+let resizeFrame: number | undefined;
+// Replies can leave the DOM between observer delivery and the next frame, such as on a thread switch.
+const resizeCleanup = new MutationObserver(() => {
+  for (const content of pendingResizes.keys()) {
+    if (!content.isConnected) pendingResizes.delete(content);
+  }
+  if (pendingResizes.size || resizeFrame === undefined) return;
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = undefined;
+  resizeCleanup.disconnect();
+});
 const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(entries => {
+  for (const entry of entries) {
+    if (entry.target.isConnected) pendingResizes.set(entry.target, entry);
+  }
+  if (!pendingResizes.size || resizeFrame !== undefined) return;
+  resizeCleanup.observe(document, { childList: true, subtree: true });
+  // Changing the clamp or starting a growth animation during ResizeObserver delivery can trigger a loop warning.
+  resizeFrame = requestAnimationFrame(applyReplyResizes);
+});
+
+function applyReplyResizes(): void {
+  resizeFrame = undefined;
+  resizeCleanup.disconnect();
   // All reads, then all writes: one write between two reads would recalculate the whole thread's style for each reply.
-  const measured = entries.flatMap(entry => {
+  const measured = [...pendingResizes.values()].flatMap(entry => {
     const content = entry.target as HTMLElement, reply = content.closest<HTMLElement>('.turn-card-reply');
     const body = content.parentElement;
     if (!reply || !body || !content.isConnected) return [];
@@ -61,6 +85,7 @@ const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeO
     const box = entry.borderBoxSize?.[0], height = box ? Math.round(box.blockSize) : content.offsetHeight;
     return [{ content, reply, body, live, height, limit: live ? 0 : clampHeight(body) }];
   });
+  pendingResizes.clear();
   const restores = holdClampChanges(measured);
   for (const { content, reply, height, live, limit } of measured) {
     sizes.set(content, height);
@@ -70,7 +95,7 @@ const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeO
     if (!live) syncOverflow(reply, height, limit);
   }
   restores.forEach(restore => restore());
-});
+}
 /** A live reply's text lands in a task or frame callback; this runs right after it, before style and layout, so its body
  *  starts growing from the painted height in the very frame the new text first lays out: the height only ever moves on. */
 const liveGrowth = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(records => {

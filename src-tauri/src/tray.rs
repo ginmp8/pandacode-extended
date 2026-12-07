@@ -156,14 +156,32 @@ pub(crate) fn commit_test_epoch(
     commit_epoch_under(&DESKTOP_COMMIT_GATE, expected, open_epoch, tx)
 }
 
+/// Publish a prepared desktop settlement under the same gate as Close/Exit.
+/// The predicate must compare the originally captured epoch, and must not
+/// acquire Store, Agents, or a provider lease. A stale transaction rolls back.
+pub(crate) fn commit_desktop_if_current(
+    still_current: impl FnOnce() -> bool,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    commit_if_current_under(&DESKTOP_COMMIT_GATE, still_current, tx)
+}
+
 fn commit_epoch_under(
     gate: &Mutex<()>,
     expected: OpenEpoch,
     current: impl FnOnce() -> Option<OpenEpoch>,
     tx: rusqlite::Transaction<'_>,
 ) -> crate::Result<bool> {
+    commit_if_current_under(gate, || current() == Some(expected), tx)
+}
+
+fn commit_if_current_under(
+    gate: &Mutex<()>,
+    still_current: impl FnOnce() -> bool,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
     let _commit = gate.lock().map_err(|error| error.to_string())?;
-    if current() != Some(expected) {
+    if !still_current() {
         return Ok(false);
     }
     tx.commit().map_err(|error| error.to_string())?;
@@ -705,7 +723,10 @@ mod tests {
         let closed = lifetime.close().unwrap();
         show_fixture(&mut lifetime);
         assert!(lifetime.finish_drain(closed));
-        assert!(!commit_epoch_under(&gate, original, || lifetime.open_epoch(), tx).unwrap());
+        assert!(!commit_epoch_under(&gate, original, || {
+            assert!(gate.try_lock().is_err(), "the final epoch check must own the commit gate");
+            lifetime.open_epoch()
+        }, tx).unwrap());
         let current = lifetime.open_epoch().unwrap();
         assert_ne!(original, current);
         let tx = db.transaction().unwrap();

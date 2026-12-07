@@ -4681,11 +4681,10 @@ fn on_run_finished_locked(
             else if !authorized { "callback_rejected" }
             else if coordinator { "coordinator_planned" } else { "turn_settled" },next,now],
     ).map_err(|e| e.to_string())?;
-    // Close may win while Council evidence is being bound. Roll back the
-    // complete settlement transaction rather than promote an old result.
-    if !still_current() { return Ok(false); }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(true)
+    // Close may win while Council evidence is being bound. Serialize the
+    // final epoch check and commit against Close/Exit, rather than leaving a
+    // check-then-commit window that can promote an old provider result.
+    crate::tray::commit_desktop_if_current(still_current, tx)
 }
 
 fn accept(store: &Store, ticket_id: &str, expected_revision: i64) -> Result<Ticket> {
@@ -8923,6 +8922,49 @@ mod tests {
         assert!(!listed.contains("Private task objective"));
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, before.revision);
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+    }
+
+    #[test]
+    fn desktop_settlement_revoked_at_commit_rolls_back_exact_attempt() {
+        use std::cell::Cell;
+
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Do not commit an old provider result", "desktop-stale-commit", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let assignment = ticket.active_assignment_id.as_deref().unwrap();
+        let before_audit = history(&store, &ticket.id, 100).unwrap().len();
+        let shared = std::sync::Mutex::new(store);
+        let checks = Cell::new(0);
+        // The provider callback passes both early checks. The epoch ends
+        // only at the final transaction gate, after the settlement writes.
+        assert!(!guarded_run_finished_with_lock_observer(
+            &shared, &session, true, "Old provider result",
+            || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next < 3
+            },
+            || {},
+        ).unwrap());
+        assert_eq!(checks.get(), 3);
+        let store = shared.lock().unwrap();
+        let after = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(after.state, "running");
+        assert_eq!(after.revision, ticket.revision);
+        assert_eq!(after.active_assignment_id.as_deref(), Some(assignment));
+        assert_eq!(after.evidence, ticket.evidence);
+        let (state, result): (String, Option<String>) = store.db.query_row(
+            "SELECT state,result FROM sa_assignments WHERE id=?1",
+            [assignment], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "running");
+        assert_eq!(result, None);
+        assert_eq!(history(&store, &ticket.id, 100).unwrap().len(), before_audit);
+        assert!(!mandate(&store, &ticket.id).unwrap().revoked);
     }
 
     #[test]

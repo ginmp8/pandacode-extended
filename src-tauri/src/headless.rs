@@ -2855,6 +2855,12 @@ mod tests {
             Command::QueueDemand { orchestration_id: "team".into(), request_key: "key".into(), objective_file: PathBuf::from("objective.txt") },
             Command::RetryTicket { ticket_id: "ticket".into(), expected_revision: 1 },
             Command::AcceptTicket { ticket_id: "ticket".into(), expected_revision: 1 },
+            Command::IssueComment {
+                ticket_id: "ticket".into(), expected_revision: 1,
+                repository: "owner/repo".into(), issue_number: 7,
+                effect_key: "github:comment:7".into(), comment: "reviewed comment".into(),
+                confirmation_hash: Some("0".repeat(64)),
+            },
         ] {
             assert!(validate_host_command(&command).unwrap_err().contains("desktop-only"));
         }
@@ -2929,84 +2935,55 @@ mod tests {
     }
 
     #[test]
-    fn first_issue_comment_requires_an_exact_confirmation_before_dispatch() {
+    fn headless_issue_comment_denies_missing_wrong_and_exact_confirmation_without_effects() {
         let (path, ticket_id) = issue_comment_fixture();
-        let missing_dispatch_calls = std::cell::Cell::new(0);
-
-        let missing = crate::superagent::headless_issue_comment_with_dispatch(
-            &path,
-            &ticket_id,
-            0,
-            "owner/repo",
-            7,
-            "github:comment:7",
-            "reviewed comment",
-            None,
-            |_, _| {
-                missing_dispatch_calls.set(missing_dispatch_calls.get() + 1);
-                Err("unexpected issue-comment dispatch".to_owned())
-            },
-        )
-        .unwrap_err();
-        assert!(
-            missing.contains("Explicit local confirmation is required"),
-            "{missing}"
-        );
+        let invoke = |confirmation: Option<&str>| {
+            crate::superagent::headless_issue_comment(
+                &path, &ticket_id, 0, "owner/repo", 7, "github:comment:7",
+                "reviewed comment", confirmation,
+            )
+        };
+        let missing = invoke(None).unwrap_err();
+        assert!(missing.contains("Explicit local confirmation is required"), "{missing}");
         assert!(missing.contains("--confirm-issue-comment"), "{missing}");
-        assert_eq!(
-            missing_dispatch_calls.get(),
-            0,
-            "missing confirmation must not invoke the dispatcher"
-        );
-
+        assert!(missing.contains("desktop-only"), "{missing}");
         let wrong_confirmation = "0".repeat(64);
-        let mismatched_dispatch_calls = std::cell::Cell::new(0);
-        let mismatched = crate::superagent::headless_issue_comment_with_dispatch(
-            &path,
-            &ticket_id,
-            0,
-            "owner/repo",
-            7,
-            "github:comment:7",
-            "reviewed comment",
-            Some(&wrong_confirmation),
-            |_, _| {
-                mismatched_dispatch_calls.set(mismatched_dispatch_calls.get() + 1);
-                Err("unexpected issue-comment dispatch".to_owned())
-            },
-        )
-        .unwrap_err();
         assert_eq!(
-            mismatched,
+            invoke(Some(&wrong_confirmation)).unwrap_err(),
             "The issue-comment confirmation hash does not match this exact payload."
         );
-        assert_eq!(
-            mismatched_dispatch_calls.get(),
-            0,
-            "mismatched confirmation must not invoke the dispatcher"
-        );
+        let intent = crate::superagent::effects::prepare_issue_comment(
+            &ticket_id, 0, "owner/repo", 7, "github:comment:7", "reviewed comment",
+        ).unwrap();
+        assert!(invoke(Some(&intent.payload_sha256)).unwrap_err().contains("desktop-only"));
 
         let store = crate::superagent::effects::open_effect_store(&path).unwrap();
-        let grants: i64 = store
-            .db
-            .query_row("SELECT COUNT(*) FROM sa_effect_grants", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        let receipts: i64 = store
-            .db
-            .query_row("SELECT COUNT(*) FROM sa_effect_receipts", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(
-            grants, 0,
-            "failed confirmation must not create a native grant"
-        );
-        assert_eq!(
-            receipts, 0,
-            "failed confirmation must not reserve a remote effect receipt"
-        );
+        let grants: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_effect_grants", [], |row| row.get(0),
+        ).unwrap();
+        let receipts: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_effect_receipts", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(grants, 0, "headless confirmation must not create a native grant");
+        assert_eq!(receipts, 0, "headless confirmation must not reserve a remote effect receipt");
+
+        // An existing unresolved receipt must not become a replay permission.
+        let now = crate::storage::now();
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,?2,?3,'uncertain',?4,?4)",
+            rusqlite::params![&ticket_id, &intent.effect_key, &intent.payload_sha256, now],
+        ).unwrap();
+        assert!(invoke(Some(&intent.payload_sha256)).unwrap_err().contains("desktop-only"));
+        let retained: (String, i64) = store.db.query_row(
+            "SELECT state,updated_at FROM sa_effect_receipts WHERE ticket_id=?1 AND effect_key=?2",
+            rusqlite::params![&ticket_id, &intent.effect_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(retained, ("uncertain".to_owned(), now));
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_effect_grants", [], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
         drop(store);
         let _ = std::fs::remove_file(path);
     }

@@ -2855,9 +2855,12 @@ pub(crate) fn headless_quarantine_terminal_orphan(
     })).map_err(|e| e.to_string())
 }
 
-#[expect(clippy::too_many_arguments, reason = "Keep the existing CLI argument contract and explicit issue-comment authorization fields.")]
+/// The legacy CLI command is intentionally fail-closed even if called without
+/// the host command validator. Only the desktop may authorize or dispatch a
+/// SuperAgent external mutation; an existing grant is not a runtime permit.
+#[expect(clippy::too_many_arguments, reason = "Preserve the legacy CLI argument contract while denying headless dispatch.")]
 pub(crate) fn headless_issue_comment(
-    database_path: &std::path::Path,
+    _database_path: &std::path::Path,
     ticket_id: &str,
     expected_revision: i64,
     repository: &str,
@@ -2865,34 +2868,6 @@ pub(crate) fn headless_issue_comment(
     effect_key: &str,
     comment: &str,
     confirmation_hash: Option<&str>,
-) -> Result<String> {
-    headless_issue_comment_with_dispatch(
-        database_path,
-        ticket_id,
-        expected_revision,
-        repository,
-        issue_number,
-        effect_key,
-        comment,
-        confirmation_hash,
-        effects::post_issue_comment,
-    )
-}
-
-#[expect(clippy::too_many_arguments, reason = "Keep the same validated CLI parameters and testable dispatch boundary.")]
-pub(crate) fn headless_issue_comment_with_dispatch(
-    database_path: &std::path::Path,
-    ticket_id: &str,
-    expected_revision: i64,
-    repository: &str,
-    issue_number: i64,
-    effect_key: &str,
-    comment: &str,
-    confirmation_hash: Option<&str>,
-    dispatch: impl FnOnce(
-        &std::path::Path,
-        &effects::IssueCommentIntent,
-    ) -> Result<effects::EffectStatus>,
 ) -> Result<String> {
     let intent = effects::prepare_issue_comment(
         ticket_id,
@@ -2902,29 +2877,13 @@ pub(crate) fn headless_issue_comment_with_dispatch(
         effect_key,
         comment,
     )?;
-    let store = effects::open_effect_store(database_path)?;
-    let already_authorized = effects::has_exact_grant(&store, &intent)?;
     if confirmation_hash.is_some_and(|hash| hash != intent.payload_sha256) {
         return Err("The issue-comment confirmation hash does not match this exact payload.".into());
     }
-    if !already_authorized {
-        if confirmation_hash != Some(intent.payload_sha256.as_str()) {
-            return Err(format!(
-                "Explicit local confirmation is required for Ticket {} at revision {}, repository {}, issue #{}, effect key {}, payload SHA-256 {}. Review these exact arguments and rerun with --confirm-issue-comment {}.",
-                intent.ticket_id,
-                intent.expected_revision,
-                intent.repository,
-                intent.issue_number,
-                intent.effect_key,
-                intent.payload_sha256,
-                intent.payload_sha256,
-            ));
-        }
-        effects::authorize(&store, &intent)?;
+    if confirmation_hash.is_none() {
+        return Err("Explicit local confirmation is required in the open PandaCode desktop. SuperAgent is desktop-only; --confirm-issue-comment cannot authorize headless dispatch.".into());
     }
-    drop(store);
-    let status = dispatch(database_path, &intent)?;
-    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())
+    Err("SuperAgent is desktop-only. Open PandaCode to authorize or reconcile GitHub issue-comment effects.".into())
 }
 
 /// Revoke and interrupt assignments that exceeded the same native attempt

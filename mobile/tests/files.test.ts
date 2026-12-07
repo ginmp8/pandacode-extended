@@ -7,12 +7,39 @@ import { DEMO_FILES, demoHash, demoListing, handlers, resetDemoEdits } from '../
 
 const page = (data: string, offset: number, total: number, done: boolean, mime = 'image/png'): DataPage => ({ mime, data, offset, total, done });
 
-test('a paged image assembles into one data URL', async () => {
+test('a paged image without revision keys assembles into one data URL', async () => {
   const pages = [page('QUJD', 0, 8, false), page('REVG', 4, 8, true)];
   const asked: number[] = [];
   const url = await assembleData(async offset => { asked.push(offset); return pages[asked.length - 1]; });
   assert.equal(url, 'data:image/png;base64,QUJDREVG');
   assert.deepEqual(asked, [0, 4]);
+});
+
+test('a paged image with the same revision key assembles into one data URL', async () => {
+  const url = await assembleData(async offset => ({
+    ...(offset === 0 ? page('QUJD', 0, 8, false) : page('REVG', 4, 8, true)),
+    key: 'revision-1',
+  }));
+  assert.equal(url, 'data:image/png;base64,QUJDREVG');
+});
+
+test('a paged image rejects a changed or missing revision key', async () => {
+  const first = { ...page('QUJD', 0, 8, false), key: 'revision-1' };
+  const second = page('REVG', 4, 8, true);
+  for (const next of [{ ...second, key: 'revision-2' }, second]) {
+    await assert.rejects(assembleData(async offset => (offset === 0 ? first : next)), {
+      message: 'The image changed while loading.',
+    });
+  }
+});
+
+test('a paged image without revision keys rejects when total changes between pages', async () => {
+  const first = page('QUJD', 0, 8, false);
+  for (const next of [page('REVGSElK', 4, 12, true), page('RE', 4, 6, true)]) {
+    await assert.rejects(assembleData(async offset => (offset === 0 ? first : next)), {
+      message: 'The image changed while loading.',
+    });
+  }
 });
 
 test('a paged image refuses replies that do not add up', async () => {

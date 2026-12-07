@@ -19998,6 +19998,37 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                     let store = state.store.lock().unwrap();
                     store.relink_project(&project.id, &directory).unwrap();
                 }
+                // Channel Stop revokes the delivery itself. A native Resume
+                // cannot treat its now-inactive request as an ordinary task.
+                {
+                    let store = state.store.lock().unwrap();
+                    store.db.execute(
+                        "UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id=?1",
+                        [&delivery_id],
+                    ).unwrap();
+                }
+                assert!(control_state(&state, &sid, "resume")
+                    .expect_err("a stopped Channel delivery must not requeue reviewers")
+                    .contains("council_task_stale"));
+                assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(),
+                    serde_json::to_value(&stopped).unwrap());
+                {
+                    let store = state.store.lock().unwrap();
+                    store.db.execute(
+                        "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+                        [&delivery_id],
+                    ).unwrap();
+                    store.db.execute("UPDATE bots SET paused=1 WHERE id='channel-review-a'", []).unwrap();
+                }
+                assert!(control_state(&state, &sid, "resume")
+                    .expect_err("a paused Channel reviewer must not requeue reviewers")
+                    .contains("reviewer_unavailable"));
+                assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(),
+                    serde_json::to_value(&stopped).unwrap());
+                {
+                    let store = state.store.lock().unwrap();
+                    store.db.execute("UPDATE bots SET paused=0 WHERE id='channel-review-a'", []).unwrap();
+                }
                 let resumed = control_state(&state, &sid, "resume").unwrap();
                 assert_ne!(started.generation, resumed.generation);
                 assert_eq!(started.council_since, resumed.council_since);

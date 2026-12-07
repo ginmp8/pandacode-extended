@@ -286,15 +286,14 @@ pub(crate) fn channel_request_is_current(store: &Store, delivery_id: &str, sessi
 }
 
 /// Before starting or issuing a native child reviewer, revalidate the durable
-/// request while the delivery is still active. An ordinary direct task or a
-/// historical unmarked Channel delivery keeps its existing admission path.
+/// request and require the delivery to still be active. An ordinary direct task
+/// or a historical unmarked Channel delivery keeps its existing admission path.
 /// Find a modern delivery by any surviving native owner link: changing its
 /// mutable session pointer must not make the originally admitted task ordinary.
 pub(super) fn require_active_channel_request(store: &Store, session_id: &str) -> Result<()> {
     let mut query = store.db.prepare(
-        "SELECT d.id FROM bot_shared_channel_deliveries d
-         WHERE d.status IN ('queued','in_progress')
-         AND (d.session_id=?1
+        "SELECT d.id,d.status FROM bot_shared_channel_deliveries d
+         WHERE (d.session_id=?1
               OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id AND r.session_id=?1)
               OR EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=?1 AND t.channel_id='desktop'
                         AND t.external_id='channel-council:' || d.id))
@@ -302,12 +301,21 @@ pub(super) fn require_active_channel_request(store: &Store, session_id: &str) ->
               OR EXISTS(SELECT 1 FROM extended_council_task_requests r WHERE r.delivery_id=d.id))
          LIMIT 2",
     ).map_err(|e| e.to_string())?;
-    let rows = query.query_map([session_id], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
+    let rows = query.query_map([session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }).map_err(|e| e.to_string())?;
     let deliveries = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
     match deliveries.as_slice() {
         [] => Ok(()),
-        [delivery_id] if channel_request_is_current(store, delivery_id, session_id) => Ok(()),
+        [(delivery_id, status)]
+            if matches!(status.as_str(), "queued" | "in_progress")
+                && channel_request_is_current(store, delivery_id, session_id) =>
+        {
+            // Frozen request identity alone does not prove that its original
+            // Channel, executor and reviewer roster are still eligible.
+            let (config, _, _) = frozen_config(store, session_id)?;
+            crate::bots::shared_channels::validate_delivery_council(store, session_id, &config)
+        }
         _ => Err("council_task_stale: active Channel review request is missing, changed or ambiguous.".into()),
     }
 }

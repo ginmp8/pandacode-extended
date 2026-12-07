@@ -2561,14 +2561,20 @@ async fn launch_operation_admitted(
                 config.reviewer_policy.as_ref(),
                 Some(architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly)
             ) {
-                // Read-only reviewers still need the two task-scoped, native skill
-                // retrieval/verification tools. Never expose Architect or bot tools.
-                let host = team.as_ref().and_then(|admission| {
-                    architect::reviewer_skill_host(
-                        app.clone(), session_id.clone(), stopped.clone(), admission,
-                    )
-                });
-                (host, false, None)
+                if superagent_session {
+                    match superagent::scoped_write::host(app.clone(),session_id.clone(),stopped.clone()) {
+                        Ok(host)=>(host,false,None),
+                        Err(error)=>(None,false,Some(error)),
+                    }
+                } else {
+                    // Read-only reviewers retain their existing task-scoped skill tools.
+                    let host = team.as_ref().and_then(|admission| {
+                        architect::reviewer_skill_host(
+                            app.clone(), session_id.clone(), stopped.clone(), admission,
+                        )
+                    });
+                    (host, false, None)
+                }
             } else {
                 (None, false, None)
             };
@@ -4665,6 +4671,7 @@ pub fn run() {
                 superagent::superagent_submit_to_worker,
                 superagent::superagent_submit_bounded,
                 superagent::superagent_queue_manual_demand,
+            superagent::superagent_queue_scoped_creation,
                 superagent::superagent_submit,
                 superagent::superagent_submit_coordinated,
                 superagent::superagent_dispatch_worker,

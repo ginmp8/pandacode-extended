@@ -203,6 +203,18 @@ fn enforce_reviewer_policy(config: &RunConfig, has_host: bool) -> Result<(), Str
     }
 }
 
+fn enforce_native_host_policy(config: &RunConfig, host: Option<&ToolHost>, native_launch: bool) -> Result<(), String> {
+    let exact_scoped_creation= native_launch && config.provider=="codex"
+        && config.reviewer_boundary
+        && config.reviewer_policy.as_ref()==Some(&crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly)
+        && host.is_some_and(|h| h.approval_tools.is_empty() && h.tools.len()==1
+            && h.tools[0].get("type").and_then(Value::as_str)==Some("function")
+            && h.tools[0].get("name").and_then(Value::as_str)==Some(crate::superagent::scoped_write::TOOL_NAME));
+    // Only the native desktop launch can supply this isolated host. The host
+    // callback separately checks durable, current assignment authority.
+    enforce_reviewer_policy(config,host.is_some() && !exact_scoped_creation)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEvent {
@@ -3756,7 +3768,7 @@ async fn run_inner_guarded(
         return Err("Unknown permission mode".into());
     }
     review_supported(&config.provider, &config.mode)?;
-    enforce_reviewer_policy(&config, host.is_some())?;
+    enforce_native_host_policy(&config, host.as_ref(), native_launch.is_some())?;
     if config.reviewer_boundary && crate::cloud_agents::transport::is_cloud(&config.session_id) {
         return Err("read_only_unsupported: cloud reviewer isolation is not verified.".into());
     }
@@ -3969,7 +3981,7 @@ async fn run_process_with_tools_guarded(
     host: Option<ToolHost>,
     native_launch: Option<NativeLaunchGuard>,
 ) -> Result<(), String> {
-    enforce_reviewer_policy(&config, host.is_some())?;
+    enforce_native_host_policy(&config, host.as_ref(), native_launch.is_some())?;
     let native_superagent = native_launch.is_some();
     if native_superagent
         && (!config.reviewer_boundary || config.reviewer_policy.as_ref()
@@ -4482,6 +4494,30 @@ mod tests {
         assert!(validate_reasoning_effort("hermes", None).is_ok());
         assert!(validate_reasoning_effort("hermes", Some("high")).is_ok());
         assert!(validate_reasoning_effort("hermes", Some("bad\nflag")).is_err());
+    }
+
+    #[test]
+    fn exact_scoped_creation_host_is_native_codex_only() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        let mut cfg=config("codex");
+        cfg.mode="plan".into();
+        cfg.reviewer_boundary=true;
+        cfg.reviewer_policy=Some(ReviewerToolPolicy::NativeReadOnly);
+        let mut host=ToolHost {
+            tools:vec![json!({"type":"function","name":crate::superagent::scoped_write::TOOL_NAME})],
+            handler:Arc::new(|_,_|Box::pin(async{Err("fixture never executes".into())})),
+            approval_tools:HashSet::new(),
+        };
+        assert!(enforce_native_host_policy(&cfg,Some(&host),true).is_ok());
+        assert!(enforce_native_host_policy(&cfg,Some(&host),false).is_err());
+        cfg.provider="claude".into();
+        assert!(enforce_native_host_policy(&cfg,Some(&host),true).is_err());
+        cfg.provider="codex".into();
+        host.tools.push(json!({"type":"function","name":"ungranted"}));
+        assert!(enforce_native_host_policy(&cfg,Some(&host),true).is_err());
+        host.tools.pop();
+        cfg.mode="full".into();
+        assert!(enforce_native_host_policy(&cfg,Some(&host),true).is_err());
     }
 
     #[test]

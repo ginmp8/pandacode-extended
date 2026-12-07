@@ -214,8 +214,9 @@ interface TicketDetails {
   coordinatorPlanProposal?: {assignmentId:string;ticketRevision:number;planJson:string;proposalSha256:string};
   coordinatorPlanReviewRequired?: boolean | null;
   council?: CouncilObservation | null;
-  finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent' | 'read_only_change_observed';
+  finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent' | 'read_only_change_observed' | 'scoped_creation_unverified';
   unresolvedExternalEffects?: number;
+  scopedCreation?: {path:string;state:string;sha256?:string|null;assignmentId?:string|null};
 }
 function multiWorkerPlan(detail: TicketDetails | null): boolean {
   const profile = detail?.admittedProfile;
@@ -917,11 +918,13 @@ let demandArchived = false;
         '<dt>Project / policy</dt><dd>' + safe(ticketDetails.mandate.projectId) + ' / ' +
         ticketDetails.mandate.policyRevision + '</dd>' +
         '<dt>Mandate</dt><dd>' + (ticketDetails.mandate.revoked ? 'Revoked' : 'Issued') +
-        ' · ' + (ticketDetails.mandate.allowedSideEffects ? 'Scoped side effects' : 'No side effects allowed') +
+        ' · ' + (ticketDetails.mandate.allowedSideEffects ? 'Scoped side effects' : ticketDetails.scopedCreation ? 'No ambient effects; separate exact new-file authority below' : 'No side effects allowed') +
         ' · Tools: ' + safe(ticketDetails.mandate.allowedTools.join(', ') || 'none') + '</dd>' +
         '<dt>Expires</dt><dd>' + safe(new Date(ticketDetails.mandate.expiresAt).toLocaleString()) + '</dd>' +
         '<dt>Finalization</dt><dd id="sa-finalization-blocked">' +
-        (ticketDetails.finalizationGate === 'read_only_change_observed'
+        (ticketDetails.finalizationGate === 'scoped_creation_unverified'
+          ? 'Blocked: exact native file creation receipt or current file bytes are unverified.'
+          : ticketDetails.finalizationGate === 'read_only_change_observed'
           ? 'Blocked: native file change observed in a read-only Assignment; inspect the original task chat.'
           : ticketDetails.finalizationGate === 'council_required'
           ? 'Blocked: native Council task review required; no verified task-bound approval.'
@@ -933,6 +936,7 @@ let demandArchived = false;
             : ticketDetails.finalizationGate === 'native_recheck_required'
               ? 'Manual decision possible only after native authorization recheck.'
               : 'No finalization decision pending.') + '</dd></dl>' +
+        (ticketDetails.scopedCreation ? '<section role="region" aria-label="Scoped file creation"><h5>Scoped new-file authority</h5><p><code>' + safe(ticketDetails.scopedCreation.path) + '</code> · ' + safe(ticketDetails.scopedCreation.state) + '</p>' + (ticketDetails.scopedCreation.sha256 ? '<p>Reserved content SHA-256: <code>' + safe(ticketDetails.scopedCreation.sha256) + '</code></p>' : '') + '<p>Single use; an uncertain effect is never replayed. Only an applied receipt and matching file bytes can proceed to native acceptance.</p></section>' : '') +
         '<section role="region" aria-label="Demand usage"><h5>Demand usage</h5>' +
         '<p>Observed provider log tokens and public API-rate estimates; missing logs or prices remain unknown.</p>' +
         '<button type="button" data-sa-load-demand-usage>Load observed usage</button>' +
@@ -1538,7 +1542,8 @@ let demandArchived = false;
       '>' + (demandPreflight?.canStageBlocked && preflightCurrent
         ? 'Submit busy Demand' : 'Dispatch manually') + '</button>' +
       (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' +
-        (demandMode === 'coordinated' ? '<button type="submit" data-sa-continue-coordinator>Queue and continue read-only Worker</button>' : '') : '') + '</form>' +
+        (demandMode === 'coordinated' ? '<button type="submit" data-sa-continue-coordinator>Queue and continue read-only Worker</button>' +
+          (demandAttemptLimit === 1 ? '<label>Optional exact new file (Windows / local Codex only)<input name="scopedCreationPath" maxlength="1024" placeholder="src/new-file.txt"></label><button type="submit" data-sa-scoped-creation>Authorize new file and queue</button>' : '') : '') : '') + '</form>' +
       (chosen.enabled && !manualAdmissionReady
         ? '<p role="status">Review an eligible native read-only preflight before dispatch. ' +
           'Changes to the objective, role, attempt ceiling or Team policy require a new review.</p>'
@@ -1556,7 +1561,8 @@ let demandArchived = false;
             (ticketDetails.finalizationGate === 'council_required' ||
              ticketDetails.finalizationGate === 'effects_unresolved' ||
              ticketDetails.finalizationGate === 'assignment_inconsistent' ||
-             ticketDetails.finalizationGate === 'read_only_change_observed')
+             ticketDetails.finalizationGate === 'read_only_change_observed' ||
+             ticketDetails.finalizationGate === 'scoped_creation_unverified')
               ? ' disabled aria-describedby="sa-finalization-blocked"' : '') +
             '>Accept evidence</button>' +
             '<button type="button" data-sa-reject="' + safe(ticket.id) + '">Reject evidence</button>' : '') +
@@ -1839,7 +1845,8 @@ let demandArchived = false;
             (ticketDetails.finalizationGate === 'council_required' ||
              ticketDetails.finalizationGate === 'effects_unresolved' ||
              ticketDetails.finalizationGate === 'assignment_inconsistent' ||
-             ticketDetails.finalizationGate === 'read_only_change_observed')
+             ticketDetails.finalizationGate === 'read_only_change_observed' ||
+             ticketDetails.finalizationGate === 'scoped_creation_unverified')
               ? ' disabled aria-describedby="sa-finalization-blocked"' : '') +
             '>Accept evidence</button>' +
           '<button type="button" data-sa-reject="' + safe(ticket.id) + '">Reject evidence</button></li>'
@@ -3024,6 +3031,7 @@ let demandArchived = false;
             snapshot.finalizationGate === 'effects_unresolved' ||
             snapshot.finalizationGate === 'assignment_inconsistent' ||
             snapshot.finalizationGate === 'read_only_change_observed' ||
+            snapshot.finalizationGate === 'scoped_creation_unverified' ||
             snapshot.finalizationGate === 'not_pending') {
           throw new Error('Native finalization gate blocks human acceptance; inspect the Demand.');
         }
@@ -4287,6 +4295,7 @@ let demandArchived = false;
             fresh.finalizationGate === 'effects_unresolved' ||
             fresh.finalizationGate === 'assignment_inconsistent' ||
             fresh.finalizationGate === 'read_only_change_observed' ||
+            fresh.finalizationGate === 'scoped_creation_unverified' ||
             fresh.finalizationGate === 'not_pending') {
           throw new Error('Native finalization gate changed; acceptance denied.');
         }
@@ -4814,7 +4823,12 @@ let demandArchived = false;
     }
     if (form.dataset.saForm === 'run') {
       const submitter = (event as SubmitEvent).submitter;
-      const continueAfterCoordinator = submitter?.hasAttribute('data-sa-continue-coordinator') === true;
+      const scopedCreation = submitter?.hasAttribute('data-sa-scoped-creation') === true;
+      const scopedCreationPath = String(data.get('scopedCreationPath') ?? '').trim();
+      if (scopedCreation && (!scopedCreationPath || demandAttemptLimit !== 1)) {
+        error = 'Choose one Worker attempt and one exact project-relative new-file path.'; render(); return;
+      }
+      const continueAfterCoordinator = scopedCreation || submitter?.hasAttribute('data-sa-continue-coordinator') === true;
       const queue = continueAfterCoordinator || submitter?.hasAttribute('data-sa-queue-manual') === true;
       const selectedConfig = current(), objective = String(data.get('objective') ?? '').trim();
       const coordinated = data.get('mode') !== 'direct';
@@ -4842,7 +4856,7 @@ let demandArchived = false;
         return;
       }
       const key = taskKey;
-      ask((queue ? 'Queue a read-only Demand for Team ' : reviewed.canStageBlocked ? 'Submit a manual read-only Demand for busy Team ' :
+      ask((scopedCreation ? 'Queue a scoped file-creation Demand for Team ' : queue ? 'Queue a read-only Demand for Team ' : reviewed.canStageBlocked ? 'Submit a manual read-only Demand for busy Team ' :
         'Start this manual read-only Demand for Team ') + selectedConfig.name +
         ' at policy revision ' + reviewed.policyRevision +
         (queue ? '? Authorize a finite-lived native dispatch that may start when a checkout becomes available.' : reviewed.canStageBlocked
@@ -4851,7 +4865,7 @@ let demandArchived = false;
         (limit === null ? '' : ' Worker attempt ceiling: ' + limit + '.') +
         ' Authorization lifetime: ' + (duration ?? 240) + ' minutes, including queue and review.' +
         (continueAfterCoordinator ? ' After successful plain-text Coordinator advice, authorize one read-only continuation to the selected Worker. Structured plans and final evidence still require explicit review.' : '') +
-        ' No write grant is issued.', async () => {
+        (scopedCreation ? ' A separate native confirmation will authorize creation of exactly ' + scopedCreationPath + '; no overwrite or other write is granted.' : ' No write grant is issued.'), async () => {
         if (selected !== selectedConfig.id || demandPreflight !== reviewed ||
             (isMulti && selectedDemandWorkerId !== workerId) ||
             demandObjective.trim() !== objective ||
@@ -4894,7 +4908,8 @@ let demandArchived = false;
         };
         const durationOption = duration === null ? {} : {maxDurationMinutes:duration};
         const admitted = queue
-          ? await call<Ticket>('superagent_queue_manual_demand', {input:{
+          ? await call<Ticket>(scopedCreation ? 'superagent_queue_scoped_creation' : 'superagent_queue_manual_demand', {
+            ...(scopedCreation ? {path:scopedCreationPath} : {}),input:{
             ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit, ...durationOption,
             ...(continueAfterCoordinator ? {continueAfterCoordinator:true} : {}),
           }})

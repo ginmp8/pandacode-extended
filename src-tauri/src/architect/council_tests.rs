@@ -20194,7 +20194,7 @@ fn assert_m2_channel_native_file_callbacks(pin_digest: bool) {
                             json!({"criterionId":criterion_id}),
                         );
                         std::fs::write(&file, original).unwrap();
-                        let error = denied.err().expect("the frozen digest must reject different valid JSON");
+                        let error = denied.expect_err("the frozen digest must reject different valid JSON");
                         assert!(error.contains("file SHA-256 differs"), "{error}");
                         let store = state.store.lock().unwrap();
                         let root = load(&store, &sid).unwrap().unwrap();

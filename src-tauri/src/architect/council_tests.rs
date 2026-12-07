@@ -19414,45 +19414,48 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                     // A terminal receipt must authenticate the report that
                     // settled the native callback, not whichever report happens
                     // to have the same score at first receipt issuance.
-                    if mode == "m2" && round == waves {
+                    if matches!(mode, "m2" | "m3") && round == waves {
                         assert_eq!(settlement.as_ref().unwrap().0["completed"], true);
-                        let store = state.store.lock().unwrap();
-                        let reviewer = reviewer_sessions.iter().next().unwrap();
-                        let (message, original): (i64, String) = store.db.query_row(
-                            "SELECT id,content FROM messages WHERE session_id=?1
-                             AND role='assistant' ORDER BY id DESC LIMIT 1",
-                            [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
-                        ).unwrap();
-                        store.db.execute(
-                            "UPDATE messages SET content=?2 WHERE id=?1",
-                            rusqlite::params![message, "Replacement before first receipt.\nCouncil score: 9.7/10"],
-                        ).unwrap();
-                        let original_team = load(&store, &sid).unwrap().unwrap();
-                        assert_eq!(original_team.native_m2_report_pins.len(), waves * direct_count);
-                        let original_revision = original_team.dispatch_revision;
-                        drop(store);
-                        // A repeated provider completion must not repin the replacement.
-                        completed_state(&state, reviewer, Some(&Admission {
-                            parent: sid.clone(), generation: started.generation,
-                        }), true, false, &mut |_| {});
-                        let store = state.store.lock().unwrap();
-                        let replayed = load(&store, &sid).unwrap().unwrap();
-                        assert_eq!(replayed.native_m2_report_pins, original_team.native_m2_report_pins);
-                        assert_eq!(replayed.dispatch_revision, original_revision);
-                        let substituted = council_requests::record_native_terminal(
-                            &store, &sid, &project, "root-matrix-task",
-                            &artifact, &request.request_id,
-                        );
-                        store.db.execute(
-                            "UPDATE messages SET content=?2 WHERE id=?1",
-                            rusqlite::params![message, original],
-                        ).unwrap();
-                        assert!(substituted.is_err(),
-                            "{mode}/{strategy:?}: a same-score replacement after callback cannot mint the first receipt");
-                        assert!(council_requests::read_native_terminal(
-                            &store, &sid, &project, "root-matrix-task",
-                            &artifact, &request.request_id,
-                        ).is_err(), "a rejected replacement must not persist terminal authority");
+                        for reviewer in &reviewer_sessions {
+                            let store = state.store.lock().unwrap();
+                            let (message, original): (i64, String) = store.db.query_row(
+                                "SELECT id,content FROM messages WHERE session_id=?1
+                                 AND role='assistant' ORDER BY id DESC LIMIT 1",
+                                [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
+                            ).unwrap();
+                            store.db.execute(
+                                "UPDATE messages SET content=?2 WHERE id=?1",
+                                rusqlite::params![message, "Replacement before first receipt.\nCouncil score: 9.7/10"],
+                            ).unwrap();
+                            let original_team = load(&store, &sid).unwrap().unwrap();
+                            assert_eq!(original_team.native_m2_report_pins.len(), waves * (direct_count + automatic));
+                            assert!(!council_requests::native_channel_terminal_reports_current(&store, &original_team),
+                                "a substituted report cannot authorize Channel terminal settlement");
+                            let original_revision = original_team.dispatch_revision;
+                            drop(store);
+                            // A repeated provider completion must not repin the replacement.
+                            completed_state(&state, reviewer, Some(&Admission {
+                                parent: sid.clone(), generation: started.generation,
+                            }), true, false, &mut |_| {});
+                            let store = state.store.lock().unwrap();
+                            let replayed = load(&store, &sid).unwrap().unwrap();
+                            assert_eq!(replayed.native_m2_report_pins, original_team.native_m2_report_pins);
+                            assert_eq!(replayed.dispatch_revision, original_revision);
+                            let substituted = council_requests::record_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            );
+                            store.db.execute(
+                                "UPDATE messages SET content=?2 WHERE id=?1",
+                                rusqlite::params![message, original],
+                            ).unwrap();
+                            assert!(substituted.is_err(),
+                                "{mode}/{strategy:?}: a same-score replacement after callback cannot mint the first receipt");
+                            assert!(council_requests::read_native_terminal(
+                                &store, &sid, &project, "root-matrix-task",
+                                &artifact, &request.request_id,
+                            ).is_err(), "a rejected replacement must not persist terminal authority");
+                        }
                     }
                     let terminal = {
                         let store = state.store.lock().unwrap();
@@ -19497,35 +19500,36 @@ fn root_m1_m2_m3_native_task_receipts_require_independent_callbacks_for_each_str
                         ).unwrap(), receipt, "{mode}/{strategy:?}: receipt must be idempotent");
 
 
-                        if mode == "m2" {
-                            // The same numeric score and severity flags do not
-                            // prove this is the report that originally settled.
-                            let reviewer = reviewer_sessions.iter().next().unwrap();
-                            let (message, original): (i64, String) = store.db.query_row(
-                                "SELECT id,content FROM messages WHERE session_id=?1
-                                 AND role='assistant' ORDER BY id DESC LIMIT 1",
-                                [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
-                            ).unwrap();
-                            store.db.execute(
-                                "UPDATE messages SET content=?2 WHERE id=?1",
-                                rusqlite::params![message, "Substituted native report.\nCouncil score: 9.7/10"],
-                            ).unwrap();
-                            assert!(council_requests::read_native_terminal(
-                                &store, &sid, &project, "root-matrix-task",
-                                &artifact, &request.request_id,
-                            ).is_err(), "same-score report substitution cannot replay the original receipt");
-                            assert!(council_requests::record_native_terminal(
-                                &store, &sid, &project, "root-matrix-task",
-                                &artifact, &request.request_id,
-                            ).is_err(), "same-score substitution cannot mint another terminal receipt");
-                            store.db.execute(
-                                "UPDATE messages SET content=?2 WHERE id=?1",
-                                rusqlite::params![message, original],
-                            ).unwrap();
-                            assert_eq!(council_requests::read_native_terminal(
-                                &store, &sid, &project, "root-matrix-task",
-                                &artifact, &request.request_id,
-                            ).unwrap(), receipt, "restoring the original report restores the exact receipt");
+                        if matches!(mode, "m2" | "m3") {
+                            for reviewer in &reviewer_sessions {
+                                // The same numeric score and severity flags do not
+                                // prove this is the report that originally settled.
+                                let (message, original): (i64, String) = store.db.query_row(
+                                    "SELECT id,content FROM messages WHERE session_id=?1
+                                     AND role='assistant' ORDER BY id DESC LIMIT 1",
+                                    [reviewer], |row| Ok((row.get(0)?, row.get(1)?)),
+                                ).unwrap();
+                                store.db.execute(
+                                    "UPDATE messages SET content=?2 WHERE id=?1",
+                                    rusqlite::params![message, "Substituted native report.\nCouncil score: 9.7/10"],
+                                ).unwrap();
+                                assert!(council_requests::read_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).is_err(), "same-score report substitution cannot replay the original receipt");
+                                assert!(council_requests::record_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).is_err(), "same-score substitution cannot mint another terminal receipt");
+                                store.db.execute(
+                                    "UPDATE messages SET content=?2 WHERE id=?1",
+                                    rusqlite::params![message, original],
+                                ).unwrap();
+                                assert_eq!(council_requests::read_native_terminal(
+                                    &store, &sid, &project, "root-matrix-task",
+                                    &artifact, &request.request_id,
+                                ).unwrap(), receipt, "restoring the original report restores the exact receipt");
+                            }
                         }
 
                         // A selected bot's live identity is part of the native

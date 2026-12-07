@@ -419,28 +419,31 @@ pub(super) fn native_m2_report_pin(
     })
 }
 
-/// The scalar verdict alone cannot distinguish two different native M2 reports
+/// The scalar verdict alone cannot distinguish two different native flat M2/M3 reports
 /// with the same score. Bind the exact terminal review waves to the receipt,
 /// including message identity and full report bytes. Never expose report text.
-/// Historical scalar-only M2 receipts cannot prove their original reports;
+/// Historical scalar-only M2/M3 receipts cannot prove their original reports;
 /// they remain stored but must not authorize a new effect.
 fn terminal_evidence_digest(
     store: &Store, native: &council::CouncilInspection, evidence: &[u8],
 ) -> Result<String> {
-    if native.mode != "m2" || !native.verified_pass {
+    let mode = native.mode;
+    if !matches!(mode, "m2" | "m3") || !native.verified_pass {
         return Ok(digest(evidence));
     }
     let team = super::load(store, &native.session_id)?
-        .ok_or("council_task_stale: native M2 team disappeared.")?;
+        .ok_or("council_task_stale: native flat Council team disappeared.")?;
     let config = team.config.council.as_ref()
-        .ok_or("council_task_stale: native M2 policy disappeared.")?;
+        .ok_or("council_task_stale: native flat Council policy disappeared.")?;
     if team.council_since != native.cycle_started_at
-        || team.revision != native.team_revision || config.mode() != "m2"
+        || team.revision != native.team_revision || config.mode() != mode
     {
-        return Err("council_task_stale: native M2 cycle changed.".into());
+        return Err("council_task_stale: native flat Council cycle changed.".into());
     }
-    let pins = native_m2_terminal_report_pins(store, &team, native.status.round)?;
-    let bound = serde_json::to_vec(&("native-m2-terminal-reports-v1", digest(evidence), pins))
+    let pins = native_flat_terminal_report_pins(store, &team, native.status.round)?;
+    let namespace = if mode == "m2" { "native-m2-terminal-reports-v1" }
+        else { "native-m3-terminal-reports-v1" };
+    let bound = serde_json::to_vec(&(namespace, digest(evidence), pins))
         .map_err(|e| e.to_string())?;
     Ok(digest(&bound))
 }
@@ -450,18 +453,18 @@ fn terminal_evidence_digest(
 /// an error during receipt insertion that aborts unrelated restart recovery.
 pub(crate) fn native_channel_terminal_reports_current(store: &Store, team: &super::TeamSnapshot) -> bool {
     let Some(config) = team.config.council.as_ref() else { return false };
-    if config.mode() != "m2" { return true; }
+    if !matches!(config.mode(), "m2" | "m3") { return true; }
     team.council_status.as_ref().is_some_and(|status|
-        native_m2_terminal_report_pins(store, team, status.round).is_ok())
+        native_flat_terminal_report_pins(store, team, status.round).is_ok())
 }
 
 type NativeTerminalReportIdentity = (usize, String, String, i64, String);
 
-fn native_m2_terminal_report_pins(
+fn native_flat_terminal_report_pins(
     store: &Store, team: &super::TeamSnapshot, terminal_round: usize,
 ) -> Result<Vec<NativeTerminalReportIdentity>> {
     let config = team.config.council.as_ref()
-        .ok_or("council_task_stale: native M2 policy disappeared.")?;
+        .ok_or("council_task_stale: native flat Council policy disappeared.")?;
     let rounds = super::native_reviewer_authority_rounds(config.strategy, terminal_round);
     let mut pins = Vec::new();
     for worker in &team.workers {
@@ -475,13 +478,13 @@ fn native_m2_terminal_report_pins(
             store, team.council_since, worker, config.requires_bounded_report(),
         )?;
         if team.native_m2_report_pins.get(&worker.id) != Some(&current) {
-            return Err("council_task_stale: original native M2 callback report identity is missing or changed.".into());
+            return Err("council_task_stale: original native flat Council callback report identity is missing or changed.".into());
         }
         pins.push((seat.round, worker.id.clone(), worker.session_id.clone(),
             current.message_id, current.report_sha256));
     }
-    if pins.len() != rounds.len() * config.reviewer_bot_ids.len() {
-        return Err("council_task_stale: native M2 reviewer proof is incomplete.".into());
+    if pins.len() != rounds.len() * config.needed() {
+        return Err("council_task_stale: native flat Council reviewer proof is incomplete.".into());
     }
     pins.sort_unstable();
     Ok(pins)

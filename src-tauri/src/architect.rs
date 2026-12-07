@@ -4555,12 +4555,12 @@ fn completed_with_agents(
                         let pin_native_report = team.workers[index].council.is_some()
                             && (root_report_boundary.is_some()
                                 || team.config.council.as_ref().is_some_and(|config| {
-                                    config.mode() == "m2"
+                                    matches!(config.mode(), "m2" | "m3")
                                         || (config.strategy == council::CouncilExecutionStrategy::Escalated
                                             && !config.force_escalation
                                             && !config.nested_bot_reviewers.is_empty())
                                 }));
-                        // Selected, nested leaf and every unforced hierarchical S2 root callback retain one immutable report identity.
+                        // Selected, mixed flat, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
                         if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)

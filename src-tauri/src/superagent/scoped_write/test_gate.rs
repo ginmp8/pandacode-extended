@@ -47,7 +47,7 @@ pub(crate) fn supported(command: &str) -> bool {
     matches!(command, "npm test" | "cargo test --locked --offline")
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Summary {
     pub command: String,

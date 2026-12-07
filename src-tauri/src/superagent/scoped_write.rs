@@ -75,7 +75,7 @@ struct Grant {
     digest: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Summary {
     pub path: String,

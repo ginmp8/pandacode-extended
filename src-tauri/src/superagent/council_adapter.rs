@@ -1322,6 +1322,73 @@ pub(super) fn interrupt_desktop_reviews_locked(
     Ok(sessions.into_iter().collect())
 }
 
+/// Revoke the exact finished Worker review before releasing the close drain.
+/// Neither an unbound starting request nor a stale native session ID is authority
+/// to signal a provider. The separate dispatched-review helper handles exact
+/// native generations; this helper owns only the request, Ticket and mandate.
+/// The caller owns the dispatch fence and Store transaction.
+pub(super) fn interrupt_pending_desktop_reviews_locked(
+    tx: &rusqlite::Transaction<'_>, now: i64,
+) -> Result<()> {
+    let sql = format!("SELECT {REQUEST_COLUMNS} FROM sa_council_requests r
+        WHERE r.state IN ('bound','starting','dispatched')
+          AND r.bound_at IS NOT NULL AND r.workspace_sha256 IS NOT NULL
+          AND EXISTS (SELECT 1 FROM sa_tickets t
+            JOIN sa_assignments a ON a.ticket_id=t.id
+            JOIN sa_mandates m ON m.ticket_id=t.id
+            WHERE t.id=r.ticket_id AND t.state='waiting_review'
+              AND t.active_assignment_id IS NULL AND t.revision=r.ticket_revision
+              AND t.policy_revision=r.policy_revision AND m.policy_revision=r.policy_revision
+              AND a.id=r.assignment_id AND a.session_id=r.worker_session_id
+              AND a.bot_id=t.worker_bot_id AND a.state='finished' AND a.result=t.evidence
+              AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=t.id))
+        ORDER BY r.id");
+    let requests = {
+        let mut stmt = tx.prepare(&sql).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], required_request_from_row).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?
+    };
+    for request in requests {
+        let evidence: String = tx.query_row(
+            "SELECT evidence FROM sa_tickets WHERE id=?1",
+            [&request.ticket_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if evidence.is_empty()
+            || request.artifact_sha256.as_deref() != Some(sha256(evidence.as_bytes()).as_str())
+            || request.reviewer_policy_sha256 != sha256(request.reviewer_policy_json.as_bytes())
+            || request.council_config_sha256 != sha256(request.council_config_json.as_bytes())
+        {
+            continue;
+        }
+        let moved = tx.execute(
+            "UPDATE sa_tickets SET state='blocked',revision=revision+1,updated_at=?4
+             WHERE id=?1 AND state='waiting_review' AND active_assignment_id IS NULL
+               AND revision=?2 AND policy_revision=?3",
+            params![request.ticket_id,request.ticket_revision,request.policy_revision,now],
+        ).map_err(|error| error.to_string())?;
+        if moved != 1 { return Err("SuperAgent Council Ticket changed during desktop drain.".into()); }
+        let blocked = tx.execute(
+            "UPDATE sa_council_requests SET state='blocked',updated_at=?8
+             WHERE id=?1 AND ticket_id=?2 AND assignment_id=?3 AND worker_session_id=?4
+               AND ticket_revision=?5 AND policy_revision=?6 AND state=?7",
+            params![request.id,request.ticket_id,request.assignment_id,request.worker_session_id,
+                request.ticket_revision,request.policy_revision,request.state,now],
+        ).map_err(|error| error.to_string())?;
+        if blocked != 1 { return Err("SuperAgent Council request changed during desktop drain.".into()); }
+        let revoked = tx.execute(
+            "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1 AND policy_revision=?2",
+            params![request.ticket_id,request.policy_revision],
+        ).map_err(|error| error.to_string())?;
+        if revoked != 1 { return Err("SuperAgent Council mandate changed during desktop drain.".into()); }
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'council_blocked','PandaCode workspace closed during required Council review; explicit recovery is required.',?2)",
+            params![request.ticket_id,now],
+        ).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn workspace_binding_current(store: &Store, request: &RequiredRequest) -> bool {
     let Some(snapshot_id) = request.workspace_snapshot_id.as_deref() else { return false };
     let Some(expected) = request.workspace_snapshot_sha256.as_deref() else { return false };
@@ -2385,6 +2452,95 @@ mod tests {
         assert!(!exact_sessions.contains(&ordinary));
         assert!(!exact_sessions.contains(&worker));
         assert_eq!(request_for_ticket(&store, &ticket.id).unwrap().unwrap().state, "blocked");
+    }
+
+    #[test]
+    fn desktop_drain_blocks_exact_finished_worker_review_without_reselection() {
+        for request_state in ["bound", "starting", "dispatched"] {
+            let mut store = fixture();
+            let (ticket, worker, assignment) = required_worker(
+                &mut store, &format!("desktop-pending-review-{request_state}"),
+            );
+            assert!(superagent::on_run_finished(&store, &worker, true, "Frozen artifact").unwrap());
+            if request_state != "bound" {
+                let native = (request_state == "dispatched").then_some("fixture-native-review");
+                store.db.execute(
+                    "UPDATE sa_council_requests SET state=?2,workspace_snapshot_id=?3,
+                       workspace_snapshot_sha256=?4,native_session_id=?5 WHERE assignment_id=?1",
+                    params![assignment,request_state,storage::id(),sha256(b"fixture snapshot"),native],
+                ).unwrap();
+            }
+            let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+            let original = request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap();
+            assert_eq!(waiting.state, "waiting_review");
+            assert_eq!(original.state, request_state);
+
+            // The request, Ticket and grant all roll back with the close transaction.
+            let tx = store.db.unchecked_transaction().unwrap();
+            interrupt_pending_desktop_reviews_locked(&tx, storage::now()).unwrap();
+            assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().state, "blocked");
+            tx.rollback().unwrap();
+            assert_eq!(request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap(), original);
+            assert!(!superagent::mandate(&store, &ticket.id).unwrap().revoked);
+
+            // Use the real drain entry point, not a second synthetic dispatcher.
+            let shared = std::sync::Mutex::new(store);
+            let agents: crate::Agents = Default::default();
+            superagent::interrupt_desktop_attempts(&shared, &agents, || true).unwrap();
+            superagent::interrupt_desktop_attempts(&shared, &agents, || true).unwrap();
+            let store = shared.lock().unwrap();
+            let after = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(after.state, "blocked");
+            assert_eq!(after.revision, waiting.revision + 1);
+            assert_eq!(after.evidence, waiting.evidence);
+            assert!(after.active_assignment_id.is_none());
+            assert!(superagent::mandate(&store, &ticket.id).unwrap().revoked);
+            let mut expected = original;
+            expected.state = "blocked".into();
+            assert_eq!(request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap(), expected);
+            let result: (String, String) = store.db.query_row(
+                "SELECT state,result FROM sa_assignments WHERE id=?1", [&assignment],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            assert_eq!(result, ("finished".to_owned(), "Frozen artifact".to_owned()));
+            assert_eq!(superagent::history(&store, &ticket.id, 20).unwrap().iter()
+                .filter(|event| event.kind == "council_blocked").count(), 1);
+            assert!(!superagent::on_run_finished(&store, &worker, true, "Late result").unwrap());
+        }
+    }
+
+    #[test]
+    fn desktop_review_drain_does_not_mutate_mismatched_frozen_owner_revision_or_digest() {
+        let mut store = fixture();
+        let (ticket, worker, assignment) = required_worker(&mut store, "desktop-pending-review-mismatch");
+        assert!(superagent::on_run_finished(&store, &worker, true, "Frozen artifact").unwrap());
+        let original = request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap();
+        for fault in ["owner", "revision", "digest"] {
+            let tx = store.db.unchecked_transaction().unwrap();
+            match fault {
+                "owner" => {
+                    tx.execute("UPDATE sa_assignments SET bot_id='foreign-worker' WHERE id=?1", [&assignment]).unwrap();
+                }
+                "revision" => {
+                    tx.execute("UPDATE sa_tickets SET revision=revision+1 WHERE id=?1", [&ticket.id]).unwrap();
+                }
+                _ => {
+                    tx.execute("UPDATE sa_tickets SET evidence='changed artifact' WHERE id=?1", [&ticket.id]).unwrap();
+                    tx.execute("UPDATE sa_assignments SET result='changed artifact' WHERE id=?1", [&assignment]).unwrap();
+                }
+            }
+            let before = superagent::get_ticket(&store, &ticket.id).unwrap();
+            interrupt_pending_desktop_reviews_locked(&tx, storage::now()).unwrap();
+            let after = superagent::get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(after.state, before.state, "{fault}");
+            assert_eq!(after.revision, before.revision, "{fault}");
+            assert_eq!(after.evidence, before.evidence, "{fault}");
+            assert_eq!(request_for_assignment(&store, &ticket.id, &assignment).unwrap().unwrap(), original);
+            assert!(!superagent::mandate(&store, &ticket.id).unwrap().revoked, "{fault}");
+            assert_eq!(superagent::history(&store, &ticket.id, 20).unwrap().iter()
+                .filter(|event| event.kind == "council_blocked").count(), 0);
+            tx.rollback().unwrap();
+        }
     }
 
     #[test]

@@ -153,6 +153,7 @@ fn interrupt_desktop_attempts_with_observers(
         };
         let mut retired = Vec::new();
         retired.extend(council_adapter::interrupt_desktop_reviews_locked(&store, &tx, now)?);
+        council_adapter::interrupt_pending_desktop_reviews_locked(&tx, now)?;
         for attempt in active {
             if interrupt_native_attempt(
                 &tx, &attempt, now, "desktop_interrupted",

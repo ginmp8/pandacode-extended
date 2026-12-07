@@ -10585,7 +10585,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code() {
-        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true), ("late-identity", 0, false)] {
+        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true), ("late-identity", 0, false), ("late-sparse-identity", 0, false)] {
             let mut store=fixture();
             let root=std::env::temp_dir().join(format!("sa-scoped-test-{}-{}",case,storage::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -10698,14 +10698,14 @@ console.log("scoped file verified");
                     });
                     event.data=Some(serde_json::json!({
                         "nativeScopedTestCommand":"npm test","nativeScopedTestCwd":cwd.to_string_lossy(),
-                        "nativeCommandExitCode":0,"nativeScopedTestConflict":true,
+                        "nativeCommandExitCode":if case=="late-sparse-identity" {None} else {Some(0)},"nativeScopedTestConflict":true,
                     }));
                     crate::save_agent_activity(&store,&assistant,&mut event,None).unwrap();
                 };
                 // Another tool ID cannot invalidate this receipt.
                 late_conflict("unrelated-tool");
                 assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
-                if case=="late-identity" {
+                if matches!(case,"late-identity"|"late-sparse-identity") {
                     late_conflict("actual");
                     late_conflict("actual");
                     assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());

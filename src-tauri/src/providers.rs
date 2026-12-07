@@ -1907,6 +1907,18 @@ impl Protocol {
                         let conflict=turn!=self.turn_id
                             || (!item["command"].is_null() && item["command"].as_str()!=Some(command.as_str()))
                             || (!item["cwd"].is_null() && item["cwd"].as_str()!=Some(cwd.as_str()));
+                        // The display cache can suppress an unchanged sparse
+                        // update (including a replayed start after completion).
+                        // A raw identity contradiction still needs its own
+                        // native persistence event before retiring the binding.
+                        if conflict && !step.events.iter().any(|event|
+                            event.tool.as_ref().is_some_and(|tool|tool.id==id)) {
+                            if let Some(tool)=self.tools.get(id).filter(|tool|tool.name=="Command") {
+                                let mut event=self.event("tool",format!("{} · {}",tool.name,tool.status),None);
+                                event.tool=Some(tool.clone());
+                                step.events.push(event);
+                            }
+                        }
                         if let Some(event)=step.events.iter_mut().rev().find(|e|
                             e.tool.as_ref().is_some_and(|t|t.id==id)) {
                             let data=event.data.get_or_insert_with(||json!({}));
@@ -6065,6 +6077,41 @@ mod tests {
             "type":"commandExecution","id":"exact","command":"npm test && echo changed","cwd":"/tmp/project","status":"completed","exitCode":0
         }}})).unwrap();
         assert!(changed.events.iter().any(|e|e.data.as_ref().is_some_and(|d|d["nativeScopedTestConflict"]==true)));
+    }
+
+    #[test]
+    fn native_scoped_test_sparse_identity_conflict_survives_unchanged_preview() {
+        for (method, status) in [("item/completed", "completed"), ("item/started", "inProgress")] {
+            let mut p = Protocol::new(config("codex"));
+            p.native_superagent = true;
+            let first = p.receive(json!({"method":"item/started","params":{"item":{
+                "type":"commandExecution","id":"sparse","command":"npm test","cwd":"/tmp/project","status":"inProgress"
+            }}})).unwrap();
+            assert!(first.events.iter().any(|e| e.data.as_ref().is_some_and(|d|
+                d["nativeScopedTestCommand"] == "npm test")));
+            let done = p.receive(json!({"method":"item/completed","params":{"item":{
+                "type":"commandExecution","id":"sparse","status":"completed","exitCode":0,"aggregatedOutput":"fixture passed"
+            }}})).unwrap();
+            assert!(done.events.iter().any(|e| e.data.as_ref().is_some_and(|d|
+                d["nativeCommandExitCode"] == 0)));
+
+            // A sparse, unchanged replay is harmless. A conflicting raw cwd
+            // with no command, output or code has the same display preview.
+            let replay = p.receive(json!({"method":method,"params":{"item":{
+                "type":"commandExecution","id":"sparse","status":status
+            }}})).unwrap();
+            assert!(replay.events.iter().all(|e| e.data.as_ref().is_none_or(|d|
+                d["nativeScopedTestConflict"] != true)));
+            let changed = p.receive(json!({"method":method,"params":{"item":{
+                "type":"commandExecution","id":"sparse","cwd":"/tmp/other","status":status
+            }}})).unwrap();
+            let proof = changed.events.iter().find(|e| e.data.as_ref().is_some_and(|d|
+                d["nativeScopedTestConflict"] == true)).expect("Emit the raw identity contradiction even when the preview did not change");
+            assert_eq!(proof.tool.as_ref().unwrap().id, "sparse");
+            assert_eq!(proof.data.as_ref().unwrap()["nativeScopedTestCommand"], "npm test");
+            assert_eq!(proof.data.as_ref().unwrap()["nativeScopedTestCwd"], "/tmp/project");
+            assert!(proof.data.as_ref().unwrap()["nativeCommandExitCode"].is_null());
+        }
     }
 
     #[test]

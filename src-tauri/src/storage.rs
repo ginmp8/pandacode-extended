@@ -161,7 +161,7 @@ pub struct Store {
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
-pub const SCHEMA_VERSION: i64 = 73;
+pub const SCHEMA_VERSION: i64 = 74;
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
 
@@ -950,6 +950,19 @@ impl Store {
                 migration.execute_batch(crate::superagent::headless_dispatch::NATIVE_COORDINATOR_CONTINUATION_SCHEMA)
                     .map_err(|e| e.to_string())?;
                 migration.execute_batch("PRAGMA user_version=73;").map_err(|e| e.to_string())?;
+            }
+            if version < 74 {
+                // Old text-only targets remain review-required but are not
+                // retroactively bound to whatever checkout exists today.
+                let has_fingerprint: bool = migration.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_council_targets')
+                     WHERE name='workspace_sha256')", [], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                if !has_fingerprint {
+                    migration.execute_batch("ALTER TABLE sa_council_targets ADD COLUMN workspace_sha256 TEXT;")
+                        .map_err(|e| e.to_string())?;
+                }
+                migration.execute_batch("PRAGMA user_version=74;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
         }

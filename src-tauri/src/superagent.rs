@@ -6407,9 +6407,14 @@ pub async fn superagent_issue_comment(
     comment: String,
 ) -> Result<effects::EffectStatus> {
     require_main_window(&window)?;
-    let still_current = || state.shutdown.load(std::sync::atomic::Ordering::SeqCst) == 0;
+    // Capture the admission before the consent dialog or any durable grant.
+    // Closing and reopening must never restore this invocation's authority.
+    let epoch = crate::tray::open_epoch()
+        .ok_or("SuperAgent requires an open local PandaCode workspace.")?;
+    let still_current = || state.shutdown.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && crate::tray::open_epoch() == Some(epoch);
     if !still_current() {
-        return Err("SuperAgent desktop is shutting down.".into());
+        return Err("SuperAgent desktop execution ended.".into());
     }
     let intent = effects::prepare_issue_comment(
         &ticket_id,

@@ -3034,6 +3034,12 @@ pub(crate) fn with_desktop_provider_launch_lease<T>(visit: impl FnOnce() -> T) -
     revoke_under_desktop_lease(&DESKTOP_PROVIDER_LAUNCH_LEASE, visit)
 }
 
+/// Admit an actual scoped spawn under the same lease used by Close and Stop.
+/// Poisoned authority fails closed; the caller must release it after launch.
+pub(crate) fn acquire_desktop_provider_launch_lease() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    DESKTOP_PROVIDER_LAUNCH_LEASE.lock().map_err(|_| "Desktop launch lease unavailable.".into())
+}
+
 fn revoke_under_desktop_lease<T>(lease: &Mutex<()>, visit: impl FnOnce() -> T) -> T {
     // Revocation must still work after a panic; a new spawn may not.
     let _lease = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

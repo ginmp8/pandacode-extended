@@ -1127,12 +1127,24 @@ fn run_bounded(
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Only native guarded effects join desktop admission. Recheck the original
+    // authority under Close/Exit's lease at the physical spawn boundary, and
+    // release it before pipe I/O or process waits. Ordinary tools never join it.
+    let launch_lease = if still_authorized.is_some() {
+        Some(crate::providers::acquire_desktop_provider_launch_lease()?)
+    } else {
+        None
+    };
+    if still_authorized.is_some_and(|check| !check()) {
+        return Err(format!("{tool} authorization revoked before launch."));
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start {tool}: {e}"))?;
     let process_id = child.id();
     #[cfg(windows)]
     let _job = crate::providers::windows_job::Job::attach(process_id);
+    drop(launch_lease);
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         let input = input.to_vec();
         // A process that exits without reading gives a broken pipe; its status tells the story.
@@ -3704,6 +3716,57 @@ mod superagent_process_guard_tests {
             command, "Demand test", 1024, Duration::from_secs(1), || false,
         ).err().expect("revoked launch must fail");
         assert!(error.contains("revoked before launch"), "{error}");
+    }
+
+    #[test]
+    fn old_desktop_epoch_waiting_for_launch_lease_cannot_spawn() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        let epoch = Arc::new(AtomicU64::new(1));
+        let worker_epoch = Arc::clone(&epoch);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (worker, entered) = crate::providers::with_desktop_provider_launch_lease(|| {
+            let worker = thread::spawn(move || {
+                let first = std::cell::Cell::new(true);
+                run_process_guarded(
+                    Command::new("an-intentionally-nonexistent-executable"),
+                    "Demand test", 1024, Duration::from_secs(1),
+                    || {
+                        let current = worker_epoch.load(Ordering::SeqCst) == 1;
+                        if first.replace(false) {
+                            entered_tx.send(()).unwrap();
+                        }
+                        current
+                    },
+                ).err().expect("old desktop epoch must be refused")
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            // Close then reopen while the original invocation is waiting to spawn.
+            epoch.store(2, Ordering::SeqCst);
+            (worker, entered)
+        });
+        let error = worker.join().unwrap();
+        assert!(entered, "original invocation did not reach preflight");
+        assert!(error.contains("revoked before launch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_process_does_not_wait_for_desktop_lease() {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let (worker, completed_while_held) = crate::providers::with_desktop_provider_launch_lease(|| {
+            let worker = thread::spawn(move || {
+                let mut command = Command::new("printf");
+                command.arg("ordinary");
+                let result = run_process(command, "Ordinary test", 1024, Duration::from_secs(1));
+                let _ = done_tx.send(());
+                result
+            });
+            (worker, done_rx.recv_timeout(Duration::from_secs(5)).is_ok())
+        });
+        let result = worker.join().unwrap().unwrap();
+        assert!(completed_while_held, "ordinary process waited for desktop admission");
+        assert!(result.status.success());
+        assert_eq!(result.stdout.bytes, b"ordinary");
     }
 
     #[cfg(unix)]

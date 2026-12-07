@@ -164,7 +164,7 @@ fn audit(store: &Store, ticket: &str, kind: &str, detail: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn instruction(store: &Store, ticket: &str, request: Option<&super::headless_dispatch::DispatchRequest>, worker: &str) -> Result<String> {
+pub(super) fn instruction(store: &Store, ticket: &str, request: Option<&super::headless_dispatch::DispatchRequest>, worker: &str) -> Result<String> {
     let Some(grant)=load(store,ticket)? else {return Ok(String::new());};
     let request=request.ok_or("Scoped creation requires its original automatic Coordinator continuation.")?;
     if grant.state!="authorized" || grant.scope.worker!=worker

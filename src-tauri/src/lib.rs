@@ -1149,6 +1149,10 @@ struct StoredToolActivity<'a> {
     tool: &'a providers::ToolActivity,
     #[serde(rename = "nativeCommandOutcome", skip_serializing_if = "Option::is_none")]
     native_command_outcome: Option<NativeCommandOutcome>,
+    // Native adapter metadata, not the bounded display command. Storage uses
+    // this original identity to fence a late scoped-test contradiction.
+    #[serde(rename = "nativeScopedTestCommand", skip_serializing_if = "Option::is_none")]
+    native_scoped_test_command: Option<&'a str>,
 }
 
 /// Preserve structured terminal observations across sparse tool updates.
@@ -1189,7 +1193,10 @@ fn native_command_outcome(
         let bound: bool = db.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sa_scoped_creation_tests t
              JOIN sa_scoped_file_creations g ON g.ticket_id=t.ticket_id
-             WHERE g.session_id=?1 AND t.tool_id=?2 AND t.command=?3)",
+             JOIN sa_assignments a ON a.id=g.assignment_id AND a.ticket_id=g.ticket_id
+               AND a.session_id=g.session_id AND a.bot_id=g.worker_bot_id
+             WHERE g.session_id=?1 AND g.state='applied'
+               AND t.tool_id=?2 AND t.command=?3)",
             rusqlite::params![activity.session_id, tool.id, command],
             |row| row.get(0),
         ).map_err(|error| error.to_string())?;
@@ -1361,6 +1368,10 @@ fn save_agent_activity(
                         version: 1,
                         tool,
                         native_command_outcome,
+                        native_scoped_test_command: activity.data.as_ref()
+                            .and_then(|data| data["nativeScopedTestCommand"].as_str())
+                            .filter(|command| tool.name == "Command"
+                                && superagent::scoped_write::test_gate::supported(command)),
                     }).map_err(|error| error.to_string())
                 }).and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
             } else {

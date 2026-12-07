@@ -2205,7 +2205,8 @@ impl Store {
 
     /// Keep tool start/progress/result snapshots in one ordered transcript row.
     /// A task-owned command outcome cannot be inserted or rewritten by a
-    /// delayed provider frame after its native assignment settles or is revoked.
+    /// delayed provider frame after its native assignment settles or is revoked,
+    /// except to invalidate the exact persisted scoped-test receipt.
     /// Check inside the upsert so a detached database writer cannot race the
     /// assignment fence. Ordinary sessions and unstructured tool logs remain
     /// unchanged. Once recorded, the first terminal preview is immutable; only
@@ -2217,7 +2218,27 @@ impl Store {
         }
         self.db
             .execute(
-                "INSERT INTO messages(session_id,role,content,created_at,tool_id)
+                "WITH active_assignment AS (
+              SELECT 1 FROM sa_assignments a
+              JOIN sa_tickets t ON t.id=a.ticket_id
+              JOIN sa_mandates m ON m.ticket_id=t.id
+              WHERE a.session_id=?1 AND a.state='running'
+                AND t.state='running' AND t.active_assignment_id=a.id
+                AND m.revoked=0
+          ), scoped_test AS (
+              SELECT g.ticket_id,g.assignment_id,g.session_id,g.worker_bot_id,g.state,t.command
+              FROM sa_scoped_creation_tests t
+              JOIN sa_scoped_file_creations g ON g.ticket_id=t.ticket_id
+              WHERE g.session_id=?1 AND t.tool_id=?4
+          ), matching_scoped_test AS (
+              SELECT 1 FROM scoped_test g
+              JOIN sa_assignments a ON a.id=g.assignment_id AND a.ticket_id=g.ticket_id
+                AND a.session_id=g.session_id AND a.bot_id=g.worker_bot_id
+              JOIN sessions s ON s.id=a.session_id AND s.provider='codex'
+              WHERE g.state='applied' AND CASE WHEN json_valid(?2) THEN
+                  g.command=json_extract(?2,'$.nativeScopedTestCommand') ELSE 0 END
+          )
+          INSERT INTO messages(session_id,role,content,created_at,tool_id)
           SELECT ?1,'tool',?2,?3,?4
           WHERE NOT (
               CASE WHEN json_valid(?2) THEN
@@ -2227,14 +2248,7 @@ impl Store {
                       THEN 1 ELSE 0 END
               ELSE 0 END = 1
               AND EXISTS (SELECT 1 FROM sa_assignments WHERE session_id=?1)
-              AND NOT EXISTS (
-                  SELECT 1 FROM sa_assignments a
-                  JOIN sa_tickets t ON t.id=a.ticket_id
-                  JOIN sa_mandates m ON m.ticket_id=t.id
-                  WHERE a.session_id=?1 AND a.state='running'
-                    AND t.state='running' AND t.active_assignment_id=a.id
-                    AND m.revoked=0
-              )
+              AND NOT EXISTS (SELECT 1 FROM active_assignment)
           )
           OR (
               CASE WHEN json_valid(?2) THEN
@@ -2242,6 +2256,7 @@ impl Store {
                   AND json_extract(?2,'$.name')='Command'
                   AND json_extract(?2,'$.nativeCommandOutcome.kind')='conflict'
               ELSE 0 END
+              AND EXISTS (SELECT 1 FROM matching_scoped_test)
               AND EXISTS (
                   SELECT 1 FROM messages prior
                   WHERE prior.session_id=?1 AND prior.tool_id=?4 AND prior.role='tool'
@@ -2264,6 +2279,9 @@ impl Store {
                     AND json_extract(excluded.content,'$.name')='Command'
                     AND json_extract(excluded.content,'$.nativeCommandOutcome.kind')='conflict'
                     AND json_extract(messages.content,'$.nativeCommandOutcome.kind')='exitCode'
+                    AND (EXISTS (SELECT 1 FROM matching_scoped_test)
+                      OR (EXISTS (SELECT 1 FROM active_assignment)
+                        AND NOT EXISTS (SELECT 1 FROM scoped_test)))
                   THEN json_set(messages.content,'$.nativeCommandOutcome',
                     json_extract(excluded.content,'$.nativeCommandOutcome'))
                   ELSE messages.content END

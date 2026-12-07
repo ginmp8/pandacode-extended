@@ -20988,6 +20988,104 @@ mod tests {
         assert_eq!(persisted.ticket.state, "waiting_approval");
     }
 
+    // Portable durable-boundary regression. Seed the exact receipt after
+    // native settlement to isolate late callbacks without live providers or
+    // the Windows-only file creation tool.
+    #[test]
+    fn settled_scoped_test_conflicts_require_the_original_receipt_identity() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit(
+            &mut store, &cfg.id, "Inspect scoped test evidence", "late-scoped-test", false,
+        ).unwrap();
+        assert!(started);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let record = |store: &Store, id: &str, code: i64, command: Option<&str>,
+                      identity_conflict: bool, output: &str| {
+            let mut event = crate::event(&session, "tool", "Command");
+            event.tool = Some(crate::providers::ToolActivity {
+                id: id.into(), name: "Command".into(),
+                status: if code == 0 { "completed" } else { "failed" }.into(),
+                input: command.unwrap_or("cargo test").into(), output: output.into(),
+                write_paths: Some(vec![]),
+            });
+            let mut data = serde_json::json!({"nativeCommandExitCode": code});
+            if let Some(command) = command {
+                data["nativeScopedTestCommand"] = serde_json::json!(command);
+            }
+            if identity_conflict {
+                data["nativeScopedTestConflict"] = serde_json::json!(true);
+            }
+            event.data = Some(data);
+            crate::save_agent_activity(
+                store, &std::sync::Mutex::new(String::new()), &mut event, None,
+            ).unwrap();
+        };
+        let row = |store: &Store, id: &str| -> serde_json::Value {
+            let raw: String = store.db.query_row(
+                "SELECT content FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool'",
+                params![session, id], |r| r.get(0),
+            ).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        record(&store, "actual", 0, Some("npm test"), false, "original scoped output");
+        record(&store, "other", 7, Some("npm test"), false, "other output");
+        record(&store, "legacy", 7, None, false, "legacy output");
+        let running = get_ticket(&store, &ticket.id).unwrap();
+        assert!(on_run_finished(&store, &session, true, "Advisory result").unwrap());
+        let settled = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(settled.state, "waiting_approval");
+
+        // Use the persisted assignment/session/bot and real receipt schema;
+        // no filesystem effect or successful provider run is asserted.
+        let now = storage::now();
+        assert_eq!(store.db.execute(
+            "INSERT INTO sa_scoped_file_creations(ticket_id,worker_bot_id,root_path,anchor,
+                relative_path,assignment_id,session_id,assignment_revision,state,
+                content_sha256,created_at,updated_at)
+             SELECT ticket_id,bot_id,'fixture-root','fixture-anchor','fixture.txt',
+                id,session_id,?2,'applied',?3,?4,?4
+             FROM sa_assignments WHERE session_id=?1",
+            params![session,running.revision,"a".repeat(64),now],
+        ).unwrap(), 1);
+        store.db.execute(
+            "INSERT INTO sa_scoped_creation_tests(ticket_id,command,state,tool_id,
+                workspace_sha256,started_at,finished_at,exit_code,output_sha256)
+             VALUES(?1,'npm test','passed','actual',?2,?3,?3,0,?4)",
+            params![ticket.id,"b".repeat(64),now,work_items::evidence_digest("original scoped output")],
+        ).unwrap();
+
+        let before = row(&store, "actual");
+        assert_eq!(before["nativeCommandOutcome"], serde_json::json!({"kind":"exitCode","code":0}));
+        // A numeric contradiction alone must not turn an unrelated late
+        // frame into an invalidation of the exact scoped receipt.
+        record(&store, "actual", 9, Some("cargo test --locked --offline"), true, "wrong command");
+        record(&store, "actual", 9, None, false, "missing command");
+        record(&store, "other", 0, Some("npm test"), true, "wrong tool");
+        record(&store, "legacy", 0, None, false, "late legacy");
+        assert_eq!(row(&store, "actual"), before);
+        assert_eq!(row(&store, "other")["nativeCommandOutcome"]["code"], 7);
+        assert_eq!(row(&store, "legacy")["nativeCommandOutcome"]["code"], 7);
+        assert_eq!(scoped_write::summary(&store, &ticket.id).unwrap().unwrap().test.unwrap().state, "passed");
+
+        // The adapter reports the original command even when a later frame
+        // contradicts that identity with the same exit code.
+        record(&store, "actual", 0, Some("npm test"), true, "late contradiction");
+        record(&store, "actual", 0, Some("npm test"), false, "apparent replay");
+        let mut expected = before;
+        expected["nativeCommandOutcome"] = serde_json::json!({"kind":"conflict"});
+        assert_eq!(row(&store, "actual"), expected);
+        assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, settled.revision);
+        let path = store.path.clone();
+        drop(store);
+        let reopened = Store::open_read_only(&path).unwrap();
+        assert_eq!(row(&reopened, "actual"), expected);
+        assert_eq!(row(&reopened, "legacy")["nativeCommandOutcome"]["code"], 7);
+        let test = scoped_write::summary(&reopened, &ticket.id).unwrap().unwrap().test.unwrap();
+        assert_eq!(test.state, "invalidated");
+        assert_eq!(test.exit_code, Some(0));
+    }
+
     #[test]
     fn native_read_only_change_capture_fences_settlement_and_late_acceptance() {
         for late in [false, true] {

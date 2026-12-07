@@ -20168,6 +20168,47 @@ fn assert_m2_channel_native_file_callbacks(pin_digest: bool) {
                         let criterion = criteria.iter().find(|(_, name, _, _)| *name == lens.as_str()).unwrap();
                         (coordination::Actor::Worker { id: worker.id.clone(), attempt: worker.attempt }, criterion.0)
                     };
+                    // A retained native host cannot mint evidence (or expose
+                    // pinned skill content) after the Channel delivery is stopped
+                    // or a selected reviewer is paused. Keep the native worker
+                    // running to exercise the authority boundary, not Stop itself.
+                    for (status, paused, expected) in [
+                        ("stopped", 0, "council_task_stale"),
+                        ("in_progress", 1, "reviewer_unavailable"),
+                    ] {
+                        {
+                            let store = state.store.lock().unwrap();
+                            store.db.execute(
+                                "UPDATE bot_shared_channel_deliveries SET status=?2 WHERE id=?1",
+                                rusqlite::params![&delivery_id, status],
+                            ).unwrap();
+                            store.db.execute(
+                                "UPDATE bots SET paused=?1 WHERE id='channel-review-a'",
+                                [paused],
+                            ).unwrap();
+                        }
+                        let before = serde_json::to_value(saved(&state, &sid)).unwrap();
+                        for (tool, args) in [
+                            ("pandacode_reviewer_file_verify", json!({"criterionId":criterion_id})),
+                            ("pandacode_reviewer_skill_open", json!({"skillId":"unassigned"})),
+                            ("pandacode_reviewer_skill_verify", json!({"skillId":"unassigned"})),
+                        ] {
+                            let denied = reviewer_skill_evidence::dispatch_state(
+                                &state, &sid, resumed.generation, &actor, tool, args,
+                            ).expect_err("revoked Channel authority must deny retained evidence hosts");
+                            assert!(denied.contains(expected), "{denied}");
+                            assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+                        }
+                    }
+                    {
+                        let store = state.store.lock().unwrap();
+                        store.db.execute(
+                            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+                            [&delivery_id],
+                        ).unwrap();
+                        store.db.execute("UPDATE bots SET paused=0 WHERE id='channel-review-a'", []).unwrap();
+                        assert!(council_requests::require_active_channel_request(&store, &sid).is_ok());
+                    }
                     // Identical bytes in another folder do not authorize
                     // a retained reviewer. Restore the original scope to retry.
                     {

@@ -293,6 +293,10 @@ pub(super) fn dispatch_state(
         super::child_council::authorize_leaf(&store, &reviewer_session.id, &Admission {
             parent: parent.to_owned(), generation,
         })?;
+    } else {
+        // A retained direct reviewer host must not read task-private Skills
+        // or mint evidence after the original Channel request is revoked.
+        super::council_requests::require_active_channel_request(&store, parent)?;
     }
     let frozen = binding.snapshot.skills.as_ref()
         .ok_or("reviewer_skill_unavailable: seat has no frozen skills.")?;
@@ -505,6 +509,9 @@ fn dispatch_file_state(
         store.workspace_root(&root.project_id, Some(parent))
             .map_err(|_| "reviewer_file_evidence_unavailable: reviewed checkout unavailable.".to_string())?
     } else {
+        // A frozen workspace is not sufficient authority once the delivery
+        // or its selected reviewer roster is no longer active.
+        super::council_requests::require_active_channel_request(&store, parent)?;
         flat_file_workspace(&store, &root)?
     };
     let bytes = read_bounded_review_file(&root_path, relative)?;

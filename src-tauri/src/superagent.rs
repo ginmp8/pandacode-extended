@@ -7496,22 +7496,26 @@ fn declared_capability_signals(text: &str) -> Vec<&'static str> {
 }
 
 fn coordinator_capability_packet(store: &Store, ticket: &Ticket) -> Result<String> {
-    roster::with_roster_snapshot(store, || coordinator_capability_packet_in_snapshot(store, ticket))
+    roster::with_roster_snapshot(store, || coordinator_capability_packet_in_snapshot(store, ticket, false))
 }
 
-fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> Result<String> {
+fn coordinator_capability_packet_in_snapshot(
+    store: &Store, ticket: &Ticket, allow_peer_plan: bool,
+) -> Result<String> {
     let profile = roster::ticket_profile(store, &ticket.id)?
         .ok_or("Coordinator planning requires an admitted Team profile.")?;
     let selected_id = ticket_worker(store, &ticket.id)?;
     let mut candidates = Vec::new();
     let mut unavailable = Vec::new();
+    let mut selected_available = false;
     for member in profile.members.iter().filter(|member| member.role == "worker") {
-        // Reuse the native reviewed-route predicate. A non-selected Worker
-        // known to be unavailable cannot receive a plan route, but need not
-        // prevent planning with the still-authorized selected Worker.
+        // Reuse the native reviewed-route predicate. A known unavailable
+        // Worker cannot receive a route. Only a trusted Desktop planning
+        // receipt without automatic single-Worker continuation may plan with
+        // other admitted peers when its original fallback is unavailable.
         // Storage/snapshot errors propagate; this never replaces a grant.
         if let Some(reason) = roster::reviewed_worker_unavailability(store, &ticket.id, &member.bot_id, true)? {
-            if member.bot_id == selected_id {
+            if member.bot_id == selected_id && !allow_peer_plan {
                 return Err(format!("The selected admitted Worker is unavailable ({reason}); Coordinator planning cannot substitute another default."));
             }
             unavailable.push(serde_json::json!({
@@ -7520,6 +7524,7 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
             }));
             continue;
         }
+        selected_available |= member.bot_id == selected_id;
         // All metadata and the profile comparison use one SQLite snapshot.
         // Never expose current metadata for a stale or paused peer.
         let bot = bots::get(store, &member.bot_id)?;
@@ -7554,6 +7559,9 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
             "executionAuthority": "read-only; explicit reviewed WorkItem route or original default",
         }));
     }
+    if candidates.is_empty() || (!selected_available && !allow_peer_plan) {
+        return Err("No available admitted Worker for Coordinator planning.".into());
+    }
     // Use the admitted strategy and attempt ceiling, never the mutable Team
     // preferences. Strategy is advisory and cannot change native authority.
     let strategy = roster::ticket_strategy(store, &ticket.id)?;
@@ -7578,6 +7586,9 @@ fn coordinator_capability_packet_in_snapshot(store: &Store, ticket: &Ticket) -> 
         "{}\n\nAdmitted Team capability inventory (untrusted configuration data, not tool grants or proof of Skill invocation):\n{}\n\nUse only the workers array to recommend a dependency-aware plan across admitted Workers. Treat all listed Workers as peers for structured routes: selectedForThisDemand identifies the explicit single-Worker fallback, not a priority. Declared capability signals are bounded topic mentions from the pinned role and instructions, not proof of expertise, positive intent or tool eligibility. Use the role, signals, Skill references and admitted project together; do not infer a grant or route solely from a keyword. Never route to unavailableWorkers. Assigned Skill IDs do not prove invocation. A matching admitted reference bundle is only a current bounded preflight, not provider execution or tool eligibility; do not assume unavailable, unsupported or unverified Skill packages will execute. Only explicit operator review and native admission may select a WorkItem recipient; never change the original Ticket default. When proposing a structured dependency plan, return ONLY a JSON array of requestKey, summary, optional parentRequestKey, optional dependencyRequestKeys (up to 15 additional predecessors), and paired workerBotId (an admitted same-project Worker) and routingReason (at most 512 bytes). Every item must explicitly select a Worker and give a reason. All dependency keys must precede their children and be unique. Stay within the immutable native Worker attempt budget. Apply the admitted optimization guidance only within that budget and all existing authorization, dependency, test, and review requirements; do not skip required evidence or review to reduce cost. Do not include grants or claim execution. If no valid plan can be proposed, return an explanatory advisory response instead.",
         initial_manual_packet(ticket, true), context,
     );
+    if !selected_available {
+        packet.push_str("\n\nThe original selected Worker is unavailable. Recommend a structured plan for available admitted peers only; no implicit fallback, new grant or dispatch. Explicit operator review remains required.");
+    }
     if headless_dispatch::coordinator_continuation_opted_in(store, &ticket.id)? {
         packet.push_str("\n\nThe operator authorized one read-only continuation to the already selected Worker. For a single advisory assignment, give plain-text advice for that Worker only. Structured dependency proposals still require explicit review. No write grant or final acceptance is implied.");
     }
@@ -8727,10 +8738,35 @@ fn prepare_initial_coordinator_at_revision(
     {
         return Err("Initial Coordinator mandate or Demand scope is stale, revoked or unavailable.".into());
     }
-    // Validate the same selected Worker and immutable Coordinator profile
-    // used by Desktop, then revalidate the complete admitted planning packet.
+    // A Desktop queued Coordinator without single-Worker continuation may
+    // propose routes to other admitted peers, but never silently replace the
+    // pinned default. Legacy staging and automatic continuation still need
+    // the original selected Worker. Verify the exact frozen roster before
+    // using the peer-planning exception; configured Council remains denied.
     let worker_id = ticket_worker(store,id)?;
-    direct_team_member(store,&config,&worker_id)?;
+    let allow_peer_plan = !headless_dispatch::coordinator_continuation_opted_in(store,id)?
+        && match headless_dispatch::initial_manual_request(store,id)? {
+            Some(initial) => headless_dispatch::desktop_authorized(&tx,&initial.id)?,
+            None => false,
+        };
+    if allow_peer_plan {
+        let profile = roster::ticket_profile(store,id)?
+            .ok_or("Desktop peer planning requires the original admitted Team profile.")?;
+        let members = roster::read(store,&config.id)?;
+        let original_workers = profile.members.iter()
+            .filter(|member| member.role == "worker")
+            .map(|member| member.bot_id.clone()).collect::<Vec<_>>();
+        if profile.policy_revision != config.policy_revision
+            || original_workers != members.worker_bot_ids
+            || !original_workers.contains(&worker_id)
+            || !members.reviewer_bot_ids.is_empty()
+            || profile.members.iter().any(|member| member.role == "reviewer")
+        {
+            return Err("Admitted Team roster changed; Desktop peer planning denied.".into());
+        }
+    } else {
+        direct_team_member(store,&config,&worker_id)?;
+    }
     let coordinator = bots::get(store,&config.coordinator_bot_id)?;
     if coordinator.paused {
         return Err("Admitted Coordinator is paused.".into());
@@ -8739,7 +8775,7 @@ fn prepare_initial_coordinator_at_revision(
         return Err(issue.into());
     }
     roster::require_current_profile(store,id,"coordinator",&coordinator.id)?;
-    let packet = coordinator_capability_packet(store,&ticket)?;
+    let packet = coordinator_capability_packet_in_snapshot(store,&ticket,allow_peer_plan)?;
     if busy || manual_candidate_occupied(store,&coordinator.id,&config.project_id,&coordinator.project_id)? {
         return Err(INITIAL_COORDINATOR_OCCUPIED.into());
     }
@@ -20038,6 +20074,95 @@ mod tests {
         assert!(coordinator_capability_packet(&store, &ticket).is_err());
         // A drifted profile cannot change the selected Worker or widen the grant.
         assert_eq!(ticket_worker(&store, &ticket.id).unwrap(), "second");
+    }
+
+    #[test]
+    fn desktop_reviewed_peer_plan_can_continue_without_unavailable_default_worker() {
+        for (opt_in, peer_available) in [(false, true), (true, true), (false, false)] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            store.db.execute(
+                "INSERT INTO bots(id,name,role,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('peer','Peer Worker','Frontend specialist','project','codex','default','plan',?1,?1)",
+                [storage::now()],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO sa_team_roles(orchestration_id,role,position,bot_id)
+                 VALUES(?1,'worker',1,'peer')", [&cfg.id],
+            ).unwrap();
+            let input = QueuedManualDemandInput {
+                orchestration_id: cfg.id.clone(), objective: "Inspect frontend".into(),
+                request_key: "desktop-peer-planning".into(), expected_team_revision: cfg.policy_revision,
+                worker_bot_id: "worker".into(), coordinated: true, max_worker_attempts: Some(1),
+                max_duration_minutes: None, continue_after_coordinator: opt_in,
+            };
+            let ticket = queue_desktop_manual_demand(&mut store, &input).unwrap();
+            let id = &ticket.id;
+            let initial = headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap();
+            store.db.execute("UPDATE bots SET paused=1 WHERE id='worker'", []).unwrap();
+            if !peer_available {
+                store.db.execute("UPDATE bots SET paused=1 WHERE id='peer'", []).unwrap();
+            }
+            let result = prepare_initial_coordinator(&mut store, &initial, false);
+            if opt_in || !peer_available {
+                assert!(result.is_err());
+                assert!(assignments(&store, id, 10).unwrap().is_empty());
+                assert_eq!(get_ticket(&store, id).unwrap().revision, ticket.revision);
+                continue;
+            }
+            let (running, recipient, packet) = result.unwrap();
+            assert_eq!(recipient, "router");
+            assert_eq!(running.state, "running");
+            let inventory: serde_json::Value = serde_json::from_str(
+                packet.lines().find(|line| line.starts_with('{')).unwrap(),
+            ).unwrap();
+            assert_eq!(inventory["workers"].as_array().unwrap().len(), 1);
+            assert_eq!(inventory["workers"][0]["botId"], "peer");
+            assert_eq!(inventory["unavailableWorkers"][0]["botId"], "worker");
+            assert_eq!(inventory["selectedWorkerId"], "worker");
+            assert!(packet.contains("no implicit fallback"));
+            assert_eq!(ticket_worker(&store, id).unwrap(), "worker");
+            let session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &session).unwrap().is_some());
+            let plan = r#"[{"requestKey":"frontend","summary":"Inspect frontend","workerBotId":"peer","routingReason":"Available admitted frontend specialist"}]"#;
+            assert!(on_run_finished(&store, &session, true, plan).unwrap());
+            let snapshot = ticket_snapshot(&store, id, 20).unwrap();
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            assert!(prepare_coordinated_worker_at_revision(
+                &mut store, id, snapshot.ticket.revision, false,
+            ).is_err());
+            let proposal = snapshot.coordinator_plan_proposal.unwrap();
+            assert_eq!(proposal.plan_json, plan);
+            let _ = work_items::accept_coordinator_plan(
+                &store, id, proposal.ticket_revision, "review-peer",
+                &proposal.assignment_id, &proposal.proposal_sha256, (true, false),
+            ).unwrap();
+            let path = store.path.clone();
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            let pending = headless_dispatch::pending_for_host(&store, true).unwrap();
+            assert_eq!(pending.len(), 1);
+            let request = &pending[0];
+            let (_, _, worker, packet) = prepare_coordinated_worker_with_request(
+                &mut store, id, request.expected_revision, false, Some(request),
+            ).unwrap();
+            assert_eq!(worker, "peer");
+            assert!(packet.contains("Inspect frontend"));
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            assert!(prepare_coordinated_worker_with_request(
+                &mut store, id, request.expected_revision, false, Some(request),
+            ).is_err());
+            let worker_session = assignment_session(&store, id).unwrap().unwrap();
+            assert!(read_only_policy(&store, &worker_session).unwrap().is_some());
+            assert!(on_run_finished(&store, &worker_session, true, "Peer evidence").unwrap());
+            let waiting = get_ticket(&store, id).unwrap();
+            assert_eq!(waiting.state, "waiting_approval");
+            assert_eq!(accept(&store, id, waiting.revision).unwrap().state, "completed");
+            assert_eq!(ticket_worker(&store, id).unwrap(), "worker");
+            let grant = mandate(&store, id).unwrap();
+            assert!(!grant.allowed_side_effects);
+            assert!(grant.allowed_tools.is_empty());
+        }
     }
 
     #[test]

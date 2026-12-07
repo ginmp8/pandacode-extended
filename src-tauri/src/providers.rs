@@ -5273,7 +5273,7 @@ async fn run_process_with_tools(
         crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
     };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
-        Some(pi::Bridge::configure(&mut command, &config.mode, mcp.as_ref())?)
+        Some(pi::Bridge::configure(&mut command, &config.mode, &config.cwd, mcp.as_ref())?)
     } else { None };
     let cline_settings = if config.provider == "cline"
         && (mcp.is_some() || !stdio.is_empty())

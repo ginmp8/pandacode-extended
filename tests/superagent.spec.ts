@@ -1267,6 +1267,9 @@ test(`explicit ${eventKind} intake confirms exact native source, Worker and disp
   const dispatch = host.getByRole('checkbox',{name:'Authorize initial read-only dispatch'});
   await expect(dispatch).not.toBeChecked();
   if (authorizeDispatch) await dispatch.check();
+  const continuation = host.getByRole('checkbox',{name:/Authorize one read-only Worker continuation/});
+  await expect(continuation).not.toBeChecked();
+  if (coordinated) await continuation.check();
   if (eventKind==='issues.opened') {
     await host.evaluate(el => {el.dataset.stalePreflight='true';});
     await host.getByRole('button',{name:'Review '+label+' Demand'}).click();
@@ -1290,7 +1293,7 @@ test(`explicit ${eventKind} intake confirms exact native source, Worker and disp
   await expect(host.getByText('Native '+label+' Demand native-issue-demand recorded',{exact:false})).toBeVisible();
   const requests=JSON.parse((await host.getAttribute('data-requests'))!);
   expect(requests).toEqual([{orchestrationId:'team',workerBotId:'worker',objective:'Inspect issue',
-    coordinated,authorizeDispatch,
+    coordinated,authorizeDispatch,...(coordinated?{continueAfterCoordinator:true}:{}),
     sourceId:'source',deliveryId:'5',sourceRevision:2,teamRevision:3,requestKey:expect.any(String)}]);
 });
 }

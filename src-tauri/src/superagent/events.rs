@@ -5266,6 +5266,89 @@ mod tests {
     }
 
     #[test]
+    fn observed_desktop_continuation_is_explicit_revision_bound_and_revocable() {
+        for (opt_in, revoke) in [(false, "none"), (true, "none"), (true, "off"), (true, "unlink")] {
+            let (mut store, path) = fixture();
+            store.db.execute(
+                "INSERT INTO projects(id,name,path) VALUES('continuation-project','Disposable','/tmp/sa-observed-continuation')", [],
+            ).unwrap();
+            for (id,name) in [("continuation-router","Router"),("continuation-worker","Worker")] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?2,'continuation-project','codex','default','plan',?3,?3)",
+                    params![id,name,storage::now()],
+                ).unwrap();
+            }
+            let team = super::super::create_configuration(&store, super::super::NewOrchestration {
+                name:"Observed continuation".into(), coordinator_bot_id:"continuation-router".into(),
+                worker_bot_id:"continuation-worker".into(),
+            }).unwrap();
+            store.db.execute("UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1", [&team.id]).unwrap();
+            let off = create_source(&store,&team.id,"owner/repo","trusted-bot","issues.opened").unwrap();
+            let on = set_mode(&store,&off.id,off.policy_revision,"observe").unwrap();
+            let raw = serde_json::json!([{"id":"5000099301","type":"IssuesEvent","created_at":"2026-11-12T09:01:00Z",
+                "actor":{"login":"trusted-bot","id":123},"repo":{"name":"owner/repo","id":456},
+                "payload":{"action":"opened","issue":{"number":53}}}]);
+            poll_authenticated_events_with_repository_id_scoped(&store,&on,0,&raw,"operator",1,
+                ObserveFeedContext { repository_id:456, operator_id:Some(999), background_team_revision:None }).unwrap();
+            let selected = ObservedIssueSelection { source_id:on.id.clone(), delivery_id:"5000099301".into(),
+                source_revision:on.policy_revision, team_revision:team.policy_revision+1 };
+            let mode = if opt_in { super::super::ObservedDispatch::DesktopContinue } else { super::super::ObservedDispatch::Desktop };
+            let other = if opt_in { super::super::ObservedDispatch::Desktop } else { super::super::ObservedDispatch::DesktopContinue };
+            let ticket = super::super::stage_observed_issue_with_mode(&mut store,&team.id,"continuation-worker",
+                "Inspect tests","observed-continuation",(&selected,mode),true).unwrap();
+            assert!(super::super::stage_observed_issue_with_mode(&mut store,&team.id,"continuation-worker",
+                "Inspect tests","observed-continuation",(&selected,other),true).is_err());
+            assert!(super::super::stage_observed_issue_with_mode(&mut store,&team.id,"continuation-worker",
+                "Inspect tests","observed-continuation",(&selected,mode),false).is_err());
+            let initial = super::super::headless_dispatch::initial_observed_request(&store,&ticket.id).unwrap().unwrap();
+            super::super::prepare_initial_coordinator(&mut store,&initial,false).unwrap();
+            let session = super::super::assignment_session(&store,&ticket.id).unwrap().unwrap();
+            store.message(&session,"user","Inspect tests").unwrap();
+            store.message(&session,"assistant","Inspect the tests").unwrap();
+            assert!(crate::bots::gateway::settle_native_turn(&store,&session,true).unwrap());
+            let queued = super::super::get_ticket(&store,&ticket.id).unwrap();
+            assert_eq!(queued.state,"queued");
+            let requests = super::super::headless_dispatch::pending_for_host(&store,true).unwrap();
+            assert_eq!(requests.len(),if opt_in { 1 } else { 0 });
+            if !opt_in { continue; }
+            let request = requests[0].clone();
+            assert!(request.request_key.starts_with("coordinator-next."));
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            super::super::headless_dispatch::reconcile_desktop_pending(&store).unwrap();
+            assert_eq!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap()[0].id,request.id);
+            if revoke != "none" {
+                if revoke == "off" {
+                    let off = set_mode(&store,&on.id,on.policy_revision,"off").unwrap();
+                    set_mode(&store,&on.id,off.policy_revision,"observe").unwrap();
+                } else {
+                    unlink_thread(&store,&on.id,&ticket.id,"issue:53").unwrap();
+                    link_thread(&store,&on.id,&ticket.id,"issue:53").unwrap();
+                }
+                assert!(super::super::headless_dispatch::pending_for_host(&store,true).unwrap().is_empty());
+                assert!(super::super::prepare_coordinated_worker_with_request(&mut store,&ticket.id,
+                    queued.revision,false,Some(&request)).is_err());
+                assert_eq!(super::super::get_ticket(&store,&ticket.id).unwrap().state,"queued");
+                continue;
+            }
+            let (running,_,recipient,_) = super::super::prepare_coordinated_worker_with_request(
+                &mut store,&ticket.id,queued.revision,false,Some(&request)).unwrap();
+            assert_eq!(running.state,"running");
+            assert_eq!(recipient,"continuation-worker");
+            assert!(super::super::prepare_coordinated_worker_with_request(&mut store,&ticket.id,
+                queued.revision,false,Some(&request)).is_err());
+            let worker = super::super::assignment_session(&store,&ticket.id).unwrap().unwrap();
+            assert!(super::super::read_only_policy(&store,&worker).unwrap().is_some());
+            assert!(!super::super::mandate(&store,&ticket.id).unwrap().allowed_side_effects);
+            assert!(super::super::on_run_finished(&store,&worker,true,"Worker evidence").unwrap());
+            let waiting = super::super::get_ticket(&store,&ticket.id).unwrap();
+            assert_eq!(waiting.state,"waiting_approval");
+            assert_eq!(super::super::accept(&store,&ticket.id,waiting.revision).unwrap().state,"completed");
+        }
+    }
+
+    #[test]
     fn observed_issue_coordinator_staging_requires_explicit_native_dispatch() {
         let (mut store, path) = fixture();
         store.db.execute(

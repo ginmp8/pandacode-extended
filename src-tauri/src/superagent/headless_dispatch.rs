@@ -163,21 +163,30 @@ pub(super) fn coordinator_continuation_opted_in(store: &Store, ticket_id: &str) 
 /// Called only in the original trusted manual intake transaction.
 pub(super) fn authorize_coordinator_continuation(
     store: &Store, tx: &Transaction<'_>, ticket: &Ticket, desktop_allowed: bool,
+    observed: bool,
 ) -> Result<()> {
-    let initial = initial_manual_request(store, &ticket.id)?
-        .ok_or("Coordinator continuation requires its original manual request.")?;
+    if observed && !desktop_allowed {
+        return Err("Observed continuation is Desktop-only.".into());
+    }
+    let initial = (if observed { initial_observed_request(store, &ticket.id)? }
+        else { initial_manual_request(store, &ticket.id)? })
+        .ok_or("Coordinator continuation requires its original authorized request.")?;
+    if observed { require_current_initial_source_dispatch(tx, &initial, ticket)?; }
     let changed = tx.execute(
         "INSERT INTO sa_native_coordinator_continuation(ticket_id,initial_request_id,worker_bot_id,authorization_id,desktop_allowed)
          SELECT t.id,r.id,t.worker_bot_id,m.authorization_id,?3
          FROM sa_tickets t JOIN sa_mandates m ON m.ticket_id=t.id
          JOIN sa_headless_dispatch_requests r ON r.ticket_id=t.id
          LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
-         WHERE (desktop.request_id IS NOT NULL)=?3 AND t.id=?1 AND r.id=?2 AND r.state='pending' AND r.kind='retry'
-           AND r.request_key='manual-create.initial' AND r.expected_revision=t.revision
+         LEFT JOIN sa_desktop_source_dispatch source ON source.request_id=r.id
+         WHERE (CASE WHEN ?4='source-create.initial' THEN source.request_id IS NOT NULL
+                     ELSE desktop.request_id IS NOT NULL END)=?3
+           AND t.id=?1 AND r.id=?2 AND r.state='pending' AND r.kind='retry'
+           AND r.request_key=?4 AND r.expected_revision=t.revision
            AND t.state='blocked' AND t.actor='local-user' AND m.actor=t.actor
            AND m.revoked=0 AND m.allowed_tools='[]' AND m.allowed_side_effects=0
            AND EXISTS(SELECT 1 FROM sa_audit a WHERE a.ticket_id=t.id AND a.kind='coordinator_staged')",
-        params![ticket.id,initial.id,desktop_allowed],
+        params![ticket.id,initial.id,desktop_allowed,if observed { OBSERVED_INITIAL_KEY } else { MANUAL_INITIAL_KEY }],
     ).map_err(|e| e.to_string())?;
     if changed != 1 { return Err("Coordinator continuation has no trusted initial admission.".into()); }
     Ok(())
@@ -238,24 +247,29 @@ pub(super) fn authorize_desktop_coordinator_retry(
 /// or its explicitly admitted Desktop launch retry. The first launch must
 /// remain attributable, and no Worker or WorkItem may have intervened.
 fn coordinator_continuation_key(
-    db: &rusqlite::Connection, ticket: &Ticket, new_assignment: Option<&str>,
+    tx: &Transaction<'_>, ticket: &Ticket, new_assignment: Option<&str>,
 ) -> Result<String> {
-    let origin: Option<(String,String)> = db.query_row(
-        "SELECT a.id,a.result
+    let origin: Option<(String,String,String,String)> = tx.query_row(
+        "SELECT a.id,a.result,initial.id,initial.request_key
          FROM sa_native_coordinator_continuation opt
          JOIN sa_tickets t ON t.id=opt.ticket_id AND t.worker_bot_id=opt.worker_bot_id
          JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
          JOIN sa_orchestrations o ON o.id=t.orchestration_id
          JOIN sa_headless_dispatch_requests initial ON initial.id=opt.initial_request_id AND initial.ticket_id=t.id
-         JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=initial.id
+         LEFT JOIN sa_desktop_source_dispatch source ON source.request_id=initial.id
          JOIN sa_assignments original ON original.id=initial.assignment_id AND original.ticket_id=t.id
          JOIN sa_assignments a ON a.ticket_id=t.id AND a.bot_id=o.coordinator_bot_id
          WHERE t.id=?1 AND opt.desktop_allowed=1
-           AND initial.request_key='manual-create.initial' AND initial.kind='retry' AND initial.state='admitted'
+           AND ((initial.request_key='manual-create.initial' AND desktop.request_id IS NOT NULL)
+             OR (initial.request_key='source-create.initial' AND source.request_id IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM sa_audit revoked WHERE revoked.ticket_id=t.id
+                     AND revoked.kind='source_continuation_revoked')))
+           AND initial.kind='retry' AND initial.state='admitted'
            AND original.bot_id=o.coordinator_bot_id AND original.attempt=1
            AND a.state='finished' AND length(trim(a.result))>0
            AND ((a.id=original.id AND initial.expected_revision+2=?2)
-             OR (a.attempt=2 AND original.state='failed' AND initial.expected_revision+4=?2
+             OR (initial.request_key='manual-create.initial' AND a.attempt=2 AND original.state='failed' AND initial.expected_revision+4=?2
                AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
                           AND proof.kind='coordinator_continuation_retry_authorized' AND proof.detail=a.id)
                AND EXISTS(SELECT 1 FROM sa_audit failure WHERE failure.ticket_id=t.id
@@ -268,16 +282,23 @@ fn coordinator_continuation_key(
            AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
                       AND proof.kind='coordinator_planned' AND proof.detail='queued')
            AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
-                      AND marker.kind='manual_dispatch_authorized' AND marker.detail=initial.id)
+                      AND marker.kind=CASE initial.request_key WHEN 'source-create.initial'
+                          THEN 'source_dispatch_authorized' ELSE 'manual_dispatch_authorized' END
+                      AND marker.detail=initial.id)
            AND NOT EXISTS(SELECT 1 FROM sa_work_items w WHERE w.ticket_id=t.id)
            AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
                  AND other.id<>a.id AND other.id<>original.id AND (?3 IS NULL OR other.id<>?3))
            AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sa_assignments worker
                  WHERE worker.id=?3 AND worker.ticket_id=t.id AND worker.bot_id=opt.worker_bot_id
                    AND worker.attempt=a.attempt+1 AND worker.state='running'))",
-        params![ticket.id,ticket.revision,new_assignment], |row| Ok((row.get(0)?,row.get(1)?)),
+        params![ticket.id,ticket.revision,new_assignment], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let (assignment, evidence) = origin.ok_or("Original Coordinator continuation authority changed.")?;
+    let (assignment, evidence, initial_id, initial_key) = origin.ok_or("Original Coordinator continuation authority changed.")?;
+    if initial_key == OBSERVED_INITIAL_KEY {
+        let initial = tx.query_row(&format!("{SELECT} WHERE id=?1"), [&initial_id], row)
+            .map_err(|e| e.to_string())?;
+        require_current_initial_source_dispatch(tx, &initial, ticket)?;
+    }
     if ticket.evidence.as_deref() != Some(evidence.as_str()) || super::structured_coordinator_advice(&evidence) {
         return Err("Coordinator continuation requires exact original unstructured advice.".into());
     }
@@ -1227,16 +1248,21 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
           JOIN sa_mandates m ON m.ticket_id=t.id AND m.authorization_id=opt.authorization_id
           JOIN sa_orchestrations o ON o.id=t.orchestration_id
           JOIN sa_headless_dispatch_requests r ON r.id=opt.initial_request_id AND r.ticket_id=t.id
-          JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
+          LEFT JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=r.id
+          LEFT JOIN sa_desktop_source_dispatch source ON source.request_id=r.id
           JOIN sa_assignments original ON original.id=r.assignment_id AND original.ticket_id=t.id
           JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
           JOIN sa_ticket_attempt_limits budget ON budget.ticket_id=t.id
-          WHERE opt.desktop_allowed=1 AND r.request_key='manual-create.initial'
+          WHERE opt.desktop_allowed=1
+            AND ((r.request_key='manual-create.initial' AND desktop.request_id IS NOT NULL)
+              OR (r.request_key='source-create.initial' AND source.request_id IS NOT NULL
+                  AND NOT EXISTS(SELECT 1 FROM sa_audit revoked WHERE revoked.ticket_id=t.id
+                      AND revoked.kind='source_continuation_revoked')))
             AND r.kind='retry' AND r.state='admitted'
             AND t.state='running' AND a.bot_id=o.coordinator_bot_id AND a.state='running'
             AND original.bot_id=o.coordinator_bot_id AND original.attempt=1
             AND ((a.id=original.id AND t.revision=r.expected_revision+1)
-              OR (a.attempt=2 AND original.state='failed' AND t.revision=r.expected_revision+3
+              OR (r.request_key='manual-create.initial' AND a.attempt=2 AND original.state='failed' AND t.revision=r.expected_revision+3
                 AND EXISTS(SELECT 1 FROM sa_audit proof WHERE proof.ticket_id=t.id
                            AND proof.kind='coordinator_continuation_retry_authorized' AND proof.detail=a.id)
                 AND EXISTS(SELECT 1 FROM sa_audit failure WHERE failure.ticket_id=t.id
@@ -1249,7 +1275,9 @@ fn dispatch_slots_used(db: &rusqlite::Connection, now: i64) -> Result<i64> {
             AND budget.policy_revision=t.policy_revision AND typeof(budget.max_worker_attempts)='integer'
             AND budget.max_worker_attempts BETWEEN 1 AND 4
             AND EXISTS(SELECT 1 FROM sa_audit marker WHERE marker.ticket_id=t.id
-                       AND marker.kind='manual_dispatch_authorized' AND marker.detail=r.id)
+                       AND marker.kind=CASE r.request_key WHEN 'source-create.initial'
+                           THEN 'source_dispatch_authorized' ELSE 'manual_dispatch_authorized' END
+                       AND marker.detail=r.id)
             AND NOT EXISTS(SELECT 1 FROM sa_assignments other WHERE other.ticket_id=t.id
                            AND other.id<>a.id AND other.id<>original.id)
             AND NOT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests n WHERE n.ticket_id=t.id AND n.state='pending')
@@ -1663,8 +1691,9 @@ const DESKTOP_PENDING_AUTHORITY: &str = "
               WHERE d.request_id=sa_headless_dispatch_requests.id)
     OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
         EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
-            JOIN sa_desktop_manual_dispatch desktop ON desktop.request_id=c.initial_request_id
-            WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1))";
+            WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1
+              AND (EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch desktop WHERE desktop.request_id=c.initial_request_id)
+                OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch source WHERE source.request_id=c.initial_request_id))))";
 
 /// Retire unconsumed legacy non-Desktop intents before selecting the live
 /// Desktop queue. Preserve admitted receipts and Ticket revisions; the user
@@ -1795,13 +1824,42 @@ pub(super) fn reject_initial_source_pending(
         Some((ticket, subject)) => (Some(ticket), Some(subject), "Source thread unlinked"),
         None => (None, None, "Source policy changed"),
     };
-    let predicate = "state='pending' AND request_key=?3
+    // Explicit source revocation also retires the optional no-click continuation.
+    // Keep a durable tombstone so unlink/relink cannot revive consent.
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT DISTINCT opt.ticket_id,'source_continuation_revoked',?6,?2
+         FROM sa_native_coordinator_continuation opt
+         JOIN sa_desktop_source_dispatch desktop ON desktop.request_id=opt.initial_request_id
+         JOIN sa_audit marker ON marker.ticket_id=opt.ticket_id AND marker.kind='source_dispatch_authorized'
+              AND marker.detail=opt.initial_request_id
+         JOIN sa_audit selection ON selection.ticket_id=opt.ticket_id
+         WHERE (?4 IS NULL OR opt.ticket_id=?4)
+           AND selection.kind IN ('source_issue_admitted','source_pull_admitted')
+           AND substr(selection.detail,1,length(?1)+3)=?1||' / '
+           AND (?5 IS NULL OR EXISTS(
+             SELECT 1 FROM sa_event_decisions d JOIN sa_tickets t ON t.id=opt.ticket_id
+             WHERE d.source_id=?1 AND d.subject_key=?5
+               AND selection.detail=?1||' / '||d.delivery_id||' / '||d.policy_revision||' / '||t.policy_revision))
+           AND NOT EXISTS(SELECT 1 FROM sa_audit revoked WHERE revoked.ticket_id=opt.ticket_id
+                 AND revoked.kind='source_continuation_revoked')
+           AND NOT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests consumed
+                 WHERE consumed.ticket_id=opt.ticket_id AND consumed.request_key LIKE 'coordinator-next.%'
+                   AND consumed.state='admitted')",
+        params![source_id,now,OBSERVED_INITIAL_KEY,ticket_id,subject,reason],
+    ).map_err(|e| e.to_string())?;
+    let predicate = "state='pending' AND (request_key=?3 OR request_key LIKE 'coordinator-next.%')
       AND (?4 IS NULL OR ticket_id=?4) AND EXISTS(
         SELECT 1 FROM sa_audit marker
         JOIN sa_audit selection ON selection.ticket_id=marker.ticket_id
         WHERE marker.ticket_id=sa_headless_dispatch_requests.ticket_id
           AND marker.kind='source_dispatch_authorized'
-          AND marker.detail=sa_headless_dispatch_requests.id
+          AND (marker.detail=sa_headless_dispatch_requests.id OR (
+              sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%'
+              AND EXISTS(SELECT 1 FROM sa_native_coordinator_continuation opt
+                  WHERE opt.ticket_id=marker.ticket_id AND opt.initial_request_id=marker.detail
+                    AND EXISTS(SELECT 1 FROM sa_audit revoked WHERE revoked.ticket_id=opt.ticket_id
+                        AND revoked.kind='source_continuation_revoked'))))
           AND selection.kind IN ('source_issue_admitted','source_pull_admitted')
           AND substr(selection.detail,1,length(?1)+3)=?1||' / '
           AND (?5 IS NULL OR EXISTS(

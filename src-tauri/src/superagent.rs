@@ -2824,7 +2824,7 @@ fn stage_observed_issue(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ObservedDispatch { StageOnly, Serve, Desktop, ManualServe(i64, Option<i64>, bool), ManualDesktop(i64, Option<i64>, bool) }
+enum ObservedDispatch { StageOnly, Serve, Desktop, DesktopContinue, ManualServe(i64, Option<i64>, bool), ManualDesktop(i64, Option<i64>, bool) }
 
 fn stage_observed_issue_with_mode(
     store: &mut Store, orchestration_id: &str, worker_bot_id: &str,
@@ -4495,7 +4495,7 @@ fn admit_role_with_observed_issue(
 ) -> Result<(Ticket, bool)> {
     require_desktop_execution()?;
     let (selection, dispatch_observed) = intake;
-    let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true) | ObservedDispatch::ManualServe(_, _, true));
+    let continue_after_coordinator = matches!(dispatch_observed, ObservedDispatch::ManualDesktop(_, _, true) | ObservedDispatch::ManualServe(_, _, true) | ObservedDispatch::DesktopContinue);
     let ManualAdmissionOptions { coordinate, headless_staging, selected_worker_id, expected_team_revision,
         requested_worker_attempt_limit, requested_duration_minutes } = options;
     if continue_after_coordinator && (!coordinate || selected_worker_id.is_none()) {
@@ -4526,7 +4526,7 @@ fn admit_role_with_observed_issue(
     {
         return Err("Initial manual dispatch requires explicit staging with a selected Worker.".into());
     }
-    if selection.is_none() && matches!(dispatch_observed, ObservedDispatch::Serve | ObservedDispatch::Desktop) {
+    if selection.is_none() && matches!(dispatch_observed, ObservedDispatch::Serve | ObservedDispatch::Desktop | ObservedDispatch::DesktopContinue) {
         return Err("Observed dispatch requires an authenticated source selection.".into());
     }
     if selection.is_some() && (!headless_staging || selected_worker_id.is_none()) {
@@ -4568,7 +4568,11 @@ fn admit_role_with_observed_issue(
         events::require_observed_issue_replay(&tx, &ticket.id, selection)?;
         if selection.is_some() {
             let original = match headless_dispatch::initial_observed_request(store, &ticket.id)? {
-                Some(request) if headless_dispatch::desktop_authorized(&tx, &request.id)? => ObservedDispatch::Desktop,
+                Some(request) if headless_dispatch::desktop_authorized(&tx, &request.id)? => {
+                    if headless_dispatch::coordinator_continuation_opted_in(store, &ticket.id)? {
+                        ObservedDispatch::DesktopContinue
+                    } else { ObservedDispatch::Desktop }
+                },
                 Some(_) => ObservedDispatch::Serve,
                 None => ObservedDispatch::StageOnly,
             };
@@ -4811,13 +4815,17 @@ fn admit_role_with_observed_issue(
                 matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
             if continue_after_coordinator {
                 headless_dispatch::authorize_coordinator_continuation(store, &tx, &ticket,
-                    matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)))?;
+                    matches!(dispatch_observed, ObservedDispatch::ManualDesktop(..)), false)?;
                 coordinator_capability_packet(store, &ticket)?;
             }
         }
-        ObservedDispatch::Serve | ObservedDispatch::Desktop => {
-            headless_dispatch::enqueue_initial_observed(store, &tx, &ticket,
-                dispatch_observed == ObservedDispatch::Desktop)?;
+        ObservedDispatch::Serve | ObservedDispatch::Desktop | ObservedDispatch::DesktopContinue => {
+            let desktop = matches!(dispatch_observed, ObservedDispatch::Desktop | ObservedDispatch::DesktopContinue);
+            headless_dispatch::enqueue_initial_observed(store, &tx, &ticket, desktop)?;
+            if continue_after_coordinator {
+                headless_dispatch::authorize_coordinator_continuation(store, &tx, &ticket, true, true)?;
+                coordinator_capability_packet(store, &ticket)?;
+            }
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -7713,6 +7721,8 @@ pub struct ObservedIssueDemandInput {
     coordinated: bool,
     #[serde(default)]
     authorize_dispatch: bool,
+    #[serde(default)]
+    continue_after_coordinator: bool,
 }
 
 /// Explicit desktop intake. Stage by default; optionally reserve read-only
@@ -7724,6 +7734,10 @@ pub async fn superagent_stage_observed_issue(
 ) -> Result<Ticket> {
     require_main_window(&window)?;
     let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    if input.continue_after_coordinator && (!input.authorize_dispatch || !input.coordinated) {
+        return Err("Observed Demand continuation requires explicit Coordinator-first dispatch authorization.".into());
+    }
+    if input.authorize_dispatch { require_desktop_dispatch_open(&state.shutdown)?; }
     let selection = events::ObservedIssueSelection {
         source_id: input.source_id, delivery_id: input.delivery_id,
         source_revision: input.source_revision, team_revision: input.team_revision,
@@ -7731,7 +7745,8 @@ pub async fn superagent_stage_observed_issue(
     stage_observed_issue_with_mode(
         &mut store, &input.orchestration_id, &input.worker_bot_id,
         &input.objective, &input.request_key,
-        (&selection, if input.authorize_dispatch { ObservedDispatch::Desktop } else { ObservedDispatch::StageOnly }),
+        (&selection, if input.continue_after_coordinator { ObservedDispatch::DesktopContinue }
+            else if input.authorize_dispatch { ObservedDispatch::Desktop } else { ObservedDispatch::StageOnly }),
         input.coordinated,
     )
 }

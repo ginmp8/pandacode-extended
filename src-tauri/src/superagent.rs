@@ -4398,23 +4398,145 @@ pub(crate) fn guard_run_admission(
     Ok(())
 }
 
+// The only creator of this non-clone witness is the winning durable claim.
+// The original Ticket revision and native desktop epoch are never reacquired.
+const CLAIM_NATIVE_LAUNCH: &str = "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+    SELECT t.id,'native_dispatch_claimed',a.id,?5
+    FROM sa_tickets t
+    JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
+    JOIN sa_mandates m ON m.ticket_id=t.id
+    WHERE t.id=?1 AND a.id=?2 AND a.session_id=?3 AND a.bot_id=?4
+      AND t.revision=?6 AND t.state='running' AND a.state='running'
+      AND m.revoked=0 AND m.expires_at>?5 AND m.policy_revision=t.policy_revision
+      AND NOT EXISTS (
+        SELECT 1 FROM sa_audit claimed WHERE claimed.ticket_id=t.id
+          AND claimed.kind='native_dispatch_claimed' AND claimed.detail=a.id
+      )";
+
+const VERIFY_NATIVE_LAUNCH: &str = "SELECT EXISTS(
+    SELECT 1 FROM sa_audit claimed
+    JOIN sa_tickets t ON t.id=claimed.ticket_id
+    JOIN sa_assignments a ON a.id=t.active_assignment_id AND a.ticket_id=t.id
+    JOIN sa_mandates m ON m.ticket_id=t.id
+    WHERE t.id=?1 AND a.id=?2 AND a.session_id=?3 AND claimed.id=?4
+      AND claimed.kind='native_dispatch_claimed' AND claimed.detail=a.id
+      AND t.revision=?6 AND a.bot_id=?7 AND t.state='running' AND a.state='running'
+      AND m.revoked=0 AND m.expires_at>?5 AND m.policy_revision=t.policy_revision
+)";
+
+#[derive(Debug)]
+pub(crate) struct NativeLaunchWitness {
+    ticket_id: String,
+    assignment_id: String,
+    session_id: String,
+    bot_id: String,
+    ticket_revision: i64,
+    claim_audit_id: i64,
+    epoch: crate::tray::OpenEpoch,
+}
+
+impl NativeLaunchWitness {
+    pub(crate) fn epoch(&self) -> crate::tray::OpenEpoch { self.epoch }
+
+    pub(crate) fn still_owns(&self, store: &Store, session_id: &str) -> Result<bool> {
+        if self.session_id != session_id || crate::tray::open_epoch() != Some(self.epoch) {
+            return Ok(false);
+        }
+        self.owns_durable(&store.db)
+    }
+
+    fn owns_durable(&self, db: &Connection) -> Result<bool> {
+        db.query_row(VERIFY_NATIVE_LAUNCH,
+            params![self.ticket_id,self.assignment_id,self.session_id,self.claim_audit_id,
+                storage::now(),self.ticket_revision,self.bot_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())
+    }
+}
+
+fn claim_native_launch_row(
+    db: &Connection, ticket: &Ticket, assignment: &str, session: &str, bot: &str,
+) -> Result<Option<i64>> {
+    let changed = db.execute(CLAIM_NATIVE_LAUNCH,
+        params![ticket.id,assignment,session,bot,storage::now(),ticket.revision],
+    ).map_err(|error| error.to_string())?;
+    Ok((changed == 1).then(|| db.last_insert_rowid()))
+}
+
+pub(crate) fn claim_native_launch(
+    store: &Store, ticket: &Ticket, assignment: &str, session: &str, bot: &str,
+    epoch: crate::tray::OpenEpoch,
+) -> Result<Option<NativeLaunchWitness>> {
+    if crate::tray::open_epoch() != Some(epoch) || ticket.active_assignment_id.as_deref() != Some(assignment) {
+        return Ok(None);
+    }
+    Ok(claim_native_launch_committed(store,ticket,assignment,session,bot, || {
+        crate::tray::open_epoch() == Some(epoch)
+    })?.map(|claim_audit_id| NativeLaunchWitness {
+        ticket_id: ticket.id.clone(), assignment_id: assignment.into(), session_id: session.into(),
+        bot_id: bot.into(), ticket_revision: ticket.revision, claim_audit_id, epoch,
+    }))
+}
+
+/// The dispatch fence protects assignment identity, not desktop lifetime.
+/// Stage the claim before taking the Close/Exit commit gate.
+fn claim_native_launch_committed(
+    store: &Store, ticket: &Ticket, assignment: &str, session: &str, bot: &str,
+    still_current: impl FnOnce() -> bool,
+) -> Result<Option<i64>> {
+    let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let Some(claim) = claim_native_launch_row(&tx,ticket,assignment,session,bot)? else {
+        return Ok(None);
+    };
+    Ok(crate::tray::commit_desktop_if_current(still_current, tx)?.then_some(claim))
+}
+
+/// Settle only the winner's genuine pre-registration failure. Unowned or
+/// duplicate deliveries may neither settle the Ticket nor its linked work.
+fn settle_native_delivery_failure(
+    state: &AppState, ticket: &Ticket, error: &bots::gateway::NativeDeliveryError,
+    after_settlement: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<bool> {
+    let bots::gateway::NativeDeliveryError::OwnedFailure { witness, reason } = error else {
+        return Ok(false);
+    };
+    let fence = effects::lock_shared_dispatch(&state.store)?;
+    let agents = state.agents.lock().map_err(|error| error.to_string())?;
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    if ticket.id != witness.ticket_id || ticket.revision != witness.ticket_revision
+        || ticket.active_assignment_id.as_deref() != Some(witness.assignment_id.as_str())
+        || agents.contains_key(&witness.session_id)
+        || !witness.still_owns(&store, &witness.session_id)?
+    {
+        return Ok(false);
+    }
+    let tx = stage_launch_failure(&store, &ticket.id, &witness.assignment_id,
+        ticket.revision, Some(witness.claim_audit_id), reason, &fence)?;
+    // Linked state must roll back with the Ticket if Close wins or a write fails.
+    after_settlement(&tx)?;
+    crate::tray::commit_desktop_if_current(|| {
+        crate::tray::open_epoch() == Some(witness.epoch())
+    }, tx)
+}
+
 #[cfg(test)]
 fn fail_launch(store: &Store, ticket_id: &str, reason: &str) -> Result<()> {
     let fence = effects::lock_dispatch(&store.path)?;
     let ticket = get_ticket(store, ticket_id)?;
     let assignment_id = ticket.active_assignment_id.as_deref()
         .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
-    fail_launch_locked(store, ticket_id, assignment_id, reason, &fence)
+    fail_launch_locked(store, ticket_id, assignment_id, ticket.revision, None, reason, &fence)
 }
 
 /// Bind failure settlement to the actual admitted attempt, not the current
 /// assignment of a potentially retried Ticket. Never wait holding shared Store.
+#[cfg(test)]
 fn fail_launch_from_shared_store(
     shared: &std::sync::Mutex<Store>, ticket: &Ticket, reason: &str,
 ) -> Result<()> {
     fail_launch_with_lock_observer(shared, ticket, reason, || {})
 }
 
+#[cfg(test)]
 fn fail_launch_with_lock_observer(
     shared: &std::sync::Mutex<Store>, ticket: &Ticket, reason: &str,
     before_wait: impl FnOnce(),
@@ -4433,13 +4555,23 @@ fn fail_launch_for_ticket_locked(
 ) -> Result<()> {
     let assignment_id = ticket.active_assignment_id.as_deref()
         .ok_or_else(|| "SuperAgent launch failure no longer owns an active assignment.".to_string())?;
-    fail_launch_locked(store, &ticket.id, assignment_id, reason, fence)
+    fail_launch_locked(store, &ticket.id, assignment_id, ticket.revision, None, reason, fence)
 }
 
 fn fail_launch_locked(
-    store: &Store, ticket_id: &str, expected_assignment_id: &str, reason: &str,
-    _dispatch_fence: &effects::DispatchFence,
+    store: &Store, ticket_id: &str, expected_assignment_id: &str,
+    expected_revision: i64, claim_audit_id: Option<i64>, reason: &str,
+    dispatch_fence: &effects::DispatchFence,
 ) -> Result<()> {
+    stage_launch_failure(store, ticket_id, expected_assignment_id, expected_revision,
+        claim_audit_id, reason, dispatch_fence)?.commit().map_err(|e| e.to_string())
+}
+
+fn stage_launch_failure<'a>(
+    store: &'a Store, ticket_id: &str, expected_assignment_id: &str,
+    expected_revision: i64, claim_audit_id: Option<i64>, reason: &str,
+    _dispatch_fence: &effects::DispatchFence,
+) -> Result<rusqlite::Transaction<'a>> {
     // A failed gateway launch must release the worker lease, change the ticket
     // and retain its audit receipt atomically. An audit/storage failure cannot
     // leave a partially failed assignment or silently permit a second worker.
@@ -4449,8 +4581,14 @@ fn fail_launch_locked(
     let assignment = tx.execute(
         "UPDATE sa_assignments SET state='failed',updated_at=?2,result=?3
          WHERE id=(SELECT active_assignment_id FROM sa_tickets
-                   WHERE id=?1 AND state='running') AND state='running' AND id=?4",
-        params![ticket_id, now, &detail, expected_assignment_id],
+                   WHERE id=?1 AND state='running' AND revision=?5)
+           AND state='running' AND id=?4
+           AND ((?6 IS NULL AND NOT EXISTS(
+                SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='native_dispatch_claimed' AND detail=?4))
+             OR (?6 IS NOT NULL AND EXISTS(
+                SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='native_dispatch_claimed'
+                    AND detail=?4 AND id=?6)))",
+        params![ticket_id, now, &detail, expected_assignment_id, expected_revision, claim_audit_id],
     ).map_err(|e| e.to_string())?;
     if assignment != 1 {
         return Err("SuperAgent launch failure no longer owns an active assignment.".into());
@@ -4458,8 +4596,8 @@ fn fail_launch_locked(
     let ticket = tx.execute(
         "UPDATE sa_tickets SET state='blocked',active_assignment_id=NULL,
          revision=revision+1,updated_at=?2
-         WHERE id=?1 AND state='running' AND active_assignment_id IS NOT NULL",
-        params![ticket_id, now],
+         WHERE id=?1 AND state='running' AND active_assignment_id=?3 AND revision=?4",
+        params![ticket_id, now, expected_assignment_id, expected_revision],
     ).map_err(|e| e.to_string())?;
     if ticket != 1 {
         return Err("SuperAgent ticket changed before launch failure settlement.".into());
@@ -4474,7 +4612,7 @@ fn fail_launch_locked(
          VALUES(?1,'launch_failed',?2,?3)",
         params![ticket_id, &detail, now],
     ).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    Ok(tx)
 }
 
 /// An attributed native file-write trace is stronger than a model response.
@@ -5701,20 +5839,25 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
     orchestration_id: String, objective: String, request_key: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     if crate::feature_controls::get().bots_paused {
         return Err("Bots are paused; no SuperAgent dispatch is allowed.".into());
     }
     let (ticket, launch, worker_id) = {
+        let _fence = effects::lock_shared_dispatch(&state.store)?;
         let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) {
+            return Err("SuperAgent desktop admission changed before reservation.".into());
+        }
         let cfg=configuration(&store,&orchestration_id)?;
         let busy=active_manual_conflict(&store,&active,&cfg.worker_bot_id,&cfg.project_id)?;
         let (ticket,launch)=admit(&mut store,&orchestration_id,&objective,&request_key,busy)?;
         (ticket,launch,cfg.worker_bot_id)
     };
     if !launch { return Ok(ticket); }
-    let delivered=bots::gateway::deliver(
+    let delivered=bots::gateway::deliver_superagent(
         &app,
         bots::gateway::Inbound {
             bot_id: worker_id,
@@ -5727,9 +5870,10 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
             image_ids: None,
             moodboard_ids: None,
         },
+        &ticket, epoch,
     ).await;
     if let Err(error) = delivered {
-        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
+        let _ = settle_native_delivery_failure(&state, &ticket, &error, |_| Ok(()));
         return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -6050,13 +6194,18 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
     orchestration_id: String, objective: String, request_key: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     if crate::feature_controls::get().bots_paused {
         return Err("Bots are paused; coordinated dispatch is denied.".into());
     }
     let (ticket,launch,coordinator_id,capability_context) = {
+        let _fence = effects::lock_shared_dispatch(&state.store)?;
         let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) {
+            return Err("SuperAgent desktop admission changed before reservation.".into());
+        }
         let cfg = configuration(&store, &orchestration_id)?;
         let busy = active_manual_conflict(&store,&active,&cfg.coordinator_bot_id,&cfg.project_id)?;
         let (ticket,launch) = admit_role(&mut store,&orchestration_id,&objective,&request_key,busy,true)?;
@@ -6065,7 +6214,7 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
         (ticket,launch,cfg.coordinator_bot_id,capability_context)
     };
     if !launch { return Ok(ticket); }
-    let delivered = bots::gateway::deliver(&app,bots::gateway::Inbound {
+    let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: coordinator_id,
         channel_id: CHANNEL.into(),
         thread: ticket.id.clone(),
@@ -6073,9 +6222,9 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
         sender_name: "Manual coordination".into(),
         text: format!("{}{}", initial_manual_packet(&ticket, true), capability_context),
         trusted: true, image_ids: None, moodboard_ids: None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error) = delivered {
-        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
+        let _ = settle_native_delivery_failure(&state, &ticket, &error, |_| Ok(()));
         return Err(format!("Coordinator dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e|e.to_string())?;
@@ -6087,17 +6236,22 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
     app: tauri::AppHandle, state: State<'_, AppState>, ticket_id: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,plan) = {
+        let _fence = effects::lock_shared_dispatch(&state.store)?;
         let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) {
+            return Err("SuperAgent desktop admission changed before reservation.".into());
+        }
         let worker = ticket_worker(&store,&ticket_id)?;
         let ticket = get_ticket(&store, &ticket_id)?;
         let cfg = configuration(&store, &ticket.orchestration_id)?;
         let busy = active_manual_conflict(&store, &active, &worker, &cfg.project_id)?;
         prepare_coordinated_worker(&mut store,&ticket_id,busy)?
     };
-    let delivered = bots::gateway::deliver(&app,bots::gateway::Inbound {
+    let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id, channel_id: CHANNEL.into(), thread,
         sender_id: "local-user".into(), sender_name: "Manual delegated task".into(),
         text: format!(
@@ -6105,9 +6259,9 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
             ticket.id,ticket.objective,plan,
         ),
         trusted: true, image_ids: None, moodboard_ids: None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error) = delivered {
-        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
+        let _ = settle_native_delivery_failure(&state, &ticket, &error, |_| Ok(()));
         return Err(format!("Worker dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e|e.to_string())?;
@@ -6154,14 +6308,19 @@ pub async fn superagent_dispatch_worker_with_write_grant(
     allowed_paths: Vec<String>,
 ) -> Result<WorkerWriteDispatch> {
     require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     write_grants::validate_paths(&allowed_paths)?;
     if !confirm_worker_write_scope(&window,&ticket_id,&allowed_paths).await {
         return Err("Worker file-write authorization was not confirmed by the local user.".into());
     }
     let (ticket,thread,worker_id,plan) = {
+        let _fence = effects::lock_shared_dispatch(&state.store)?;
         let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) {
+            return Err("SuperAgent desktop admission changed before reservation.".into());
+        }
         let worker = ticket_worker(&store,&ticket_id)?;
         let busy = active.iter().any(|sid| bots::owner_of(&store,sid).ok().flatten()
             .is_some_and(|(bot,_)|bot.id==worker));
@@ -6170,7 +6329,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
         )?
     };
     let authorized = allowed_paths.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n");
-    let delivered = bots::gateway::deliver(&app,bots::gateway::Inbound {
+    let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id,
         channel_id: CHANNEL.into(),
         thread,
@@ -6183,9 +6342,9 @@ pub async fn superagent_dispatch_worker_with_write_grant(
         trusted: true,
         image_ids: None,
         moodboard_ids: None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error) = delivered {
-        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
+        let _ = settle_native_delivery_failure(&state, &ticket, &error, |_| Ok(()));
         return Err(format!("Scoped worker dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -6237,10 +6396,12 @@ fn desktop_retry_with_lock_observer(
     shared: &std::sync::Mutex<Store>, ticket_id: &str,
     active_sessions: impl FnOnce() -> Result<Vec<String>>,
     before_wait: impl FnOnce(),
+    still_current: impl FnOnce() -> bool,
 ) -> Result<(Ticket, String, String, String)> {
     let fence = desktop_manual_fence(shared, before_wait)?;
     let active = active_sessions()?;
     let mut store = shared.lock().map_err(|e| e.to_string())?;
+    if !still_current() { return Err("SuperAgent desktop admission changed before retry.".into()); }
     let bot_id = ticket_worker(&store, ticket_id)?;
     let ticket = get_ticket(&store, ticket_id)?;
     let cfg = configuration(&store, &ticket.orchestration_id)?;
@@ -6273,12 +6434,14 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
     app: tauri::AppHandle, state: State<'_,AppState>, ticket_id: String,
 ) -> Result<Ticket> {
     require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,mode) = desktop_retry_with_lock_observer(
         &state.store, &ticket_id,
         || Ok(state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect()),
         || {},
+        || crate::tray::open_epoch() == Some(epoch),
     )?;
-    let delivered=bots::gateway::deliver(&app,bots::gateway::Inbound {
+    let delivered=bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id,
         channel_id: CHANNEL.into(),
         thread,
@@ -6288,9 +6451,9 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
         trusted: true,
         image_ids: None,
         moodboard_ids: None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error)=delivered {
-        let _ = fail_launch_from_shared_store(&state.store, &ticket, &error);
+        let _ = settle_native_delivery_failure(&state, &ticket, &error, |_| Ok(()));
         return Err(format!("Retry dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store=state.store.lock().map_err(|e|e.to_string())?;
@@ -6840,7 +7003,7 @@ mod tests {
                 match action {
                     "accept" => desktop_accept_with_lock_observer(&command_store, &command_id, revision, observer).map(|_| ()),
                     "reject" => desktop_reject_with_lock_observer(&command_store, &command_id, revision, "Needs changes", observer).map(|_| ()),
-                    _ => desktop_retry_with_lock_observer(&command_store, &command_id, || Ok(Vec::new()), observer).map(|_| ()),
+                    _ => desktop_retry_with_lock_observer(&command_store, &command_id, || Ok(Vec::new()), observer, || true).map(|_| ()),
                 }
             });
             let observed_wait = waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok();
@@ -10290,6 +10453,130 @@ mod tests {
              VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
             params![id,storage::now()],
         ).unwrap();
+    }
+
+    #[test]
+    fn native_launch_claim_rejects_loser_and_only_owner_can_settle_failure() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store,&config.id,"Exact native claimant","claim-owner",false).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.as_deref().unwrap();
+        let session = assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let claim = claim_native_launch_row(&store.db,&ticket,assignment,&session,"worker").unwrap().unwrap();
+        assert!(claim_native_launch_row(&store.db,&ticket,assignment,&session,"worker").unwrap().is_none());
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        assert!(fail_launch_locked(&store,&ticket.id,assignment,ticket.revision,None,"Unowned failure",&fence).is_err());
+        assert!(fail_launch_locked(&store,&ticket.id,assignment,ticket.revision,Some(claim+1),"Wrong claimant",&fence).is_err());
+        let still_running = get_ticket(&store,&ticket.id).unwrap();
+        assert_eq!(still_running.state,"running");
+        assert_eq!(still_running.revision,ticket.revision);
+        assert_eq!(still_running.active_assignment_id,ticket.active_assignment_id);
+        assert_eq!(history(&store,&ticket.id,20).unwrap().iter().filter(|entry| entry.kind=="launch_failed").count(),0);
+        fail_launch_locked(&store,&ticket.id,assignment,ticket.revision,Some(claim),"Exact owner failed",&fence).unwrap();
+        assert!(fail_launch_locked(&store,&ticket.id,assignment,ticket.revision,Some(claim),"Replay",&fence).is_err());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"blocked");
+        assert_eq!(history(&store,&ticket.id,20).unwrap().iter().filter(|entry| entry.kind=="launch_failed").count(),1);
+    }
+
+    #[test]
+    fn native_launch_claim_and_owned_failure_rollback_when_desktop_epoch_is_stale() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store,&config.id,"Epoch-fenced claim","claim-epoch",false).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.as_deref().unwrap();
+        let session = assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let fence = effects::lock_dispatch(&store.path).unwrap();
+        // False models Close winning at the real commit gate after staging.
+        assert!(claim_native_launch_committed(&store,&ticket,assignment,&session,"worker",|| false).unwrap().is_none());
+        assert!(!history(&store,&ticket.id,20).unwrap().iter().any(|entry| entry.kind=="native_dispatch_claimed"));
+        let claim = claim_native_launch_committed(&store,&ticket,assignment,&session,"worker",|| true).unwrap().unwrap();
+        store.db.execute_batch("CREATE TEMP TABLE claim_link(state TEXT); INSERT INTO claim_link VALUES('running');").unwrap();
+        let tx = stage_launch_failure(&store,&ticket.id,assignment,ticket.revision,Some(claim),"Old epoch",&fence).unwrap();
+        tx.execute("UPDATE claim_link SET state='blocked'",[]).unwrap();
+        assert!(!crate::tray::commit_desktop_if_current(|| false, tx).unwrap());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"running");
+        assert_eq!(store.db.query_row("SELECT state FROM claim_link",[],|row| row.get::<_,String>(0)).unwrap(),"running");
+        assert!(!history(&store,&ticket.id,20).unwrap().iter().any(|entry| entry.kind=="launch_failed"));
+        let tx = stage_launch_failure(&store,&ticket.id,assignment,ticket.revision,Some(claim),"Current epoch",&fence).unwrap();
+        tx.execute("UPDATE claim_link SET state='blocked'",[]).unwrap();
+        assert!(crate::tray::commit_desktop_if_current(|| true, tx).unwrap());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"blocked");
+        assert_eq!(store.db.query_row("SELECT state FROM claim_link",[],|row| row.get::<_,String>(0)).unwrap(),"blocked");
+        assert_eq!(history(&store,&ticket.id,20).unwrap().iter().filter(|entry| entry.kind=="launch_failed").count(),1);
+    }
+
+    #[test]
+    fn native_assignment_cannot_configure_ambient_architect_team() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store,&config.id,"Native assignment team boundary","claim-team",false).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let ordinary = store.create_session("project","codex","default","plan").unwrap().id;
+        let team = crate::architect::TeamConfig {
+            auto:true, roster_only:false, name:None, workers:Vec::new(), catalog:Vec::new(),
+            max_parallel:0, max_rounds:0, max_assignments:0, workspace:"shared".into(),
+            summary_limit:0, lead_guidance:None, council:None,
+        };
+        let state = crate::architect::test_app_state(store);
+        let result = crate::architect::configure_state(&state,&session,Some(team.clone()),None,None);
+        assert!(matches!(result, Err(ref reason) if reason.contains("Native assignments cannot configure")));
+        assert!(crate::architect::configure_state(&state,&ordinary,Some(team),None,None).unwrap().is_some());
+        let store = state.store.lock().unwrap();
+        assert!(crate::architect::load(&store,&session).unwrap().is_none());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"running");
+    }
+
+    #[test]
+    fn native_launch_sqlite_contenders_preserve_winner_settlement() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store,&config.id,"Concurrent native claimant","claim-concurrent",false).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.clone().unwrap();
+        let session = assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles = (0..2).map(|_| {
+            let path = store.path.clone();
+            let ticket = ticket.clone();
+            let assignment = assignment.clone();
+            let session = session.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let db = Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let claim = claim_native_launch_row(&db,&ticket,&assignment,&session,"worker").unwrap();
+                if claim.is_some() {
+                    // Inert physical child; this exercises durable contender
+                    // ownership, not the provider's process group or Tauri UI.
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .arg("--help").output().unwrap();
+                    assert!(output.status.success());
+                    assert!(!output.stdout.is_empty());
+                }
+                claim
+            })
+        }).collect::<Vec<_>>();
+        let claims = handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>();
+        assert_eq!(claims.iter().flatten().count(),1);
+        {
+            let fence = effects::lock_dispatch(&store.path).unwrap();
+            assert!(fail_launch_locked(&store,&ticket.id,&assignment,ticket.revision,None,"Loser refused",&fence).is_err());
+        }
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"running");
+        assert!(crate::message_queue::list(&store,Some(&session)).unwrap().is_empty());
+        assert_eq!(history(&store,&ticket.id,20).unwrap().iter().filter(|entry| entry.kind=="launch_failed").count(),0);
+        let reopened = Connection::open(&store.path).unwrap();
+        assert!(claim_native_launch_row(&reopened,&ticket,&assignment,&session,"worker").unwrap().is_none());
+        drop(reopened);
+        assert!(on_run_finished(&store,&session,true,"Worker evidence").unwrap());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"waiting_approval");
+        assert!(!on_run_finished(&store,&session,true,"Duplicate callback").unwrap());
     }
 
     #[test]

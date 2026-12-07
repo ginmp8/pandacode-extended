@@ -1617,6 +1617,7 @@ struct RunAdmission<'a> {
     /// Captured before asynchronous launch preparation, never reacquired
     /// after closing and reopening the workspace.
     observed_desktop: Option<crate::tray::OpenEpoch>,
+    native_claim: Option<&'a superagent::NativeLaunchWitness>,
 }
 
 struct PreparedRun {
@@ -1677,6 +1678,14 @@ fn prepare_task_run_in_project(
     let team_maintenance = admission.team.is_none()
         && admission.command.as_ref().is_some_and(PreparedCommand::runs_bare_on_team);
     let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;
+    if native_assignment != admission.native_claim.is_some() {
+        return Err("Native assignment registration requires its exact launch claim.".into());
+    }
+    if !admission.native_claim.map(|claim| claim.still_owns(&store,&session_id))
+        .transpose()?.unwrap_or(true)
+    {
+        return Err("Native assignment launch claim is stale.".into());
+    }
     let native_council = if let Some(admission) = admission.team.as_ref() {
         architect::load(&store, &admission.parent)?.is_some_and(|team| team.superagent_review.is_some())
     } else if team_maintenance {
@@ -1900,13 +1909,16 @@ fn prepare_task_run_in_project(
     if let Some(run) = native_desktop {
         // We already hold Agents. Commit only the in-memory registration
         // under the original OpenEpoch; do not hold the gate across SQLite.
+        let claim_current = admission.native_claim.is_none_or(|claim| {
+            claim.still_owns(&store,&session_id).unwrap_or(false)
+        });
         let registered = crate::tray::with_open_epoch(|open| {
-            if open != Some(run.epoch) { return false; }
+            if !claim_current || open != Some(run.epoch) { return false; }
             agents.insert(session_id.clone(), agent);
             true
         });
         if !registered {
-            let error = restore("PandaCode workspace closed before SuperAgent registration.".into());
+            let error = restore("PandaCode workspace closed or native claim changed before SuperAgent registration.".into());
             if let Err(cleanup) = store.finish_task_operation(
                 &session_id, false, true, restore_stage.as_deref(),
             ) {
@@ -2001,6 +2013,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
         None,
         None,
         OperationAdmission {
+            native_claim: None,
             expected_project: None,
             goal: None,
             team: None,
@@ -2028,6 +2041,7 @@ pub(crate) async fn launch_app_turn(
         None,
         None,
         OperationAdmission {
+            native_claim: None,
             expected_project: None,
             goal: None,
             team: None,
@@ -2069,6 +2083,28 @@ async fn launch_task_in_project(
     .await
 }
 
+async fn launch_native_superagent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    expected_project: String,
+    claim: &superagent::NativeLaunchWitness,
+) -> Result<()> {
+    launch_operation_admitted(
+        app,state,session_id,Some(text),None,
+        OperationAdmission {
+            expected_project: Some(expected_project),
+            goal: None,
+            team: None,
+            cloud_attach: false,
+            kind: None,
+            command: None,
+            native_claim: Some(claim),
+        },
+    ).await
+}
+
 async fn launch_operation(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2085,6 +2121,7 @@ async fn launch_operation(
         text,
         image_ids,
         OperationAdmission {
+            native_claim: None,
             expected_project,
             goal,
             team: None,
@@ -2111,6 +2148,7 @@ pub(crate) fn launch_team_task<'a>(
         Some(text),
         image_ids,
         OperationAdmission {
+            native_claim: None,
             expected_project: None,
             goal: None,
             team: Some(admission),
@@ -2138,6 +2176,7 @@ pub(crate) fn launch_team_maintenance<'a>(
         Some(text),
         image_ids,
         OperationAdmission {
+            native_claim: None,
             expected_project,
             goal: None,
             team: None,
@@ -2148,7 +2187,7 @@ pub(crate) fn launch_team_maintenance<'a>(
     ))
 }
 
-struct OperationAdmission {
+struct OperationAdmission<'a> {
     expected_project: Option<String>,
     goal: Option<task_controls::GoalLaunch>,
     team: Option<architect::Admission>,
@@ -2156,6 +2195,7 @@ struct OperationAdmission {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// Already resolved by the caller, so it is not looked up again.
     command: Option<PreparedCommand>,
+    native_claim: Option<&'a superagent::NativeLaunchWitness>,
 }
 
 async fn launch_operation_admitted(
@@ -2164,7 +2204,7 @@ async fn launch_operation_admitted(
     session_id: String,
     text: Option<String>,
     image_ids: Option<Vec<String>>,
-    admission: OperationAdmission,
+    admission: OperationAdmission<'_>,
 ) -> Result<()> {
     let OperationAdmission {
         expected_project,
@@ -2173,11 +2213,29 @@ async fn launch_operation_admitted(
         cloud_attach,
         kind,
         command: prepared,
+        native_claim,
     } = admission;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
-    let observed_desktop = crate::tray::open_epoch();
+    // Reject unowned native direct/maintenance requests before asynchronous
+    // command resolution can remember or materialize any Skills. Recheck the
+    // exact claim under Agents + Store again at final registration.
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if superagent::has_task_assignment_history(&store, &session_id)? != native_claim.is_some() {
+            return Err("policy_unsupported: Native assignment requires its exact launch claim.".into());
+        }
+        if !native_claim.map(|claim| claim.still_owns(&store,&session_id))
+            .transpose()?.unwrap_or(true)
+        {
+            return Err("Native assignment launch claim is stale.".into());
+        }
+    }
+    let observed_desktop = match native_claim {
+        Some(claim) => Some(claim.epoch()),
+        None => crate::tray::open_epoch(),
+    };
     let command = if prepared.is_some() {
         prepared
     } else if goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
@@ -2246,6 +2304,7 @@ async fn launch_operation_admitted(
             cloud_attach,
             kind,
             observed_desktop,
+            native_claim,
         },
     )?;
     if !cloud_attach && turn_message_id > 0 && (!attachment_ids.is_empty() || attachment_text.contains("(moodboard ID: ")) {

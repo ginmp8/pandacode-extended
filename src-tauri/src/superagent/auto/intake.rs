@@ -182,7 +182,8 @@ fn mark_blocked(store:&Store,item:&PendingIssue,reason:&str)->Result<()> {
     Ok(())
 }
 
-async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
+async fn admit(app:&tauri::AppHandle,item:PendingIssue,epoch:crate::tray::OpenEpoch)->Result<bool> {
+    if crate::tray::open_epoch() != Some(epoch) { return Ok(false); }
     let pinned={
         let state=app.state::<AppState>();
         let store=state.store.lock().map_err(|e|e.to_string())?;
@@ -227,6 +228,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
         let agents=state.agents.lock().map_err(|e|e.to_string())?;
         let active=agents.keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) { return Ok(false); }
         let src=events::source(&store,&item.source_id)?;
         if src.policy_revision!=item.source_revision || src.repository!=item.repository ||
             active_grant(&store,&src,storage::now())?.is_none() ||
@@ -293,7 +295,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
             initial_paths.join(", "),
         )
     };
-    let delivery=bots::gateway::deliver(app,bots::gateway::Inbound {
+    let delivery=bots::gateway::deliver_superagent(app,bots::gateway::Inbound {
         bot_id:coordinator_id,
         channel_id:superagent::CHANNEL.into(),
         thread:ticket.id.clone(),
@@ -312,25 +314,24 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue)->Result<bool> {
         // GitHub issue prose. The issue payload remains explicitly untrusted
         // and never reaches native authorization as a tool grant.
         trusted:true,image_ids:None,moodboard_ids:None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error)=delivery {
         let state=app.state::<AppState>();
-        let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
-        let store=state.store.lock().map_err(|e|e.to_string())?;
-        if superagent::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence).is_ok() {
-            let _=store.db.execute(
+        let _ = superagent::settle_native_delivery_failure(&state,&ticket,&error, |db| {
+            db.execute(
                 "UPDATE sa_auto_intake SET state='blocked',
                  reason='Native coordinator dispatch failed',updated_at=?2
                  WHERE ticket_id=?1 AND state='admitted'",
                 params![ticket.id,storage::now()],
-            );
-        }
-        return Err(error);
+            ).map(|_| ()).map_err(|error| error.to_string())
+        })?;
+        return Err(error.to_string());
     }
     Ok(true)
 }
 
 pub(crate) async fn tick(app:&tauri::AppHandle)->Result<usize> {
+    let Some(epoch) = crate::tray::open_epoch() else { return Ok(0) };
     if crate::feature_controls::get().bots_paused {return Ok(0)}
     let sources={
         let state=app.state::<AppState>();
@@ -349,7 +350,8 @@ pub(crate) async fn tick(app:&tauri::AppHandle)->Result<usize> {
     };
     let mut launched=0;
     for item in candidates.into_iter().take(MAX_ADMISSIONS_PER_TICK) {
-        match admit(app,item).await {
+        if crate::tray::open_epoch() != Some(epoch) { break; }
+        match admit(app,item,epoch).await {
             Ok(true)=>launched+=1,
             Ok(false)=>{},
             Err(error)=>eprintln!("SuperAgent bounded GitHub Auto admission: {error}"),

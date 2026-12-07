@@ -669,6 +669,7 @@ pub async fn superagent_start_demand(
     allowed_paths:Option<Vec<String>>,allowed_test:Option<String>,
 )->Result<super::Ticket> {
     super::require_main_window(&window)?;
+    let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let app=window.app_handle().clone();
     if crate::feature_controls::get().bots_paused {
         return Err("Bots are globally paused; Demand admission denied.".into());
@@ -763,6 +764,9 @@ pub async fn superagent_start_demand(
         let active=state.agents.lock().map_err(|error|error.to_string())?
             .keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|error|error.to_string())?;
+        if crate::tray::open_epoch() != Some(epoch) {
+            return Err("SuperAgent desktop admission changed before reservation.".into());
+        }
         let config=configuration(&store,&orchestration_id)?;
         if let Some((team_version,policy_revision,project_id))=&initial {
             if config.team_version!=*team_version ||
@@ -834,7 +838,7 @@ pub async fn superagent_start_demand(
         (ticket,launch,config.coordinator_bot_id,config.worker_bot_ids,capabilities)
     };
     if !launch {return Ok(ticket)}
-    let delivered=bots::gateway::deliver(&app,bots::gateway::Inbound{
+    let delivered=bots::gateway::deliver_superagent(&app,bots::gateway::Inbound{
         bot_id:coordinator_id,
         channel_id:super::CHANNEL.into(),
         thread:ticket.id.clone(),
@@ -842,9 +846,9 @@ pub async fn superagent_start_demand(
         sender_name:"Authorized Team Demand".into(),
         text:coordinator_demand_prompt(&ticket.id,&ticket.objective,&workers,&paths,&capabilities),
         trusted:true,image_ids:None,moodboard_ids:None,
-    }).await;
+    }, &ticket, epoch).await;
     if let Err(error)=delivered {
-        let _=super::fail_launch_from_shared_store(&state.store,&ticket,&error);
+        let _=super::settle_native_delivery_failure(&state,&ticket,&error, |_| Ok(()));
         return Err(format!("Coordinator launch failed; Demand {} remains inspectable: {error}",ticket.id));
     }
     let store=state.store.lock().map_err(|error|error.to_string())?;

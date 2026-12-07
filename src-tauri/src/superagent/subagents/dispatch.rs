@@ -213,7 +213,8 @@ fn reconcile(store:&Store)->Result<()> {
     Ok(())
 }
 
-pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
+pub(crate) async fn advance(app:&tauri::AppHandle,epoch:crate::tray::OpenEpoch)->Result<usize> {
+    if crate::tray::open_epoch() != Some(epoch) { return Ok(0); }
     if crate::feature_controls::get().bots_paused{return Ok(0)}
     let candidates={
         let state=app.state::<AppState>();
@@ -230,6 +231,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
             let agents=state.agents.lock().map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
+            if crate::tray::open_epoch() != Some(epoch) { return Ok(admitted); }
             let pending:bool=store.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sa_subagent_nodes
                  WHERE id=?1 AND state='pending' AND child_ticket_id IS NULL)",
@@ -292,7 +294,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
             lineage_active(&store,&child.id)?
         };
         if !allowed {continue}
-        let result=bots::gateway::deliver(app,bots::gateway::Inbound{
+        let result=bots::gateway::deliver_superagent(app,bots::gateway::Inbound{
             bot_id:item.worker.clone(),
             channel_id:super::super::CHANNEL.into(),
             thread:child.id.clone(),
@@ -310,19 +312,17 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
                 item.root,item.parent,item.depth,item.key,item.objective,
             ),
             trusted:true,image_ids:None,moodboard_ids:None,
-        }).await;
+        }, &child, epoch).await;
         if let Err(error)=result {
             let state=app.state::<AppState>();
-            let fence=super::super::effects::lock_shared_dispatch(&state.store)?;
-            let store=state.store.lock().map_err(|e|e.to_string())?;
-            if super::super::fail_launch_for_ticket_locked(&store,&child,&error,&fence).is_ok() {
-                let _=store.db.execute(
+            let _ = super::super::settle_native_delivery_failure(&state,&child,&error, |db| {
+                db.execute(
                     "UPDATE sa_subagent_nodes SET state='blocked',
                      reason='Native descendant dispatch failed',updated_at=?2
-                     WHERE id=?1 AND state='running'",
-                    params![item.id,storage::now()],
-                );
-            };
+                     WHERE id=?1 AND child_ticket_id=?3 AND state='running'",
+                    params![item.id,storage::now(),child.id],
+                ).map(|_| ()).map_err(|error| error.to_string())
+            })?;
         } else {admitted+=1}
     }
     Ok(admitted)

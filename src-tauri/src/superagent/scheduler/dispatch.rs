@@ -498,6 +498,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
             let agents=state.agents.lock().map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
+            if crate::tray::open_epoch() != Some(epoch) { return Ok(progressed); }
             let pending:bool=store.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sa_work_items work
                   WHERE work.id=?1 AND work.ticket_id=?2
@@ -597,7 +598,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
         } else {
             "Read-only authorized scope. No file, shell, MCP or GitHub write effects are permitted.".into()
         };
-        let result=bots::gateway::deliver(app,bots::gateway::Inbound {
+        let result=bots::gateway::deliver_superagent(app,bots::gateway::Inbound {
             bot_id:item.worker.clone(),
             channel_id:superagent::CHANNEL.into(),
             thread:child.id.clone(),
@@ -609,24 +610,22 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
                 item.root,item.key,item.objective,worker_instructions,
             ),
             trusted:true,image_ids:None,moodboard_ids:None,
-        }).await;
+        }, &child, epoch).await;
         if let Err(error)=result {
             let state=app.state::<AppState>();
-            let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
-            let store=state.store.lock().map_err(|e|e.to_string())?;
-            if superagent::fail_launch_for_ticket_locked(&store,&child,&error,&fence).is_ok() {
-                let _=store.db.execute(
+            let _ = superagent::settle_native_delivery_failure(&state,&child,&error, |db| {
+                db.execute(
                     "UPDATE sa_work_items SET state='blocked',
                       last_reason='Native Worker delivery failed',updated_at=?2
-                     WHERE id=?1 AND state='running'",
-                    params![item.id,storage::now()],
-                );
-            }
+                     WHERE id=?1 AND child_ticket_id=?3 AND state='running'",
+                    params![item.id,storage::now(),child.id],
+                ).map(|_| ()).map_err(|error| error.to_string())
+            })?;
         } else {progressed+=1;}
     }
     // The same native scheduler advances worker-created descendants only
     // after their parent released the protected checkout/Assignment.
-    let nested=superagent::subagents::advance(app).await?;
+    let nested=superagent::subagents::advance(app,epoch).await?;
     // Never borrow ordinary turn-end test privileges for SuperAgent.
     let tested=test_runner::advance(app,epoch).await?;
     Ok(progressed+nested+tested)

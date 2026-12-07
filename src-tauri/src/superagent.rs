@@ -10564,7 +10564,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code() {
-        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true)] {
+        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true), ("late-identity", 0, false)] {
             let mut store=fixture();
             let root=std::env::temp_dir().join(format!("sa-scoped-test-{}-{}",case,storage::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -10633,7 +10633,37 @@ mod tests {
             let finished=get_ticket(&store,&ticket.id).unwrap();
             assert_eq!(finished.state,if exit==0 && !conflict {"waiting_approval"} else {"blocked"});
             if exit==0 && !conflict {
-                assert!(accept(&store,&ticket.id,finished.revision).is_ok());
+                // A same-code identity contradiction can arrive after the
+                // assignment settles, when the active write authority is gone.
+                let late_conflict=|id:&str| {
+                    let mut event=crate::event(&worker,"tool","Command");
+                    event.tool=Some(crate::providers::ToolActivity{
+                        id:id.into(),name:"Command".into(),status:"completed".into(),
+                        input:format!("npm test\nWorking directory: {}",cwd.display()),
+                        output:"controlled fixture output".into(),write_paths:Some(vec![]),
+                    });
+                    event.data=Some(serde_json::json!({
+                        "nativeScopedTestCommand":"npm test","nativeScopedTestCwd":cwd.to_string_lossy(),
+                        "nativeCommandExitCode":0,"nativeScopedTestConflict":true,
+                    }));
+                    crate::save_agent_activity(&store,&assistant,&mut event,None).unwrap();
+                };
+                // Another tool ID cannot invalidate this receipt.
+                late_conflict("unrelated-tool");
+                assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+                if case=="late-identity" {
+                    late_conflict("actual");
+                    late_conflict("actual");
+                    assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+                    let summary=scoped_write::summary(&store,&ticket.id).unwrap().unwrap();
+                    let test=summary.test.unwrap();
+                    assert_eq!(test.state,"invalidated");
+                    assert_eq!(test.exit_code,Some(0));
+                    assert!(accept(&store,&ticket.id,finished.revision).is_err());
+                    assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"waiting_approval");
+                } else {
+                    assert!(accept(&store,&ticket.id,finished.revision).is_ok());
+                }
             }
             std::fs::remove_dir_all(root).unwrap();
         }

@@ -1178,6 +1178,25 @@ fn native_command_outcome(
     ).map_err(|error| error.to_string())?;
     let prior = raw.map(|raw| serde_json::from_str::<NativeCommandOutcome>(&raw)
         .unwrap_or(NativeCommandOutcome::Conflict));
+    // An exact scoped-test identity contradiction is itself conflicting
+    // native evidence, even if the exit code and output happen to agree.
+    // Persist it in the same tool row, not only via active-assignment
+    // observers: a late frame may arrive after the Worker has settled.
+    if let Some(command) = activity.data.as_ref()
+        .filter(|data| data["nativeScopedTestConflict"].as_bool() == Some(true))
+        .and_then(|data| data["nativeScopedTestCommand"].as_str())
+    {
+        let bound: bool = db.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_scoped_creation_tests t
+             JOIN sa_scoped_file_creations g ON g.ticket_id=t.ticket_id
+             WHERE g.session_id=?1 AND t.tool_id=?2 AND t.command=?3)",
+            rusqlite::params![activity.session_id, tool.id, command],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if bound && db.session(&activity.session_id)?.provider == "codex" {
+            return Ok(Some(NativeCommandOutcome::Conflict));
+        }
+    }
     Ok(match (prior, reported) {
         (None, Some(code)) => Some(NativeCommandOutcome::ExitCode(code)),
         (Some(NativeCommandOutcome::ExitCode(previous)), Some(code)) if previous != code =>

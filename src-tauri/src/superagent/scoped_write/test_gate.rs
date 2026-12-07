@@ -83,8 +83,24 @@ pub(super) fn authorize(store: &Store, ticket: &str, command: &str) -> Result<()
 }
 
 pub(super) fn summary(store: &Store, ticket: &str) -> Result<Option<Summary>> {
-    Ok(load(store,ticket)?.map(|r|Summary{command:r.command,
-        state:if r.invalidated {"invalidated".into()} else {r.state},
+    let Some(r)=load(store,ticket)? else {return Ok(None);};
+    // The terminal tool row is authoritative even when a conflict arrives
+    // after settlement and the active-assignment observer cannot update the
+    // receipt. Preserve its original exit/output fields for audit.
+    let invalidated = if r.state == "passed" && !r.invalidated {
+        let session: Option<String> = store.db.query_row(
+            "SELECT session_id FROM sa_scoped_file_creations WHERE ticket_id=?1",
+            [ticket], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?.flatten();
+        match (session.as_deref(),r.tool_id.as_deref()) {
+            (Some(session),Some(tool)) => !terminal(store,session,tool)?
+                .is_some_and(|(code,completed,output)|
+                    code==0 && completed && r.output.as_deref()==Some(output.as_str())),
+            _ => true,
+        }
+    } else {r.invalidated};
+    Ok(Some(Summary{command:r.command,
+        state:if invalidated {"invalidated".into()} else {r.state},
         exit_code:r.exit,output_sha256:r.output}))
 }
 

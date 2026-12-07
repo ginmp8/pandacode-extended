@@ -2236,6 +2236,22 @@ impl Store {
                     AND m.revoked=0
               )
           )
+          OR (
+              CASE WHEN json_valid(?2) THEN
+                  json_extract(?2,'$.type')='tool_activity'
+                  AND json_extract(?2,'$.name')='Command'
+                  AND json_extract(?2,'$.nativeCommandOutcome.kind')='conflict'
+              ELSE 0 END
+              AND EXISTS (
+                  SELECT 1 FROM messages prior
+                  WHERE prior.session_id=?1 AND prior.tool_id=?4 AND prior.role='tool'
+                    AND CASE WHEN json_valid(prior.content) THEN
+                        json_extract(prior.content,'$.type')='tool_activity'
+                        AND json_extract(prior.content,'$.name')='Command'
+                        AND json_extract(prior.content,'$.nativeCommandOutcome.kind')='exitCode'
+                    ELSE 0 END
+              )
+          )
           ON CONFLICT(session_id,tool_id) DO UPDATE SET content=CASE
               WHEN EXISTS (SELECT 1 FROM sa_assignments WHERE session_id=?1)
                 AND CASE WHEN json_valid(messages.content) THEN

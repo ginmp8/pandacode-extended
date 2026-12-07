@@ -19937,6 +19937,15 @@ fn nested_channel_requires_current_request_before_child_reservation_and_leaf_aut
 
 #[test]
 fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() {
+    assert_m2_channel_native_file_callbacks(false);
+}
+
+#[test]
+fn m2_channel_pinned_artifact_rejects_wrong_bytes_and_recovers_once() {
+    assert_m2_channel_native_file_callbacks(true);
+}
+
+fn assert_m2_channel_native_file_callbacks(pin_digest: bool) {
     use crate::bots::{self, shared_channels, ChannelCouncilOutcome};
 
     crate::providers::with_test_executable_override("codex", || {
@@ -19968,8 +19977,14 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
             let mut config = on(9.0, 3, 0);
             config.reviewer_bot_ids = members[1..].to_vec();
             config.criteria_source = council::CouncilCriteriaSource::User;
+            // Keep the original semantic-evidence scenario and separately
+            // exercise an explicit, user-required immutable byte digest.
             let criteria = [
-                ("text-proof", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string())),
+                if pin_digest {
+                    ("sha-proof", "File SHA-256: proof.json", "reviewed_file_sha256", None)
+                } else {
+                    ("text-proof", "File contains: proof.json", "reviewed_file_text_contains", Some("enabled".to_string()))
+                },
                 ("json-proof", "File valid JSON: proof.json", "reviewed_file_json_valid", None),
             ];
             config.criteria = criteria.iter().map(|(id, lens, kind, fragment)| council::CouncilCriterion {
@@ -19977,7 +19992,8 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                 required: true, target: 9.0, evidence_required: true,
                 native_evidence: Some(council::CouncilCriterionNativeEvidence {
                     kind: (*kind).into(), skill_id: String::new(), path: Some("proof.json".into()),
-                    expected_sha256: None, expected_text: fragment.clone(),
+                    expected_sha256: (*kind == "reviewed_file_sha256").then(|| artifact.clone()),
+                    expected_text: fragment.clone(),
                 }),
             }).collect();
             config.validate().unwrap();
@@ -20167,6 +20183,25 @@ fn m2_channel_native_file_callbacks_recover_once_and_deny_substituted_reports() 
                         let store = state.store.lock().unwrap();
                         store.relink_project(&project.id, &directory).unwrap();
                         assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
+                    }
+                    if pin_digest && criterion_id == "sha-proof" {
+                        // A valid JSON document with the same semantic value
+                        // is not the user-pinned artifact. No first receipt or
+                        // terminal authority may be minted for those bytes.
+                        std::fs::write(&file, b"{\"feature\":\"enabled\",\"extra\":true}\n").unwrap();
+                        let denied = reviewer_skill_evidence::dispatch_state(
+                            &state, &sid, resumed.generation, &actor, "pandacode_reviewer_file_verify",
+                            json!({"criterionId":criterion_id}),
+                        );
+                        std::fs::write(&file, original).unwrap();
+                        let error = denied.err().expect("the frozen digest must reject different valid JSON");
+                        assert!(error.contains("file SHA-256 differs"), "{error}");
+                        let store = state.store.lock().unwrap();
+                        let root = load(&store, &sid).unwrap().unwrap();
+                        let worker = root.workers.iter().find(|worker| worker.session_id == run.config.session_id).unwrap();
+                        assert!(!worker.reviewer_binding.as_ref().unwrap().skill_evidence
+                            .contains_key("criterion-file:sha-proof"));
+                        assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
                     }
                     let (receipt, _) = reviewer_skill_evidence::dispatch_state(
                         &state, &sid, resumed.generation, &actor, "pandacode_reviewer_file_verify",

@@ -5,7 +5,7 @@
 import { Image } from 'expo-image';
 import { Stack, useLocalSearchParams } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { Alert, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
@@ -16,7 +16,7 @@ import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, use
 import { HeaderActions } from '../ui/HeaderActions.tsx';
 import { PUSHED_HEADER, PushedScroll, usePushedScroll } from '../ui/PushedScroll.tsx';
 import { useColors } from '../ui/theme.ts';
-import { useDiscardGuard } from '../ui/useDiscardGuard.ts';
+import { DISCARD_TITLE, useDiscardGuard } from '../ui/useDiscardGuard.ts';
 
 const DESIGN_ICON = glyph({ ios: 'paintbrush.pointed', android: 'brush' });
 const PIN_SIZE = 22;
@@ -84,6 +84,20 @@ export default function DesignScreen() {
     haptic('light');
     setSelected(null);
     setDraft({ shown, at: tapToArtboard(shown, size, drawnWidth) });
+  };
+  const saving = busy === 'new';
+  const cancel = () => {
+    if (saving) return;
+    const discard = () => {
+      setDraft(null);
+      setText('');
+      setError('');
+    };
+    if (!text.trim()) return discard();
+    Alert.alert(DISCARD_TITLE, 'Your comment isn’t posted.', [
+      { text: 'Keep Editing', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: discard },
+    ]);
   };
   const submit = async () => {
     const body = text.trim();
@@ -160,7 +174,7 @@ export default function DesignScreen() {
         placeholderTextColor={colors.faint} accessibilityLabel="Comment" editable={busy !== 'new'}
         style={[type.body, styles.input, { color: colors.text, backgroundColor: colors.cardInner, borderColor: colors.borderInner }]} />
       <View style={styles.actions}>
-        <Button label="Cancel" variant="plain" onPress={() => { setDraft(null); setText(''); }} />
+        <Button label="Cancel" variant="plain" disabled={saving} onPress={cancel} />
         <Button label="Comment" variant="primary" loading={busy === 'new'} disabled={!text.trim()} onPress={() => void submit()} />
       </View>
     </CardTitled>

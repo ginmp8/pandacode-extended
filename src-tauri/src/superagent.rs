@@ -8670,7 +8670,7 @@ fn prepare_coordinated_worker_with_active(
     // Only the reviewed, persisted item is forwarded for a structured plan.
     // The original proposal remains in the Coordinator Assignment evidence.
     let advice = if structured_coordinator_advice(&plan) { "" } else { plan.as_str() };
-    let creation_instruction=scoped_write::instruction(store,ticket_id,dispatch_request,&worker.id)?;
+    let creation_instruction=scoped_write::instruction(store,&tx,&ticket,dispatch_request,&worker.id)?;
     let worker_context = fit_worker_context(
         advice, "", &format!("{work_context}{creation_instruction}"), coordinated_worker_message(&ticket, "").chars().count(),
     )?;
@@ -10542,7 +10542,28 @@ mod tests {
         drop(store);
         let mut store=Store::open(&path).unwrap();
         headless_dispatch::reconcile_desktop_pending(&store).unwrap();
+        {
+            let tx=rusqlite::Transaction::new_unchecked(&store.db,rusqlite::TransactionBehavior::Immediate).unwrap();
+            assert!(scoped_write::instruction(&store,&tx,&queued,Some(&request),"unrelated-worker").is_err());
+        }
+        let mut wrong_id=request.clone();
+        wrong_id.id=storage::id();
+        let mut wrong_key=request.clone();
+        wrong_key.request_key.push_str(".unrelated");
+        let mut stale=request.clone();
+        stale.expected_revision-=1;
+        let mut retry=request.clone();
+        retry.kind="retry".into();
+        for invalid in [&wrong_id,&wrong_key,&stale,&retry] {
+            assert!(prepare_coordinated_worker_with_request(&mut store,&ticket.id,queued.revision,false,Some(invalid)).is_err());
+            assert_eq!(get_ticket(&store,&ticket.id).unwrap().revision,queued.revision);
+            assert_eq!(assignments(&store,&ticket.id,10).unwrap().len(),1);
+            assert_eq!(scoped_write::summary(&store,&ticket.id).unwrap().unwrap().state,"authorized");
+            assert!(!root.join("evidence.txt").exists());
+        }
         prepare_coordinated_worker_with_request(&mut store,&ticket.id,queued.revision,false,Some(&request)).unwrap();
+        assert!(prepare_coordinated_worker_with_request(&mut store,&ticket.id,queued.revision,false,Some(&request)).is_err());
+        assert_eq!(assignments(&store,&ticket.id,10).unwrap().len(),2);
         let worker=assignment_session(&store,&ticket.id).unwrap().unwrap();
         let receipt=scoped_write::apply_fixture(&store,&worker,"native file evidence").unwrap();
         assert_eq!(std::fs::read_to_string(root.join("evidence.txt")).unwrap(),"native file evidence");

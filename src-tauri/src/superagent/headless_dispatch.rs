@@ -1882,6 +1882,35 @@ pub(super) fn reject_initial_source_pending(
     Ok(())
 }
 
+/// Validate the same immutable Desktop-origin continuation before preparing
+/// a scoped Worker and again when consuming its native Assignment transaction.
+/// A queue-selection prefix is not authority: require the exact pending row,
+/// its request-specific audit receipt and the freshly derived continuation key.
+pub(super) fn require_coordinator_continuation(
+    tx: &Transaction<'_>, request: &DispatchRequest, ticket: &Ticket,
+    new_assignment: Option<&str>, now: i64,
+) -> Result<()> {
+    if ticket.state != "queued" || request.ticket_id != ticket.id
+        || request.expected_revision != ticket.revision || request.kind != "coordinated"
+        || request.state != "pending" || !is_current(request, now)
+        || coordinator_continuation_key(tx, ticket, new_assignment)? != request.request_key
+    {
+        return Err("Coordinator continuation request identity changed.".into());
+    }
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_headless_dispatch_requests r
+         JOIN sa_audit a ON a.ticket_id=r.ticket_id
+           AND a.kind='coordinator_continuation_queued' AND a.detail=r.id
+         WHERE r.id=?1 AND r.ticket_id=?2 AND r.expected_revision=?3
+           AND r.request_key=?4 AND r.kind='coordinated'
+           AND r.state='pending' AND r.created_at=?5)",
+        params![request.id,ticket.id,ticket.revision,request.request_key,request.created_at],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !bound { return Err("Coordinator continuation receipt missing or changed.".into()); }
+    Ok(())
+}
+
 /// Called from inside native Assignment admission, after the Assignment and
 /// WorkItem binding have been inserted but before commit. A failed CAS rolls
 /// back the entire native reservation, not just this request.
@@ -1909,10 +1938,7 @@ pub(super) fn consume(
         params![ticket.id,request.id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if request.request_key.starts_with(COORDINATOR_NEXT_PREFIX) || continuation_bound {
-        if expected_kind != "coordinated" || coordinator_continuation_key(tx, ticket, Some(assignment_id))? != request.request_key {
-            return Err("Coordinator continuation request identity changed.".into());
-        }
-        if !continuation_bound { return Err("Coordinator continuation receipt missing.".into()); }
+        require_coordinator_continuation(tx, request, ticket, Some(assignment_id), now)?;
     }
     if request.request_key == MANUAL_INITIAL_KEY {
         let authorized: bool = tx.query_row(

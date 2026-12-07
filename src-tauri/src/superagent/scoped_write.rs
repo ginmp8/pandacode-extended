@@ -164,15 +164,18 @@ fn audit(store: &Store, ticket: &str, kind: &str, detail: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn instruction(store: &Store, ticket: &str, request: Option<&super::headless_dispatch::DispatchRequest>, worker: &str) -> Result<String> {
-    let Some(grant)=load(store,ticket)? else {return Ok(String::new());};
+pub(super) fn instruction(
+    store: &Store, tx: &rusqlite::Transaction<'_>, ticket: &super::Ticket,
+    request: Option<&super::headless_dispatch::DispatchRequest>, worker: &str,
+) -> Result<String> {
+    let Some(grant)=load(store,&ticket.id)? else {return Ok(String::new());};
     let request=request.ok_or("Scoped creation requires its original automatic Coordinator continuation.")?;
     if grant.state!="authorized" || grant.scope.worker!=worker
-        || !request.request_key.starts_with("coordinator-next.")
-        || !super::headless_dispatch::desktop_authorized(&store.db,&request.id)?
+        || super::ticket_worker(store,&ticket.id)? != worker
     {
         return Err("Scoped creation cannot be routed, retried or upgraded outside its original Desktop continuation.".into());
     }
+    super::headless_dispatch::require_coordinator_continuation(tx,request,ticket,None,storage::now())?;
     let test=grant.scope.test_command.as_deref().map(|command|format!(" After the file is created, run exactly `{command}` from the authorized checkout using the existing native read-only Codex sandbox. Do not bypass sandbox or repeat the test. A native zero exit and unchanged checkout observation are required; report a failure or unsupported sandbox without claiming a pass.")).unwrap_or_default();
     Ok(format!("\n\nThe local operator separately authorized exactly one NEW UTF-8 file at project-relative path {}. Use only the native {} tool, if exposed, to create it. No existing file replacement, shell write, arbitrary tool, further effect or final approval is authorized.{}",grant.scope.path,TOOL_NAME,test))
 }

@@ -4493,14 +4493,6 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     on_run_finished_locked(store, session_id, successful, text, &fence, &|| true)
 }
 
-/// Desktop callbacks must not hold the shared Store while waiting for the
-/// dispatch fence. Revalidate the exact native assignment after acquiring both.
-pub(crate) fn on_run_finished_from_shared_store(
-    shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
-) -> Result<bool> {
-    on_run_finished_with_lock_observer(shared, session_id, successful, text, || {})
-}
-
 /// Bind provider completion to the exact epoch captured when that run was
 /// registered, never the current window or a recovered/remapped session.
 pub(crate) fn on_run_finished_from_shared_store_if_current(
@@ -4510,6 +4502,7 @@ pub(crate) fn on_run_finished_from_shared_store_if_current(
     guarded_run_finished_with_lock_observer(shared, session_id, successful, text, still_current, || {})
 }
 
+#[cfg(test)]
 fn on_run_finished_with_lock_observer(
     shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
     before_wait: impl FnOnce(),

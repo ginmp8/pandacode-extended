@@ -207,7 +207,7 @@ impl RunningAgent {
             if self.native_desktop.is_some() {
                 // No process, I/O, Store or registry access inside the short
                 // launch lease. Stop updates the same flag checked by spawn.
-                let _ = providers::with_desktop_provider_launch_lease(|| {
+                providers::with_desktop_provider_launch_lease(|| {
                     self.stopped.store(true, Ordering::SeqCst);
                 });
             } else {

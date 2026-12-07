@@ -1,0 +1,196 @@
+//! Optional proof gate for the existing scoped file-creation Demand.
+//! Native Codex retains its read-only sandbox. This module grants no shell
+//! privileges and never spawns a host process or interprets model text as proof.
+use super::{active, creation_ready};
+use crate::{storage::{self, Store}, AgentEvent, Result};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sa_scoped_creation_tests (
+ ticket_id TEXT PRIMARY KEY REFERENCES sa_scoped_file_creations(ticket_id) ON DELETE RESTRICT,
+ command TEXT NOT NULL CHECK(command IN ('npm test','cargo test --locked --offline')),
+ state TEXT NOT NULL CHECK(state IN ('authorized','running','passed','failed','uncertain')),
+ tool_id TEXT, workspace_sha256 TEXT, started_at INTEGER, finished_at INTEGER,
+ exit_code INTEGER, output_sha256 TEXT,
+ invalidated INTEGER NOT NULL DEFAULT 0 CHECK(invalidated IN (0,1)),
+ CHECK((state='authorized' AND tool_id IS NULL AND workspace_sha256 IS NULL AND started_at IS NULL AND finished_at IS NULL AND exit_code IS NULL AND output_sha256 IS NULL)
+ OR (state='running' AND tool_id IS NOT NULL AND workspace_sha256 IS NOT NULL AND length(workspace_sha256)=64 AND started_at IS NOT NULL AND finished_at IS NULL AND exit_code IS NULL AND output_sha256 IS NULL)
+ OR (state IN ('passed','failed') AND tool_id IS NOT NULL AND workspace_sha256 IS NOT NULL AND length(workspace_sha256)=64 AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at>=started_at AND exit_code IS NOT NULL AND output_sha256 IS NOT NULL AND length(output_sha256)=64 AND (state<>'passed' OR exit_code=0))
+ OR (state='uncertain' AND tool_id IS NOT NULL AND workspace_sha256 IS NOT NULL AND length(workspace_sha256)=64 AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at>=started_at))
+);
+CREATE TRIGGER IF NOT EXISTS sa_scoped_creation_test_immutable
+BEFORE UPDATE ON sa_scoped_creation_tests
+WHEN NEW.ticket_id<>OLD.ticket_id OR NEW.command<>OLD.command OR NEW.invalidated<OLD.invalidated
+ OR (OLD.tool_id IS NOT NULL AND (NEW.tool_id IS NOT OLD.tool_id OR NEW.workspace_sha256 IS NOT OLD.workspace_sha256 OR NEW.started_at IS NOT OLD.started_at))
+ OR (OLD.state IN ('passed','failed','uncertain') AND (NEW.state<>OLD.state OR NEW.finished_at IS NOT OLD.finished_at OR NEW.exit_code IS NOT OLD.exit_code OR NEW.output_sha256 IS NOT OLD.output_sha256))
+ OR NOT ((OLD.state='authorized' AND NEW.state IN ('authorized','running')) OR (OLD.state='running' AND NEW.state IN ('running','passed','failed','uncertain')) OR (OLD.state IN ('passed','failed','uncertain') AND NEW.state=OLD.state))
+BEGIN SELECT RAISE(ABORT,'Scoped test authority or receipt is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS sa_scoped_creation_test_no_delete
+BEFORE DELETE ON sa_scoped_creation_tests
+BEGIN SELECT RAISE(ABORT,'Scoped test evidence cannot be deleted'); END;
+"#;
+
+pub(crate) const RECOVER: &str = r#"
+INSERT INTO sa_audit(ticket_id,kind,detail,at)
+ SELECT ticket_id,'scoped_test_uncertain','Restart interrupted the required native test; no pass or replay is inferred.',
+ MAX(started_at,CAST(strftime('%s','now') AS INTEGER)*1000)
+ FROM sa_scoped_creation_tests WHERE state='running';
+UPDATE sa_scoped_creation_tests SET state='uncertain',
+ finished_at=MAX(started_at,CAST(strftime('%s','now') AS INTEGER)*1000)
+ WHERE state='running';
+"#;
+
+pub(crate) fn supported(command: &str) -> bool {
+    matches!(command, "npm test" | "cargo test --locked --offline")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Summary {
+    pub command: String,
+    pub state: String,
+    pub exit_code: Option<i64>,
+    pub output_sha256: Option<String>,
+}
+
+struct Receipt {
+    command: String,
+    state: String,
+    tool_id: Option<String>,
+    workspace: Option<String>,
+    exit: Option<i64>,
+    output: Option<String>,
+    invalidated: bool,
+}
+
+fn load(store: &Store, ticket: &str) -> Result<Option<Receipt>> {
+    store.db.query_row(
+        "SELECT command,state,tool_id,workspace_sha256,exit_code,output_sha256,invalidated
+         FROM sa_scoped_creation_tests WHERE ticket_id=?1",[ticket],
+        |r| Ok(Receipt{command:r.get(0)?,state:r.get(1)?,tool_id:r.get(2)?,
+            workspace:r.get(3)?,exit:r.get(4)?,output:r.get(5)?,invalidated:r.get(6)?}),
+    ).optional().map_err(|e|e.to_string())
+}
+
+pub(super) fn authorize(store: &Store, ticket: &str, command: &str) -> Result<()> {
+    if !supported(command) {return Err("Unsupported exact native test command.".into());}
+    store.db.execute("INSERT INTO sa_scoped_creation_tests(ticket_id,command,state)
+        VALUES(?1,?2,'authorized')",params![ticket,command]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn summary(store: &Store, ticket: &str) -> Result<Option<Summary>> {
+    Ok(load(store,ticket)?.map(|r|Summary{command:r.command,
+        state:if r.invalidated {"invalidated".into()} else {r.state},
+        exit_code:r.exit,output_sha256:r.output}))
+}
+
+// Do not resolve an arbitrary provider-supplied absolute path (for example
+// an unrelated UNC share). Only the known checkout spelling is eligible.
+fn expected_cwd(root: &str, cwd: &str) -> bool {
+    let same=cwd==root || cfg!(windows) && root.strip_prefix(r"\\?\")==Some(cwd);
+    same && std::fs::canonicalize(cwd).ok().as_deref()==Some(std::path::Path::new(root))
+}
+
+fn digest(value: &str) -> String {
+    format!("{:x}",Sha256::digest(value.as_bytes()))
+}
+
+// Read the native stored tool record, not stdout or an assistant message.
+fn terminal(store: &Store, session: &str, tool: &str) -> Result<Option<(i64,bool,String)>> {
+    let raw:Option<String>=store.db.query_row(
+        "SELECT content FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool'",
+        params![session,tool],|r|r.get(0),
+    ).optional().map_err(|e|e.to_string())?;
+    let Some(raw)=raw else {return Ok(None);};
+    let Ok(record)=serde_json::from_str::<Value>(&raw) else {return Ok(None);};
+    if record["type"]!="tool_activity" || record["version"]!=1 || record["name"]!="Command"
+        || record["id"].as_str()!=Some(tool)
+        || !matches!(record["status"].as_str(),Some("completed"|"failed"))
+        || record["nativeCommandOutcome"]["kind"]!="exitCode" {return Ok(None);}
+    let Some(code)=record["nativeCommandOutcome"]["code"].as_i64() else {return Ok(None);};
+    let Some(output)=record["output"].as_str() else {return Ok(None);};
+    Ok(Some((code,record["status"]=="completed",digest(output))))
+}
+
+pub(super) fn verified(store: &Store, ticket: &str, session: &str) -> Result<bool> {
+    let Some(r)=load(store,ticket)? else {return Ok(true);};
+    if r.invalidated || r.state!="passed" || r.exit!=Some(0) {return Ok(false);}
+    let Some(tool)=r.tool_id.as_deref() else {return Ok(false);};
+    let Some((code,completed,output))=terminal(store,session,tool)? else {return Ok(false);};
+    Ok(code==0 && completed && r.output.as_deref()==Some(output.as_str())
+        && r.workspace.as_deref().is_some_and(|expected|
+            crate::superagent::council_adapter::workspace_fingerprint(store,session)
+                .is_ok_and(|current|current==expected)))
+}
+
+// The raw native Codex frame supplies the exact command and cwd independently
+// of the bounded UI preview. Observe only after durable tool persistence.
+// A missing start, missing code, changed checkout or duplicate test cannot pass.
+pub(crate) fn observe(store: &Store, event: &AgentEvent, starts_tool: bool) -> Result<()> {
+    let Some(tool)=event.tool.as_ref().filter(|t|t.name=="Command") else {return Ok(());};
+    let Some(data)=event.data.as_ref() else {return Ok(());};
+    let Some(command)=data["nativeScopedTestCommand"].as_str().filter(|c|supported(c)) else {return Ok(());};
+    let Some(cwd)=data["nativeScopedTestCwd"].as_str() else {return Ok(());};
+    if tool.id.is_empty() || tool.id.len()>512 || !std::path::Path::new(cwd).is_absolute() {return Ok(());}
+    let session=&event.session_id;
+    let ticket:Option<String>=store.db.query_row(
+        "SELECT g.ticket_id FROM sa_scoped_file_creations g
+         JOIN sa_scoped_creation_tests t ON t.ticket_id=g.ticket_id
+         WHERE g.session_id=?1 AND t.command=?2",
+        params![session,command],|r|r.get(0),
+    ).optional().map_err(|e|e.to_string())?;
+    let Some(ticket)=ticket else {return Ok(());};
+    let tx=rusqlite::Transaction::new_unchecked(&store.db,TransactionBehavior::Immediate)
+        .map_err(|e|e.to_string())?;
+    let Ok(Some(grant))=active(store,session) else {return Ok(());};
+    if grant.ticket!=ticket || grant.state!="applied" || grant.scope.test_command.as_deref()!=Some(command)
+        || !creation_ready(store,&ticket,session)? || !expected_cwd(&grant.scope.root,cwd) {return Ok(());}
+    let Some(r)=load(store,&ticket)? else {return Ok(());};
+    if r.invalidated {return Ok(());}
+    if data["nativeScopedTestConflict"].as_bool()==Some(true) {
+        if r.tool_id.as_deref()==Some(tool.id.as_str()) {
+            tx.execute("UPDATE sa_scoped_creation_tests SET invalidated=1 WHERE ticket_id=?1",
+                [&ticket]).map_err(|e|e.to_string())?;
+        }
+        return tx.commit().map_err(|e|e.to_string());
+    }
+    let now=storage::now();
+    if starts_tool && tool.status=="running" {
+        if r.tool_id.is_some() {
+            // Retain the first receipt, but another post-write attempt cannot
+            // silently replace it or turn a prior failure into a passing gate.
+            tx.execute("UPDATE sa_scoped_creation_tests SET invalidated=1 WHERE ticket_id=?1",
+                [&ticket]).map_err(|e|e.to_string())?;
+        } else if r.state=="authorized" {
+            match crate::superagent::council_adapter::workspace_fingerprint(store,session) {
+                Ok(workspace)=>{tx.execute(
+                    "UPDATE sa_scoped_creation_tests SET state='running',tool_id=?2,workspace_sha256=?3,started_at=?4
+                     WHERE ticket_id=?1 AND state='authorized' AND invalidated=0",
+                    params![ticket,tool.id,workspace,now]).map_err(|e|e.to_string())?;}
+                Err(_)=>{tx.execute("UPDATE sa_scoped_creation_tests SET invalidated=1 WHERE ticket_id=?1",
+                    [&ticket]).map_err(|e|e.to_string())?;}
+            }
+        }
+    } else if r.state=="running" && r.tool_id.as_deref()==Some(tool.id.as_str())
+        && matches!(tool.status.as_str(),"completed"|"failed")
+        && data["nativeCommandExitCode"].as_i64().is_some()
+    {
+        let native=terminal(store,session,&tool.id)?;
+        let current=crate::superagent::council_adapter::workspace_fingerprint(store,session).ok();
+        let unchanged=current.is_some() && current==r.workspace;
+        let (state,code,output)=match native {
+            Some((code,completed,output)) =>
+                (if !unchanged {"uncertain"} else if code==0 && completed {"passed"} else {"failed"},
+                    Some(code),Some(output)),
+            None=>("uncertain",None,None),
+        };
+        tx.execute("UPDATE sa_scoped_creation_tests SET state=?2,finished_at=MAX(started_at,?3),
+            exit_code=?4,output_sha256=?5 WHERE ticket_id=?1 AND state='running'",
+            params![ticket,state,now,code,output]).map_err(|e|e.to_string())?;
+    }
+    tx.commit().map_err(|e|e.to_string())
+}

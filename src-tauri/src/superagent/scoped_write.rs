@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use tauri::Manager;
 
+pub(crate) mod test_gate;
+
 pub(crate) const TOOL_NAME: &str = "pandacode_superagent_create_file";
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sa_scoped_file_creations (
@@ -59,6 +61,7 @@ pub(crate) struct Authorization {
     pub root: String,
     pub anchor: String,
     pub path: String,
+    pub test_command: Option<String>,
 }
 
 #[derive(Debug)]
@@ -79,14 +82,16 @@ pub struct Summary {
     pub state: String,
     pub sha256: Option<String>,
     pub assignment_id: Option<String>,
+    pub test: Option<test_gate::Summary>,
 }
 
 fn load(store: &Store, ticket: &str) -> Result<Option<Grant>> {
     store.db.query_row(
-        "SELECT worker_bot_id,root_path,anchor,relative_path,ticket_id,assignment_id,session_id,assignment_revision,state,content_sha256
+        "SELECT worker_bot_id,root_path,anchor,relative_path,ticket_id,assignment_id,session_id,assignment_revision,state,content_sha256,
+         (SELECT command FROM sa_scoped_creation_tests t WHERE t.ticket_id=sa_scoped_file_creations.ticket_id)
          FROM sa_scoped_file_creations WHERE ticket_id=?1", [ticket],
         |r| Ok(Grant {
-            scope: Authorization { worker:r.get(0)?,root:r.get(1)?,anchor:r.get(2)?,path:r.get(3)? },
+            scope: Authorization { worker:r.get(0)?,root:r.get(1)?,anchor:r.get(2)?,path:r.get(3)?,test_command:r.get(10)? },
             ticket:r.get(4)?,assignment:r.get(5)?,session:r.get(6)?,revision:r.get(7)?,
             state:r.get(8)?,digest:r.get(9)?,
         }),
@@ -94,14 +99,18 @@ fn load(store: &Store, ticket: &str) -> Result<Option<Grant>> {
 }
 
 pub(crate) fn summary(store: &Store, ticket: &str) -> Result<Option<Summary>> {
-    Ok(load(store,ticket)?.map(|g|Summary{path:g.scope.path,state:g.state,sha256:g.digest,assignment_id:g.assignment}))
+    let test=test_gate::summary(store,ticket)?;
+    Ok(load(store,ticket)?.map(|g|Summary{path:g.scope.path,state:g.state,sha256:g.digest,assignment_id:g.assignment,test}))
 }
 
 pub(crate) fn exists(store: &Store, ticket: &str) -> Result<bool> {
     Ok(load(store, ticket)?.is_some())
 }
 
-pub(crate) fn describe(store: &Store, input: &super::QueuedManualDemandInput, path: &str) -> Result<Authorization> {
+pub(crate) fn describe(store: &Store, input: &super::QueuedManualDemandInput, path: &str, test_command: Option<&str>) -> Result<Authorization> {
+    if test_command.is_some_and(|command| !test_gate::supported(command)) {
+        return Err("Choose an exact supported native test command or no test requirement.".into());
+    }
     if !input.coordinated || !input.continue_after_coordinator || input.max_worker_attempts != Some(1) {
         return Err("Scoped creation requires Coordinator-first continuation and an explicit single Worker attempt.".into());
     }
@@ -119,7 +128,7 @@ pub(crate) fn describe(store: &Store, input: &super::QueuedManualDemandInput, pa
     let root=store.workspace_root(&cfg.project_id,None)?;
     let root_text=root.to_str().ok_or("Scoped creation requires a UTF-8 checkout path.")?.to_owned();
     let anchor=scoped_create::inspect(&root,path,false)?;
-    Ok(Authorization{worker:worker.id,root:root_text,anchor,path:path.to_owned()})
+    Ok(Authorization{worker:worker.id,root:root_text,anchor,path:path.to_owned(),test_command:test_command.map(str::to_owned)})
 }
 
 pub(crate) fn match_replay(store: &Store, ticket: &str, scope: Option<&Authorization>) -> Result<()> {
@@ -144,6 +153,7 @@ pub(crate) fn authorize(store: &Store, ticket: &super::Ticket, scope: &Authoriza
          VALUES(?1,?2,?3,?4,?5,'authorized',?6,?6)",
         params![ticket.id,scope.worker,scope.root,scope.anchor,scope.path,now],
     ).map_err(|e| e.to_string())?;
+    if let Some(command)=scope.test_command.as_deref() {test_gate::authorize(store,&ticket.id,command)?;}
     audit(store,&ticket.id,"scoped_creation_authorized",
         &json!({"workerBotId":scope.worker,"path":scope.path}).to_string())
 }
@@ -163,7 +173,8 @@ pub(crate) fn instruction(store: &Store, ticket: &str, request: Option<&super::h
     {
         return Err("Scoped creation cannot be routed, retried or upgraded outside its original Desktop continuation.".into());
     }
-    Ok(format!("\n\nThe local operator separately authorized exactly one NEW UTF-8 file at project-relative path {}. Use only the native {} tool, if exposed, to create it. No existing file replacement, shell write, arbitrary tool, further effect or final approval is authorized.",grant.scope.path,TOOL_NAME))
+    let test=grant.scope.test_command.as_deref().map(|command|format!(" After the file is created, run exactly `{command}` from the authorized checkout using the existing native read-only Codex sandbox. Do not bypass sandbox or repeat the test. A native zero exit and unchanged checkout observation are required; report a failure or unsupported sandbox without claiming a pass.")).unwrap_or_default();
+    Ok(format!("\n\nThe local operator separately authorized exactly one NEW UTF-8 file at project-relative path {}. Use only the native {} tool, if exposed, to create it. No existing file replacement, shell write, arbitrary tool, further effect or final approval is authorized.{}",grant.scope.path,TOOL_NAME,test))
 }
 
 pub(crate) fn bind(store: &Store, ticket: &str, assignment: &str, session: &str, worker: &str, revision: i64) -> Result<()> {
@@ -215,6 +226,10 @@ fn active(store: &Store, session: &str) -> Result<Option<Grant>> {
 }
 
 pub(crate) fn settlement_ready(store: &Store, ticket: &str, session: &str) -> Result<bool> {
+    Ok(creation_ready(store,ticket,session)? && test_gate::verified(store,ticket,session)?)
+}
+
+fn creation_ready(store: &Store, ticket: &str, session: &str) -> Result<bool> {
     let Some(grant)=load(store,ticket)? else {return Ok(true);};
     if grant.session.as_deref()!=Some(session) || grant.state!="applied" {return Ok(false);}
     let Some(digest)=grant.digest.as_deref() else {return Ok(false);};
@@ -240,7 +255,7 @@ fn apply(store: &Store, session: &str, content: &str, live: impl Fn() -> Result<
         .map_err(|e|e.to_string())?;
     let grant=active(store,session)?.ok_or("No current scoped creation grant.")?;
     if grant.state=="applied" {
-        if grant.digest.as_deref()==Some(digest.as_str()) && settlement_ready(store,&grant.ticket,session)? {
+        if grant.digest.as_deref()==Some(digest.as_str()) && creation_ready(store,&grant.ticket,session)? {
             tx.commit().map_err(|e|e.to_string())?;
             return Ok(receipt(&grant,&digest));
         }

@@ -216,7 +216,7 @@ interface TicketDetails {
   council?: CouncilObservation | null;
   finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent' | 'read_only_change_observed' | 'scoped_creation_unverified';
   unresolvedExternalEffects?: number;
-  scopedCreation?: {path:string;state:string;sha256?:string|null;assignmentId?:string|null};
+  scopedCreation?: {path:string;state:string;sha256?:string|null;assignmentId?:string|null;test?:{command:string;state:string;exitCode?:number|null;outputSha256?:string|null}|null};
 }
 function multiWorkerPlan(detail: TicketDetails | null): boolean {
   const profile = detail?.admittedProfile;
@@ -936,7 +936,7 @@ let demandArchived = false;
             : ticketDetails.finalizationGate === 'native_recheck_required'
               ? 'Manual decision possible only after native authorization recheck.'
               : 'No finalization decision pending.') + '</dd></dl>' +
-        (ticketDetails.scopedCreation ? '<section role="region" aria-label="Scoped file creation"><h5>Scoped new-file authority</h5><p><code>' + safe(ticketDetails.scopedCreation.path) + '</code> · ' + safe(ticketDetails.scopedCreation.state) + '</p>' + (ticketDetails.scopedCreation.sha256 ? '<p>Reserved content SHA-256: <code>' + safe(ticketDetails.scopedCreation.sha256) + '</code></p>' : '') + '<p>Single use; an uncertain effect is never replayed. Only an applied receipt and matching file bytes can proceed to native acceptance.</p></section>' : '') +
+        (ticketDetails.scopedCreation ? '<section role="region" aria-label="Scoped file creation"><h5>Scoped new-file authority</h5><p><code>' + safe(ticketDetails.scopedCreation.path) + '</code> · ' + safe(ticketDetails.scopedCreation.state) + '</p>' + (ticketDetails.scopedCreation.sha256 ? '<p>Reserved content SHA-256: <code>' + safe(ticketDetails.scopedCreation.sha256) + '</code></p>' : '') + (ticketDetails.scopedCreation.test ? '<p>Required native test: <code>' + safe(ticketDetails.scopedCreation.test.command) + '</code> · ' + safe(ticketDetails.scopedCreation.test.state) + (ticketDetails.scopedCreation.test.exitCode != null ? ' · exit ' + safe(String(ticketDetails.scopedCreation.test.exitCode)) : '') + '</p>' : '') + '<p>Single use; an uncertain effect is never replayed. An applied receipt, matching file bytes and any required native test proof must be verified before acceptance.</p></section>' : '') +
         '<section role="region" aria-label="Demand usage"><h5>Demand usage</h5>' +
         '<p>Observed provider log tokens and public API-rate estimates; missing logs or prices remain unknown.</p>' +
         '<button type="button" data-sa-load-demand-usage>Load observed usage</button>' +
@@ -1543,7 +1543,7 @@ let demandArchived = false;
         ? 'Submit busy Demand' : 'Dispatch manually') + '</button>' +
       (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' +
         (demandMode === 'coordinated' ? '<button type="submit" data-sa-continue-coordinator>Queue and continue read-only Worker</button>' +
-          (demandAttemptLimit === 1 ? '<label>Optional exact new file (Windows / local Codex only)<input name="scopedCreationPath" maxlength="1024" placeholder="src/new-file.txt"></label><button type="submit" data-sa-scoped-creation>Authorize new file and queue</button>' : '') : '') : '') + '</form>' +
+          (demandAttemptLimit === 1 ? '<label>Optional exact new file (Windows / local Codex only)<input name="scopedCreationPath" maxlength="1024" placeholder="src/new-file.txt"></label><label>Optional required post-creation native test<select name="scopedTestCommand"><option value="">No test requirement</option><option value="npm test">npm test</option><option value="cargo test --locked --offline">cargo test --locked --offline</option></select></label><p>Tests use the existing read-only native sandbox. Unsupported or failed tests block acceptance.</p><button type="submit" data-sa-scoped-creation>Authorize new file and queue</button>' : '') : '') : '') + '</form>' +
       (chosen.enabled && !manualAdmissionReady
         ? '<p role="status">Review an eligible native read-only preflight before dispatch. ' +
           'Changes to the objective, role, attempt ceiling or Team policy require a new review.</p>'
@@ -4825,6 +4825,7 @@ let demandArchived = false;
       const submitter = (event as SubmitEvent).submitter;
       const scopedCreation = submitter?.hasAttribute('data-sa-scoped-creation') === true;
       const scopedCreationPath = String(data.get('scopedCreationPath') ?? '').trim();
+      const scopedTestCommand = String(data.get('scopedTestCommand') ?? '');
       if (scopedCreation && (!scopedCreationPath || demandAttemptLimit !== 1)) {
         error = 'Choose one Worker attempt and one exact project-relative new-file path.'; render(); return;
       }
@@ -4909,7 +4910,7 @@ let demandArchived = false;
         const durationOption = duration === null ? {} : {maxDurationMinutes:duration};
         const admitted = queue
           ? await call<Ticket>(scopedCreation ? 'superagent_queue_scoped_creation' : 'superagent_queue_manual_demand', {
-            ...(scopedCreation ? {path:scopedCreationPath} : {}),input:{
+            ...(scopedCreation ? {path:scopedCreationPath, testCommand:scopedTestCommand || null} : {}),input:{
             ...admission, workerBotId:workerId, coordinated, maxWorkerAttempts:limit, ...durationOption,
             ...(continueAfterCoordinator ? {continueAfterCoordinator:true} : {}),
           }})

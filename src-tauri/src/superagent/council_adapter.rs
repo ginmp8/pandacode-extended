@@ -70,7 +70,7 @@ fn sha256(bytes: &[u8]) -> String {
 /// A bounded, local checkout observation, not an immutable review snapshot.
 /// No file contents or names are stored in the Ticket or sent to a provider.
 /// Unsupported, inaccessible or changing trees cannot establish a binding.
-fn workspace_fingerprint(store: &Store, session_id: &str) -> Result<String> {
+pub(super) fn workspace_fingerprint(store: &Store, session_id: &str) -> Result<String> {
     use std::{fs, io::Read, path::Path, time::{Duration, Instant}};
     const MAX_ENTRIES: usize = 10_000;
     const MAX_BYTES: u64 = 64 * 1024 * 1024;

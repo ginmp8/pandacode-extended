@@ -1350,7 +1350,9 @@ fn save_agent_activity(
             };
             // Keep recording tool/error activity if a response write fails,
             // while still surfacing that persistence error to the turn owner.
-            flushed.and(saved)
+            flushed.and(saved).and_then(|()| {
+                superagent::scoped_write::test_gate::observe(db, activity, starts_tool)
+            })
         }
         _ => Ok(()),
     }

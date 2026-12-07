@@ -5913,7 +5913,7 @@ pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool,
     // result for approval or Coordinator dispatch while any effect is unknown.
     let scoped_creation_ready=coordinator || scoped_write::settlement_ready(store,&task_id,session_id)?;
     if !scoped_creation_ready {
-        tx.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'scoped_creation_not_verified','No exact applied file receipt and matching current bytes; Worker evidence blocked',?2)",params![task_id,now]).map_err(|e|e.to_string())?;
+        tx.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'scoped_creation_not_verified','No exact applied file receipt, matching current bytes or required native test proof; Worker evidence blocked',?2)",params![task_id,now]).map_err(|e|e.to_string())?;
     }
     let authorized = authorized && unique_running && !unresolved_effects && !observed_read_only_change && scoped_creation_ready;
     // A Worker can lose its immutable budget between admission and callback.
@@ -6141,7 +6141,7 @@ fn accept_with_pause(
         return Err("Original worker evidence session or admitted profile changed; acceptance denied.".into());
     }
     if !scoped_write::settlement_ready(store,ticket_id,&worker_evidence_session)? {
-        return Err("Scoped creation receipt or current file bytes cannot be verified; acceptance denied.".into());
+        return Err("Scoped creation receipt, current file bytes or required native test proof cannot be verified; acceptance denied.".into());
     }
     // A human pressing the legacy Council-Off approval button is NOT an
     // attributed Council exception. If a worker has any native Council
@@ -7895,16 +7895,17 @@ pub fn superagent_queue_manual_demand(
 #[tauri::command]
 pub async fn superagent_queue_scoped_creation(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
-    input: QueuedManualDemandInput, path: String,
+    input: QueuedManualDemandInput, path: String, test_command: Option<String>,
 ) -> Result<Ticket> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     require_main_window(&window)?;
     require_desktop_dispatch_open(&state.shutdown)?;
     let scope={
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        scoped_write::describe(&store,&input,&path)?
+        scoped_write::describe(&store,&input,&path,test_command.as_deref())?
     };
     let message=format!("Authorize a single NEW file in this local checkout?\n\nCheckout: {}\nPath: {}\nWorker: {}\nTeam policy revision: {}\n\nObjective: {}\n\nNo existing file replacement, shell write, arbitrary tools or final acceptance are authorized. The Coordinator remains read-only. One Worker attempt may continue without another click only after current plain-text Coordinator advice. Expiration, Stop and policy revocation remain enforced.",scope.root,scope.path,scope.worker,input.expected_team_revision,input.objective);
+    let message=format!("{message}\n\nRequired post-creation native test: {}. No host shell or additional write permission is granted; unsupported, failed or unverified tests block completion.",scope.test_command.as_deref().unwrap_or("None"));
     let (send,receive)=tokio::sync::oneshot::channel();
     let dialog=window.dialog().message(message).title("Authorize exact new-file creation")
         .buttons(MessageDialogButtons::OkCancelCustom("Authorize one new file".into(),"Cancel".into()));
@@ -7913,7 +7914,7 @@ pub async fn superagent_queue_scoped_creation(
     if !receive.await.unwrap_or(false) {return Err("Local operator did not authorize scoped creation.".into());}
     let mut store=state.store.lock().map_err(|e|e.to_string())?;
     require_desktop_dispatch_open(&state.shutdown)?;
-    if scoped_write::describe(&store,&input,&path)?!=scope {return Err("Scoped creation confirmation is stale.".into());}
+    if scoped_write::describe(&store,&input,&path,test_command.as_deref())?!=scope {return Err("Scoped creation confirmation is stale.".into());}
     queue_desktop_manual_demand_scoped(&mut store,&input,Some(&scope))
 }
 
@@ -10525,7 +10526,7 @@ mod tests {
             worker_bot_id:"worker".into(),coordinated:true,max_worker_attempts:Some(1),
             max_duration_minutes:None,continue_after_coordinator:true,
         };
-        let scope=scoped_write::describe(&store,&input,"evidence.txt").unwrap();
+        let scope=scoped_write::describe(&store,&input,"evidence.txt",None).unwrap();
         let ticket=queue_desktop_manual_demand_scoped(&mut store,&input,Some(&scope)).unwrap();
         assert!(queue_desktop_manual_demand(&mut store,&input).is_err());
         let initial=headless_dispatch::initial_manual_request(&store,&ticket.id).unwrap().unwrap();
@@ -10558,6 +10559,84 @@ mod tests {
         assert_eq!(replay.id,ticket.id);
         assert_eq!(std::fs::read_to_string(root.join("evidence.txt")).unwrap(),"changed externally");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code() {
+        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true)] {
+            let mut store=fixture();
+            let root=std::env::temp_dir().join(format!("sa-scoped-test-{}-{}",case,storage::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",[root.to_string_lossy().into_owned()]).unwrap();
+            let cfg=enabled(&store);
+            let input=QueuedManualDemandInput{
+                orchestration_id:cfg.id.clone(),objective:"Create and test the approved fixture".into(),
+                request_key:format!("scoped-test-{case}"),expected_team_revision:cfg.policy_revision,
+                worker_bot_id:"worker".into(),coordinated:true,max_worker_attempts:Some(1),
+                max_duration_minutes:None,continue_after_coordinator:true,
+            };
+            let scope=scoped_write::describe(&store,&input,"evidence.txt",Some("npm test")).unwrap();
+            assert!(scoped_write::describe(&store,&input,"evidence.txt",Some("npm test && echo invalid")).is_err());
+            let ticket=queue_desktop_manual_demand_scoped(&mut store,&input,Some(&scope)).unwrap();
+            let different=scoped_write::describe(&store,&input,"evidence.txt",Some("cargo test --locked --offline")).unwrap();
+            assert!(queue_desktop_manual_demand_scoped(&mut store,&input,Some(&different)).is_err());
+            let initial=headless_dispatch::initial_manual_request(&store,&ticket.id).unwrap().unwrap();
+            prepare_initial_coordinator(&mut store,&initial,false).unwrap();
+            let coordinator=assignment_session(&store,&ticket.id).unwrap().unwrap();
+            store.message(&coordinator,"user","Create and test the approved fixture").unwrap();
+            store.message(&coordinator,"assistant","Create the approved file then execute npm test.").unwrap();
+            assert!(crate::bots::gateway::settle_native_turn(&store,&coordinator,true).unwrap());
+            let queued=get_ticket(&store,&ticket.id).unwrap();
+            let request=headless_dispatch::pending_for_host(&store,true).unwrap()[0].clone();
+            prepare_coordinated_worker_with_request(&mut store,&ticket.id,queued.revision,false,Some(&request)).unwrap();
+            let worker=assignment_session(&store,&ticket.id).unwrap().unwrap();
+            let cwd=store.workspace_root("project",Some(&worker)).unwrap();
+            let assistant=std::sync::Mutex::new(String::new());
+            let record=|id:&str,status:&str,code:Option<i64>,native:bool,where_:&std::path::Path| {
+                let mut event=crate::event(&worker,"tool","Command");
+                event.tool=Some(crate::providers::ToolActivity{
+                    id:id.into(),name:"Command".into(),status:status.into(),
+                    input:format!("npm test\nWorking directory: {}",where_.display()),
+                    output:"controlled fixture output".into(),write_paths:Some(vec![]),
+                });
+                if native {
+                    event.data=Some(serde_json::json!({
+                        "nativeScopedTestCommand":"npm test","nativeScopedTestCwd":where_.to_string_lossy(),
+                        "nativeCommandExitCode":code,
+                    }));
+                }
+                crate::save_agent_activity(&store,&assistant,&mut event,None).unwrap();
+            };
+            record("baseline","running",None,true,&cwd);
+            record("baseline","completed",Some(0),true,&cwd);
+            scoped_write::apply_fixture(&store,&worker,"native file evidence").unwrap();
+            assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+            record("text-only","running",None,false,&cwd);
+            record("text-only","completed",Some(0),false,&cwd);
+            record("no-start","completed",Some(0),true,&cwd);
+            assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+            record("actual","running",None,true,&cwd);
+            record("actual",if exit==0 {"completed"} else {"failed"},Some(exit),true,&cwd);
+            assert_eq!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap(),exit==0);
+            if conflict {
+                record("actual","failed",Some(9),true,&cwd);
+                assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+            }
+            if exit==0 && !conflict {
+                std::fs::write(root.join("unrelated.txt"),"changed after test").unwrap();
+                assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+                std::fs::remove_file(root.join("unrelated.txt")).unwrap();
+                assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+            }
+            assert!(on_run_finished(&store,&worker,true,"Reported test result").unwrap());
+            let finished=get_ticket(&store,&ticket.id).unwrap();
+            assert_eq!(finished.state,if exit==0 && !conflict {"waiting_approval"} else {"blocked"});
+            if exit==0 && !conflict {
+                assert!(accept(&store,&ticket.id,finished.revision).is_ok());
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -1438,6 +1438,8 @@ struct Protocol {
     early_kimi_commands: Option<Vec<u8>>,
     tools: HashMap<String, ToolActivity>,
     file_write_tools: HashSet<String>,
+    // Exact raw native command identities, bounded by the existing tool cache.
+    native_scoped_test_commands: HashMap<String,(String,String,String)>,
     tool_order: VecDeque<String>,
     partial_tools: HashMap<(String, u64), PartialTool>,
     image_blocks: Vec<Value>,
@@ -1576,6 +1578,7 @@ impl Protocol {
             early_kimi_commands: None,
             tools: HashMap::new(),
             file_write_tools: HashSet::new(),
+            native_scoped_test_commands: HashMap::new(),
             tool_order: VecDeque::new(),
             partial_tools: HashMap::new(),
             image_blocks: Vec::new(),
@@ -1737,6 +1740,7 @@ impl Protocol {
                 if let Some(oldest) = self.tool_order.pop_front() {
                     self.tools.remove(&oldest);
                     self.file_write_tools.remove(&oldest);
+                    self.native_scoped_test_commands.remove(&oldest);
                 }
             }
             self.tool_order.push_back(id.clone());
@@ -1855,6 +1859,7 @@ impl Protocol {
                 );
             }
             "commandExecution" => {
+                let first_native_tool=!self.tools.contains_key(id);
                 let input = item["command"].as_str().map(|command| {
                     let mut preview = Preview::new(TOOL_INPUT_LIMIT);
                     preview.text(command);
@@ -1884,6 +1889,33 @@ impl Protocol {
                 self.tool_paths(id, Some(vec![]), step);
                 if let (true, Some(code)) = (completed, item["exitCode"].as_i64()) {
                     self.tool_command_exit(id, code, step);
+                }
+                // Keep the exact raw identity, not a parsed display preview.
+                // Sparse completion frames may omit command and cwd. Only
+                // the original observed native start can supply those fields.
+                if self.native_superagent && !id.is_empty() && id.len()<=256 {
+                    if first_native_tool && status=="running" {
+                        if let (Some(command),Some(cwd))=(item["command"].as_str(),item["cwd"].as_str()) {
+                            if cwd.len()<=4096 && !cwd.is_empty()
+                                && crate::superagent::scoped_write::test_gate::supported(command) {
+                                self.native_scoped_test_commands.insert(id.into(),
+                                    (self.turn_id.clone(),command.into(),cwd.into()));
+                            }
+                        }
+                    }
+                    if let Some((turn,command,cwd))=self.native_scoped_test_commands.get(id).cloned() {
+                        let conflict=turn!=self.turn_id
+                            || (!item["command"].is_null() && item["command"].as_str()!=Some(command.as_str()))
+                            || (!item["cwd"].is_null() && item["cwd"].as_str()!=Some(cwd.as_str()));
+                        if let Some(event)=step.events.iter_mut().rev().find(|e|
+                            e.tool.as_ref().is_some_and(|t|t.id==id)) {
+                            let data=event.data.get_or_insert_with(||json!({}));
+                            data["nativeScopedTestCommand"]=json!(command);
+                            data["nativeScopedTestCwd"]=json!(cwd);
+                            if conflict {data["nativeScopedTestConflict"]=json!(true);}
+                        }
+                        if conflict {self.native_scoped_test_commands.remove(id);}
+                    }
                 }
             }
             "fileChange" => {
@@ -6003,6 +6035,36 @@ mod tests {
         let event = explicit.events.iter().find(|e| e.kind == "tool").unwrap();
         assert_eq!(event.data.as_ref().unwrap()["nativeCommandExitCode"], 7);
         assert_eq!(event.tool.as_ref().unwrap().status, "failed");
+    }
+
+    #[test]
+    fn native_scoped_test_identity_is_raw_and_survives_sparse_terminal_frames() {
+        let mut p = Protocol::new(config("codex"));
+        let ordinary=p.receive(json!({"method":"item/started","params":{"item":{
+            "type":"commandExecution","id":"ordinary","command":"npm test","cwd":"/tmp/project","status":"inProgress"
+        }}})).unwrap();
+        assert!(ordinary.events.iter().all(|e| e.data.as_ref().and_then(|d|d.get("nativeScopedTestCommand")).is_none()));
+        p.native_superagent=true;
+        let forged=p.receive(json!({"method":"item/started","params":{"item":{
+            "type":"commandExecution","id":"forged","command":"npm test\nWorking directory: /tmp/project","status":"inProgress"
+        }}})).unwrap();
+        assert!(forged.events.iter().all(|e| e.data.as_ref().and_then(|d|d.get("nativeScopedTestCommand")).is_none()));
+        let first=p.receive(json!({"method":"item/started","params":{"item":{
+            "type":"commandExecution","id":"exact","command":"npm test","cwd":"/tmp/project","status":"inProgress"
+        }}})).unwrap();
+        let proof=first.events.iter().find_map(|e|e.data.as_ref().filter(|d|d.get("nativeScopedTestCommand").is_some())).unwrap();
+        assert_eq!(proof["nativeScopedTestCommand"],"npm test");
+        assert_eq!(proof["nativeScopedTestCwd"],"/tmp/project");
+        let done=p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"exact","status":"completed","exitCode":0,"aggregatedOutput":"fixture passed"
+        }}})).unwrap();
+        let proof=done.events.iter().find_map(|e|e.data.as_ref().filter(|d|d.get("nativeScopedTestCommand").is_some())).unwrap();
+        assert_eq!(proof["nativeScopedTestCommand"],"npm test");
+        assert_eq!(proof["nativeCommandExitCode"],0);
+        let changed=p.receive(json!({"method":"item/completed","params":{"item":{
+            "type":"commandExecution","id":"exact","command":"npm test && echo changed","cwd":"/tmp/project","status":"completed","exitCode":0
+        }}})).unwrap();
+        assert!(changed.events.iter().any(|e|e.data.as_ref().is_some_and(|d|d["nativeScopedTestConflict"]==true)));
     }
 
     #[test]

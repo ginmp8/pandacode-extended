@@ -3961,6 +3961,10 @@ pub(super) fn next_leaf_launch(
     if persisted.council_accepted == Some(persisted.council_since) {
         return Ok(None);
     }
+    // Revalidate the task-bound Channel request before issuing any grants,
+    // including scheduler turns that only queue an S2 wave and return no launch.
+    // authorize_leaf alone cannot protect that no-launch commit path.
+    super::council_requests::require_active_channel_request(store, &root.session_id)?;
     // A fully authenticated first wave may require a fresh on-demand child
     // review. Only the native scheduler can issue the second wave.
     require_current_child_reservation_roster(store, root, config.nested_bot_reviewers.len())?;

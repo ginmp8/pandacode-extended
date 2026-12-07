@@ -19873,9 +19873,40 @@ fn nested_channel_requires_current_request_before_child_reservation_and_leaf_aut
         {
             let store = state.store.lock().unwrap();
             child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap();
+            let root = load(&store, &sid).unwrap().unwrap();
+            let agents = std::collections::HashMap::new();
+            // Consume the remaining three leaf launches without executing their
+            // providers. No later launch can supply the authorization fence.
+            for _ in 0..3 {
+                assert!(child_council::next_leaf_launch(&store, &agents, &root)
+                    .unwrap().is_some());
+            }
+            assert!(child_council::next_leaf_launch(&store, &agents, &root)
+                .unwrap().is_none(), "all native leaf launches have been consumed");
             let before = serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap();
+            let views = child_council::inspect(&store, &root).unwrap();
+            let snapshot = || views.iter().map(|view|
+                serde_json::to_value(load(&store, &view.child_session_id).unwrap().unwrap()).unwrap()
+            ).collect::<Vec<_>>();
+            let counts = || -> (i64, i64, i64) {
+                store.db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sessions),
+                            (SELECT COUNT(*) FROM architect_workers),
+                            (SELECT COUNT(*) FROM architect_requests)",
+                    [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).unwrap()
+            };
+            let before_children = snapshot();
+            let before_counts = counts();
             store.db.execute("DELETE FROM extended_council_task_requests WHERE delivery_id=?1", [&delivery]).unwrap();
             assert!(council_requests::channel_request_required(&store, &delivery).unwrap());
+            // A no-launch scheduler turn must fail closed too: triggered S2
+            // admission can persist a queued wave even when capacity is full.
+            let denied = child_council::next_leaf_launch(&store, &agents, &root)
+                .err().expect("revoked request must deny even a no-launch scheduler turn");
+            assert!(denied.contains("council_task_stale"), "{denied}");
+            assert_eq!(snapshot(), before_children);
+            assert_eq!(counts(), before_counts);
             assert!(child_council::authorize_leaf(&store, &launch.sid, &launch.admission).unwrap_err()
                 .contains("council_task_stale"));
             assert_eq!(serde_json::to_value(load(&store, &launch.admission.parent).unwrap().unwrap()).unwrap(), before);

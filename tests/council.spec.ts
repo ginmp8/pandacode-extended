@@ -909,6 +909,34 @@ for (const used of [25, 30]) test(`at ${used} used rounds there is no empty Rais
   await expect(panel(page)).toHaveCount(0);
 });
 
+/** Sample the applied state and computed pseudo-element in the same DOM read.
+ * Keep the original dot polling budget: a missing marker and a CSS failure must remain distinguishable. */
+async function expectPassedTrayCue(page: Page, scenario: 'isolated' | 'sequence'): Promise<void> {
+  const read = () => button(page).locator('.council-glyph').evaluate(node => ({
+    label: node.closest('button')?.getAttribute('aria-label') ?? null,
+    cue: node.getAttribute('data-cue'),
+    content: getComputedStyle(node, '::after').content,
+    sessionId: node.closest('button')?.getAttribute('data-session-id') ?? null,
+  }));
+  let last: Awaited<ReturnType<typeof read>> | undefined;
+  const dot = async () => {
+    last = await read();
+    return last.content !== 'none';
+  };
+  try {
+    await expect.poll(dot).toBe(true);
+    expect(last).toMatchObject({ label: 'Council: Passed at 9.5', cue: 'settled', sessionId: 'session-1' });
+    await expect(button(page)).toHaveAccessibleName('Council: Passed at 9.5');
+  } finally {
+    console.info('Council passed tray cue:', JSON.stringify({ scenario, url: page.url(), sample: last ?? null }));
+  }
+}
+
+test('the tray cue dot appears on an isolated passed route', async ({ page }) => {
+  await open(page, '/?council=passed');
+  await expectPassedTrayCue(page, 'isolated');
+});
+
 test('the tray button is settings only: no score badge, a cue dot when asking or settled', async ({ page }) => {
   await open(page, '/?council');
   await expect(button(page).locator('b')).toHaveCount(0);
@@ -919,7 +947,7 @@ test('the tray button is settings only: no score badge, a cue dot when asking or
   await expect(button(page)).toHaveAccessibleName('Council needs you');
   await expect.poll(dot).toBe(true);
   await open(page, '/?council=passed');
-  await expect.poll(dot).toBe(true);
+  await expectPassedTrayCue(page, 'sequence');
   await open(page, '/?council=accepted');
   await expect(button(page)).toHaveAccessibleName(/^Council: Accepted/);
   await expect.poll(dot).toBe(false);

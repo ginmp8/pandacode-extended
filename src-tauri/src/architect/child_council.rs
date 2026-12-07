@@ -3276,6 +3276,9 @@ fn issue_leaf_wave(
 pub(super) fn fresh_s2_root_reviewers(store: &Store, root: &TeamSnapshot, config: &CouncilConfig) -> bool {
     // A session swap must not turn an existing Council seat into a fresh vote.
     if !super::council::independent_s2_root_identities(root) { return false; }
+    if config.force_escalation && !super::hierarchical_s2_root_reports_current(store, root, config) {
+        return false;
+    }
     let expected = config.reviewer_bot_ids.len() + config.automatic_reviewers;
     if expected == 0 { return true; }
     // Root snapshots retain historical reviewers when a new objective starts.

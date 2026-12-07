@@ -631,19 +631,10 @@ fn authenticated_hierarchical_status(
     if !mixed_native_authority_current(store, team) {
         return None;
     }
-    // Every scored native root callback in unforced hierarchical S2 must
-    // retain its original report, including clean first waves and fresh
-    // second waves. A same-score replacement cannot authorize a terminal.
+    // Forced and triggered hierarchical S2 both require the original native
+    // callback reports, not just the same scores in the same sessions.
     if config.strategy == council::CouncilExecutionStrategy::Escalated
-        && !config.force_escalation
-        && team.workers.iter().filter(|worker| {
-            worker.created_at >= team.council_since && !worker.abandoned
-                && worker.council.as_ref().is_some_and(|seat| seat.score.is_some())
-        }).any(|worker| {
-            !council_requests::native_m2_report_pin(
-                store, team.council_since, worker, config.requires_bounded_report(),
-            ).is_ok_and(|pin| team.native_m2_report_pins.get(&worker.id) == Some(&pin))
-        })
+        && !hierarchical_s2_root_reports_current(store, team, config)
     {
         return None;
     }
@@ -1083,6 +1074,19 @@ pub(crate) fn verified_council_pass(store: &Store, team: &TeamSnapshot) -> bool 
         && stored.target == verified.target
 }
 
+/// Authenticate the original native callback report for each scored root seat
+/// in the current hierarchical S2 cycle. Roster and quorum are checked separately.
+fn hierarchical_s2_root_reports_current(store: &Store, team: &TeamSnapshot, config: &CouncilConfig) -> bool {
+    team.workers.iter().filter(|worker| {
+        worker.created_at >= team.council_since && !worker.abandoned
+            && worker.council.as_ref().is_some_and(|seat| seat.score.is_some())
+    }).all(|worker| {
+        council_requests::native_m2_report_pin(
+            store, team.council_since, worker, config.requires_bounded_report(),
+        ).is_ok_and(|pin| team.native_m2_report_pins.get(&worker.id) == Some(&pin))
+    })
+}
+
 /// Admit the *root* part of a forced hierarchical S2 second wave only after
 /// the original native root and child receipts independently pass. This does
 /// not approve the Council: a fresh child wave is still required at the
@@ -1139,6 +1143,7 @@ fn eligible_hierarchical_s2_root_escalation(store: &Store, team: &TeamSnapshot) 
     council::status_for_authenticated_children(&first, &children)
         .is_some_and(|status| status.state == "passed" && !status.stale)
         && mixed_native_authority_current(store, &first)
+        && hierarchical_s2_root_reports_current(store, &first, config)
 }
 
 /// S3 root challengers are admitted only after the exact native first phase
@@ -4562,10 +4567,9 @@ fn completed_with_agents(
                                 || team.config.council.as_ref().is_some_and(|config| {
                                     council_requests::flat_terminal_report_pins_required(config.mode(), config.strategy)
                                         || (config.strategy == council::CouncilExecutionStrategy::Escalated
-                                            && !config.force_escalation
                                             && !config.nested_bot_reviewers.is_empty())
                                 }));
-                        // Opt-in automatic, selected, mixed flat, nested leaf and unforced hierarchical S2 root callbacks retain one immutable report identity.
+                        // Opt-in automatic, selected, mixed flat, nested leaf and hierarchical S2 root callbacks retain one immutable report identity.
                         // Replayed or previous-cycle callbacks cannot replace it or
                         // manufacture provenance for a previously settled legacy seat.
                         if pin_native_report && (team.native_m2_report_pins.contains_key(&team.workers[index].id)

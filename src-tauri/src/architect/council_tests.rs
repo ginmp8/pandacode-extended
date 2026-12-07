@@ -16253,6 +16253,19 @@ fn run_nested_forced_s2_root_callbacks(mode: &str, criterion_deficit: bool) {
             "the frozen first-wave root reviewer grant must still be valid");
         assert!(eligible_hierarchical_s2_root_escalation(&store, &root),
             "the unchanged frozen policy and authenticated first wave must permit a new root session");
+        let first_reviewer = root.workers.iter().find(|worker|
+            worker.council.as_ref().is_some_and(|seat| seat.round == 1)).unwrap();
+        let (message, original): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+            [&first_reviewer.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, "Substituted first-wave report.\nCouncil score: 9.7/10"]).unwrap();
+        assert!(!eligible_hierarchical_s2_root_escalation(&store, &root),
+            "a same-score replacement cannot authorize forced second-wave admission");
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, original]).unwrap();
+        assert!(eligible_hierarchical_s2_root_escalation(&store, &root));
         let mut replay = root.clone();
         let mut retired = root.workers.iter()
             .find(|worker| worker.council.as_ref().is_some_and(|seat| seat.round == 1))
@@ -16309,6 +16322,19 @@ fn run_nested_forced_s2_root_callbacks(mode: &str, criterion_deficit: bool) {
         assert!(!verified_council_pass(&store, &root));
         return;
     }
+    assert!(child_council::fresh_s2_root_reviewers(&store, &root, config));
+    let second_reviewer = root.workers.iter().find(|worker|
+        worker.council.as_ref().is_some_and(|seat| seat.round == 2)).unwrap();
+    let (message, original): (i64, String) = store.db.query_row(
+        "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+        [&second_reviewer.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![message, "Substituted second-wave report.\nCouncil score: 9.8/10"]).unwrap();
+    assert!(!child_council::fresh_s2_root_reviewers(&store, &root, config),
+        "a same-score replacement cannot authorize a second child wave");
+    store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+        rusqlite::params![message, original]).unwrap();
     assert!(child_council::fresh_s2_root_reviewers(&store, &root, config));
     // A previous cycle's second-wave report is historical, not an extra
     // current reviewer. The same row in the live cycle must block admission.
@@ -16431,6 +16457,24 @@ fn run_nested_forced_s2_root_callbacks(mode: &str, criterion_deficit: bool) {
     assert_eq!(council_requests::read_native_terminal(
         &store, &sid, &project, &assignment, &artifact, &task.request_id,
     ).unwrap(), terminal);
+    for worker in saved.workers.iter().filter(|worker| worker.council.is_some()) {
+        let (message, original): (i64, String) = store.db.query_row(
+            "SELECT id,content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id DESC LIMIT 1",
+            [&worker.session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let score = worker.council.as_ref().unwrap().score.unwrap();
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, format!("Substituted forced S2 report.\nCouncil score: {score}/10")]).unwrap();
+        assert!(!verified_council_pass(&store, &saved));
+        assert!(council_requests::read_native_terminal(
+            &store, &sid, &project, &assignment, &artifact, &task.request_id,
+        ).is_err(), "a substituted forced S2 root callback revokes terminal authority");
+        store.db.execute("UPDATE messages SET content=?2 WHERE id=?1",
+            rusqlite::params![message, original]).unwrap();
+        assert_eq!(council_requests::read_native_terminal(
+            &store, &sid, &project, &assignment, &artifact, &task.request_id,
+        ).unwrap(), terminal);
+    }
     let parent_seats = child_council::verified_parent_seats(&store, &saved).unwrap().unwrap();
     let child_receipts = child_council::verified_s2_receipts(&store, &saved).unwrap().unwrap();
     assert!(council::status_for_authenticated_children_s2(

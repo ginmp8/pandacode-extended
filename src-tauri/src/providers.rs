@@ -3024,6 +3024,283 @@ async fn read_stderr(mut stderr: impl tokio::io::AsyncRead + Unpin) -> String {
     String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
+// BEGIN desktop provider launch
+// Native desktop close/exit and exact-run Stop use the same short lease as
+// spawn. Lock order is lease -> tray epoch. Never do UI/Store/Agents work,
+// wait for a process, write a prompt, or await under this lease.
+static DESKTOP_PROVIDER_LAUNCH_LEASE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn with_desktop_provider_launch_lease<T>(visit: impl FnOnce() -> T) -> T {
+    revoke_under_desktop_lease(&DESKTOP_PROVIDER_LAUNCH_LEASE, visit)
+}
+
+fn revoke_under_desktop_lease<T>(lease: &Mutex<()>, visit: impl FnOnce() -> T) -> T {
+    // Revocation must still work after a panic; a new spawn may not.
+    let _lease = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    visit()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopStartRejection {
+    Stale,
+    WrongRun,
+    LeaseUnavailable,
+    Unsupported(&'static str),
+}
+
+impl DesktopStartRejection {
+    fn message(self) -> String {
+        match self {
+            Self::Stale => "superagent_desktop_stale: the originating desktop attempt is no longer current.".into(),
+            Self::WrongRun => "superagent_desktop_wrong_run: the provider launch does not match its registered run.".into(),
+            Self::LeaseUnavailable => "superagent_desktop_unavailable: the provider launch lease is unavailable.".into(),
+            Self::Unsupported(detail) => format!("superagent_desktop_unsupported: {detail}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DesktopStartError<E> {
+    Rejected(DesktopStartRejection),
+    Spawn(E),
+}
+
+fn start_under_desktop_lease<T, E>(
+    lease: &Mutex<()>,
+    check: impl FnOnce() -> Result<(), DesktopStartRejection>,
+    spawn_and_register_owned: impl FnOnce() -> Result<T, E>,
+) -> Result<T, DesktopStartError<E>> {
+    let _lease = lease.lock().map_err(|_| {
+        DesktopStartError::Rejected(DesktopStartRejection::LeaseUnavailable)
+    })?;
+    check().map_err(DesktopStartError::Rejected)?;
+    spawn_and_register_owned().map_err(DesktopStartError::Spawn)
+}
+
+/// Native-only evidence of the exact live RunningAgent. Keep this separate
+/// from RunConfig, IPC, account rotation, or the ordinary launch entry point.
+/// The owner mints it once after registry admission, keeps the original epoch,
+/// and serializes exact-run Stop/retirement with the same launch lease.
+#[must_use]
+pub(crate) struct DesktopProviderRun {
+    session_id: String,
+    run_id: String,
+    epoch: crate::tray::OpenEpoch,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DesktopProviderRun {
+    pub(crate) fn from_registered(
+        session_id: String,
+        run_id: String,
+        epoch: crate::tray::OpenEpoch,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { session_id, run_id, epoch, stopped }
+    }
+
+    fn check_identity(&self, session: &str, run: &str) -> Result<(), DesktopStartRejection> {
+        if self.session_id == session && self.run_id == run {
+            Ok(())
+        } else {
+            Err(DesktopStartRejection::WrongRun)
+        }
+    }
+
+    fn check_current(&self) -> Result<(), DesktopStartRejection> {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+            || crate::tray::open_epoch() != Some(self.epoch)
+        {
+            Err(DesktopStartRejection::Stale)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn require_desktop_current(desktop: Option<&DesktopProviderRun>) -> Result<(), String> {
+    if let Some(run) = desktop {
+        run.check_current().map_err(DesktopStartRejection::message)?;
+    }
+    Ok(())
+}
+
+/// Own the specific local child tree without the ordinary Windows PID-based
+/// fallback. Assignment is after spawn: this does not contain descendants
+/// which a CLI creates before job attachment or revocation.
+struct DesktopProcessTree {
+    #[cfg(windows)]
+    _job: windows_job::Job,
+    #[cfg(not(windows))]
+    _group: ProcessGroup,
+}
+
+impl DesktopProcessTree {
+    fn attach(child: &Child) -> Option<Self> {
+        let pid = child.id()?;
+        #[cfg(windows)]
+        let tree = Self { _job: windows_job::Job::attach(pid)? };
+        #[cfg(not(windows))]
+        let tree = Self { _group: ProcessGroup::register(Some(pid)) };
+        Some(tree)
+    }
+}
+
+async fn stop_desktop_child(child: &mut Child, tree: Option<DesktopProcessTree>) {
+    drop(tree);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+async fn spawn_desktop_child(
+    run: &DesktopProviderRun,
+    command: &mut Command,
+    name: &str,
+    primary: bool,
+) -> Result<(Child, DesktopProcessTree), String> {
+    let result = start_under_desktop_lease(
+        &DESKTOP_PROVIDER_LAUNCH_LEASE,
+        || run.check_current(),
+        || {
+            if primary {
+                reached_harness();
+            }
+            let mut child = command.spawn()?;
+            let tree = DesktopProcessTree::attach(&child);
+            if tree.is_none() {
+                // Fail closed without looking up any foreign PID. Initiate
+                // termination before releasing the lease; reap outside it.
+                let _ = child.start_kill();
+            }
+            Ok::<_, std::io::Error>((child, tree))
+        },
+    );
+    let (mut child, tree) = result.map_err(|error| match error {
+        DesktopStartError::Rejected(reason) => reason.message(),
+        DesktopStartError::Spawn(error) => format!("Could not start {name}: {error}"),
+    })?;
+    match tree {
+        Some(tree) => Ok((child, tree)),
+        None => {
+            stop_desktop_child(&mut child, None).await;
+            Err(DesktopStartRejection::Unsupported("could not own the local provider process tree").message())
+        }
+    }
+}
+// END desktop provider launch
+
+#[cfg(test)]
+mod desktop_provider_lease_tests {
+    use super::*;
+    use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::sync_channel};
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn close_before_lease_rejects_the_old_callback_even_after_reopen() {
+        let lease = Mutex::new(());
+        let epoch = AtomicU64::new(7);
+        let spawned = AtomicBool::new(false);
+        let (waiting, before_lease) = sync_channel(0);
+        let (resume, after_close) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let (start_lease, start_epoch, started) = (&lease, &epoch, &spawned);
+            let launch = scope.spawn(move || {
+                waiting.send(()).unwrap();
+                after_close.recv_timeout(TEST_WAIT).unwrap();
+                start_under_desktop_lease(
+                    start_lease,
+                    || if start_epoch.load(Ordering::SeqCst) == 7 {
+                        Ok(())
+                    } else {
+                        Err(DesktopStartRejection::Stale)
+                    },
+                    || {
+                        started.store(true, Ordering::SeqCst);
+                        Ok::<_, ()>(())
+                    },
+                )
+            });
+            before_lease.recv_timeout(TEST_WAIT).unwrap();
+            revoke_under_desktop_lease(&lease, || {
+                epoch.store(0, Ordering::SeqCst);
+                epoch.store(8, Ordering::SeqCst);
+            });
+            resume.send(()).unwrap();
+            assert!(matches!(launch.join().unwrap(),
+                Err(DesktopStartError::Rejected(DesktopStartRejection::Stale))));
+        });
+        assert!(!spawned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_wins_only_until_owned_registration_then_close_stops_exact_child() {
+        let lease = Mutex::new(());
+        let epoch = AtomicU64::new(7);
+        let owned = AtomicU64::new(0);
+        let stopped = AtomicU64::new(0);
+        let ordinary = AtomicBool::new(false);
+        let (spawning, entering) = sync_channel(0);
+        let (resume, release) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let (start_lease, start_epoch, started_owned) = (&lease, &epoch, &owned);
+            let launch = scope.spawn(move || start_under_desktop_lease(
+                start_lease,
+                || if start_epoch.load(Ordering::SeqCst) == 7 { Ok(()) } else {
+                    Err(DesktopStartRejection::Stale)
+                },
+                || {
+                    spawning.send(()).unwrap();
+                    release.recv_timeout(TEST_WAIT).unwrap();
+                    started_owned.store(42, Ordering::SeqCst);
+                    Ok::<_, ()>(42)
+                },
+            ));
+            entering.recv_timeout(TEST_WAIT).unwrap();
+            let busy_through_spawn = lease.try_lock().is_err();
+            let close = scope.spawn(|| {
+                // Retirement happens after the transition has released its
+                // short lease. This models signalling the authorized input.
+                let exact = revoke_under_desktop_lease(&lease, || {
+                    epoch.store(0, Ordering::SeqCst);
+                    owned.load(Ordering::SeqCst)
+                });
+                stopped.store(exact, Ordering::SeqCst);
+            });
+            resume.send(()).unwrap();
+            assert_eq!(launch.join().unwrap().unwrap(), 42);
+            close.join().unwrap();
+            assert!(busy_through_spawn);
+        });
+        assert_eq!(stopped.load(Ordering::SeqCst), 42);
+        assert!(!ordinary.load(Ordering::SeqCst));
+        assert!(lease.try_lock().is_ok(), "do not hold a lease for child lifetime");
+    }
+
+    #[test]
+    fn poisoned_lease_denies_start_but_allows_close() {
+        let lease = Mutex::new(());
+        let closed = AtomicBool::new(false);
+        assert!(std::panic::catch_unwind(|| revoke_under_desktop_lease(&lease, || {
+            panic!("inert poison fixture")
+        })).is_err());
+        assert!(matches!(
+            start_under_desktop_lease::<(), ()>(&lease, || Ok(()), || panic!("must not spawn")),
+            Err(DesktopStartError::Rejected(DesktopStartRejection::LeaseUnavailable))
+        ));
+        revoke_under_desktop_lease(&lease, || closed.store(true, Ordering::SeqCst));
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn synchronous_spawn_failure_releases_lease_for_close() {
+        let lease = Mutex::new(());
+        let result = start_under_desktop_lease::<(), _>(&lease, || Ok(()), || Err("inert spawn"));
+        assert!(matches!(result, Err(DesktopStartError::Spawn("inert spawn"))));
+        assert!(lease.try_lock().is_ok());
+    }
+}
+
 fn process_registry() -> &'static Mutex<HashSet<u32>> {
     static GROUPS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     GROUPS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -3292,6 +3569,55 @@ pub async fn run_with_tools(
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    run_with_tools_in_scope(config, sink, input, host, harness, None).await
+}
+
+/// Only the native SuperAgent owner calls this, with its exact registered run.
+/// Ordinary chat and headless entry points do not call this function.
+pub(crate) async fn run_desktop_with_tools(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    harness: Arc<std::sync::atomic::AtomicBool>,
+    expected_run_id: &str,
+    desktop: DesktopProviderRun,
+) -> Result<(), String> {
+    desktop.check_identity(&config.session_id, expected_run_id)
+        .and_then(|()| desktop.check_current())
+        .map_err(DesktopStartRejection::message)?;
+    let unsupported = if config.provider != "codex" {
+        Some("only local Codex has audited guarded startup boundaries")
+    } else if crate::cloud_agents::transport::is_cloud(&config.session_id) {
+        Some("cloud transport cannot use a desktop launch lease")
+    } else if config.goal.is_some() {
+        Some("native goal control is not supported by this guarded route")
+    } else if !config.reviewer_boundary && crate::account_pool::enabled(&config.provider) {
+        Some("account rotation is not supported by this guarded route")
+    } else if host.as_ref().is_some_and(|host| {
+        host.tools.iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .any(per_run_mcp_tool)
+    }) {
+        Some("this run requires a loopback MCP listener without desktop lifetime integration")
+    } else {
+        None
+    };
+    if let Some(detail) = unsupported {
+        return Err(DesktopStartRejection::Unsupported(detail).message());
+    }
+    run_with_tools_in_scope(config, sink, input, host, harness, Some(&desktop)).await
+}
+
+async fn run_with_tools_in_scope(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    harness: Arc<std::sync::atomic::AtomicBool>,
+    desktop: Option<&DesktopProviderRun>,
+) -> Result<(), String> {
+    require_desktop_current(desktop)?;
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
     if let Err(error) = crate::blocking(move || {
@@ -3302,16 +3628,18 @@ pub async fn run_with_tools(
     {
         eprintln!("Warning: could not refresh the skill settings project: {error}");
     }
+    require_desktop_current(desktop)?;
     let identity = Protocol::new(config.clone());
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     // Reviewer cycles must not rotate or persist Connection/account assignments.
-    let pooled = !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let pooled = desktop.is_none() && !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let result = if pooled {
         HARNESS.scope(harness, pool::run(config, sink.clone(), input, host)).await
     } else {
-        HARNESS.scope(harness, run_inner(config, sink.clone(), input, host)).await
+        HARNESS.scope(harness, run_inner_in_scope(config, sink.clone(), input, host, desktop)).await
     };
+    require_desktop_current(desktop)?;
     if let Err(error) = &result {
         sink(identity.event("error", error.clone(), None));
     }
@@ -3450,6 +3778,73 @@ async fn verify_reviewer_codex_external_tools(path: &Path, cwd: &Path) -> Result
     }
     reviewer_codex_mcp_roster_empty(&output.stdout)
 }
+
+// BEGIN desktop Codex probe
+/// The guarded roster probe is a real subprocess, not a read-only callback.
+/// Own it before giving up the launch lease; the wait is cancellable and is
+/// never under that lease. The legacy reviewer probe remains unchanged.
+async fn verify_desktop_codex_roster(
+    path: &Path,
+    cwd: &Path,
+    desktop: &DesktopProviderRun,
+    input: &mut UnboundedReceiver<RunInput>,
+    buffered: &mut VecDeque<RunInput>,
+) -> Result<(), String> {
+    reviewer_codex_project_tools_absent(cwd)?;
+    let mut command = provider_command("codex", path)?;
+    sanitize_reviewer_environment(&mut command, "codex");
+    command
+        .args(["mcp", "list", "--json", "-c", "mcp_servers={}"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let (mut child, tree) = spawn_desktop_child(desktop, &mut command, "Codex roster probe", false).await?;
+    let result = {
+        let check = tokio::time::timeout(Duration::from_secs(12), async {
+            const LIMIT: u64 = 2 * 1024 * 1024;
+            let mut output = Vec::new();
+            child.stdout.take().ok_or("Codex roster stdout was unavailable.")?
+                .take(LIMIT + 1).read_to_end(&mut output).await
+                .map_err(|_| "read_only_unsupported: cannot read the Codex MCP roster.")?;
+            if output.len() as u64 > LIMIT {
+                return Err("read_only_unsupported: the Codex MCP roster exceeded its limit.".into());
+            }
+            if !child.wait().await.map_err(|_| "read_only_unsupported: cannot wait for the Codex MCP roster.")?.success() {
+                return Err("read_only_unsupported: Codex MCP roster probe failed.".into());
+            }
+            reviewer_codex_mcp_roster_empty(&output)
+        });
+        tokio::pin!(check);
+        loop {
+            if let Err(error) = desktop.check_current().map_err(DesktopStartRejection::message) {
+                break Err(error);
+            }
+            tokio::select! {
+                biased;
+                action = input.recv() => match action {
+                    Some(RunInput::Stop) | None => break Err(DesktopStartRejection::Stale.message()),
+                    Some(action) if buffered.len() < 64 => buffered.push_back(action),
+                    Some(_) => break Err(DesktopStartRejection::Unsupported("too many provider inputs during roster preflight").message()),
+                },
+                result = &mut check => break result.unwrap_or_else(|_| {
+                    Err("read_only_unsupported: timed out while verifying the Codex MCP roster.".into())
+                }),
+            }
+        }
+    };
+    if result.is_err() {
+        stop_desktop_child(&mut child, Some(tree)).await;
+    } else {
+        drop(tree);
+    }
+    require_desktop_current(Some(desktop))?;
+    result
+}
+// END desktop Codex probe
 
 /// Run only the external-tool inventory check implemented for this provider.
 /// A Codex CLI command must never be sent to another harness. Other adapters
@@ -3655,11 +4050,22 @@ fn enforce_opencode_after_connection(
 }
 
 async fn run_inner(
-    mut config: RunConfig,
+    config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
+    run_inner_in_scope(config, sink, input, host, None).await
+}
+
+async fn run_inner_in_scope(
+    mut config: RunConfig,
+    sink: Sink,
+    mut input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    desktop: Option<&DesktopProviderRun>,
+) -> Result<(), String> {
+    require_desktop_current(desktop)?;
     if ![
         "claude",
         "codex",
@@ -3718,16 +4124,19 @@ async fn run_inner(
     })
     .await?;
     config = prepared;
+    require_desktop_current(desktop)?;
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
-    if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
-        crate::blocking_snapshot(|| {
-            configure_command_with_agents(command, &config, &disabled, &opencode_agents)
+    if desktop.is_none() {
+        if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
+            crate::blocking_snapshot(|| {
+                configure_command_with_agents(command, &config, &disabled, &opencode_agents)
+            })
         })
-    })
-    .await?
-    {
-        return run_process_with_tools(config, sink, input, command, Vec::new(), None).await;
+        .await?
+        {
+            return run_process_with_tools(config, sink, input, command, Vec::new(), None).await;
+        }
     }
     let mut connection = if config.reviewer_boundary {
         None // Never inject Connection arguments, environment, MCP or secrets into a reviewer.
@@ -3745,7 +4154,13 @@ async fn run_inner(
             format!("{} CLI is not installed or is not on PATH", config.provider)
         })?;
     config.cwd = external_path(&config.cwd);
-    verify_reviewer_external_tools(&config, &path, &config.cwd).await?;
+    let mut buffered = VecDeque::new();
+    if let Some(run) = desktop.filter(|_| config.reviewer_boundary) {
+        verify_desktop_codex_roster(&path, &config.cwd, run, &mut input, &mut buffered).await?;
+    } else {
+        verify_reviewer_external_tools(&config, &path, &config.cwd).await?;
+    }
+    require_desktop_current(desktop)?;
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
     let mut command = provider_command(&config.provider, &path)?;
     let mut command = {
@@ -3792,13 +4207,15 @@ async fn run_inner(
     } else {
         None
     };
-    run_process_with_tools(
+    run_process_in_scope(
         config,
         sink,
         input,
         command,
         image_blocks,
         host,
+        desktop,
+        buffered,
     )
     .await
     .map_err(|error| {
@@ -3880,11 +4297,25 @@ fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>
 async fn run_process_with_tools(
     config: RunConfig,
     sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    command: Command,
+    image_blocks: Vec<Value>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_process_in_scope(config, sink, input, command, image_blocks, host, None, VecDeque::new()).await
+}
+
+async fn run_process_in_scope(
+    config: RunConfig,
+    sink: Sink,
     mut input: UnboundedReceiver<RunInput>,
     mut command: Command,
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
+    desktop: Option<&DesktopProviderRun>,
+    mut buffered: VecDeque<RunInput>,
 ) -> Result<(), String> {
+    require_desktop_current(desktop)?;
     enforce_reviewer_policy(&config, host.as_ref())?;
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
@@ -3897,7 +4328,7 @@ async fn run_process_with_tools(
     };
     // A warm agent started after the task's last turn: same launch, tools already listed.
     let mut spare = match &host {
-        Some(tools) if warm::supported(&config) => {
+        Some(tools) if desktop.is_none() && warm::supported(&config) => {
             // The key reads the task's switches and saved settings: off the runtime.
             let (keyed, catalog) = (config.clone(), tools.tools.clone());
             let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
@@ -3967,11 +4398,13 @@ async fn run_process_with_tools(
         }
         _ => None,
     };
-    reached_harness();
-    let lingers = config.provider == "antigravity" && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    if desktop.is_none() {
+        reached_harness();
+    }
+    let lingers = desktop.is_none() && config.provider == "antigravity" && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let mut agent_temp = None;
-    let (mut child, mut group) = if let Some(spare) = spare {
-        (spare.child, spare.group)
+    let (mut child, mut group, native_tree) = if let Some(spare) = spare {
+        (spare.child, spare.group, None)
     } else {
         if lingers {
             end_lingering(&config.session_id).await;
@@ -3996,12 +4429,21 @@ async fn run_process_with_tools(
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
-        let group = ProcessGroup::register(child.id());
-        (child, group)
+        if let Some(run) = desktop {
+            let (child, tree) = spawn_desktop_child(run, &mut command, &config.provider, true).await?;
+            (child, ProcessGroup(None), Some(tree))
+        } else {
+            let child = command
+                .spawn()
+                .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
+            let group = ProcessGroup::register(child.id());
+            (child, group, None)
+        }
     };
+    if let Err(error) = require_desktop_current(desktop) {
+        stop_desktop_child(&mut child, native_tree).await;
+        return Err(error);
+    }
     let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
     let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;
@@ -4033,14 +4475,27 @@ async fn run_process_with_tools(
     let mut deadline = startup_deadline(started, started, step_limit);
     let mut answered = false;
     let result=async {
+        require_desktop_current(desktop)?;
         write_json(&mut stdin,&protocol.initial()).await?;
         if protocol.config.provider == "antigravity" {
             sink(protocol.event("status", "Waiting for Antigravity startup", None));
         }
         loop {
+            require_desktop_current(desktop)?;
             tokio::select! {
-                action=input.recv(),if input_open && !stopped=>{
+                action=async {
+                    match buffered.pop_front() {
+                        Some(input) => Some(input),
+                        None => input.recv().await,
+                    }
+                },if input_open && !stopped=>{
+                    require_desktop_current(desktop)?;
                     match action {
+                        Some(RunInput::Stop) | None if desktop.is_some() => {
+                            stopped = true;
+                            return Err(DesktopStartRejection::Stale.message());
+                        }
+
                         Some(RunInput::Goal{request,reply})=>{let step=protocol.goal_control(request,reply);if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}},
                         Some(RunInput::CodexRequest{method,params,reply})=>{let step=protocol.codex_control(method,params,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
                         Some(RunInput::Steer{id,text,reply})=>{let step=protocol.steer(id,text,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
@@ -4071,6 +4526,7 @@ async fn run_process_with_tools(
                     }
                 },
                 completed=jobs.join_next(),if !jobs.is_empty() && !stopped=>{
+                    require_desktop_current(desktop)?;
                     let (id,response)=completed.ok_or("Host tool task disappeared")?.map_err(|_|"Host tool task failed")?;
                     if protocol.host.as_mut().is_some_and(|host|host.finish(&id)) {
                         host_tools::write_response(&mut stdin,&response).await?;
@@ -4097,6 +4553,7 @@ async fn run_process_with_tools(
                     if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
                 },
                 read=stdout.read(&mut buf)=>{
+                    require_desktop_current(desktop)?;
                     let count=read.map_err(|e|format!("Provider stream failed: {e}"))?;
                     if count==0 {
                         if stopped{break Ok(());}
@@ -4116,6 +4573,7 @@ async fn run_process_with_tools(
                     let mut consumed=0;
                     let mut scan=previous_len;
                     while let Some(offset)=bytes[scan..].iter().position(|b|*b==b'\n') {
+                        require_desktop_current(desktop)?;
                         let end=scan+offset;scan=end+1;
                         let line=&bytes[consumed..end];consumed=end+1;
                         if line.len()>MAX_FRAME{return Err("Provider sent an oversized JSON message".into());}
@@ -4143,6 +4601,13 @@ async fn run_process_with_tools(
     jobs.abort_all();
     queued.clear();
     protocol.goals.cancel_pending();
+    if desktop.is_some() && (stopped || require_desktop_current(desktop).is_err()
+        || result.as_ref().is_err_and(|error| error.starts_with("superagent_desktop_stale:")))
+    {
+        drop(stdin);
+        stop_desktop_child(&mut child, native_tree).await;
+        return Err(DesktopStartRejection::Stale.message());
+    }
     // Before the run settles its children, so the last text a throttle held back is the one saved.
     for event in protocol.flush_subagents(true).events {
         sink(event);
@@ -4163,6 +4628,8 @@ async fn run_process_with_tools(
         return Ok(());
     }
     finish_child(&mut child, stdin, &mut group, FINISH_GRACE).await;
+    drop(native_tree);
+    require_desktop_current(desktop)?;
     let diagnostic = tokio::time::timeout(Duration::from_millis(500), &mut stderr_task.0)
         .await
         .ok()

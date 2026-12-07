@@ -1102,6 +1102,7 @@ pub async fn overlay_open_task(
     session_id: String,
     subagent_id: Option<String>,
 ) -> Result<()> {
+    let show = crate::tray::request_main_show()?;
     let target = {
         let agents = state.agents.lock().map_err(|e| e.to_string())?;
         let live_child =
@@ -1121,8 +1122,9 @@ pub async fn overlay_open_task(
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let result = (|| {
+            crate::tray::check_main_show(show)?;
             hide(&handle)?;
-            let window = crate::tray::show_main_on_ui(&handle)?;
+            let window = crate::tray::show_main_on_ui(&handle, show)?;
             window.emit("overlay-open-task", target).map_err(|e| e.to_string())
         })();
         let _ = tx.send(result);

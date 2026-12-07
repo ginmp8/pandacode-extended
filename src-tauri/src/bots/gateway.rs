@@ -442,7 +442,12 @@ pub(crate) fn turn_ended(session_id: &str) {
 
 /// Returns false while the turn's work is still underway on a backup model or on hold, so
 /// channel and bot-to-bot deliveries stay linked until that work really ends.
-pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) -> bool {
+pub(crate) async fn run_finished(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    successful: bool,
+    desktop_epoch: Option<crate::tray::OpenEpoch>,
+) -> bool {
     let state = app.state::<AppState>();
     let found = {
         let Ok(store) = state.store.lock() else { return true };
@@ -454,6 +459,9 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let Some((bot, thread, text)) = found else { return true };
     if let Ok(mut map) = pending().lock() {
         map.remove(session_id);
+    }
+    if desktop_epoch.is_some() && thread.channel_id != crate::superagent::CHANNEL {
+        return true;
     }
     // A turn that did nothing before a usage limit or provider error moves to a backup model.
     let held = if successful {
@@ -478,9 +486,12 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     if thread.channel_id == crate::superagent::CHANNEL {
         // Internal task results are retained by the native ticket gate, never sent
         // as an external channel reply or an ambient bot notification.
-        if settled {
-            if let Err(error) = crate::superagent::on_run_finished_from_shared_store(
+        // Untagged bot callbacks cannot acquire a new epoch to settle a native
+        // assignment. Keep pending request cleanup and ordinary routing intact.
+        if let (true, Some(original)) = (settled, desktop_epoch) {
+            if let Err(error) = crate::superagent::on_run_finished_from_shared_store_if_current(
                 &state.store, session_id, successful, &text,
+                || crate::tray::open_epoch() == Some(original),
             ) {
                 eprintln!("SuperAgent settlement failed: {error}");
             }

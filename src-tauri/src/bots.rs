@@ -1455,6 +1455,24 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
 
 /// Called when any task's run ends; replies for bot conversations go back to their channel.
 pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) {
+    defer_run_finished(app, session_id, successful, None);
+}
+
+pub(crate) fn run_finished_with_desktop_epoch(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    successful: bool,
+    epoch: crate::tray::OpenEpoch,
+) {
+    defer_run_finished(app, session_id, successful, Some(epoch));
+}
+
+fn defer_run_finished(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    successful: bool,
+    desktop_epoch: Option<crate::tray::OpenEpoch>,
+) {
     let app = app.clone();
     let session_id = session_id.to_owned();
     tauri::async_runtime::spawn(async move {
@@ -1470,7 +1488,10 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful:
             .unwrap_or_default();
         let denied = matches!(gate, ChannelCouncilOutcome::Denied(_));
         // Terminal Council denial is not a provider failure requiring failover.
-        if gateway::run_finished(&app, &session_id, successful || denied).await {
+        let settled = gateway::run_finished(&app, &session_id, successful || denied, desktop_epoch).await;
+        // Native assignments only settle through their Ticket. A tagged result
+        // does not own ordinary shared-channel delivery or an external callback.
+        if settled && desktop_epoch.is_none() {
             shared_channels::run_finished(&app, &session_id, successful && !denied, &reply).await;
         }
     });

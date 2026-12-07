@@ -1294,6 +1294,34 @@ fn native_binding_matches(request: &RequiredRequest, team: &architect::TeamSnaps
         && i64::try_from(team.generation).ok() == Some(request.generation)
 }
 
+/// The dispatch fence and caller's Store transaction must already be held.
+/// Run before blocking requests. A dispatched row pins the private root; the
+/// launch path holds the same fence until its transient starting row is bound.
+pub(super) fn interrupt_desktop_reviews_locked(
+    store: &Store, tx: &rusqlite::Transaction<'_>, now: i64,
+) -> Result<Vec<String>> {
+    let sql = format!("SELECT {REQUEST_COLUMNS} FROM sa_council_requests
+        WHERE state='dispatched' AND native_session_id IS NOT NULL ORDER BY id");
+    let requests = {
+        let mut stmt = tx.prepare(&sql).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], required_request_from_row).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?
+    };
+    let mut sessions = std::collections::BTreeSet::new();
+    for request in requests {
+        let Some(native_session) = request.native_session_id.as_deref() else { continue };
+        let Some(team) = architect::load(store, native_session)? else { continue };
+        if !native_binding_matches(&request, &team)
+            || sha256(request.council_config_json.as_bytes()) != request.council_config_sha256
+        {
+            continue;
+        }
+        let Ok(config) = serde_json::from_str::<architect::CouncilConfig>(&request.council_config_json) else { continue };
+        sessions.extend(architect::interrupt_superagent_review(store, team, &config.reviewer_bot_ids, now)?);
+    }
+    Ok(sessions.into_iter().collect())
+}
+
 fn workspace_binding_current(store: &Store, request: &RequiredRequest) -> bool {
     let Some(snapshot_id) = request.workspace_snapshot_id.as_deref() else { return false };
     let Some(expected) = request.workspace_snapshot_sha256.as_deref() else { return false };
@@ -2275,6 +2303,79 @@ mod tests {
         assert!(superagent::mandate(&store,&ticket.id).unwrap().revoked);
         assert!(!superagent::on_run_finished(&store,&session,true,"Late worker result").unwrap());
         assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().state,"stopped");
+    }
+
+    #[test]
+    fn desktop_council_interrupt_is_exact_rollback_safe_and_generation_fences_callbacks() {
+        let mut store = fixture();
+        let (ticket, worker, assignment) = required_worker(&mut store, "desktop-council-interrupt");
+        let ordinary = store.create_session("project", "codex", "default", "plan").unwrap().id;
+        attach_native_council(&store, &ordinary);
+        assert!(superagent::on_run_finished(&store, &worker, true, "Review this artifact").unwrap());
+        let (state, native) = start_required_review(store, &worker);
+        let started = architect::launch_next_native_reviewer_for_test(&state).unwrap().unwrap();
+        let (old_generation, exact_sessions) = {
+            let store = state.store.lock().unwrap();
+            let path = store.path.clone();
+            // This single-threaded synthetic fixture uses the real dispatch fence.
+            let fence = superagent::effects::lock_dispatch(&path).unwrap();
+            let original = architect::load(&store, &native).unwrap().unwrap();
+            let exact_sessions = original.workers.iter().map(|w| w.session_id.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(exact_sessions.contains(&started));
+            let started_admission = architect::Admission {
+                parent: native.clone(), generation: original.generation,
+            };
+            architect::validate_admission(&store, &started, Some(&started_admission)).unwrap();
+
+            // A substituted ordinary root never authorizes signaling any session.
+            let tx = store.db.unchecked_transaction().unwrap();
+            tx.execute("UPDATE sa_council_requests SET native_session_id=?2 WHERE assignment_id=?1",
+                params![&assignment, &ordinary]).unwrap();
+            assert!(interrupt_desktop_reviews_locked(&store, &tx, storage::now()).unwrap().is_empty());
+            assert_eq!(architect::load(&store, &ordinary).unwrap().unwrap().generation, 1);
+            tx.rollback().unwrap();
+
+            // A native seat without the exact persisted worker/session owner
+            // must never authorize signaling that session.
+            let tx = store.db.unchecked_transaction().unwrap();
+            tx.execute("UPDATE architect_workers SET worker_id='foreign-seat' WHERE session_id=?1",
+                [&started]).unwrap();
+            let verified = interrupt_desktop_reviews_locked(&store, &tx, storage::now()).unwrap();
+            assert_eq!(verified.len(), 1);
+            assert!(!verified.contains(&started));
+            tx.rollback().unwrap();
+
+            // Close cancellation or a failed outer write leaves the generation intact.
+            let tx = store.db.unchecked_transaction().unwrap();
+            assert_eq!(interrupt_desktop_reviews_locked(&store, &tx, storage::now()).unwrap()
+                .into_iter().collect::<std::collections::BTreeSet<_>>(), exact_sessions);
+            tx.rollback().unwrap();
+            assert_eq!(architect::load(&store, &native).unwrap().unwrap().generation, original.generation);
+
+            let tx = store.db.unchecked_transaction().unwrap();
+            assert_eq!(interrupt_desktop_reviews_locked(&store, &tx, storage::now()).unwrap()
+                .into_iter().collect::<std::collections::BTreeSet<_>>(), exact_sessions);
+            tx.execute("UPDATE sa_council_requests SET state='blocked' WHERE assignment_id=?1", [&assignment]).unwrap();
+            tx.commit().unwrap();
+            assert!(architect::validate_admission(&store, &started, Some(&started_admission)).is_err());
+            assert!(!finalize_after_native_run_locked(&store, &started, &fence).unwrap());
+            (original.generation, exact_sessions)
+        };
+        let late = architect::Admission { parent: native.clone(), generation: old_generation };
+        architect::completed_state(&state, &started, Some(&late), true, false, &mut |_| {
+            panic!("a retired reviewer generation must never settle");
+        });
+        assert!(architect::launch_next_native_reviewer_for_test(&state).unwrap().is_none());
+        let store = state.store.lock().unwrap();
+        let retired = architect::load(&store, &native).unwrap().unwrap();
+        assert_eq!(retired.generation, old_generation + 1);
+        assert_eq!(retired.status, "paused");
+        assert!(retired.workers.iter().filter(|w| exact_sessions.contains(&w.session_id))
+            .all(|w| w.status == "stopped"));
+        assert!(!exact_sessions.contains(&ordinary));
+        assert!(!exact_sessions.contains(&worker));
+        assert_eq!(request_for_ticket(&store, &ticket.id).unwrap().unwrap().state, "blocked");
     }
 
     #[test]

@@ -606,6 +606,56 @@ fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
     store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content",params![team.session_id,content]).map_err(|e|e.to_string())?;
     Ok(())
 }
+/// Durably retire a request-correlated private SuperAgent review. The
+/// caller owns the Store transaction; live runs are stopped by exact run ID
+/// only after it commits. Ordinary Architect teams are never accepted here.
+pub(crate) fn interrupt_superagent_review(
+    store: &Store, mut team: TeamSnapshot, frozen_reviewers: &[String], now: i64,
+) -> Result<Vec<String>> {
+    let Some(binding) = team.superagent_review.as_ref() else { return Ok(Vec::new()) };
+    if !active(&team.status) || team.generation != binding.generation
+        || team.council_since != binding.cycle_started_at
+    {
+        return Ok(Vec::new());
+    }
+    let mut exact = Vec::new();
+    for (index, worker) in team.workers.iter().enumerate() {
+        let Some(reviewer) = worker.reviewer_binding.as_ref() else { continue };
+        if worker.abandoned || !worker.read_only || !stoppable(&worker.status)
+            || worker.created_at < binding.cycle_started_at
+            || worker.parent_worker.is_some()
+            || worker.session_id == team.session_id || worker.session_id == binding.worker_session_id
+            || !reviewer.reviewer_bot_id.as_ref().is_some_and(|id| frozen_reviewers.contains(id))
+            || reviewer.roster_bot_ids != frozen_reviewers
+            || reviewer.snapshot.tool_policy != reviewer_security::ReviewerToolPolicy::NativeReadOnly
+            || reviewer.validate(&team, worker).is_err()
+            || reviewer_security::validate_issued_authority(store, &team.session_id, reviewer).is_err()
+        {
+            continue;
+        }
+        let exact_owner: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_workers
+               WHERE parent_session_id=?1 AND worker_id=?2 AND session_id=?3)",
+            params![&team.session_id, &worker.id, &worker.session_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if exact_owner { exact.push(index); }
+    }
+    team.generation = team.generation.checked_add(1)
+        .ok_or("SuperAgent Council generation exhausted.")?;
+    team.status = "paused".into();
+    team.pending_turn = None;
+    team.error = Some("Desktop closed: this SuperAgent Council needs a new explicit Ticket attempt.".into());
+    let sessions = exact.into_iter().map(|index| {
+        let worker = &mut team.workers[index];
+        council::note_stopped(worker);
+        worker.status = "stopped".into();
+        worker.updated_at = now;
+        worker.session_id.clone()
+    }).collect();
+    save(store, &mut team)?;
+    Ok(sessions)
+}
+
 /// Brings `changed_at` and `council_status` up to date. A failed read keeps the last value, so the
 /// save itself still goes ahead.
 fn refresh_council(store: &Store, team: &mut TeamSnapshot) {

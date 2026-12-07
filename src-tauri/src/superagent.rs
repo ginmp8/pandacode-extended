@@ -21,7 +21,7 @@ pub(crate) mod demand_archive;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tauri::{Manager, State};
 
 /// A desktop window is not itself a task mandate. It is nevertheless the
@@ -97,6 +97,92 @@ fn desktop_watchdog_cancellations(
     let expired = watchdog_expired_assignments_locked(&store, now, &fence)?;
     let revoked = headless_cancelled_assignments(&store, running_sessions)?;
     Ok(expired.into_iter().chain(revoked).collect())
+}
+
+/// Drain only native SuperAgent attempts for the still-pending desktop close.
+/// The window owner must keep the close token draining until this returns and
+/// prevent new SuperAgent registration (including a delayed provider spawn).
+/// A superseded token is a no-op; acknowledgement also checks that exact token.
+pub(crate) fn interrupt_desktop_attempts(
+    shared: &std::sync::Mutex<Store>,
+    agents: &crate::Agents,
+    close_is_current: impl Fn() -> bool,
+) -> Result<()> {
+    static DRAIN_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    interrupt_desktop_attempts_with_observers(
+        &DRAIN_OWNER, shared, agents, close_is_current, || {}, || {},
+    )
+}
+
+fn interrupt_desktop_attempts_with_observers(
+    drain_owner: &std::sync::Mutex<()>,
+    shared: &std::sync::Mutex<Store>,
+    agents: &crate::Agents,
+    close_is_current: impl Fn() -> bool,
+    before_wait: impl FnOnce(),
+    after_commit: impl FnOnce(),
+) -> Result<()> {
+    // A second close cannot acknowledge ahead of still-unsignalled handles
+    // retired by the first close. No provider or Store lock is held here.
+    let _drain = drain_owner.lock().map_err(|error| error.to_string())?;
+    if !close_is_current() { return Ok(()); }
+    let (retired, captured) = {
+        let path = shared.lock().map_err(|error| error.to_string())?.path.clone();
+        let _fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
+        // Match scheduler dispatch (fence -> Agents -> Store), and join an
+        // older in-flight registry insertion before choosing exact handles.
+        // Registrar must recheck its captured OpenEpoch under Agents.
+        let live = agents.lock().map_err(|error| error.to_string())?;
+        let store = shared.lock().map_err(|error| error.to_string())?;
+        if !close_is_current() { return Ok(()); }
+        let now = storage::now();
+        // A single close transaction: a failed receipt/audit does not leave
+        // a partially drained batch without matching provider signals.
+        let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+        let active = {
+            let mut stmt = tx.prepare(
+                "SELECT a.id,a.ticket_id,a.session_id,t.revision FROM sa_assignments a
+                 JOIN sa_tickets t ON t.id=a.ticket_id AND t.active_assignment_id=a.id
+                 WHERE a.state='running' AND t.state='running' ORDER BY a.id",
+            ).map_err(|error| error.to_string())?;
+            let rows = stmt.query_map([], |row| Ok(NativeInterruption {
+                assignment: row.get(0)?, ticket: row.get(1)?, session: row.get(2)?,
+                revision: row.get(3)?,
+            })).map_err(|error| error.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?
+        };
+        let mut retired = Vec::new();
+        retired.extend(council_adapter::interrupt_desktop_reviews_locked(&store, &tx, now)?);
+        for attempt in active {
+            if interrupt_native_attempt(
+                &tx, &attempt, now, "desktop_interrupted",
+                "PandaCode workspace closed; no automatic replay",
+            )? {
+                retired.push(attempt.session);
+            }
+        }
+        if !close_is_current() { return Ok(()); }
+        tx.commit().map_err(|error| error.to_string())?;
+        let captured: HashMap<String, String> = retired.iter()
+            .filter_map(|session| live.get(session).map(|run| (session.clone(), run.run_id.clone())))
+            .collect();
+        (retired, captured)
+    };
+
+    after_commit();
+    // Authority is already durably revoked. Never call a session-only Stop
+    // here: the registry may have changed while waiting for the effect fence.
+    // Even if another close supersedes this token now, stop exact retired
+    // provider handles; the next drain cannot rediscover a retired DB row.
+    let agents = agents.lock().map_err(|error| error.to_string())?;
+    for session in retired {
+        if let (Some(expected), Some(run)) = (captured.get(&session), agents.get(&session)) {
+            if &run.run_id == expected && !run.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = run.send(crate::RunInput::Stop);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const CHANNEL: &str = "superagent";
@@ -3090,50 +3176,64 @@ fn watchdog_expired_assignments_locked(
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
     let mut sessions = Vec::new();
-    for (assignment_id,ticket_id,session_id,revision,reason) in expired {
+    for (assignment,ticket,session,revision,reason) in expired {
         let Some(reason) = reason else { continue };
-        let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let changed = tx.execute(
-            "UPDATE sa_tickets SET state='interrupted',active_assignment_id=NULL,
-             revision=revision+1,updated_at=?3
-             WHERE id=?1 AND state='running' AND active_assignment_id=?2 AND revision=?4",
-            params![ticket_id,assignment_id,now,revision],
-        ).map_err(|e| e.to_string())?;
-        if changed == 0 {
-            tx.rollback().map_err(|e| e.to_string())?;
-            continue;
+        let attempt = NativeInterruption { assignment, ticket, session, revision };
+        let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+        if interrupt_native_attempt(&tx, &attempt, now, "watchdog_interrupted", &reason)? {
+            tx.commit().map_err(|error| error.to_string())?;
+            sessions.push(attempt.session);
         }
-        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&ticket_id])
-            .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE sa_assignments SET state='interrupted',updated_at=?2
-             WHERE id=?1 AND state='running'",
-            params![assignment_id,now],
-        ).map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE sa_council_requests SET state='blocked',updated_at=?2
-             WHERE assignment_id=?1 AND state IN ('admitted','bound','starting','dispatched')",
-            params![assignment_id,now],
-        ).map_err(|e| e.to_string())?;
-        // A pending remote write may have reached GitHub before the timeout.
-        // Preserve its digest and provider evidence; never turn it into replay
-        // permission when the Worker is interrupted.
-        tx.execute(
-            "UPDATE sa_effect_receipts SET state='uncertain',
-             uncertainty_reason=COALESCE(uncertainty_reason,'watchdog_interrupted'),
-             updated_at=?2
-             WHERE ticket_id=?1 AND state='pending'",
-            params![ticket_id,now],
-        ).map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-             VALUES(?1,'watchdog_interrupted',?2,?3)",
-            params![ticket_id,reason,now],
-        ).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        sessions.push(session_id);
     }
     Ok(sessions)
+}
+
+struct NativeInterruption {
+    assignment: String,
+    ticket: String,
+    session: String,
+    revision: i64,
+}
+
+/// Stop advancing an exact native attempt without turning a possibly sent
+/// external effect into permission to replay it.
+fn interrupt_native_attempt(
+    tx: &rusqlite::Transaction<'_>,
+    attempt: &NativeInterruption,
+    now: i64,
+    kind: &str,
+    reason: &str,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE sa_tickets SET state='interrupted',active_assignment_id=NULL,
+         revision=revision+1,updated_at=?3
+         WHERE id=?1 AND state='running' AND active_assignment_id=?2 AND revision=?4",
+        params![attempt.ticket,attempt.assignment,now,attempt.revision],
+    ).map_err(|error| error.to_string())?;
+    if changed == 0 { return Ok(false); }
+    tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&attempt.ticket])
+        .map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE sa_assignments SET state='interrupted',updated_at=?2
+         WHERE id=?1 AND state='running'",
+        params![attempt.assignment,now],
+    ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE sa_council_requests SET state='blocked',updated_at=?2
+         WHERE assignment_id=?1 AND state IN ('admitted','bound','starting','dispatched')",
+        params![attempt.assignment,now],
+    ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE sa_effect_receipts SET state='uncertain',
+         uncertainty_reason=COALESCE(uncertainty_reason,?3),updated_at=?2
+         WHERE ticket_id=?1 AND state='pending'",
+        params![attempt.ticket,now,kind],
+    ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,?2,?3,?4)",
+        params![attempt.ticket,kind,reason,now],
+    ).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 fn record(store: &Store, id: &str, kind: &str, detail: &str) -> Result<()> {
@@ -4390,7 +4490,7 @@ fn native_worker_write_attested(store: &Store, session_id: &str) -> Result<bool>
 #[cfg(test)]
 pub(crate) fn on_run_finished(store: &Store, session_id: &str, successful: bool, text: &str) -> Result<bool> {
     let fence = effects::lock_dispatch(&store.path)?;
-    on_run_finished_locked(store, session_id, successful, text, &fence)
+    on_run_finished_locked(store, session_id, successful, text, &fence, &|| true)
 }
 
 /// Desktop callbacks must not hold the shared Store while waiting for the
@@ -4401,19 +4501,37 @@ pub(crate) fn on_run_finished_from_shared_store(
     on_run_finished_with_lock_observer(shared, session_id, successful, text, || {})
 }
 
+/// Bind provider completion to the exact epoch captured when that run was
+/// registered, never the current window or a recovered/remapped session.
+pub(crate) fn on_run_finished_from_shared_store_if_current(
+    shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
+    still_current: impl Fn() -> bool,
+) -> Result<bool> {
+    guarded_run_finished_with_lock_observer(shared, session_id, successful, text, still_current, || {})
+}
+
 fn on_run_finished_with_lock_observer(
     shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
     before_wait: impl FnOnce(),
 ) -> Result<bool> {
-    let path = shared.lock().map_err(|e| e.to_string())?.path.clone();
+    guarded_run_finished_with_lock_observer(shared, session_id, successful, text, || true, before_wait)
+}
+
+fn guarded_run_finished_with_lock_observer(
+    shared: &std::sync::Mutex<Store>, session_id: &str, successful: bool, text: &str,
+    still_current: impl Fn() -> bool, before_wait: impl FnOnce(),
+) -> Result<bool> {
+    if !still_current() { return Ok(false); }
+    let path = shared.lock().map_err(|error| error.to_string())?.path.clone();
     let fence = effects::lock_dispatch_before_wait(&path, before_wait)?;
-    let store = shared.lock().map_err(|e| e.to_string())?;
-    on_run_finished_locked(&store, session_id, successful, text, &fence)
+    let store = shared.lock().map_err(|error| error.to_string())?;
+    if !still_current() { return Ok(false); }
+    on_run_finished_locked(&store, session_id, successful, text, &fence, &still_current)
 }
 
 fn on_run_finished_locked(
     store: &Store, session_id: &str, successful: bool, text: &str,
-    _dispatch_fence: &effects::DispatchFence,
+    _dispatch_fence: &effects::DispatchFence, still_current: &impl Fn() -> bool,
 ) -> Result<bool> {
     // A callback may arrive twice, after Stop, or after process restart.
     // Result, Ticket revision and audit must settle in one transaction; an
@@ -4563,6 +4681,9 @@ fn on_run_finished_locked(
             else if !authorized { "callback_rejected" }
             else if coordinator { "coordinator_planned" } else { "turn_settled" },next,now],
     ).map_err(|e| e.to_string())?;
+    // Close may win while Council evidence is being bound. Roll back the
+    // complete settlement transaction rather than promote an old result.
+    if !still_current() { return Ok(false); }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -8797,6 +8918,154 @@ mod tests {
         assert!(!listed.contains("Private task objective"));
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, before.revision);
         assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "running");
+    }
+
+    #[test]
+    fn desktop_close_fences_stale_completion_and_only_interrupts_exact_runs() {
+        use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Close retires this exact attempt", "desktop-close-exact", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let held = effects::lock_dispatch(&store.path).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts
+             (ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,'github:issue:42',?2,'pending',?3,?3)",
+            params![ticket.id, "a".repeat(64), storage::now()],
+        ).unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ordinary_tx, mut ordinary_rx) = tokio::sync::mpsc::unbounded_channel();
+        let live: crate::Agents = Arc::new(Mutex::new(HashMap::from([
+            (session.clone(), crate::RunningAgent::new(worker_tx, Arc::new(AtomicBool::new(false)))),
+            ("ordinary".into(), crate::RunningAgent::new(ordinary_tx, Arc::new(AtomicBool::new(false)))),
+        ])));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let callback = {
+            let shared = Arc::clone(&shared);
+            let epoch = Arc::clone(&epoch);
+            let session = session.clone();
+            std::thread::spawn(move || guarded_run_finished_with_lock_observer(
+                &shared, &session, true, "Old provider result",
+                || epoch.load(Ordering::SeqCst) == 1,
+                || { entered_tx.send(()).unwrap(); },
+            ))
+        };
+        let waited = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let store_available = waited && shared.try_lock().is_ok();
+        epoch.store(2, Ordering::SeqCst);
+        drop(held);
+        assert!(!callback.join().unwrap().unwrap());
+        assert!(waited && store_available);
+        interrupt_desktop_attempts_with_observers(
+            &Mutex::new(()), &shared, &live, || epoch.load(Ordering::SeqCst) == 2, || {}, || {},
+        ).unwrap();
+        assert!(matches!(worker_rx.try_recv().unwrap(), crate::RunInput::Stop));
+        assert!(ordinary_rx.try_recv().is_err());
+        let store = shared.lock().unwrap();
+        let updated = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(updated.state, "interrupted");
+        assert_eq!(updated.revision, ticket.revision + 1);
+        assert!(updated.active_assignment_id.is_none());
+        assert!(updated.evidence.is_none());
+        assert!(mandate(&store, &ticket.id).unwrap().revoked);
+        assert_eq!(effects::receipt_history(&store, &ticket.id, 10).unwrap()[0].state, "uncertain");
+        assert_eq!(history(&store, &ticket.id, 20).unwrap().iter()
+            .filter(|entry| entry.kind == "desktop_interrupted").count(), 1);
+        assert!(!on_run_finished(&store, &session, true, "Replay").unwrap());
+    }
+
+    #[test]
+    fn superseding_close_cannot_overtake_committed_exact_run_stop() {
+        use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Superseded close still signals old process", "desktop-close-overlap", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let shared = Arc::new(Mutex::new(store));
+        let owner = Arc::new(Mutex::new(()));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let live: crate::Agents = Arc::new(Mutex::new(HashMap::from([
+            (session.clone(), crate::RunningAgent::new(worker_tx, Arc::new(AtomicBool::new(false)))),
+        ])));
+        let (committed_tx, committed_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let older = {
+            let (shared, owner, epoch, live) = (
+                Arc::clone(&shared), Arc::clone(&owner), Arc::clone(&epoch), Arc::clone(&live),
+            );
+            std::thread::spawn(move || interrupt_desktop_attempts_with_observers(
+                &owner, &shared, &live, || epoch.load(Ordering::SeqCst) == 1, || {},
+                || { committed_tx.send(()).unwrap(); release_rx.recv().unwrap(); },
+            ))
+        };
+        let committed = committed_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let old_drain_still_owned = committed && owner.try_lock().is_err();
+        let store_available = committed && shared.try_lock().is_ok();
+        let stopped_early = worker_rx.try_recv().is_ok();
+        epoch.store(2, Ordering::SeqCst);
+        let newer = {
+            let (shared, owner, epoch, live) = (
+                Arc::clone(&shared), Arc::clone(&owner), Arc::clone(&epoch), Arc::clone(&live),
+            );
+            std::thread::spawn(move || interrupt_desktop_attempts_with_observers(
+                &owner, &shared, &live, || epoch.load(Ordering::SeqCst) == 2, || {}, || {},
+            ))
+        };
+        let _ = release_tx.send(());
+        older.join().unwrap().unwrap();
+        newer.join().unwrap().unwrap();
+        assert!(old_drain_still_owned && store_available && !stopped_early);
+        assert!(matches!(worker_rx.try_recv().unwrap(), crate::RunInput::Stop));
+        assert!(worker_rx.try_recv().is_err(), "newer close must not repeat the signal");
+        let store = shared.lock().unwrap();
+        assert_eq!(history(&store, &ticket.id, 20).unwrap().iter()
+            .filter(|entry| entry.kind == "desktop_interrupted").count(), 1);
+    }
+
+    #[test]
+    fn desktop_close_does_not_signal_a_replacement_registry_run() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Never stop the replacement process", "desktop-close-replacement", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let old_flag = Arc::new(AtomicBool::new(false));
+        let live: crate::Agents = Arc::new(Mutex::new(HashMap::from([
+            (session.clone(), crate::RunningAgent::new(old_tx, Arc::clone(&old_flag))),
+        ])));
+        let shared = Mutex::new(store);
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let new_flag = Arc::new(AtomicBool::new(false));
+        let replace = || {
+            live.lock().unwrap().insert(session.clone(),
+                crate::RunningAgent::new(new_tx, Arc::clone(&new_flag)));
+        };
+        interrupt_desktop_attempts_with_observers(
+            &Mutex::new(()), &shared, &live, || true, || {}, replace,
+        ).unwrap();
+        assert!(!old_flag.load(Ordering::SeqCst));
+        assert!(!new_flag.load(Ordering::SeqCst));
+        assert!(old_rx.try_recv().is_err() && new_rx.try_recv().is_err());
+        assert_eq!(get_ticket(&shared.lock().unwrap(), &ticket.id).unwrap().state, "interrupted");
     }
 
     #[test]

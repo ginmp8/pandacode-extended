@@ -158,7 +158,7 @@ export const markdownCache = {
   get: (value: string) => rendered.get(value), set: remember, defer, settle, forgo: (value: string) => deferred.delete(value), size: () => renderedSize, limit: RENDERED_LIMIT,
   delete: (value: string) => { deferred.delete(value); forget(value); },
 };
-const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio'], FORBID_ATTR: ['style', 'id', 'name'] };
+const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio', 'dialog', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set', 'image', 'feImage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'], FORBID_ATTR: ['style', 'id', 'name', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'] };
 type Modules = { purify: typeof import('dompurify').default; enriched: typeof import('./enriched-markdown') };
 // Resolved once: after that a render awaits only the parser's own (already settled) promise, so a
 // paint started in an animation frame lands in that frame, not in a later task.

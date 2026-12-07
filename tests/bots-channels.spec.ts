@@ -2,6 +2,53 @@ import { expect, test, type Page } from '@playwright/test';
 
 const sidebar = (page: Page) => page.getByRole('region', { name: 'Bots', exact: true });
 
+// Keep diagnostics out of native code; record only synthetic preview identities.
+async function traceChannelStages(page: Page): Promise<void> {
+  page.on('console', message => {
+    const value = message.text();
+    if (value.startsWith('[channel-stage] ')) console.log(value);
+  });
+  await page.addInitScript(() => {
+    const w = window as Window & { __previewChannelTrace?: (event: Record<string, unknown>) => void };
+    const trace = (event: Record<string, unknown>) => console.info('[channel-stage] ' + JSON.stringify(event));
+    w.__previewChannelTrace = trace;
+    const identities = new WeakMap<Element, number>();
+    let sequence = 0, previous = '';
+    const identity = (element: Element | null) => {
+      if (!element) return null;
+      if (!identities.has(element)) identities.set(element, ++sequence);
+      return identities.get(element);
+    };
+    const snapshot = () => {
+      const inspector = document.querySelector<HTMLElement>('#inspector');
+      const dialog = document.querySelector<HTMLDialogElement>('#dialog');
+      const refresh = dialog?.querySelector<HTMLButtonElement>('.council-inspection-refresh') ?? null;
+      const state = {
+        stage: 'render', changes: Boolean(inspector?.querySelector('.changes-view')),
+        inspectorHidden: inspector?.hidden, dialogOpen: dialog?.open,
+        refresh: identity(refresh), disabled: refresh?.disabled,
+        ariaDisabled: refresh?.getAttribute('aria-disabled'), busy: refresh?.getAttribute('aria-busy'),
+        mismatch: Boolean(dialog?.querySelector('.council-inspection-body [role="alert"]')),
+      };
+      const serialized = JSON.stringify(state);
+      if (serialized !== previous) { previous = serialized; trace(state); }
+    };
+    document.addEventListener('DOMContentLoaded', () => {
+      const observer = new MutationObserver(snapshot);
+      for (const selector of ['#inspector', '#dialog']) {
+        const target = document.querySelector(selector);
+        if (target) observer.observe(target, { subtree: true, childList: true, attributes: true,
+          attributeFilter: ['hidden', 'open', 'disabled', 'aria-disabled', 'aria-busy'] });
+      }
+      snapshot();
+    }, { once: true });
+    for (const event of ['pointerdown', 'click']) document.addEventListener(event, input => {
+      const target = input.target instanceof Element ? input.target.closest('.council-inspection-refresh') : null;
+      if (target) trace({ stage: event, refresh: identity(target) });
+    }, true);
+  });
+}
+
 // Wait for a real detail refresh, not just the notification. With unchanged
 // controls the form must retain its identity, including its live event targets.
 async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<void> {
@@ -93,36 +140,44 @@ test.describe('shared bot channels', () => {
 
   // Freeze only the unscoped startup queue read. The real preview still serves
   // all sidebar, Channel, task, and inspector requests normally.
-  async function holdBootQueue(page: Page): Promise<void> {
-    await page.addInitScript(() => {
-      const w = window as Window & { __previewBootQueueGate?: () => Promise<void>;
-        __previewBootQueueStarted?: boolean; __releasePreviewBootQueue?: () => void };
-      localStorage.setItem('pandacode.project', 'project-1');
-      const gate = new Promise<void>(resolve => { w.__releasePreviewBootQueue = resolve; });
-      w.__previewBootQueueGate = () => { w.__previewBootQueueStarted = true; return gate; };
+  async function holdBootQueue(page: Page): Promise<() => void> {
+    await traceChannelStages(page);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const ingress: Record<string, unknown>[] = [];
+    // Browser invocation acknowledges the actual preview command on the test
+    // runner, before waiting for release. Do not poll a page-local marker.
+    await page.exposeFunction('__previewBootQueueGate', (args: Record<string, unknown>) => {
+      ingress.push(args);
+      console.log('[channel-stage] ' + JSON.stringify({ stage: 'request', command: 'queue_list', scoped: Boolean(args.sessionId) }));
+      return held;
     });
+    page.once('close', release);
+    await page.addInitScript(() => localStorage.setItem('pandacode.project', 'project-1'));
     await showBots(page);
-    await expect.poll(() => page.evaluate(() => (window as any).__previewBootQueueStarted)).toBe(true);
+    await expect.poll(() => ingress.length > 0).toBe(true);
+    expect(ingress[0]?.sessionId).toBeUndefined();
     await expect(page.locator('html')).not.toHaveAttribute('data-preview-boot-complete', 'true');
     await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    return release;
   }
 
-  async function releaseBootQueue(page: Page): Promise<void> {
-    await page.evaluate(() => (window as any).__releasePreviewBootQueue());
+  async function releaseBootQueue(page: Page, release: () => void): Promise<void> {
+    release();
     // Positive completion barrier: assertions cannot pass simply because the
     // delayed default openThread has not run yet.
     await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
   }
 
   test('a Channel selected during the boot queue read survives default task restoration', async ({ page }) => {
-    await holdBootQueue(page);
+    const release = await holdBootQueue(page);
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
     const changes = page.locator('#inspector-content .changes-view');
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
     await expect(channel.locator('.bc-history')).toBeVisible();
     await expect(changes).toHaveCount(0);
-    await releaseBootQueue(page);
+    await releaseBootQueue(page, release);
     await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
     await expect(channel.locator('.bc-history')).toBeVisible();
     await expect(changes).toHaveCount(0);
@@ -136,8 +191,8 @@ test.describe('shared bot channels', () => {
   });
 
   test('the boot queue read restores the ordinary default without Channel intent', async ({ page }) => {
-    await holdBootQueue(page);
-    await releaseBootQueue(page);
+    const release = await holdBootQueue(page);
+    await releaseBootQueue(page, release);
     await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveCount(0);
     await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
     await expect(page.locator('#inspector-content .changes-view')).toBeVisible();
@@ -145,6 +200,7 @@ test.describe('shared bot channels', () => {
 
   test('does not mount project Changes behind a Channel and restores Changes on return', async ({ page }) => {
     test.setTimeout(60_000);
+    await traceChannelStages(page);
     await showBots(page);
     const changes = page.locator('#inspector-content .changes-view');
     await expect(changes).toBeVisible();
@@ -2329,16 +2385,29 @@ test.describe('shared bot channels', () => {
         explanation: 'Another delivery', artifactRevision: 'other-revision',
         verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false }],
     };
+    await traceChannelStages(page);
     await seedCouncilDelivery(page, 'Reviewing', null);
-    await page.route('**/src/preview.ts*', async route => {
-      const response = await route.fetch();
-      const source = await response.text();
-      const body = source.replace(/if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
-        'if (command === "bot_shared_channel_council_inspect" && args.channelId === "sample-launch" && args.deliveryId === "delivery-one") return ' +
-        '(window.__channelCouncilInspectorOverride ?? ' + JSON.stringify(own) + '); if (command === "bots_list" || command.startsWith("bot_"))');
-      if (body === source) throw new Error('Channel Council inspector interceptor was not installed.');
-      await route.fulfill({ response, body });
-    });
+    // Install an explicit preview-only fixture instead of rewriting the Vite
+    // module in flight. Record request binding and response identity separately.
+    await page.addInitScript(snapshot => {
+      const w = window as Window & {
+        __previewChannelTrace?: (event: Record<string, unknown>) => void;
+        __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
+        __channelCouncilInspectorOverride?: typeof snapshot;
+      };
+      w.__previewChannelCouncilInspect = args => {
+        w.__previewChannelTrace?.({ stage: 'request', command: 'bot_shared_channel_council_inspect',
+          channelId: args.channelId, deliveryId: args.deliveryId, cycleId: args.expectedCycleId,
+          artifactRevision: args.expectedArtifactRevision });
+        if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one'
+          || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact')
+          throw new Error('Unexpected Channel Council fixture binding.');
+        const response = w.__channelCouncilInspectorOverride ?? snapshot;
+        w.__previewChannelTrace?.({ stage: 'response', command: 'bot_shared_channel_council_inspect',
+          sessionId: response.sessionId, cycleStartedAt: response.cycleStartedAt, teamRevision: response.teamRevision });
+        return response;
+      };
+    }, own);
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();

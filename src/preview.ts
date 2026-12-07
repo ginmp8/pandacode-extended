@@ -1463,7 +1463,17 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
   throw new Error(`Unknown voice command: ${command}`);
 }
 
+type PreviewChannelFixtures = Window & {
+  __previewChannelTrace?: (event: Record<string, unknown>) => void;
+  __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
+  __previewBootQueueGate?: (args: Record<string, unknown>) => Promise<void>;
+};
+
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
+  const fixture = window as PreviewChannelFixtures;
+  if (command === 'bot_shared_channel_council_inspect' && fixture.__previewChannelCouncilInspect) {
+    return structuredClone(fixture.__previewChannelCouncilInspect(structuredClone(args))) as T;
+  }
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
     sessions: () => sessions.map(s => ({ id: s.id, title: s.title, projectId: s.projectId })),
@@ -1898,8 +1908,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'clear_usage_limit': { const s = session(args.sessionId); s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false; result = null; break; }
     case 'queue_list': {
       // Hold only the boot read, never an individual session's queue request.
-      const w = window as Window & { __previewBootQueueGate?: () => Promise<void> };
-      if (!args.sessionId && w.__previewBootQueueGate) await w.__previewBootQueueGate();
+      if (!args.sessionId && fixture.__previewBootQueueGate) {
+        await fixture.__previewBootQueueGate(structuredClone(args));
+        fixture.__previewChannelTrace?.({ stage: 'released', command });
+      }
       result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
     }
     case 'queue_add': {
@@ -2196,7 +2208,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const stopped = session(args.sessionId); stopped.status = 'idle'; if (stopped.goalState?.status === 'active') { stopped.goalState.status = 'paused'; emitGoal(stopped); } syncMirror(args.sessionId); agent({ sessionId: args.sessionId, kind: 'done', text: 'Stopped' }); break;
     }
     case 'respond_approval': case 'respond_user_input': break;
-    case 'git_status': result = checkoutGit(args.sessionId); break;
+    case 'git_status': {
+      fixture.__previewChannelTrace?.({ stage: 'request', command, projectId: args.projectId, sessionId: args.sessionId });
+      const status = checkoutGit(args.sessionId);
+      result = status;
+      fixture.__previewChannelTrace?.({ stage: 'response', command, projectId: args.projectId, sessionId: args.sessionId, isRepo: status.isRepo, files: status.files.length });
+      break;
+    }
     case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
     case 'git_stage': checkoutGit(args.sessionId).files.forEach(file => { if (args.paths.includes(file.path)) { file.index = args.staged ? 'M' : ' '; file.working = args.staged ? ' ' : 'M'; } }); break;
     case 'git_commit': {

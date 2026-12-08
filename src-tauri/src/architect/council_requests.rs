@@ -1551,7 +1551,31 @@ fn native_host_review_dependencies_snapshot(
                                   WHERE revoked.parent_session_id=w.session_id
                                     AND revoked.key='native-council-revoked-leaf')) AS entry
          FROM architect_workers AS w LEFT JOIN sessions AS s ON s.id=w.session_id
-         WHERE w.parent_session_id=?1 ORDER BY entry",
+         WHERE w.parent_session_id=?1
+         UNION ALL
+         SELECT json_array('selected-bot',selected.source,selected.bot_id,b.id,b.created_at,b.paused,
+                           CASE WHEN selected.source='nested' THEN b.project_id END,
+                           CASE WHEN selected.source='nested' THEN b.provider END,
+                           CASE WHEN selected.source='nested' THEN b.model END,
+                           CASE WHEN selected.source='nested' THEN b.reasoning_effort END,
+                           EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND bot_id=selected.bot_id
+                                  UNION ALL SELECT 1 FROM bot_tasks WHERE session_id=?1 AND bot_id=selected.bot_id
+                                  UNION ALL SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=?1 AND bot_id=selected.bot_id)) AS entry
+         FROM (
+             SELECT 'direct' AS source,choice.value AS bot_id
+             FROM architect_teams AS team,
+                  json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END,
+                            '$.config.council.reviewerBotIds') AS choice
+             WHERE team.session_id=?1 AND choice.type='text'
+             UNION ALL
+             SELECT 'nested' AS source,
+                    CASE WHEN choice.type='object' THEN json_extract(choice.value,'$.botId') END AS bot_id
+             FROM architect_teams AS team,
+                  json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END,
+                            '$.config.council.nestedBotReviewers') AS choice
+             WHERE team.session_id=?1
+         ) AS selected LEFT JOIN bots AS b ON b.id=selected.bot_id
+         ORDER BY entry",
     ).map_err(|e| e.to_string())?;
     let root_rows = root_stmt.query_map(params![session_id, cycle_id, -super::council::SCORE_TAIL_CHARS], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -1949,6 +1973,68 @@ mod native_snapshot_tests {
         }
         store.db.execute_batch("ROLLBACK TO report_fixture; RELEASE report_fixture").unwrap();
         assert_eq!(empty, snapshot());
+    }
+
+    #[test]
+    fn native_host_review_snapshot_tracks_selected_bot_authority_drift() {
+        let directory = std::env::temp_dir().join(format!("council-host-selected-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        {
+            let store = Store::open(&directory.join("state.sqlite")).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let team = serde_json::json!({"config":{"council":{
+                "reviewerBotIds":["snapshot-direct"],
+                "nestedBotReviewers":[{"botId":"snapshot-nested"}]
+            }}});
+            store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![root.id, team.to_string()]).unwrap();
+            for bot in ["snapshot-direct", "snapshot-nested", "snapshot-unrelated"] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?1,?2,'codex','default','plan',1,1)",
+                    rusqlite::params![bot, project.id],
+                ).unwrap();
+            }
+            let cycle = format!("{}:42", root.id);
+            let snapshot = || native_host_review_dependencies_snapshot(&store, &root.id, &cycle).unwrap();
+            let baseline = snapshot();
+            for bot in ["snapshot-direct", "snapshot-nested"] {
+                for sql in [
+                    "UPDATE bots SET paused=1 WHERE id=?1",
+                    "DELETE FROM bots WHERE id=?1",
+                    "UPDATE bots SET created_at=2 WHERE id=?1",
+                ] {
+                    store.db.execute_batch("SAVEPOINT selected_authority").unwrap();
+                    store.db.execute(sql, [bot]).unwrap();
+                    assert_ne!(baseline, snapshot(), "{bot}: {sql}");
+                    store.db.execute_batch("ROLLBACK TO selected_authority; RELEASE selected_authority").unwrap();
+                    assert_eq!(baseline, snapshot());
+                }
+                store.db.execute_batch("SAVEPOINT selected_executor").unwrap();
+                store.db.execute("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,?2)",
+                    rusqlite::params![root.id, bot]).unwrap();
+                assert_ne!(baseline, snapshot(), "{bot}: executor association");
+                store.db.execute_batch("ROLLBACK TO selected_executor; RELEASE selected_executor").unwrap();
+                assert_eq!(baseline, snapshot());
+            }
+            for sql in [
+                "UPDATE bots SET provider='claude' WHERE id='snapshot-nested'",
+                "UPDATE bots SET model='other' WHERE id='snapshot-nested'",
+                "UPDATE bots SET reasoning_effort='high' WHERE id='snapshot-nested'",
+            ] {
+                store.db.execute_batch("SAVEPOINT nested_harness").unwrap();
+                store.db.execute(sql, []).unwrap();
+                assert_ne!(baseline, snapshot(), "{sql}");
+                store.db.execute_batch("ROLLBACK TO nested_harness; RELEASE nested_harness").unwrap();
+            }
+            store.db.execute("UPDATE bots SET name='Edited',provider='claude' WHERE id='snapshot-direct'", []).unwrap();
+            store.db.execute("UPDATE bots SET paused=1 WHERE id='snapshot-unrelated'", []).unwrap();
+            store.db.execute("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'snapshot-direct')", [&foreign.id]).unwrap();
+            assert_eq!(baseline, snapshot(), "frozen direct profile and unrelated authority must not invalidate");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

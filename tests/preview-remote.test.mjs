@@ -87,3 +87,63 @@ test('revoking a remote device removes its link and keeps it absent after presen
     await call('remote_sign_out');
   }
 });
+
+// Each race gets a fresh ordinary Connect module so earlier sign-ins cannot mask its outcome.
+async function signInRace(t) {
+  const previous = globalThis.window;
+  globalThis.window = { __signInDelay: 400 };
+  t.after(() => { globalThis.window = previous; });
+  const { invokeRemote } = await import(`../src/preview-remote.ts?case=${encodeURIComponent(t.name)}`);
+  const events = [];
+  const call = (command, args = {}) => invokeRemote(command, args, (name, payload) => events.push({ name, payload }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await call('remote_set_connection_enabled', { enabled: true });
+  await call('remote_sign_in_start');
+  return { call, events };
+}
+
+// Observe rejections immediately, including a superseded finish that rejects before the next action.
+function finishSignIn(call) {
+  return call('remote_sign_in_finish').then(value => ({ value }), error => ({ error }));
+}
+
+test('a new preview sign-in start retires the earlier pending finish', async t => {
+  const { call, events } = await signInRace(t);
+  const old = finishSignIn(call);
+  await call('remote_sign_in_start');
+  t.mock.timers.tick(400);
+  assert.match((await old).error?.message ?? '', /cancel/i);
+  assert.equal((await call('remote_status')).signedIn, false);
+  assert.deepEqual(await call('remote_devices'), []);
+  const current = finishSignIn(call);
+  await Promise.resolve();
+  t.mock.timers.tick(400);
+  assert.equal((await current).value?.signedIn, true);
+  assert.equal(events.filter(e => e.name === 'remote://status' && e.payload.signedIn).length, 1);
+});
+
+test('cancelling overlapping preview finishes retires both polls', async t => {
+  const { call, events } = await signInRace(t);
+  const first = finishSignIn(call);
+  const second = finishSignIn(call);
+  await call('remote_sign_in_cancel');
+  t.mock.timers.tick(400);
+  for (const result of await Promise.all([first, second])) {
+    assert.match(result.error?.message ?? '', /cancel/i);
+  }
+  assert.equal((await call('remote_status')).signedIn, false);
+  assert.deepEqual(await call('remote_devices'), []);
+  assert.equal(events.some(e => e.name === 'remote://status' && e.payload.signedIn), false);
+});
+
+test('pausing Connect retires an unfinished sign-in without reviving it on resume', async t => {
+  const { call, events } = await signInRace(t);
+  const old = finishSignIn(call);
+  await call('remote_set_connection_enabled', { enabled: false });
+  await call('remote_set_connection_enabled', { enabled: true });
+  t.mock.timers.tick(400);
+  assert.match((await old).error?.message ?? '', /cancel/i);
+  assert.equal((await call('remote_status')).signedIn, false);
+  assert.deepEqual(await call('remote_devices'), []);
+  assert.equal(events.some(e => e.name === 'remote://status' && e.payload.signedIn), false);
+});

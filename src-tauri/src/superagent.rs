@@ -10876,11 +10876,12 @@ mod tests {
             assert_eq!(after["turns"],before["turns"]);
             assert_eq!(after["mandate"],before["mandate"]);
             assert!(state.agents.lock().unwrap().is_empty());
-            let store = state.store.lock().unwrap();
-            let entries = history(&store,&ticket.id,20).unwrap();
-            assert_eq!(entries.iter().filter(|a|a.kind=="native_dispatch_claimed").count(),1);
-            assert_eq!(entries.iter().filter(|a|a.kind=="launch_failed").count(),1);
-            drop(store);
+            {
+                let store = state.store.lock().unwrap();
+                let entries = history(&store,&ticket.id,20).unwrap();
+                assert_eq!(entries.iter().filter(|a|a.kind=="native_dispatch_claimed").count(),1);
+                assert_eq!(entries.iter().filter(|a|a.kind=="launch_failed").count(),1);
+            }
             // Wry permits one event loop per process. Keep the positive case
             // separate but reuse this isolated windowless AppHandle.
             native_gateway_duplicate_positive_process(handle, &cfg.id, &scratch.0, &checkout, epoch).await;

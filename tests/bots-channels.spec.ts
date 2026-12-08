@@ -2516,33 +2516,44 @@ test.describe('shared bot channels', () => {
     };
     await traceChannelStages(page);
     await seedCouncilDelivery(page, 'Reviewing', null);
-    // Install an explicit preview-only fixture instead of rewriting the Vite
-    // module in flight. Record request binding and response identity separately.
-    await page.addInitScript(snapshot => {
+    // Preinstall the complete response sequence to avoid four serial browser
+    // round trips. Every refresh still uses the real trusted pointer path;
+    // unsolicited, duplicated or misbound native reads cannot consume a slot.
+    function installEvidenceSequence({ own, foreign }: { own: { sessionId: string; cycleStartedAt: number; teamRevision: number }; foreign: { sessionId: string; cycleStartedAt: number; teamRevision: number } }): void {
       const w = window as Window & {
         __previewChannelTrace?: (event: Record<string, unknown>) => void;
         __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
-        __channelCouncilInspectorOverride?: typeof snapshot;
+        __channelCouncilReadState?: { reads: number; refreshClicks: number; invalidReads: number };
       };
+      const state = { reads: 0, refreshClicks: 0, invalidReads: 0 };
+      w.__channelCouncilReadState = state;
+      const responses = [foreign, own, foreign, own];
+      document.addEventListener('click', event => {
+        if (event.isTrusted && event.target instanceof Element && event.target.closest('.council-inspection-refresh'))
+          state.refreshClicks++;
+      }, true);
       w.__previewChannelCouncilInspect = args => {
         w.__previewChannelTrace?.({ stage: 'request', command: 'bot_shared_channel_council_inspect',
           channelId: args.channelId, deliveryId: args.deliveryId, cycleId: args.expectedCycleId,
           artifactRevision: args.expectedArtifactRevision });
         if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one'
-          || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact')
-          throw new Error('Unexpected Channel Council fixture binding.');
-        const response = w.__channelCouncilInspectorOverride ?? snapshot;
+          || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact'
+          || state.reads !== state.refreshClicks || state.reads >= responses.length) {
+          state.invalidReads++;
+          throw new Error('Unexpected Channel Council fixture binding or read sequence.');
+        }
+        const response = responses[state.reads++];
         w.__previewChannelTrace?.({ stage: 'response', command: 'bot_shared_channel_council_inspect',
           sessionId: response.sessionId, cycleStartedAt: response.cycleStartedAt, teamRevision: response.teamRevision });
         return response;
       };
-    }, own);
+    }
+    await page.addInitScript(installEvidenceSequence, { own, foreign });
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
     // A foreign response on the FIRST native read must never become the bound
     // Channel task or display its private findings/approval.
-    await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);
     // Do not defer opening across a newer Channel or modal intent.
     expect(await page.getByRole('button', { name: 'Inspect Council evidence' }).evaluate(button => {
       (button as HTMLButtonElement).click();
@@ -2555,26 +2566,26 @@ test.describe('shared bot channels', () => {
       await expect(dialog).not.toContainText('Verified native pass');
     });
     const refresh = dialog.getByRole('button', { name: 'Refresh native evidence' });
-    await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, own);
     await refresh.click();
     await traceChannelExpectation('first-own-render', startedAt, async () => {
       await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
       await expect(dialog.getByRole('alert')).toHaveCount(0);
     });
     // The same binding must remain in force across subsequent refreshes.
-    await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);
     await refresh.click();
     await traceChannelExpectation('second-foreign-render', startedAt, async () => {
       await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
       await expect(dialog).not.toContainText('Other Channel secret finding');
       await expect(dialog).not.toContainText('Verified native pass');
     });
-    await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, own);
     await refresh.click();
     await traceChannelExpectation('final-own-render', startedAt, async () => {
       await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
       await expect(dialog.getByRole('alert')).toHaveCount(0);
     });
+    expect(await page.evaluate(() => (window as Window & {
+      __channelCouncilReadState?: { reads: number; refreshClicks: number; invalidReads: number };
+    }).__channelCouncilReadState)).toEqual({ reads: 4, refreshClicks: 3, invalidReads: 0 });
   });
 
   test('closing Channel inspection erases evidence and fences a late native result', async ({ page }) => {

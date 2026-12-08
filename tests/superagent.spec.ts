@@ -1476,6 +1476,13 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
       }] as never;
       if(command==='superagent_source_thread_links')return links.filter(
         link=>link.ticketId===args?.ticketId) as never;
+      if(command==='superagent_source_decisions')return [{
+        sourceId:'source-one',deliveryId:'verified-501',eventKind:'issues.opened',
+        subjectKey:'issue:42',decision:'observed_permitted',sequence:501,
+        policyRevision:1,at:1794443940000,occurredAt:1794443940000,
+        linkedTicketId:links.find(link=>link.sourceId==='source-one' &&
+          link.subjectKey==='issue:42')?.ticketId,
+      }] as never;
       if(command==='superagent_source_thread_activity')return (
         links.some(link=>link.ticketId===args?.ticketId && link.subjectKey==='issue:42')
           ? [{sourceId:'source-one',deliveryId:'verified-501',eventKind:'issues.opened',
@@ -1533,6 +1540,10 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await host.getByRole('button',{name:'Link thread (context only)'}).click();
   await expect(host.locator('.sa-linked-threads')).toContainText('test/fixture / issue:42');
   await expect(host.locator('.sa-feedback[role="status"]')).toContainText('no task or authorization created');
+  await host.getByRole('button',{name:'Sources',exact:true}).click();
+  await host.locator('.sa-source-list li').filter({hasText:'test/fixture'}).getByRole('button',{name:'View decisions'}).click();
+  await host.getByRole('button',{name:'Open linked Demand ticket-one'}).click();
+  await expect(host.locator('.sa-linked-threads')).toContainText('test/fixture / issue:42');
   await host.getByRole('button',{name:'Load linked source decisions'}).click();
   const activity=host.getByRole('region',{name:'Observed linked GitHub activity'});
   await expect(activity).toContainText('verified-501');
@@ -1565,6 +1576,11 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await expect(host.locator('.sa-linked-threads')).toContainText('No threads linked.');
   await host.getByRole('button',{name:'Load linked source decisions'}).click();
   await expect(activity).toContainText('No authenticated Observe decisions match linked threads.');
+  await host.getByRole('button',{name:'Sources',exact:true}).click();
+  await host.locator('.sa-source-list li').filter({hasText:'test/fixture'}).getByRole('button',{name:'View decisions'}).click();
+  await expect(host.getByRole('region',{name:'Source decisions'})).toContainText('verified-501');
+  await expect(host.getByRole('button',{name:'Open linked Demand ticket-one'})).toHaveCount(0);
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
   await expect.poll(()=>page.evaluate(
     ()=>(window as unknown as {saUnlinkCount:()=>number}).saUnlinkCount())).toBe(3);
   await expect(host.getByText('Private fixture')).toBeVisible();

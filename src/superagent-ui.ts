@@ -246,6 +246,7 @@ interface SourceDecision {
   decision: string; sequence: number; policyRevision: number; at: number;
   occurredAt?: number; checkConclusion?: string; checkHeadSha?: string; checkCompletedAt?: number;
   reviewId?: number; reviewState?: string; reviewCommitSha?: string;
+  linkedTicketId?: string;
 }
 interface LinkedActivityCursor { at: number; sourceId: string; deliveryId: string }
 interface LinkedActivityPage { decisions: SourceDecision[]; nextCursor?: LinkedActivityCursor | null }
@@ -1359,7 +1360,12 @@ let demandArchived = false;
               safe(d.decision) + ' · ' + safe(d.eventKind) + ' · ' +
               safe(d.subjectKey) + observedOutcome(d) +
               ' · Delivery ' + safe(d.deliveryId) +
-              ' · Revision ' + d.policyRevision + '</li>').join('') ||
+              ' · Revision ' + d.policyRevision +
+              (d.sourceId === decisionSourceId && d.decision === 'observed_permitted' &&
+                typeof d.linkedTicketId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(d.linkedTicketId)
+                ? ' <button type="button" data-sa-source-linked-demand="' + safe(d.deliveryId) +
+                  '">Open linked Demand ' + safe(d.linkedTicketId) + '</button>'
+                : '') + '</li>').join('') ||
               '<li>No recorded events.</li>') + '</ol>' + issueIntakeForm + '</div>' : '')) + '</section>';
     // One native read of the bounded cross-Team Demand index powers both
     // accessible presentations. A board column is not a scheduler state.
@@ -3852,6 +3858,49 @@ let demandArchived = false;
       if (sources.some(item => item.id === sourceId)) void work(async () => {
         const diagnosis = await call<SourceIntegrity>('superagent_source_integrity', {sourceId});
         if (sources.some(item => item.id === sourceId)) sourceIntegrity = diagnosis;
+      });
+      return;
+    }
+    if (target.dataset.saSourceLinkedDemand) {
+      const source = sources.find(item => item.id === decisionSourceId);
+      const receipt = decisions.find(item => item.deliveryId === target.dataset.saSourceLinkedDemand &&
+        item.sourceId === decisionSourceId && item.decision === 'observed_permitted');
+      const ticketId = receipt?.linkedTicketId;
+      if (busy || !source || source.orchestrationId !== selected || !receipt ||
+          typeof ticketId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(ticketId)) return;
+      const teamId = selected, generation = nativeSnapshotGeneration;
+      const verifyLink = async () => {
+        const rows = await call<SourceDecision[]>('superagent_source_decisions',
+          {sourceId:source.id,limit:50});
+        if (generation !== nativeSnapshotGeneration || selected !== teamId ||
+            decisionSourceId !== source.id || !Array.isArray(rows) ||
+            !rows.some(row => row.sourceId === source.id && row.deliveryId === receipt.deliveryId &&
+              row.subjectKey === receipt.subjectKey && row.eventKind === receipt.eventKind &&
+              row.policyRevision === receipt.policyRevision && row.decision === 'observed_permitted' &&
+              row.linkedTicketId === ticketId)) {
+          throw new Error('Native source link changed; refresh source decisions before opening the Demand.');
+        }
+        return rows;
+      };
+      void work(async () => {
+        // A decision directory row is context, not authority. Recheck the
+        // exact native link and Team, including historical or archived Tickets.
+        await verifyLink();
+        const [snapshot,links] = await Promise.all([
+          call<TicketDetails>('superagent_snapshot',{ticketId,limit:50}),
+          call<ThreadLink[]>('superagent_source_thread_links',{ticketId}),
+        ]);
+        if (!snapshot?.ticket || snapshot.ticket.id !== ticketId ||
+            snapshot.ticket.orchestrationId !== teamId || !Array.isArray(links) ||
+            links.some(link => link.ticketId !== ticketId)) {
+          throw new Error('Native linked Demand identity changed; navigation denied.');
+        }
+        decisions = await verifyLink();
+        tickets = [snapshot.ticket,...tickets.filter(item => item.id !== ticketId)];
+        inspectedTicket = ticketId; inspectedAssignmentId = '';
+        await refreshTicketDetails({snapshot,links});
+        workspaceView = 'runs';
+        effectiveTeam = null; clearMemberActivity();
       });
       return;
     }

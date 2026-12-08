@@ -270,6 +270,10 @@ pub struct EventDecisionRecord {
     pub review_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_commit_sha: Option<String>,
+    /// Unique current native thread link in the source decision directory.
+    /// Context only, never a grant or proof of task admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_ticket_id: Option<String>,
 }
 
 
@@ -3605,7 +3609,22 @@ fn list_decisions_page(
                 d.decision,d.policy_revision,d.at,
                 checks.conclusion,checks.head_sha,checks.completed_at,
                 COALESCE(occurrences.occurred_at,checks.completed_at),
-                review.review_id,review.review_state,review.commit_sha
+                review.review_id,review.review_state,review.commit_sha,
+                CASE WHEN d.decision='observed_permitted' THEN (
+                  SELECT CASE WHEN COUNT(DISTINCT l.ticket_id)=1 THEN MIN(l.ticket_id) END
+                  FROM sa_source_thread_links l
+                  JOIN sa_event_sources linked ON linked.id=l.source_id
+                  JOIN sa_event_sources observed ON observed.id=d.source_id
+                  JOIN sa_tickets t ON t.id=l.ticket_id AND t.orchestration_id=observed.orchestration_id
+                  WHERE l.subject_key=d.subject_key
+                    AND linked.orchestration_id=observed.orchestration_id
+                    AND (linked.id=observed.id OR EXISTS (
+                      SELECT 1 FROM sa_source_repository_identity li
+                      JOIN sa_source_repository_identity oi
+                        ON oi.source_id=observed.id AND oi.repository_id=li.repository_id
+                      WHERE li.source_id=linked.id AND d.at>=oi.attested_at
+                    ))
+                ) END
          FROM sa_event_decisions d LEFT JOIN sa_check_run_results checks
            ON checks.source_id=d.source_id AND checks.delivery_id=d.delivery_id
          LEFT JOIN sa_event_occurrences occurrences
@@ -3628,6 +3647,7 @@ fn list_decisions_page(
             check_completed_at:row.get(11)?,
             occurred_at:row.get(12)?,
             review_id:row.get(13)?, review_state:row.get(14)?, review_commit_sha:row.get(15)?,
+            linked_ticket_id:row.get(16)?,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -4674,6 +4694,7 @@ fn linked_decisions_page_in_tx(
             check_completed_at:row.get(11)?,
             occurred_at:row.get(12)?,
             review_id:row.get(13)?, review_state:row.get(14)?, review_commit_sha:row.get(15)?,
+            linked_ticket_id:None,
         })
     }).map_err(|e| e.to_string())?;
     let mut decisions = rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -12371,7 +12392,9 @@ mod tests {
         // must not expose a source receipt through any Ticket.
         observe(&store, &event("linked-1", &on, 1)).unwrap();
         assert!(linked_decisions(&store, "ticket-one", 50).unwrap().is_empty());
+        assert!(list_decisions(&store, &on.id, 50).unwrap()[0].linked_ticket_id.is_none());
         link_thread(&store, &on.id, "ticket-one", "issue:42").unwrap();
+        assert_eq!(list_decisions(&store, &on.id, 50).unwrap()[0].linked_ticket_id.as_deref(), Some("ticket-one"));
         let rows = linked_decisions(&store, "ticket-one", 50).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].delivery_id, "linked-1");
@@ -12393,6 +12416,7 @@ mod tests {
         let mut wrong_thread = event("different-thread", &on, 2);
         wrong_thread.subject_key = "issue:43".into();
         observe(&store, &wrong_thread).unwrap();
+        assert!(list_decisions(&store, &on.id, 50).unwrap()[0].linked_ticket_id.is_none());
         assert_eq!(linked_decisions(&store, "ticket-one", 50).unwrap().len(), 1);
         for invalid in [0, 101, -1] {
             assert!(linked_decisions(&store, "ticket-one", invalid).is_err());
@@ -12572,6 +12596,9 @@ mod tests {
         };
         assert_eq!(audit_count(&store), 2);
         assert!(linked_decisions(&store, "unrelated-context", 10).unwrap().is_empty());
+        assert_eq!(list_decisions(&store, &old.id, 10).unwrap()[0].linked_ticket_id.as_deref(), Some("rename-context"));
+        assert_eq!(list_decisions(&store, &renamed.id, 10).unwrap()[0].linked_ticket_id.as_deref(), Some("rename-context"));
+        assert!(list_decisions(&store, &reused.id, 10).unwrap()[0].linked_ticket_id.is_none());
         let expected = linked_decisions(&store, "rename-context", 10).unwrap();
         assert_eq!(expected.len(), 2);
         assert!(expected.iter().any(|row| row.source_id == renamed.id));
@@ -12586,6 +12613,7 @@ mod tests {
         drop(store);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(audit_count(&reopened), 2);
+        assert_eq!(list_decisions(&reopened, &renamed.id, 10).unwrap()[0].linked_ticket_id.as_deref(), Some("rename-context"));
         assert!(linked_decisions_page(&reopened, "rename-context", 1,
             Some(&alias_cursor)).is_ok());
         let second = linked_decisions_page(&reopened, "rename-context", 1,
@@ -12599,6 +12627,7 @@ mod tests {
         assert!(linked_decisions_page(&reopened, "rename-context", 1,
             Some(&alias_cursor)).is_err());
         assert!(linked_decisions(&reopened, "rename-context", 10).unwrap().is_empty());
+        assert!(list_decisions(&reopened, &renamed.id, 10).unwrap()[0].linked_ticket_id.is_none());
     }
 
     #[test]

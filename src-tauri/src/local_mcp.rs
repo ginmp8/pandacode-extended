@@ -61,9 +61,7 @@ impl<E: ToolExecutor> Protocol<E> {
             return id.map(|id| rpc_error(id, -32600, "Invalid request"));
         }
         let method = request["method"].as_str().unwrap();
-        if id.is_none() {
-            return None;
-        }
+        id.as_ref()?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let result = match method {
             "notifications/initialized" if id.is_none() => return None,
@@ -81,7 +79,7 @@ impl<E: ToolExecutor> Protocol<E> {
             "notifications/cancelled" if id.is_none() => return None,
             _ => Some(Err((-32601, "Method not found".to_owned()))),
         };
-        let Some(id) = id else { return None };
+        let id = id?;
         Some(match result.unwrap() {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             Err((code, message)) => rpc_error(id, code, &message),
@@ -133,7 +131,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 fn tool_error(code: &str, message: &str, retryable: bool) -> Value {
-    let result = json!({"code": clipped(code, 80), "message": clipped(message, MAX_TEXT_CHARS), "retryable": retryable});
+    let result = json!({"code": clipped(code, 80), "message": redacted_text(message, MAX_TEXT_CHARS), "retryable": retryable});
     json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":true})
 }
 
@@ -147,6 +145,47 @@ fn bounded_redacted(mut value: Value) -> Value {
         return json!({"truncated":true,"reason":"output_limit"});
     }
     value
+}
+
+fn redacted_text(text: &str, max_chars: usize) -> String {
+    let mut text = clipped(text, max_chars);
+    for marker in [
+        "secret",
+        "token",
+        "credential",
+        "password",
+        "api_key",
+        "apikey",
+    ] {
+        let mut offset = 0;
+        loop {
+            let lower = text.to_ascii_lowercase();
+            let Some(found) = lower.get(offset..).and_then(|tail| tail.find(marker)) else {
+                break;
+            };
+            let start = offset + found + marker.len();
+            let tail = &text[start..];
+            let separator = tail
+                .char_indices()
+                .find(|(_, character)| !character.is_ascii_whitespace());
+            if let Some((separator_index, separator_char)) = separator {
+                if matches!(separator_char, '=' | ':') {
+                    let value_start = start + separator_index + separator_char.len_utf8();
+                    let value_end = text[value_start..]
+                        .find(char::is_whitespace)
+                        .map_or(text.len(), |length| value_start + length);
+                    text.replace_range(value_start..value_end, "[redacted]");
+                    offset = value_start + "[redacted]".len();
+                    continue;
+                }
+            }
+            offset = start;
+            if offset >= text.len() {
+                break;
+            }
+        }
+    }
+    clipped(&text, max_chars)
 }
 
 fn redact(value: &mut Value) {
@@ -186,6 +225,7 @@ fn tool_catalog() -> Vec<Value> {
         ("register_project", "Register an existing eligible directory", json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["path","idempotency_key"],"additionalProperties":false})),
         ("list_tasks", "List tasks in a project", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":1024},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["project_id"],"additionalProperties":false})),
         ("create_task", "Create a pending task in a project", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["project_id","title","description","idempotency_key"],"additionalProperties":false})),
+        ("submit_turn", "Submit one turn for an existing pending task", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
         ("get_task_status", "Read a task's canonical status", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
         ("cancel_task", "Cancel an authorized task", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| json!({
@@ -299,6 +339,7 @@ mod tests {
                 "register_project",
                 "list_tasks",
                 "create_task",
+                "submit_turn",
                 "get_task_status",
                 "cancel_task"
             ]
@@ -344,7 +385,16 @@ mod tests {
             &json!({"project_id":"p","title":"t","description":"d","idempotency_key":"k"})
         )
         .is_ok());
-        assert!(MAX_CURSOR_CHARS <= 1024);
+        assert!(validate_arguments(
+            "list_tasks",
+            &json!({"project_id":"p","cursor":"x".repeat(MAX_CURSOR_CHARS)})
+        )
+        .is_ok());
+        assert!(validate_arguments(
+            "list_tasks",
+            &json!({"project_id":"p","cursor":"x".repeat(MAX_CURSOR_CHARS + 1)})
+        )
+        .is_err());
     }
 
     #[test]
@@ -374,6 +424,33 @@ mod tests {
     }
 
     #[test]
+    fn task_creation_and_turn_submission_are_distinct_calls() {
+        let mut protocol = Protocol::new(client("fixture-client"), InertExecutor::default());
+        for (id, name, arguments) in [
+            (
+                1,
+                "create_task",
+                json!({"project_id":"p1","title":"t","description":"d","idempotency_key":"create-1"}),
+            ),
+            (
+                2,
+                "submit_turn",
+                json!({"task_id":"task-1","prompt":"inert prompt","idempotency_key":"submit-1"}),
+            ),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+            assert_eq!(
+                protocol.handle(&request.to_string()).unwrap()["result"]["isError"],
+                false
+            );
+        }
+        assert_eq!(protocol.executor.calls.len(), 2);
+        assert_eq!(protocol.executor.calls[0].1, "create_task");
+        assert_eq!(protocol.executor.calls[1].1, "submit_turn");
+        assert_eq!(protocol.executor.calls[1].2["task_id"], "task-1");
+    }
+
+    #[test]
     fn tool_failures_have_bounded_machine_readable_errors() {
         struct Failing;
         impl ToolExecutor for Failing {
@@ -385,7 +462,7 @@ mod tests {
             ) -> Result<Value, ToolFailure> {
                 Err(ToolFailure {
                     code: "denied".into(),
-                    message: "x".repeat(20_000),
+                    message: format!("api_key=secret password=hunter2 {}", "x".repeat(20_000)),
                     retryable: false,
                 })
             }
@@ -394,10 +471,10 @@ mod tests {
         let response = protocol.handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#).unwrap();
         let error = &response["result"]["structuredContent"];
         assert_eq!(error["code"], "denied");
-        assert_eq!(
-            error["message"].as_str().unwrap().chars().count(),
-            MAX_TEXT_CHARS
-        );
+        assert!(error["message"].as_str().unwrap().contains("[redacted]"));
+        assert!(!error["message"].as_str().unwrap().contains("secret"));
+        assert!(!error["message"].as_str().unwrap().contains("hunter2"));
+        assert!(error["message"].as_str().unwrap().chars().count() <= MAX_TEXT_CHARS);
         assert_eq!(error["retryable"], false);
     }
 }

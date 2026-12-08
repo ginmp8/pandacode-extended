@@ -2,7 +2,7 @@
 
 ## Delivery status
 
-The current slice adds a versioned JSON-RPC contract, seven closed input schemas, bounded error/result shaping, and inert executor tests. It is not connected to the running desktop. The global Settings switch, Windows local transport, client authentication and grants, durable receipts, native lifecycle integration, and UI are pending.
+The current slice adds a versioned JSON-RPC contract, eight closed input schemas, bounded error/result shaping, and inert executor tests. `create_task` creates a pending task; `submit_turn` separately submits a prompt to an existing task. The protocol is not connected to the running desktop. The global Settings switch, Windows local transport, client authentication and grants, durable receipts, native lifecycle integration, and UI are pending.
 
 The planned service is application-wide, off by default, and available to any compatible client. Client capabilities apply across existing and newly registered projects by default. Project and task IDs select context; they do not enable service access or require per-project grants. A client without an action grant may discover the capability inventory but cannot read private project/task data or make changes.
 
@@ -15,10 +15,11 @@ The planned service is application-wide, off by default, and available to any co
 | `register_project` | `manage_projects` | Register an eligible existing checkout |
 | `list_tasks` | `read` | Explicit project ID |
 | `create_task` | `create_tasks` | Explicit project ID; create a pending task |
+| `submit_turn` | `submit_turns` | Exact pending task ID; starts one native turn |
 | `get_task_status` | `read` | Exact task ID |
 | `cancel_task` | `cancel_tasks` | Exact task ID owned by the authorized client scope |
 
-Create, registration, and task creation requests carry client-scoped idempotency keys. Reusing a key with the same normalized payload returns its original durable result; changing the payload under that key returns a conflict. Cancellation is idempotent for its exact task target.
+**Target, not yet delivered:** create, registration, task creation, and turn submission requests will use client-scoped idempotency receipts. Reusing a key with the same normalized payload must return its original durable result; changing the payload under that key must return a conflict. Cancellation must be idempotent for its exact task target. The current protocol validates keys but has no durable receipt store or retry guarantee.
 
 ## Native approval boundary
 

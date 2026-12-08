@@ -10880,7 +10880,127 @@ mod tests {
             let entries = history(&store,&ticket.id,20).unwrap();
             assert_eq!(entries.iter().filter(|a|a.kind=="native_dispatch_claimed").count(),1);
             assert_eq!(entries.iter().filter(|a|a.kind=="launch_failed").count(),1);
+            drop(store);
+            // Wry permits one event loop per process. Keep the positive case
+            // separate but reuse this isolated windowless AppHandle.
+            native_gateway_duplicate_positive_process(handle, &cfg.id, &scratch.0, &checkout, epoch).await;
         }).await;
+    }
+
+    #[cfg(windows)]
+    async fn native_gateway_duplicate_positive_process(
+        handle: &tauri::AppHandle, config_id: &str, scratch: &std::path::Path,
+        checkout: &std::path::Path, epoch: crate::tray::OpenEpoch,
+    ) {
+        use crate::bots::gateway::{deliver_superagent, Inbound, NativeDeliveryError, TEST_NATIVE_GATEWAY_CLAIM};
+        use crate::providers::desktop_process_tests::{GatewayProcessFixture, TEST_NATIVE_GATEWAY_PROCESS};
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+
+        let state = handle.state::<AppState>();
+        let (ticket, session) = {
+            let mut store = state.store.lock().unwrap();
+            let (ticket, launched) = admit_desktop(&mut store, config_id, "Positive inert gateway fixture",
+                "gateway-contention-positive", false, false, None, epoch).unwrap();
+            assert!(launched);
+            let session = assignment_session(&store,&ticket.id).unwrap().unwrap();
+            assert!(matches!(read_only_policy(&store,&session).unwrap(),
+                Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly)));
+            (ticket, session)
+        };
+        let inbound = Inbound {
+            bot_id: "worker".into(), channel_id: CHANNEL.into(), thread: ticket.id.clone(),
+            sender_id: "local-user".into(), sender_name: "Gateway fixture".into(),
+            text: "Inert local process only".into(), trusted: true, image_ids: None, moodboard_ids: None,
+        };
+        let fixture = Arc::new(GatewayProcessFixture::new(scratch.join("positive-process"), checkout.to_owned()));
+        let snapshot = || {
+            let store = state.store.lock().unwrap();
+            let assignment = ticket.active_assignment_id.as_deref().unwrap();
+            let row: (String,String,String,i64,i64,Option<String>) = store.db.query_row(
+                "SELECT state,session_id,bot_id,attempt,updated_at,result FROM sa_assignments WHERE id=?1",
+                [assignment], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            ).unwrap();
+            let turns: i64 = store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='user'",
+                [&session], |r| r.get(0)).unwrap();
+            assert!(crate::message_queue::list(&store, Some(&session)).unwrap().is_empty());
+            assert!(effects::receipt_history(&store,&ticket.id,10).unwrap().is_empty());
+            serde_json::json!({
+                "ticket": get_ticket(&store,&ticket.id).unwrap(), "assignment": row,
+                "mandate": mandate(&store,&ticket.id).unwrap(),
+                "brief": bots::brief_version_of(&store,&session).unwrap(), "turns": turns,
+            })
+        };
+        let before = snapshot();
+        assert_eq!(before["turns"],0);
+        let claimed = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (winner, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                TEST_NATIVE_GATEWAY_PROCESS.scope(fixture.clone(),
+                    TEST_NATIVE_GATEWAY_CLAIM.scope((claimed.clone(),release.clone()),
+                        deliver_superagent(handle,inbound.clone(),&ticket,epoch))),
+                async {
+                    claimed.notified().await;
+                    assert!(state.agents.try_lock().unwrap().is_empty());
+                    fixture.assert_not_started();
+                    assert_eq!(snapshot(),before);
+                    let loser = deliver_superagent(handle,inbound.clone(),&ticket,epoch).await.unwrap_err();
+                    assert!(matches!(loser,NativeDeliveryError::DuplicateAlreadyClaimed));
+                    assert!(!settle_native_delivery_failure(&state,&ticket,&loser, |_| {
+                        panic!("unregistered duplicate cannot settle the positive winner")
+                    }).unwrap());
+                    assert_eq!(snapshot(),before);
+                    fixture.assert_not_started();
+                    release.notify_one();
+                }
+            )
+        }).await.expect("bounded positive gateway rendezvous");
+        assert_eq!(winner.unwrap(),session);
+        let (root, leaf) = fixture.capture_tree().await;
+        fixture.assert_started_once();
+        let run_id = {
+            let agents = state.agents.lock().unwrap();
+            assert_eq!(agents.len(),1);
+            let run = agents.get(&session).unwrap();
+            assert!(run.native_desktop.is_some_and(|native| native.assignment && native.epoch == epoch));
+            assert!(!run.stopped.load(std::sync::atomic::Ordering::SeqCst));
+            run.run_id.clone()
+        };
+        let registered = snapshot();
+        assert_eq!(registered["ticket"],before["ticket"]);
+        assert_eq!(registered["assignment"],before["assignment"]);
+        assert_eq!(registered["mandate"],before["mandate"]);
+        assert_eq!(registered["turns"],1);
+        let duplicate = deliver_superagent(handle,inbound,&ticket,epoch).await.unwrap_err();
+        assert!(matches!(duplicate,NativeDeliveryError::DuplicateAlreadyClaimed));
+        assert!(!settle_native_delivery_failure(&state,&ticket,&duplicate, |_| {
+            panic!("registered duplicate cannot settle the positive winner")
+        }).unwrap());
+        assert_eq!(snapshot(),registered);
+        {
+            let agents = state.agents.lock().unwrap();
+            assert_eq!(agents.len(),1);
+            let run = agents.get(&session).unwrap();
+            assert_eq!(run.run_id,run_id);
+            assert!(!run.stopped.load(std::sync::atomic::Ordering::SeqCst));
+            run.send(crate::RunInput::Stop).unwrap();
+        }
+        fixture.finish().await;
+        root.assert_exited();
+        leaf.assert_exited();
+        {
+            let store = state.store.lock().unwrap();
+            let entries = history(&store,&ticket.id,20).unwrap();
+            assert_eq!(entries.iter().filter(|a|a.kind=="native_dispatch_claimed").count(),1);
+            assert_eq!(entries.iter().filter(|a|a.kind=="launch_failed").count(),0);
+        }
+        // The fixture replaces app/provider setup and completion: clean only
+        // this exact synthetic registration; do not claim real Ticket settlement.
+        let mut agents = state.agents.lock().unwrap();
+        assert_eq!(agents.get(&session).unwrap().run_id,run_id);
+        agents.remove(&session);
+        assert!(agents.is_empty());
     }
 
     #[test]

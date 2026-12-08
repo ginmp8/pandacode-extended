@@ -2307,6 +2307,18 @@ async fn launch_operation_admitted(
             native_claim,
         },
     )?;
+    // Test-only continuation after the real claim, turn and Agents registration.
+    // Never let a synthetic gateway epoch reach ordinary app/provider setup.
+    #[cfg(all(test, windows))]
+    if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+        let fixture = providers::desktop_process_tests::TEST_NATIVE_GATEWAY_PROCESS
+            .try_with(Clone::clone).expect("synthetic gateway cannot start a real provider");
+        assert!(native_claim.is_some() && attachment_ids.is_empty());
+        let run = native_desktop.expect("native fixture must register its original epoch");
+        assert!(run.assignment);
+        fixture.start(config, rx, run.epoch, stopped);
+        return Ok(());
+    }
     if !cloud_attach && turn_message_id > 0 && (!attachment_ids.is_empty() || attachment_text.contains("(moodboard ID: ")) {
         match app.path().app_data_dir() {
             Ok(app_data_dir) => {

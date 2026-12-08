@@ -392,12 +392,13 @@ pub(crate) async fn deliver_superagent(
         {
             return Err("A native assignment requires an explicit text-only task, not chat controls.".into());
         }
-        // The no-provider contention fixture deliberately sends invalid text.
-        // Fail hard rather than materializing skills or starting a provider if
-        // a future regression allows that fixture past preparation validation.
+        // The negative fixture must never pass validation; only the separately
+        // scoped inert-process winner may proceed to native registration.
         #[cfg(all(test, windows))]
-        assert!(crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_err(),
-            "no-provider gateway fixture crossed its preparation boundary");
+        if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+            assert!(crate::providers::desktop_process_tests::TEST_NATIVE_GATEWAY_PROCESS
+                .try_with(|_| ()).is_ok(), "no-provider gateway fixture crossed its preparation boundary");
+        }
         let store = state.store.lock().map_err(|error| error.to_string())?;
         if !witness.still_owns(&store,&session_id)? {
             return Err("Native launch claim is stale.".into());
@@ -416,6 +417,12 @@ pub(crate) async fn deliver_superagent(
             || crate::architect::parent_of(&store,&session_id)?.is_some()
         {
             return Err("policy_unsupported: Native assignments cannot launch an ambient Architect team.".into());
+        }
+        #[cfg(all(test, windows))]
+        if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+            // Plan-only fixture: compose must take the scoped brief route,
+            // not the ordinary bot's user Skills/library materialization.
+            assert!(!crate::superagent::native_worker_chat_context(&store, &session_id)?);
         }
         let briefed = super::brief_version_of(&store,&session_id)?;
         let turn = compose(app,&store,&bot,&session_id,&inbound.channel_id,&inbound.sender_name,&text)?;

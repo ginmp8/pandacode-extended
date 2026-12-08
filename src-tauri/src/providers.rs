@@ -3182,7 +3182,7 @@ fn spawn_provider_child(
 // END desktop provider launch
 
 #[cfg(all(test, windows))]
-mod desktop_process_tests;
+pub(crate) mod desktop_process_tests;
 
 #[cfg(test)]
 mod desktop_provider_lease_tests {

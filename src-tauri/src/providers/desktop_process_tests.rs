@@ -25,7 +25,7 @@ impl Drop for Scratch {
 }
 
 // Keep the actual process object, not a PID which could later be reused.
-struct ObservedProcess(OwnedHandle);
+pub(crate) struct ObservedProcess(OwnedHandle);
 impl ObservedProcess {
     fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
@@ -62,7 +62,7 @@ impl ObservedProcess {
         owned
     }
 
-    fn assert_exited(&self) {
+    pub(crate) fn assert_exited(&self) {
         assert_eq!(unsafe { WaitForSingleObject(self.handle(), 5000) }, WAIT_OBJECT_0);
     }
 }
@@ -156,6 +156,100 @@ async fn capture_tree(root: &Path) -> (ObservedProcess, ObservedProcess) {
         ObservedProcess::capture(lines[0], &powershell()),
         ObservedProcess::capture(lines[1], &std::env::current_exe().unwrap()),
     )
+}
+
+// The gateway fixture deliberately replaces only the post-registration
+// app/provider setup with an inert executable. It retains the real native
+// registration's receiver, original epoch and Stop token.
+pub(crate) struct GatewayProcessFixture {
+    root: PathBuf,
+    checkout: PathBuf,
+    starts: Arc<AtomicUsize>,
+    task: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
+}
+tokio::task_local! {
+    pub(crate) static TEST_NATIVE_GATEWAY_PROCESS: Arc<GatewayProcessFixture>;
+}
+impl GatewayProcessFixture {
+    pub(crate) fn new(root: PathBuf, checkout: PathBuf) -> Self {
+        std::fs::create_dir(&root).unwrap();
+        Self {
+            root, checkout, starts: Arc::new(AtomicUsize::new(0)),
+            task: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn start(
+        &self, config: RunConfig, input: UnboundedReceiver<RunInput>,
+        epoch: crate::tray::OpenEpoch, stopped: Arc<AtomicBool>,
+    ) {
+        assert_eq!(config.provider, "codex");
+        assert_eq!(config.mode, "plan");
+        assert!(config.reviewer_boundary && config.images.is_empty() && config.goal.is_none());
+        assert_eq!(config.cwd.canonicalize().unwrap(), self.checkout.canonicalize().unwrap());
+        let mut slot = self.task.lock().unwrap();
+        assert!(slot.is_none(), "a second gateway call must never start a fixture");
+        assert_eq!(self.starts.load(Ordering::SeqCst), 0);
+        let mut command = Command::new(powershell());
+        command.args(["-NoProfile", "-NonInteractive", "-Command", ROOT_SCRIPT]);
+        // Only OS and scratch fixture variables; never the owner's provider environment.
+        command.env_clear();
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.env("TEMP", &self.root);
+        command.env("TMP", &self.root);
+        command.env("USERPROFILE", &self.root);
+        command.env("PANDACODE_DESKTOP_FIXTURE_DIR", &self.root);
+        command.env("PANDACODE_DESKTOP_FIXTURE_EXE", std::env::current_exe().unwrap());
+        command.env("PANDACODE_WINDOWS_JOB_LEAF", "1");
+        let current = Arc::new(Mutex::new(Some(epoch)));
+        *slot = Some(tokio::spawn(TEST_DESKTOP_PROVIDER_EPOCH.scope(
+            (current, self.starts.clone()),
+            DESKTOP_PROVIDER_RUN.scope(
+                DesktopProviderRun { epoch, stopped },
+                run_process_with_tools(config, Arc::new(|_| {}), input, command, Vec::new(), None),
+            ),
+        )));
+    }
+
+    pub(crate) fn assert_not_started(&self) {
+        assert_eq!(self.starts.load(Ordering::SeqCst), 0);
+        assert!(self.task.lock().unwrap().is_none());
+        assert!(!self.root.join("starts.txt").exists());
+    }
+
+    pub(crate) fn assert_started_once(&self) {
+        assert_eq!(self.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(self.root.join("starts.txt")).unwrap().lines().count(), 1);
+    }
+
+    pub(crate) async fn capture_tree(&self) -> (ObservedProcess, ObservedProcess) {
+        capture_tree(&self.root).await
+    }
+
+    pub(crate) async fn finish(&self) {
+        let mut task = self.task.lock().unwrap().take().expect("winning fixture must have a runner");
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(15), &mut task).await {
+            result.unwrap().unwrap();
+        } else {
+            task.abort();
+            let _ = task.await;
+            panic!("gateway fixture did not settle after native Stop");
+        }
+        self.assert_started_once();
+    }
+}
+impl Drop for GatewayProcessFixture {
+    fn drop(&mut self) {
+        if let Ok(slot) = self.task.get_mut() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+    }
 }
 
 #[tokio::test]

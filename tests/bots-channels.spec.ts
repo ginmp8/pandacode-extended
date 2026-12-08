@@ -2452,6 +2452,49 @@ test.describe('shared bot channels', () => {
     await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   });
 
+  test('Channel native inspection never replaces its bound delivery with a foreign root result: tampered DOM cannot dispatch inspection', async ({ page }) => {
+    await seedCouncilDelivery(page, 'Reviewing', null);
+    await page.addInitScript(() => {
+      const w = window as Window & {
+        __channelInvalidIntentReads?: number;
+        __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
+      };
+      w.__channelInvalidIntentReads = 0;
+      w.__previewChannelCouncilInspect = () => {
+        w.__channelInvalidIntentReads = (w.__channelInvalidIntentReads ?? 0) + 1;
+        throw new Error('Tampered DOM intent must not dispatch a native evidence read.');
+      };
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
+    const inspect = page.getByRole('button', { name: 'Inspect Council evidence' });
+    const dialogLocator = page.getByRole('dialog', { name: 'Council inspection' });
+    // A stale or altered DOM row must not initiate a native evidence request.
+    // Each identity field is tested independently from the receipt sequence.
+    for (const [attribute, replacement] of [
+      ['data-delivery-id', 'other-delivery'],
+      ['data-council-cycle-id', 'other-cycle'],
+      ['data-council-artifact-revision', 'other-revision'],
+      ['data-session-id', 'other-channel-root'],
+    ]) {
+      const opened = await inspect.evaluate((button, [key, value]) => {
+        const row = button.closest('.bc-assigned')!;
+        const target = key === 'data-delivery-id' ? button : key === 'data-session-id'
+          ? row.querySelector('[data-action="channel-council-report"]')! : row;
+        const original = target.getAttribute(key)!;
+        target.setAttribute(key, value);
+        (button as HTMLButtonElement).click();
+        const visible = !!document.querySelector('#dialog[open][aria-label="Council inspection"]');
+        target.setAttribute(key, original);
+        return visible;
+      }, [attribute, replacement]);
+      expect(opened, attribute).toBe(false);
+      await expect(dialogLocator).toBeHidden();
+    }
+    expect(await page.evaluate(() => (window as Window & { __channelInvalidIntentReads?: number }).__channelInvalidIntentReads)).toBe(0);
+  });
+
   test('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page }) => {
     const startedAt = Date.now();
     const own = {
@@ -2497,30 +2540,6 @@ test.describe('shared bot channels', () => {
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
-    const inspect = page.getByRole('button', { name: 'Inspect Council evidence' });
-    const dialogLocator = page.getByRole('dialog', { name: 'Council inspection' });
-    // A stale or altered DOM row must not initiate a native evidence request.
-    // Check each identity field before exercising the legitimate read below.
-    for (const [attribute, replacement] of [
-      ['data-delivery-id', 'other-delivery'],
-      ['data-council-cycle-id', 'other-cycle'],
-      ['data-council-artifact-revision', 'other-revision'],
-      ['data-session-id', 'other-channel-root'],
-    ]) {
-      const opened = await inspect.evaluate((button, [key, value]) => {
-        const row = button.closest('.bc-assigned')!;
-        const target = key === 'data-delivery-id' ? button : key === 'data-session-id'
-          ? row.querySelector('[data-action="channel-council-report"]')! : row;
-        const original = target.getAttribute(key)!;
-        target.setAttribute(key, value);
-        (button as HTMLButtonElement).click();
-        const visible = !!document.querySelector('#dialog[open][aria-label="Council inspection"]');
-        target.setAttribute(key, original);
-        return visible;
-      }, [attribute, replacement]);
-      expect(opened, attribute).toBe(false);
-      await expect(dialogLocator).toBeHidden();
-    }
     // A foreign response on the FIRST native read must never become the bound
     // Channel task or display its private findings/approval.
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);

@@ -884,10 +884,53 @@ test('native SuperAgent preset edit and deletion require unused disabled configu
   await dialog.getByRole('textbox',{name:'Name'}).fill('Safe default');
   await dialog.getByRole('combobox',{name:'Coordinator'}).selectOption({label:'Scout'});
   await dialog.getByRole('group',{name:'Workers'}).getByRole('checkbox',{name:'Writer'}).check();
-  await dialog.getByRole('button',{name:'Create disabled preset'}).click();
-  // Wait for the committed Team and navigation before interacting with the edit form.
-  await expect(dialog.locator('.sa-list .sa-item strong'))
-    .toHaveText('Safe default',{timeout:15_000});
+  await page.evaluate(() => {
+    const host = document.querySelector('#superagent-host');
+    const events: Array<{type:string; busy:string|null; name:string; coordinator:string; workers:string[]}> = [];
+    Object.assign(window, {__saPresetCreateIngress: events});
+    const capture = (event: Event) => {
+      const form = event.type === 'submit' ? event.target :
+        event.target instanceof Element ? event.target.closest('button[type="submit"]')?.closest('form') : null;
+      if (!(form instanceof HTMLFormElement) || !host?.contains(form) ||
+          form.dataset.saForm !== 'create' || events.length >= 12) return;
+      const data = new FormData(form);
+      events.push({type:event.type,busy:host.getAttribute('aria-busy'),
+        name:String(data.get('name') ?? ''), coordinator:String(data.get('coordinatorBotId') ?? ''),
+        workers:data.getAll('workers').map(String)});
+    };
+    for (const type of ['pointerdown','click','submit']) document.addEventListener(type,capture,true);
+  });
+  const ingress = () => page.evaluate(() =>
+    (window as unknown as {__saPresetCreateIngress:Array<{type:string;busy:string|null;name:string;coordinator:string;workers:string[]}>}).__saPresetCreateIngress);
+  try {
+    await expect(dialog.getByRole('textbox',{name:'Name'})).toHaveValue('Safe default');
+    await expect(dialog.getByRole('combobox',{name:'Coordinator'}).locator('option:checked')).toHaveText('Scout');
+    await expect(dialog.getByRole('group',{name:'Workers'}).getByRole('checkbox',{name:'Writer'})).toBeChecked();
+    await dialog.getByRole('button',{name:'Create disabled preset'}).click();
+    // Preserve the full-shell journey and existing deadline.
+    await expect(dialog.locator('.sa-list .sa-item strong'))
+      .toHaveText('Safe default',{timeout:15_000});
+    const submitted = (await ingress()).filter(event => event.type === 'submit');
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toMatchObject({busy:'false',name:'Safe default'});
+    expect(submitted[0].coordinator).not.toBe('');
+    expect(submitted[0].workers).toHaveLength(1);
+  } catch (failure) {
+    // Read the preview adapter independently of the rendered directory. Never
+    // retry creation or infer native Rust persistence from this test fixture.
+    const sample = await page.evaluate(async () => {
+      const host = document.querySelector('#superagent-host');
+      const {invokeSuperagent} = await import('/src/preview-superagent.ts');
+      const configs = await invokeSuperagent<Array<{name:string}>>('superagent_list',{},async()=>[]);
+      return {busy:host?.getAttribute('aria-busy'),
+        view:host?.querySelector('[aria-current="page"]')?.textContent,
+        alert:host?.querySelector('[role="alert"]')?.textContent,
+        directoryCount:host?.querySelectorAll('.sa-list .sa-item').length,
+        adapterCount:configs.length, adapterHasTeam:configs.some(item=>item.name==='Safe default')};
+    }).catch(error => ({diagnosticError:String(error)}));
+    console.log('SuperAgent preset create ingress:',JSON.stringify({events:await ingress().catch(()=>[]),sample}));
+    throw failure;
+  }
   await expect(dialog.getByRole('button',{name:'Demands / Runs'}))
     .toHaveAttribute('aria-current','page');
   await dialog.getByRole('textbox',{name:'Preset title'}).fill('Safely renamed');

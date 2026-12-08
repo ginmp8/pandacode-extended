@@ -3333,6 +3333,7 @@ fn quarantine_orphan_running_ticket(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    quarantine_scoped_effects(&tx,ticket_id,now,"Operator quarantine")?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'headless_orphan_running_quarantined',
@@ -3465,6 +3466,7 @@ fn quarantine_linked_assignment(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    quarantine_scoped_effects(&tx,ticket_id,now,"Operator quarantine")?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,?2,?3,?4)",
@@ -3554,6 +3556,7 @@ fn quarantine_expired_ticket(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    quarantine_scoped_effects(&tx,ticket_id,now,"Operator quarantine")?;
     tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'headless_expired_quarantined',
@@ -3641,6 +3644,7 @@ fn quarantine_nonrunning_orphan(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    quarantine_scoped_effects(&tx,ticket_id,now,"Operator quarantine")?;
     let (kind, detail) = if terminal {
         ("headless_orphan_quarantined",
          "Terminal native assignment quarantined; no provider or effect replay")
@@ -3922,6 +3926,7 @@ fn collect_watchdog_settlements(
                  WHERE ticket_id=?1 AND state='pending'",
                 params![ticket_id,now],
             ).map_err(|e| e.to_string())?;
+            quarantine_scoped_effects(&tx,&ticket_id,now,"Watchdog")?;
             tx.execute(
                 "INSERT INTO sa_audit(ticket_id,kind,detail,at)
                  VALUES(?1,'watchdog_interrupted',?2,?3)",
@@ -4006,6 +4011,7 @@ fn collect_watchdog_settlements(
                  WHERE ticket_id=?1 AND state='pending'",
                 params![&ticket_id,now],
             ).map_err(|e| e.to_string())?;
+            quarantine_scoped_effects(&tx,&ticket_id,now,"Watchdog")?;
             tx.execute(
                 "INSERT INTO sa_audit(ticket_id,kind,detail,at)
                  VALUES(?1,'watchdog_orphan_interrupted',
@@ -4085,6 +4091,7 @@ fn collect_watchdog_settlements(
                  WHERE ticket_id=?1 AND state='pending'",
                 params![&ticket_id,now],
             ).map_err(|e| e.to_string())?;
+            quarantine_scoped_effects(&tx,&ticket_id,now,"Watchdog")?;
             let (kind, detail) = if terminal {
                 ("watchdog_terminal_orphan_quarantined",
                  "Terminal Ticket retained a native Assignment or active pointer; revoke, cancel provider and reconcile effects before any new action")
@@ -5628,6 +5635,42 @@ pub(crate) fn guard_run_admission(
     Ok(())
 }
 
+/// Called only within the owning native lifecycle transaction. Neither an
+/// interrupted assignment nor a completed provider turn proves an already
+/// reserved file effect or an in-flight test outcome. Retain the original
+/// receipt and stop treating it as live; never grant replay or invent success.
+fn quarantine_scoped_effects(
+    db: &rusqlite::Connection, ticket_id: &str, now: i64, origin: &str,
+) -> Result<bool> {
+    db.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'scoped_creation_uncertain',?3 || ' interrupted a reserved file creation; no replay is authorized.',?2
+         FROM sa_scoped_file_creations WHERE ticket_id=?1 AND state='reserved'",
+        params![ticket_id,now,origin],
+    ).map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE sa_scoped_file_creations SET state='uncertain',updated_at=?2
+         WHERE ticket_id=?1 AND state='reserved'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'scoped_test_uncertain',?3 || ' interrupted the required native test; no pass or replay is inferred.',MAX(started_at,?2)
+         FROM sa_scoped_creation_tests WHERE ticket_id=?1 AND state='running'",
+        params![ticket_id,now,origin],
+    ).map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE sa_scoped_creation_tests SET state='uncertain',finished_at=MAX(started_at,?2)
+         WHERE ticket_id=?1 AND state='running'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_scoped_file_creations WHERE ticket_id=?1 AND state IN ('reserved','uncertain'))
+             OR EXISTS(SELECT 1 FROM sa_scoped_creation_tests WHERE ticket_id=?1 AND state IN ('running','uncertain'))",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 /// Called only inside an exact native Assignment settlement transaction.
 /// A finished turn or a failed launch cannot establish the outcome of a
 /// reserved external effect. Retain the original key/digest and never replay.
@@ -5647,11 +5690,13 @@ fn quarantine_assignment_effects(
             params![ticket_id,now],
         ).map_err(|e| e.to_string())?;
     }
-    tx.query_row(
+    let scoped_unresolved = quarantine_scoped_effects(tx,ticket_id,now,"Assignment settlement")?;
+    let external_unresolved: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_effect_receipts
          WHERE ticket_id=?1 AND state IN ('pending','uncertain'))",
         [ticket_id], |row| row.get(0),
-    ).map_err(|e| e.to_string())
+    ).map_err(|e| e.to_string())?;
+    Ok(scoped_unresolved || external_unresolved)
 }
 
 fn fail_launch(store: &Store, ticket: &Ticket, reason: &str) -> Result<()> {
@@ -6463,31 +6508,7 @@ fn stop_with_origin(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
-    // Stop cannot infer the outcome of an already reserved native file effect
-    // or a started native test. Quarantine both in the revocation transaction,
-    // rather than reporting them as live until a later process restart.
-    tx.execute(
-        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-         SELECT ticket_id,'scoped_creation_uncertain','Stop interrupted a reserved file creation; no replay is authorized.',?2
-         FROM sa_scoped_file_creations WHERE ticket_id=?1 AND state='reserved'",
-        params![ticket_id,now],
-    ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE sa_scoped_file_creations SET state='uncertain',updated_at=?2
-         WHERE ticket_id=?1 AND state='reserved'",
-        params![ticket_id,now],
-    ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-         SELECT ticket_id,'scoped_test_uncertain','Stop interrupted the required native test; no pass or replay is inferred.',MAX(started_at,?2)
-         FROM sa_scoped_creation_tests WHERE ticket_id=?1 AND state='running'",
-        params![ticket_id,now],
-    ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE sa_scoped_creation_tests SET state='uncertain',finished_at=MAX(started_at,?2)
-         WHERE ticket_id=?1 AND state='running'",
-        params![ticket_id,now],
-    ).map_err(|e| e.to_string())?;
+    quarantine_scoped_effects(&tx,ticket_id,now,"Stop")?;
     // Persist the detached Stop provenance in the same transaction as
     // revocation and receipt quarantine. A later read-only inspector must
     // not infer live-provider termination from cleared Assignment pointers.
@@ -6672,6 +6693,7 @@ pub(crate) fn invalidate_bot(store: &Store, bot_id: &str, removed: bool) -> Resu
              WHERE ticket_id=?1 AND state='pending'",
             params![ticket_id,now],
         ).map_err(|e| e.to_string())?;
+        quarantine_scoped_effects(&store.db,&ticket_id,now,"Bot reset or removal")?;
         // Retire the exact stale intent in the caller's reset/delete transaction.
         // An offline host must not display revoked work as pending.
         headless_dispatch::reject_stale_pending(&store.db, &ticket_id, now)?;
@@ -6921,6 +6943,12 @@ fn change_enabled(
                  SELECT 1 FROM sa_effect_receipts e
                  JOIN sa_tickets t ON t.id=e.ticket_id
                  WHERE t.orchestration_id=?1 AND e.state='pending'
+             ) OR EXISTS(
+                 SELECT 1 FROM sa_tickets t WHERE t.orchestration_id=?1
+                   AND (EXISTS(SELECT 1 FROM sa_scoped_file_creations c
+                               WHERE c.ticket_id=t.id AND c.state='reserved')
+                     OR EXISTS(SELECT 1 FROM sa_scoped_creation_tests x
+                               WHERE x.ticket_id=t.id AND x.state='running'))
              )",
             [orchestration_id], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
@@ -6989,6 +7017,21 @@ fn change_enabled(
                 SELECT id FROM sa_tickets WHERE orchestration_id=?1)",
             params![orchestration_id,now],
         ).map_err(|e| e.to_string())?;
+        let scoped_in_flight: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.id FROM sa_tickets t WHERE t.orchestration_id=?1
+                   AND (EXISTS(SELECT 1 FROM sa_scoped_file_creations c
+                               WHERE c.ticket_id=t.id AND c.state='reserved')
+                     OR EXISTS(SELECT 1 FROM sa_scoped_creation_tests x
+                               WHERE x.ticket_id=t.id AND x.state='running'))",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([orchestration_id], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        for ticket_id in scoped_in_flight {
+            quarantine_scoped_effects(&tx,&ticket_id,now,"Team Off")?;
+        }
         let grants = format!(
             "UPDATE sa_mandates SET revoked=1 WHERE ticket_id IN (
                SELECT id FROM sa_tickets WHERE orchestration_id=?1 AND state IN {PENDING})"
@@ -10734,6 +10777,152 @@ mod tests {
                 assert!(!ticket_snapshot(&reopened, &ticket.id, 20).unwrap().archived);
             }
             check(&reopened,expected_creation,expected_test);
+        }
+    }
+
+    #[test]
+    fn native_assignment_lifecycle_quarantines_in_flight_scoped_effects_atomically() {
+        for outcome in ["watchdog", "watchdog-unlinked", "watchdog-terminal",
+            "operator-expired", "operator-orphan", "callback", "launch-failure",
+            "team-off", "bot-reset"] {
+          for (creation, test, expected_creation, expected_test) in [
+            ("reserved", "authorized", "uncertain", "authorized"),
+            ("applied", "running", "applied", "uncertain"),
+          ] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Controlled scoped assignment settlement fixture",
+                "scoped-lifecycle-in-flight", false,
+            ).unwrap();
+            assert!(started);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let assignment = ticket.active_assignment_id.as_deref().unwrap();
+            let now = storage::now();
+            let digest = (creation != "bound").then(|| "a".repeat(64));
+            store.db.execute(
+                "INSERT INTO sa_scoped_file_creations(ticket_id,worker_bot_id,root_path,anchor,
+                    relative_path,assignment_id,session_id,assignment_revision,state,content_sha256,created_at,updated_at)
+                 VALUES(?1,'worker','controlled-root','controlled-anchor','new.txt',?2,?3,?4,?5,?6,?7,?7)",
+                params![ticket.id,assignment,session,ticket.revision,creation,digest,now],
+            ).unwrap();
+            let started_at = (test != "authorized").then_some(now);
+            let finished_at = matches!(test, "passed" | "failed" | "uncertain").then_some(now);
+            let exit_code = match test { "passed" => Some(0_i64), "failed" => Some(7_i64), _ => None };
+            let output = exit_code.map(|_| "b".repeat(64));
+            store.db.execute(
+                "INSERT INTO sa_scoped_creation_tests(ticket_id,command,state,tool_id,workspace_sha256,
+                    started_at,finished_at,exit_code,output_sha256)
+                 VALUES(?1,'npm test',?2,?3,?4,?5,?6,?7,?8)",
+                params![ticket.id,test,started_at.map(|_| "tool"),
+                    started_at.map(|_| "c".repeat(64)),started_at,finished_at,exit_code,output],
+            ).unwrap();
+            let check = |store: &Store, creation_state: &str, test_state: &str| {
+                let actual: (String, Option<String>, String, Option<i64>, Option<String>, Option<i64>) =
+                    store.db.query_row(
+                        "SELECT c.state,c.content_sha256,t.state,t.exit_code,t.output_sha256,t.finished_at
+                         FROM sa_scoped_file_creations c JOIN sa_scoped_creation_tests t USING(ticket_id)
+                         WHERE c.ticket_id=?1", [&ticket.id],
+                        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+                    ).unwrap();
+                assert_eq!(actual.0, creation_state);
+                assert_eq!(actual.1, digest);
+                assert_eq!(actual.2, test_state);
+                assert_eq!(actual.3, exit_code);
+                assert_eq!(actual.4, output);
+                if test_state == "uncertain" {
+                    assert!(actual.5.is_some_and(|at| at >= now));
+                } else {
+                    assert_eq!(actual.5, finished_at);
+                }
+            };
+            // Establish the exact native fault before entering the production
+            // settlement path. Never simulate successful provider execution.
+            if matches!(outcome, "watchdog" | "operator-expired") {
+                store.db.execute(
+                    "UPDATE sa_assignments SET created_at=?2 WHERE ticket_id=?1",
+                    params![ticket.id, now - MAX_ASSIGNMENT_RUN_MS - 1],
+                ).unwrap();
+            }
+            if matches!(outcome, "watchdog-unlinked" | "operator-orphan") {
+                store.db.execute(
+                    "UPDATE sa_tickets SET active_assignment_id=NULL WHERE id=?1",
+                    [&ticket.id],
+                ).unwrap();
+            }
+            if outcome == "watchdog-terminal" {
+                store.db.execute(
+                    "UPDATE sa_tickets SET state='stopped',revision=revision+1 WHERE id=?1",
+                    [&ticket.id],
+                ).unwrap();
+            }
+            let before = get_ticket(&store,&ticket.id).unwrap();
+            let settle = |store: &Store| -> Result<()> {
+                match outcome {
+                    "watchdog" | "watchdog-unlinked" | "watchdog-terminal" => {
+                        assert_eq!(watchdog_expired_assignments(store,now+1)?,vec![session.clone()]);
+                    }
+                    "operator-expired" => {
+                        quarantine_expired_ticket(store,&ticket.id,before.revision)?;
+                    }
+                    "operator-orphan" => {
+                        quarantine_orphan_running_ticket(store,&ticket.id,before.revision)?;
+                    }
+                    "callback" => {
+                        assert!(on_run_finished(store,&session,true,"Unverified output")?);
+                    }
+                    "launch-failure" => {
+                        fail_launch(store,&ticket,"Uncertain gateway transport")?;
+                    }
+                    "team-off" => {
+                        change_enabled(store,&cfg.id,cfg.policy_revision,false)?;
+                    }
+                    "bot-reset" => {
+                        bots::reset(store,"worker")?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            };
+            store.db.execute_batch(
+                "CREATE TRIGGER fail_scoped_lifecycle_audit BEFORE INSERT ON sa_audit
+                 WHEN NEW.kind IN ('scoped_creation_uncertain','scoped_test_uncertain')
+                 BEGIN SELECT RAISE(ABORT,'injected scoped lifecycle audit failure'); END;"
+            ).unwrap();
+            assert!(settle(&store).is_err(), "{outcome}: receipt and lifecycle must roll back together");
+            let unchanged = get_ticket(&store,&ticket.id).unwrap();
+            assert_eq!(unchanged.state,before.state,"{outcome}");
+            assert_eq!(unchanged.revision,before.revision,"{outcome}");
+            assert_eq!(unchanged.active_assignment_id,before.active_assignment_id,"{outcome}");
+            check(&store,creation,test);
+            store.db.execute_batch("DROP TRIGGER fail_scoped_lifecycle_audit;").unwrap();
+            settle(&store).unwrap();
+            let settled = get_ticket(&store,&ticket.id).unwrap();
+            let expected_state = match outcome {
+                "callback" | "launch-failure" => "blocked",
+                "watchdog-terminal" => "stopped",
+                _ => "interrupted",
+            };
+            assert_eq!(settled.state,expected_state,"{outcome}");
+            assert!(settled.active_assignment_id.is_none(),"{outcome}");
+            assert_eq!(settled.revision,before.revision+1,"{outcome}");
+            assert!(settled.evidence.is_none(),"{outcome}");
+            check(&store,expected_creation,expected_test);
+            assert!(!on_run_finished(&store,&session,true,"Late provider output").unwrap());
+            assert!(watchdog_expired_assignments(&store,now+2).unwrap().is_empty());
+            let path = store.path.clone();
+            drop(store);
+            // Opening read-only is deliberate: startup recovery must not
+            // accidentally make a missing lifecycle transition pass.
+            let reopened = Store::open_read_only(&path).unwrap();
+            check(&reopened,expected_creation,expected_test);
+            let count: i64 = reopened.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1
+                 AND kind IN ('scoped_creation_uncertain','scoped_test_uncertain')",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count,1,"{outcome}");
+          }
         }
     }
 

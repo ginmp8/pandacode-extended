@@ -49,6 +49,49 @@ async function traceChannelStages(page: Page): Promise<void> {
   });
 }
 
+function installLateChannelPostTrace(): void {
+  const w = window as Window & { __traceLateChannelPost?: (stage: string, event?: Event) => void; __releaseLaunchPost?: () => void };
+  const identities = new WeakMap<Element, number>();
+  let sequence = 0;
+  const identity = (element: Element | null): number | null => {
+    if (!element) return null;
+    if (!identities.has(element)) identities.set(element, ++sequence);
+    return identities.get(element)!;
+  };
+  const trace = (stage: string, event?: Event): void => {
+    const form = document.querySelector<HTMLFormElement>('#shared-channel-composer');
+    const send = form?.querySelector<HTMLButtonElement>('button[type=submit]') ?? null;
+    const prompt = form?.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
+    const target = event?.target instanceof Element ? event.target : null;
+    const targetButton = target?.closest('button[type=submit]') ?? null;
+    const hit = event instanceof MouseEvent ? document.elementFromPoint(event.clientX, event.clientY)?.closest('button[type=submit]') ?? null : null;
+    console.info('[late-channel-post] ' + JSON.stringify({ stage, at: Math.round(performance.now()),
+      form: identity(form), send: identity(send), targetForm: identity(target?.closest('form') ?? null),
+      targetButton: identity(targetButton), hit: identity(hit), draftLength: prompt?.value.length ?? null,
+      disabled: send?.disabled ?? null, installed: typeof w.__releaseLaunchPost === 'function' }));
+  };
+  w.__traceLateChannelPost = trace;
+  for (const type of ['input', 'pointerdown', 'pointerup', 'click', 'submit']) {
+    document.addEventListener(type, event => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('#shared-channel-composer')) trace(type, event);
+    }, true);
+  }
+  document.addEventListener('DOMContentLoaded', () => {
+    const area = document.querySelector('#composer-area');
+    if (!area) return;
+    let last = '';
+    const observe = (): void => {
+      const form = area.querySelector('#shared-channel-composer');
+      const send = form?.querySelector('button[type=submit]') ?? null;
+      const next = `${identity(form)}:${identity(send)}`;
+      if (next !== last) { last = next; trace('composer-identity'); }
+    };
+    new MutationObserver(observe).observe(area, { childList: true, subtree: true });
+    observe();
+  }, { once: true });
+}
+
 // Wait for a real detail refresh, not just the notification. With unchanged
 // controls the form must retain its identity, including its live event targets.
 async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<void> {
@@ -60,6 +103,7 @@ async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<
     const history = document.querySelector('.bc-history');
     const active = history?.closest<HTMLElement>('.bc-channel')?.dataset.channelId;
     if (!history || !active || (id && id !== active)) throw new Error('Expected the active Channel history.');
+    (window as any).__traceLateChannelPost?.('refresh-start');
     const marker = document.createElement('span');
     marker.hidden = true;
     marker.dataset.channelRefreshMarker = 'true';
@@ -70,7 +114,10 @@ async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<
   await expect(page.locator('[data-channel-refresh-marker]')).toHaveCount(0);
   await expect(page.locator('.bc-channel')).toHaveAttribute('data-channel-id', activeChannelId);
   await expect(page.locator('.bc-history')).toBeVisible();
-  expect(await page.evaluate(old => document.querySelector('#shared-channel-composer') === old && old?.isConnected, form)).toBe(true);
+  expect(await page.evaluate(old => {
+    (window as any).__traceLateChannelPost?.('refresh-end');
+    return document.querySelector('#shared-channel-composer') === old && old?.isConnected;
+  }, form)).toBe(true);
 }
 
 async function showBots(page: Page): Promise<void> {
@@ -721,19 +768,25 @@ test.describe('shared bot channels', () => {
 
   test('a late post from another Channel cannot invalidate the active Channel detail read', async ({ page }) => {
     test.setTimeout(60_000);
+    page.on('console', message => {
+      if (message.text().startsWith('[late-channel-post] ')) console.log(message.text());
+    });
+    await page.addInitScript(installLateChannelPostTrace);
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch();
       const source = await response.text();
       const body = source.replace(
         /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
-        match => "if (command === 'bot_shared_channel_post' && args.channelId === 'sample-launch') " +
-          "await new Promise(resolve => { window.__releaseLaunchPost = resolve; });\n" +
+        match => "if (command === 'bot_shared_channel_post' && args.channelId === 'sample-launch') {" +
+          "window.__traceLateChannelPost?.('post-ingress'); " +
+          "await new Promise(resolve => { window.__releaseLaunchPost = resolve; window.__traceLateChannelPost?.('post-held'); }); }\n" +
           "if (command === 'bot_shared_channel_detail' && window.__otherChannelGate) {" +
           " if (args.channelId === 'sample-launch') window.__lateLaunchReads = (window.__lateLaunchReads ?? 0) + 1;" +
           " else { window.__otherChannelReadStarted = true; await window.__otherChannelGate; } }\n" + match,
       );
       if (body === source) throw new Error('Delayed Channel command interceptor was not installed.');
-      await route.fulfill({ response, body });
+      await route.fulfill({ response, body: body + "\nwindow.__traceLateChannelPost?.('fixture-evaluated');\n" });
+      console.log('[late-channel-post] {"stage":"fixture-route-fulfilled"}');
     });
     await showBots(page);
     await sidebar(page).getByRole('button', { name: 'Bot actions', exact: true }).click();

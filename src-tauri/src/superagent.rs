@@ -6463,6 +6463,31 @@ fn stop_with_origin(
          WHERE ticket_id=?1 AND state='pending'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    // Stop cannot infer the outcome of an already reserved native file effect
+    // or a started native test. Quarantine both in the revocation transaction,
+    // rather than reporting them as live until a later process restart.
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'scoped_creation_uncertain','Stop interrupted a reserved file creation; no replay is authorized.',?2
+         FROM sa_scoped_file_creations WHERE ticket_id=?1 AND state='reserved'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sa_scoped_file_creations SET state='uncertain',updated_at=?2
+         WHERE ticket_id=?1 AND state='reserved'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'scoped_test_uncertain','Stop interrupted the required native test; no pass or replay is inferred.',MAX(started_at,?2)
+         FROM sa_scoped_creation_tests WHERE ticket_id=?1 AND state='running'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sa_scoped_creation_tests SET state='uncertain',finished_at=MAX(started_at,?2)
+         WHERE ticket_id=?1 AND state='running'",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
     // Persist the detached Stop provenance in the same transaction as
     // revocation and receipt quarantine. A later read-only inspector must
     // not infer live-provider termination from cleared Assignment pointers.
@@ -10583,6 +10608,98 @@ mod tests {
         headless_dispatch::reconcile_desktop_pending(&store).unwrap();
         assert_eq!(headless_dispatch::initial_manual_request(&store, id).unwrap().unwrap().state, "rejected");
         assert_eq!(headless_dispatch::pending_for_host(&store, true).unwrap()[0].id, current.id);
+    }
+
+    #[test]
+    fn stop_quarantines_in_flight_scoped_creation_and_test_evidence_atomically() {
+        for (creation, test, expected_creation, expected_test) in [
+            ("reserved", "authorized", "uncertain", "authorized"),
+            ("applied", "running", "applied", "uncertain"),
+            ("applied", "passed", "applied", "passed"),
+            ("applied", "failed", "applied", "failed"),
+            ("uncertain", "uncertain", "uncertain", "uncertain"),
+            ("bound", "authorized", "bound", "authorized"),
+        ] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit(
+                &mut store, &cfg.id, "Controlled Stop receipt fixture",
+                "scoped-stop-in-flight", false,
+            ).unwrap();
+            assert!(started);
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let assignment = ticket.active_assignment_id.as_deref().unwrap();
+            let now = storage::now();
+            let digest = (creation != "bound").then(|| "a".repeat(64));
+            store.db.execute(
+                "INSERT INTO sa_scoped_file_creations(ticket_id,worker_bot_id,root_path,anchor,
+                    relative_path,assignment_id,session_id,assignment_revision,state,content_sha256,created_at,updated_at)
+                 VALUES(?1,'worker','controlled-root','controlled-anchor','new.txt',?2,?3,?4,?5,?6,?7,?7)",
+                params![ticket.id,assignment,session,ticket.revision,creation,digest,now],
+            ).unwrap();
+            let started_at = (test != "authorized").then_some(now);
+            let finished_at = matches!(test, "passed" | "failed" | "uncertain").then_some(now);
+            let exit_code = match test { "passed" => Some(0_i64), "failed" => Some(7_i64), _ => None };
+            let output = exit_code.map(|_| "b".repeat(64));
+            store.db.execute(
+                "INSERT INTO sa_scoped_creation_tests(ticket_id,command,state,tool_id,workspace_sha256,
+                    started_at,finished_at,exit_code,output_sha256)
+                 VALUES(?1,'npm test',?2,?3,?4,?5,?6,?7,?8)",
+                params![ticket.id,test,started_at.map(|_| "tool"),
+                    started_at.map(|_| "c".repeat(64)),started_at,finished_at,exit_code,output],
+            ).unwrap();
+            let check = |store: &Store, creation_state: &str, test_state: &str| {
+                let actual: (String, Option<String>, String, Option<i64>, Option<String>, Option<i64>) =
+                    store.db.query_row(
+                        "SELECT c.state,c.content_sha256,t.state,t.exit_code,t.output_sha256,t.finished_at
+                         FROM sa_scoped_file_creations c JOIN sa_scoped_creation_tests t USING(ticket_id)
+                         WHERE c.ticket_id=?1", [&ticket.id],
+                        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+                    ).unwrap();
+                assert_eq!(actual.0, creation_state);
+                assert_eq!(actual.1, digest);
+                assert_eq!(actual.2, test_state);
+                assert_eq!(actual.3, exit_code);
+                assert_eq!(actual.4, output);
+                if test_state == "uncertain" {
+                    assert!(actual.5.is_some_and(|at| at >= now));
+                } else {
+                    assert_eq!(actual.5, finished_at);
+                }
+            };
+            if matches!(creation, "reserved") || test == "running" {
+                store.db.execute_batch(
+                    "CREATE TRIGGER fail_scoped_stop_audit BEFORE INSERT ON sa_audit
+                     WHEN NEW.kind IN ('scoped_creation_uncertain','scoped_test_uncertain')
+                     BEGIN SELECT RAISE(ABORT,'injected Stop audit failure'); END;"
+                ).unwrap();
+                assert!(stop_with_origin(&store,&ticket.id,Some(ticket.revision),false).is_err());
+                let unchanged = get_ticket(&store,&ticket.id).unwrap();
+                assert_eq!(unchanged.state,"running");
+                assert_eq!(unchanged.revision,ticket.revision);
+                check(&store,creation,test);
+                store.db.execute_batch("DROP TRIGGER fail_scoped_stop_audit;").unwrap();
+            }
+            let stopped = stop_with_origin(&store,&ticket.id,Some(ticket.revision),false).unwrap();
+            assert_eq!(stopped.ticket.state,"stopped");
+            check(&store,expected_creation,expected_test);
+            assert!(!on_run_finished(&store,&session,true,"Late provider output").unwrap());
+            assert!(stop_with_origin(&store,&ticket.id,None,false).is_err());
+            let count = |store: &Store, kind: &str| -> i64 {
+                store.db.query_row(
+                    "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind=?2",
+                    params![ticket.id,kind], |r| r.get(0),
+                ).unwrap()
+            };
+            assert_eq!(count(&store,"scoped_creation_uncertain"),if creation == "reserved" {1} else {0});
+            assert_eq!(count(&store,"scoped_test_uncertain"),if test == "running" {1} else {0});
+            let path = store.path.clone();
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            check(&reopened,expected_creation,expected_test);
+            assert_eq!(count(&reopened,"scoped_creation_uncertain"),if creation == "reserved" {1} else {0});
+            assert_eq!(count(&reopened,"scoped_test_uncertain"),if test == "running" {1} else {0});
+        }
     }
 
     #[test]

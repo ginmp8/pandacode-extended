@@ -6576,6 +6576,20 @@ fn change_demand_archive_with_live_sessions(
     if unresolved {
         return Err("Demand has unresolved external effects; reconcile receipts first.".into());
     }
+    if archived {
+        // Scoped native effects are recorded separately from remote effect receipts.
+        // Keep an unsettled outcome visible even after the provider has exited.
+        let scoped_unresolved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_scoped_file_creations WHERE ticket_id=?1
+                AND state IN ('reserved','uncertain'))
+             OR EXISTS(SELECT 1 FROM sa_scoped_creation_tests WHERE ticket_id=?1
+                AND state IN ('running','uncertain'))",
+            [id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if scoped_unresolved {
+            return Err("Demand has unresolved scoped file or test effects; inspect native receipts before archiving.".into());
+        }
+    }
     let now=storage::now();
     if archived {
         tx.execute("INSERT INTO sa_demand_archives(ticket_id,archived_at) VALUES(?1,?2)",
@@ -10699,6 +10713,27 @@ mod tests {
             check(&reopened,expected_creation,expected_test);
             assert_eq!(count(&reopened,"scoped_creation_uncertain"),if creation == "reserved" {1} else {0});
             assert_eq!(count(&reopened,"scoped_test_uncertain"),if test == "running" {1} else {0});
+            // Exercise the actual archive entrypoint after provider exit and
+            // database reopen, not a UI projection or model-reported result.
+            reopened.status(&session, "interrupted").unwrap();
+            let revision = get_ticket(&reopened, &ticket.id).unwrap().revision;
+            let audit_count = history(&reopened, &ticket.id, 200).unwrap().len();
+            if expected_creation == "uncertain" || expected_test == "uncertain" {
+                let error = change_demand_archive(&reopened, &ticket.id, revision, true)
+                    .unwrap_err();
+                assert!(error.contains("unresolved scoped file or test effects"), "{error}");
+                assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().revision, revision);
+                assert_eq!(history(&reopened, &ticket.id, 200).unwrap().len(), audit_count);
+                assert!(!ticket_snapshot(&reopened, &ticket.id, 20).unwrap().archived);
+            } else {
+                let archived = change_demand_archive(&reopened, &ticket.id, revision, true).unwrap();
+                assert_eq!(archived.revision, revision + 1);
+                assert!(ticket_snapshot(&reopened, &ticket.id, 20).unwrap().archived);
+                let restored = change_demand_archive(&reopened, &ticket.id, archived.revision, false).unwrap();
+                assert_eq!(restored.revision, archived.revision + 1);
+                assert!(!ticket_snapshot(&reopened, &ticket.id, 20).unwrap().archived);
+            }
+            check(&reopened,expected_creation,expected_test);
         }
     }
 

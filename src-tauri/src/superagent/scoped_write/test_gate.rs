@@ -93,7 +93,7 @@ pub(super) fn summary(store: &Store, ticket: &str) -> Result<Option<Summary>> {
             [ticket], |row| row.get(0),
         ).optional().map_err(|e| e.to_string())?.flatten();
         match (session.as_deref(),r.tool_id.as_deref()) {
-            (Some(session),Some(tool)) => !terminal(store,session,tool)?
+            (Some(session),Some(tool)) => !terminal(store,session,tool,&r.command)?
                 .is_some_and(|(code,completed,output)|
                     code==0 && completed && r.output.as_deref()==Some(output.as_str())),
             _ => true,
@@ -116,10 +116,14 @@ fn digest(value: &str) -> String {
 }
 
 // Read the native stored tool record, not stdout or an assistant message.
-fn terminal(store: &Store, session: &str, tool: &str) -> Result<Option<(i64,bool,String)>> {
+// The session/tool key alone cannot certify which command produced a retained
+// terminal row. Require its original native command identity even when the
+// current callback independently reports the authorized command.
+fn terminal(store: &Store, session: &str, tool: &str, command: &str) -> Result<Option<(i64,bool,String)>> {
     let raw:Option<String>=store.db.query_row(
-        "SELECT content FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool'",
-        params![session,tool],|r|r.get(0),
+        "SELECT content FROM messages WHERE session_id=?1 AND tool_id=?2 AND role='tool'
+         AND CASE WHEN json_valid(content) THEN json_extract(content,'$.nativeScopedTestCommand')=?3 ELSE 0 END",
+        params![session,tool,command],|r|r.get(0),
     ).optional().map_err(|e|e.to_string())?;
     let Some(raw)=raw else {return Ok(None);};
     let Ok(record)=serde_json::from_str::<Value>(&raw) else {return Ok(None);};
@@ -136,7 +140,7 @@ pub(super) fn verified(store: &Store, ticket: &str, session: &str) -> Result<boo
     let Some(r)=load(store,ticket)? else {return Ok(true);};
     if r.invalidated || r.state!="passed" || r.exit!=Some(0) {return Ok(false);}
     let Some(tool)=r.tool_id.as_deref() else {return Ok(false);};
-    let Some((code,completed,output))=terminal(store,session,tool)? else {return Ok(false);};
+    let Some((code,completed,output))=terminal(store,session,tool,&r.command)? else {return Ok(false);};
     Ok(code==0 && completed && r.output.as_deref()==Some(output.as_str())
         && r.workspace.as_deref().is_some_and(|expected|
             crate::superagent::council_adapter::workspace_fingerprint(store,session)
@@ -195,7 +199,7 @@ pub(crate) fn observe(store: &Store, event: &AgentEvent, starts_tool: bool) -> R
         && matches!(tool.status.as_str(),"completed"|"failed")
         && data["nativeCommandExitCode"].as_i64().is_some()
     {
-        let native=terminal(store,session,&tool.id)?;
+        let native=terminal(store,session,&tool.id,&r.command)?;
         let current=crate::superagent::council_adapter::workspace_fingerprint(store,session).ok();
         let unchanged=current.is_some() && current==r.workspace;
         let (state,code,output)=match native {
@@ -209,4 +213,112 @@ pub(crate) fn observe(store: &Store, event: &AgentEvent, starts_tool: bool) -> R
             params![ticket,state,now,code,output]).map_err(|e|e.to_string())?;
     }
     tx.commit().map_err(|e|e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::superagent::{self, NewOrchestration};
+    use serde_json::json;
+
+    #[test]
+    fn scoped_test_summary_requires_the_original_terminal_command_identity() {
+        for (case, command, expected) in [
+            ("exact", Some("npm test"), "passed"),
+            ("different", Some("cargo test --locked --offline"), "invalidated"),
+            ("missing", None, "invalidated"),
+            ("wrong-case", Some("NPM TEST"), "invalidated"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "sa-test-command-{case}-{}", storage::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let checkout = root.join("checkout");
+            std::fs::create_dir(&checkout).unwrap();
+            let path = root.join("store.sqlite3");
+            let mut store = Store::open(&path).unwrap();
+            store.db.execute(
+                "INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+                [checkout.to_str().unwrap()],
+            ).unwrap();
+            for (id, name) in [("router", "Router"), ("worker", "Worker")] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?2,'project','codex','default','plan',?3,?3)",
+                    params![id,name,storage::now()],
+                ).unwrap();
+            }
+            let cfg = superagent::create_configuration(&store, NewOrchestration {
+                name: format!("Terminal command {case}"),
+                coordinator_bot_id: "router".into(),
+                worker_bot_id: "worker".into(),
+            }).unwrap();
+            store.db.execute(
+                "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+                [&cfg.id],
+            ).unwrap();
+            let (ticket, launched) = superagent::admit(
+                &mut store, &cfg.id, "Inspect terminal evidence", case, false,
+            ).unwrap();
+            assert!(launched);
+            let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let running = superagent::get_ticket(&store, &ticket.id).unwrap();
+            let mut record = json!({
+                "type":"tool_activity", "version":1, "name":"Command", "id":"actual",
+                "status":"completed", "nativeCommandOutcome":{"kind":"exitCode","code":0},
+                "input":"bounded command display", "output":"identical terminal output", "writePaths":[],
+            });
+            if let Some(command) = command {
+                record["nativeScopedTestCommand"] = json!(command);
+            }
+            store.tool_message(&session, "actual", &record.to_string()).unwrap();
+            // A later matching frame with the same exit code cannot relabel
+            // the earlier durable terminal result. Storage preserves that row.
+            let first = record.clone();
+            record["nativeScopedTestCommand"] = json!("npm test");
+            store.tool_message(&session, "actual", &record.to_string()).unwrap();
+            let persisted: String = store.db.query_row(
+                "SELECT content FROM messages WHERE session_id=?1 AND tool_id='actual' AND role='tool'",
+                [&session], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), first, "{case}");
+            assert!(superagent::on_run_finished(&store, &session, true, "Advisory result").unwrap());
+
+            // Fixture only: model an already persisted receipt whose session,
+            // tool, exit code and output agree, but command identity may not.
+            // This does not execute a provider or claim a filesystem effect.
+            let now = storage::now();
+            assert_eq!(store.db.execute(
+                "INSERT INTO sa_scoped_file_creations(ticket_id,worker_bot_id,root_path,anchor,
+                    relative_path,assignment_id,session_id,assignment_revision,state,
+                    content_sha256,created_at,updated_at)
+                 SELECT ticket_id,bot_id,'fixture-root','fixture-anchor','fixture.txt',
+                    id,session_id,?2,'applied',?3,?4,?4
+                 FROM sa_assignments WHERE session_id=?1",
+                params![session,running.revision,"a".repeat(64),now],
+            ).unwrap(), 1);
+            let output = digest("identical terminal output");
+            store.db.execute(
+                "INSERT INTO sa_scoped_creation_tests(ticket_id,command,state,tool_id,
+                    workspace_sha256,started_at,finished_at,exit_code,output_sha256)
+                 VALUES(?1,'npm test','passed','actual',?2,?3,?3,0,?4)",
+                params![ticket.id,"b".repeat(64),now,output],
+            ).unwrap();
+            let check = |store: &Store| {
+                let view = summary(store, &ticket.id).unwrap().unwrap();
+                assert_eq!(view.state, expected, "{case}");
+                assert_eq!(view.exit_code, Some(0), "{case}");
+                assert_eq!(view.output_sha256.as_deref(), Some(output.as_str()), "{case}");
+                if expected == "invalidated" {
+                    assert!(!verified(store, &ticket.id, &session).unwrap(), "{case}");
+                }
+            };
+            check(&store);
+            drop(store);
+            let reopened = Store::open_read_only(&path).unwrap();
+            check(&reopened);
+            drop(reopened);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }

@@ -168,7 +168,7 @@ pub(crate) fn observe(store: &Store, event: &AgentEvent, starts_tool: bool) -> R
         .map_err(|e|e.to_string())?;
     let Ok(Some(grant))=active(store,session) else {return Ok(());};
     if grant.ticket!=ticket || grant.state!="applied" || grant.scope.test_command.as_deref()!=Some(command)
-        || !creation_ready(store,&ticket,session)? || !expected_cwd(&grant.scope.root,cwd) {return Ok(());}
+        || !expected_cwd(&grant.scope.root,cwd) {return Ok(());}
     let Some(r)=load(store,&ticket)? else {return Ok(());};
     if r.invalidated {return Ok(());}
     if data["nativeScopedTestConflict"].as_bool()==Some(true) {
@@ -178,14 +178,24 @@ pub(crate) fn observe(store: &Store, event: &AgentEvent, starts_tool: bool) -> R
         }
         return tx.commit().map_err(|e|e.to_string());
     }
+    // A second newly encountered native terminal can prove a repeat even
+    // when its running frame was lost. Require the persisted exact command
+    // result; do not use an assistant claim or an earlier tool's replay.
+    // Invalidation must survive temporary file drift and later restoration.
+    if starts_tool && r.tool_id.is_some() && (tool.status=="running"
+        || (r.tool_id.as_deref()!=Some(tool.id.as_str())
+            && matches!(tool.status.as_str(),"completed"|"failed")
+            && data["nativeCommandExitCode"].as_i64().is_some()
+            && terminal(store,session,&tool.id,command)?.is_some()))
+    {
+        tx.execute("UPDATE sa_scoped_creation_tests SET invalidated=1 WHERE ticket_id=?1",
+            [&ticket]).map_err(|e|e.to_string())?;
+        return tx.commit().map_err(|e|e.to_string());
+    }
+    if !creation_ready(store,&ticket,session)? {return Ok(());}
     let now=storage::now();
     if starts_tool && tool.status=="running" {
-        if r.tool_id.is_some() {
-            // Retain the first receipt, but another post-write attempt cannot
-            // silently replace it or turn a prior failure into a passing gate.
-            tx.execute("UPDATE sa_scoped_creation_tests SET invalidated=1 WHERE ticket_id=?1",
-                [&ticket]).map_err(|e|e.to_string())?;
-        } else if r.state=="authorized" {
+        if r.state=="authorized" {
             match crate::superagent::council_adapter::workspace_fingerprint(store,session) {
                 Ok(workspace)=>{tx.execute(
                     "UPDATE sa_scoped_creation_tests SET state='running',tool_id=?2,workspace_sha256=?3,started_at=?4

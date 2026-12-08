@@ -11026,7 +11026,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code() {
-        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true), ("late-identity", 0, false), ("late-sparse-identity", 0, false)] {
+        for (case, exit, conflict) in [("pass", 0, false), ("failure", 7, false), ("conflict", 0, true), ("late-identity", 0, false), ("late-sparse-identity", 0, false), ("duplicate-terminal", 0, false), ("duplicate-failed-terminal", 0, false), ("duplicate-terminal-drift", 0, false), ("duplicate-start-drift", 0, false)] {
             let mut store=fixture();
             let root=std::env::temp_dir().join(format!("sa-scoped-test-{}-{}",case,storage::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -11118,7 +11118,34 @@ console.log("scoped file verified");
                 record("actual","failed",Some(9),true,&cwd,"controlled fixture output");
                 assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
             }
-            if exit==0 && !conflict {
+            let duplicate = matches!(case, "duplicate-terminal" | "duplicate-failed-terminal" | "duplicate-terminal-drift" | "duplicate-start-drift");
+            if duplicate {
+                // Same native tool replay and a different checkout or text-only
+                // terminal frame cannot consume the one authorized test.
+                record("actual","completed",Some(0),true,&cwd,&output);
+                record("other-checkout","completed",Some(0),true,cwd.parent().unwrap(),"unrelated checkout");
+                record("text-only-late","completed",Some(0),false,&cwd,"untrusted preview");
+                assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+                // A second exact native command may have lost its running
+                // frame. It cannot leave the first receipt usable. Detect the
+                // repeat even during file drift, so restoring bytes is not a
+                // way to restore the original test authorization.
+                let drift = matches!(case,"duplicate-terminal-drift" | "duplicate-start-drift");
+                if drift { std::fs::write(root.join("evidence.txt"),"changed during repeat").unwrap(); }
+                let (status,code) = match case {
+                    "duplicate-failed-terminal" => ("failed",Some(7)),
+                    "duplicate-start-drift" => ("running",None),
+                    _ => ("completed",Some(0)),
+                };
+                record("second-native",status,code,true,&cwd,"controlled duplicate event");
+                if drift { std::fs::write(root.join("evidence.txt"),"native file evidence").unwrap(); }
+                assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+                let retained=scoped_write::summary(&store,&ticket.id).unwrap().unwrap().test.unwrap();
+                assert_eq!(retained.state,"invalidated");
+                assert_eq!(retained.exit_code,receipt.exit_code);
+                assert_eq!(retained.output_sha256,receipt.output_sha256);
+            }
+            if exit==0 && !conflict && !duplicate {
                 std::fs::write(root.join("unrelated.txt"),"changed after test").unwrap();
                 assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
                 std::fs::remove_file(root.join("unrelated.txt")).unwrap();
@@ -11126,8 +11153,8 @@ console.log("scoped file verified");
             }
             assert!(on_run_finished(&store,&worker,true,"Reported test result").unwrap());
             let finished=get_ticket(&store,&ticket.id).unwrap();
-            assert_eq!(finished.state,if exit==0 && !conflict {"waiting_approval"} else {"blocked"});
-            if exit==0 && !conflict {
+            assert_eq!(finished.state,if exit==0 && !conflict && !duplicate {"waiting_approval"} else {"blocked"});
+            if exit==0 && !conflict && !duplicate {
                 // A same-code identity contradiction can arrive after the
                 // assignment settles, when the active write authority is gone.
                 let late_conflict=|id:&str| {

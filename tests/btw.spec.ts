@@ -58,7 +58,9 @@ window.__btwSnapshot = () => {
       timer: timers.has(s.id), activeTool: activeTools.has(s.id) }; }),
     panel: panel ? { hidden: panel.querySelector('.btw-transcript')?.hidden,
       savedAnswers: panel.querySelectorAll('.message.agent-message[data-message-id]').length,
-      liveChildren: panel.querySelector('.btw-stream-region')?.childElementCount ?? 0 } : null };
+      liveChildren: panel.querySelector('.btw-stream-region')?.childElementCount ?? 0,
+      inputPresent: !!panel.querySelector('.btw-input'), inputFocused: !!panel.querySelector('.btw-input') && panel.querySelector('.btw-input') === document.activeElement } : null,
+    mainPromptFocused: !!document.querySelector('#prompt') && document.querySelector('#prompt') === document.activeElement };
 };
 ` });
   });
@@ -529,23 +531,30 @@ test('the side thread draws chat rows and opens as a full thread with its turn i
 });
 
 test('model, effort and permissions change the side thread only and survive reopening the panel', async ({ page }) => {
+  const phaseStart = performance.now();
+  const phase = (name: string) => console.log('[BTW reopen phase]', name, Math.round(performance.now() - phaseStart));
+  phase('body-start');
   const sideId = await openSide(page), main = await mainId(page);
+  phase('side-ready');
   const mainLabel = await mainTrigger(page).textContent(), mainMode = await page.locator('#mode-picker-trigger').getAttribute('data-mode');
   // The main thread is running, so its model is locked; the side thread's is not.
   await expect(mainTrigger(page)).toBeDisabled();
   await sideModel(page).click();
   await picker(page).getByRole('option', { name: 'Claude Code · Claude Opus 5', exact: true }).click();
   await expect(sideModel(page)).toContainText('Claude Opus 5');
+  phase('model-visible');
   await sideModel(page).click();
   await picker(page).getByRole('radiogroup', { name: 'Effort', exact: true }).getByRole('radio', { name: 'High', exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(sideModel(page)).toContainText('High');
+  phase('effort-visible');
   await sideMode(page).click();
   const menu = page.getByRole('dialog', { name: 'Permissions', exact: true });
   const choice = menu.getByRole('menuitemradio', { checked: false }).first();
   const chosen = (await choice.textContent())!.trim();
   await choice.click();
   await expect(sideMode(page)).not.toHaveAttribute('data-mode', mainMode!);
+  phase('permission-visible');
 
   expect((await calls(page, 'configure_session')).map(call => call.args)).toEqual([{ sessionId: sideId, provider: 'claude', model: 'opus' }]);
   expect((await calls(page, 'set_reasoning_effort')).map(call => call.args)).toEqual([{ sessionId: sideId, reasoningEffort: 'high' }]);
@@ -556,16 +565,22 @@ test('model, effort and permissions change the side thread only and survive reop
   await expect(page.locator('#mode-picker-trigger')).toHaveAttribute('data-mode', mainMode!);
   expect([...await calls(page, 'configure_session'), ...await calls(page, 'set_reasoning_effort'), ...modes].some(call => call.args.sessionId === main)).toBe(false);
 
+  phase('isolation-verified');
   // Closing and reopening the panel reads the saved side thread again.
   await page.getByRole('button', { name: 'Close side thread panel', exact: true }).click();
+  phase('close-returned');
   await prompt(page).fill('/btw ');
+  phase('fill-returned');
   await prompt(page).press('Enter');
+  phase('enter-returned');
   await expect(side(page)).toBeFocused();
+  phase('focus-verified');
   await expect(sideModel(page)).toContainText('Claude Opus 5');
   await expect(sideModel(page)).toContainText('High');
   await expect(sideMode(page)).toContainText(chosen.split('\n')[0].trim().slice(0, 8));
   const saved = await page.evaluate(id => (window as any).__btwInvoke('get_task', { sessionId: id }), sideId);
   expect(saved).toMatchObject({ model: 'opus', reasoningEffort: 'high' });
+  phase('saved-settings-verified');
 });
 
 test('Enter queues, Cmd/Ctrl+Enter steers and Stop stops the side thread, never the main one', async ({ page }) => {

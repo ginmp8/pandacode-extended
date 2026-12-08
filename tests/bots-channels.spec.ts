@@ -2650,6 +2650,56 @@ test.describe('shared bot channels', () => {
     await expect(inspector).toBeFocused();
   });
 
+  test('Channel summary omits invalid scores while preserving native state and valid boundaries', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const summaries = await page.evaluate(async () => {
+      const module = '/src/bot-shared-channels.ts';
+      const { sharedChannelThreadHtml } = await import(module);
+      const cases = [
+        { lowest: 10.1, scores: [10.1, -1, 9.5], state: 'Inconclusive' },
+        { lowest: '10', scores: ['9.5', null, NaN, Infinity], state: 'Inconclusive' },
+        { lowest: 0, scores: [0, 10], state: 'Needs correction' },
+        { lowest: null, scores: [null, undefined], state: 'Reviewing' },
+      ];
+      return cases.map(({ lowest, scores, state }) => {
+        const html = sharedChannelThreadHtml({
+          id: 'channel-score', name: 'score', memberIds: [], leadBotId: null,
+          archived: false, updatedAt: 1, activeBotIds: [],
+          messages: [{
+            id: 'delivery-score', kind: 'assigned', authorBotId: null,
+            text: '', status: 'Completed', createdAt: 1,
+            council: {
+              cycleId: 'cycle-score', sessionId: 'session-score', state,
+              round: 1, target: 9, lowest, artifactRevision: 'frozen',
+              reviewers: scores.map((score, index) => ({
+                botId: null, name: 'Reviewer ' + (index + 1), lens: 'security', round: 1, score,
+              })),
+            },
+          }],
+        }, []);
+        return new DOMParser().parseFromString(html, 'text/html')
+          .querySelector('.bc-council-summary')?.textContent ?? '';
+      });
+    });
+    expect(summaries[0]).toContain('Council: Inconclusive');
+    expect(summaries[0]).not.toContain('lowest 10.1/10');
+    expect(summaries[0]).not.toContain('(security) 10.1');
+    expect(summaries[0]).not.toContain('(security) -1.0');
+    expect(summaries[0]).toContain('Reviewer 3 (security) 9.5');
+    expect(summaries[1]).toContain('Council: Inconclusive');
+    expect(summaries[1]).not.toContain('lowest ');
+    expect(summaries[1]).not.toContain('(security) 9.5');
+    expect(summaries[1]).not.toContain('NaN');
+    expect(summaries[1]).not.toContain('Infinity');
+    expect(summaries[2]).toContain('Council: Needs correction');
+    expect(summaries[2]).toContain('lowest 0.0/10');
+    expect(summaries[2]).toContain('Reviewer 1 (security) 0.0');
+    expect(summaries[2]).toContain('Reviewer 2 (security) 10.0');
+    expect(summaries[3]).toContain('Council: Reviewing');
+    expect(summaries[3]).not.toContain('lowest ');
+    expect(summaries[3]).not.toContain('(security) 0.0');
+  });
+
   test('renders isolated reviewer skill provenance with keyboard-readable details', async ({ page }) => {
     await page.goto('/?bots=sample');
     const html = await page.evaluate(async () => {

@@ -34,10 +34,11 @@ export interface CouncilRound { number: number; seats: CouncilSeatWorker[]; lowe
 export interface CouncilProgress { council: CouncilConfig; rounds: CouncilRound[]; latest: CouncilRound | undefined; state: CouncilState; status: CouncilStatus }
 type CouncilTeam = Pick<TeamSnapshot, 'workers' | 'config' | 'councilSince' | 'councilStatus'>;
 
-export const seatScore = (seat: Pick<CouncilSeatWorker, 'council'>): number | null => {
-  const { score } = seat.council;
-  return typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 10 ? score : null;
-};
+/** Validate a reported native score before formatting it; never derive approval here. */
+export const nativeCouncilScore = (score: unknown): number | null =>
+  typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 10 ? score : null;
+export const seatScore = (seat: Pick<CouncilSeatWorker, 'council'>): number | null =>
+  nativeCouncilScore(seat.council.score);
 /** Every score and target, on screen and read aloud, has one decimal: 9.0, 9.5, 10.0. */
 export const formatScore = (score: number): string => (Math.round(score * 10) / 10).toFixed(1);
 /** A score against the target, for names and announcements: "9.6 out of 10 (target 9.5)". */

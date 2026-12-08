@@ -1,5 +1,6 @@
 import type { Bot } from './bots';
 import type { CouncilCriterion } from './architect-types';
+import { nativeCouncilScore } from './council';
 import { FILE_CHECK_FIELDS, fileCheckLens, readFileCheck, readCriterionDescription } from './council-criteria-editor';
 import { botAvatarHtml } from './bot-avatars';
 import { escape, icon, markdown } from './dom';
@@ -156,6 +157,7 @@ function messageHtml(message: SharedChannelMessage, bots: Bot[], allowAcceptance
     const description = message.kind === "direct_delegation"
       ? `${bot?.name ?? "Bot"}: ${message.text}` : `Assigned to ${bot?.name ?? "bot"}`;
     const council = message.council;
+    const lowest = nativeCouncilScore(council?.lowest);
     // Show only provenance safe for a channel: no local materialization paths,
     // private reviewer instructions or credentials. Details remain accessible
     // by keyboard/assistive technology without a second Customize registry.
@@ -171,9 +173,10 @@ function messageHtml(message: SharedChannelMessage, bots: Bot[], allowAcceptance
       const skillNote = receipts.length
         ? ` <span class="bc-council-skill-receipts" role="note" tabindex="0" aria-label="${escape(receipts.join('; '))}" title="${escape(receipts.join('; '))}">Skills: ${skills.length}</span>`
         : '';
-      return `${escape(reviewer.name)} (${escape(reviewer.lens ?? 'review')})${reviewer.score == null ? '' : ` ${reviewer.score.toFixed(1)}`}${skillNote}`;
+      const score = nativeCouncilScore(reviewer.score);
+      return `${escape(reviewer.name)} (${escape(reviewer.lens ?? 'review')})${score === null ? '' : ` ${score.toFixed(1)}`}${skillNote}`;
     }).join(' · ') ?? '';
-    const verdict = council ? `<span class="bc-council-summary" aria-label="Delivery Council status"><strong>Council: ${escape(council.state)}</strong>${council.round ? ` · round ${council.round}` : ''}${council.lowest != null ? ` · lowest ${council.lowest.toFixed(1)}/10` : ''}<span class="bc-council-reviewers">${reviewerSummary}</span>${council.notice ? `<span class="bc-council-notice">${escape(council.notice)}</span>` : ''}${council.acceptanceReason ? `<span class="bc-council-acceptance">Accepted by local user: ${escape(council.acceptanceReason)}</span>` : ''}${council.followupStatus ? `<span class="bc-council-followup">GitHub follow-up: ${escape(council.followupStatus)}${council.followupError ? ` · ${escape(council.followupError)}` : ''}${council.followupUrl?.startsWith('https://github.com/') ? ` · <a href="${escape(council.followupUrl)}" target="_blank" rel="noopener noreferrer">Open issue</a>` : ''}</span>` : ''}${council.sessionId ? `<button type="button" class="secondary-button bc-council-report" data-action="channel-council-report" data-session-id="${escape(council.sessionId)}">View Council report</button><button type="button" class="secondary-button bc-council-report" data-action="channel-council-inspect" data-delivery-id="${escape(message.id)}">Inspect Council evidence</button>` : ''}${allowAcceptance && canAcceptCouncil(message) && council.acceptanceRevision ? `<button type="button" class="secondary-button" data-action="channel-council-accept" data-delivery-id="${escape(message.id)}" data-acceptance-revision="${escape(council.acceptanceRevision)}">Accept with reason</button>` : ''}</span>` : '';
+    const verdict = council ? `<span class="bc-council-summary" aria-label="Delivery Council status"><strong>Council: ${escape(council.state)}</strong>${council.round ? ` · round ${council.round}` : ''}${lowest !== null ? ` · lowest ${lowest.toFixed(1)}/10` : ''}<span class="bc-council-reviewers">${reviewerSummary}</span>${council.notice ? `<span class="bc-council-notice">${escape(council.notice)}</span>` : ''}${council.acceptanceReason ? `<span class="bc-council-acceptance">Accepted by local user: ${escape(council.acceptanceReason)}</span>` : ''}${council.followupStatus ? `<span class="bc-council-followup">GitHub follow-up: ${escape(council.followupStatus)}${council.followupError ? ` · ${escape(council.followupError)}` : ''}${council.followupUrl?.startsWith('https://github.com/') ? ` · <a href="${escape(council.followupUrl)}" target="_blank" rel="noopener noreferrer">Open issue</a>` : ''}</span>` : ''}${council.sessionId ? `<button type="button" class="secondary-button bc-council-report" data-action="channel-council-report" data-session-id="${escape(council.sessionId)}">View Council report</button><button type="button" class="secondary-button bc-council-report" data-action="channel-council-inspect" data-delivery-id="${escape(message.id)}">Inspect Council evidence</button>` : ''}${allowAcceptance && canAcceptCouncil(message) && council.acceptanceRevision ? `<button type="button" class="secondary-button" data-action="channel-council-accept" data-delivery-id="${escape(message.id)}" data-acceptance-revision="${escape(council.acceptanceRevision)}">Accept with reason</button>` : ''}</span>` : '';
     // A revision/cycle can change while the visible verdict stays identical.
     // Bind row retention to the native review identity, not just visible text.
     const councilIdentity = council ? ` data-council-cycle-id="${escape(council.cycleId)}" data-council-artifact-revision="${escape(council.artifactRevision)}"` : '';

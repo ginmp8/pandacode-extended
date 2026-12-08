@@ -281,7 +281,15 @@ test.describe('shared bot channels', () => {
   test('does not mount project Changes behind a Channel and restores Changes on return', async ({ page }) => {
     test.setTimeout(60_000);
     await traceChannelStages(page);
+    // Sample bot conversations can become the most recent tasks before boot
+    // chooses its default. This test requires the ordinary project, not a bot.
+    await page.addInitScript(() => localStorage.setItem('pandacode.project', 'project-1'));
     await showBots(page);
+    // Sidebar readiness is independent of task/inspector restoration. Await
+    // the real boot completion within the existing test deadline; keep the
+    // original Changes assertions and their own assertion deadlines intact.
+    await page.locator('html[data-preview-boot-complete="true"]').waitFor({ state: 'attached' });
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
     const changes = page.locator('#inspector-content .changes-view');
     await expect(changes).toBeVisible();
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
@@ -290,6 +298,7 @@ test.describe('shared bot channels', () => {
     await refreshUnchangedChannel(page, 'sample-launch');
     await expect(changes).toHaveCount(0);
     await page.getByRole('button', { name: 'Back to conversation' }).click();
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
     await expect(changes).toBeVisible();
   });
 

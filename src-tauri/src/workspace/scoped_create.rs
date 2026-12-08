@@ -408,6 +408,26 @@ fn resolve_scoped_write_target(root: &Path, value: &str, write_access: bool, exp
 }
 
 #[cfg(windows)]
+fn create_scoped_temp(parent: &File, name: &std::ffi::OsStr) -> Result<File, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+
+    // Protect the exact staged bytes and prevent data reads by other handles
+    // until the no-clobber install has finished. Denying delete sharing alone
+    // did not prevent a second writer from altering the staging file.
+    nt_open_relative(
+        HANDLE(parent.as_raw_handle()),
+        name,
+        0x0011_0082, // DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA
+        0, // exclusive data access; no read, write or delete sharing
+        2, // FILE_CREATE; collisions fail closed
+        0x0020_0060, // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE
+        0x80, // FILE_ATTRIBUTE_NORMAL
+    )
+    .map_err(|status| format!("Could not create scoped temporary file: {}", nt_status_message(status)))
+}
+
+#[cfg(windows)]
 fn write_scoped_text_at(target: ScopedWriteTarget, text: &str) -> Result<(), String> {
     use std::{
         ffi::OsStr,
@@ -421,16 +441,7 @@ fn write_scoped_text_at(target: ScopedWriteTarget, text: &str) -> Result<(), Str
     let parent = target.directories.last().ok_or("Invalid scoped write path")?;
     let temp_name = format!(".pandacode-write-{}.tmp", crate::storage::id());
     // A newly created file inherits its directory security descriptor.
-    let mut file = nt_open_relative(
-        HANDLE(parent.as_raw_handle()),
-        OsStr::new(&temp_name),
-        0x0011_0082, // DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA
-        0x3, // share read/write, deliberately no delete sharing while the temp is installed
-        2, // FILE_CREATE; collisions fail closed
-        0x0020_0060, // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE
-        0x80, // FILE_ATTRIBUTE_NORMAL
-    )
-    .map_err(|status| format!("Could not create scoped temporary file: {}", nt_status_message(status)))?;
+    let mut file = create_scoped_temp(parent, OsStr::new(&temp_name))?;
 
     struct TempEntry {
         handle: HANDLE,
@@ -544,6 +555,27 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let path = "src/new.txt";
         let anchor = inspect(&root, path, true).unwrap();
+
+        // The staging file contains the authorized bytes before installation.
+        // A separate data handle must be denied until the native writer closes it.
+        // Exercise the same exclusive-open helper used by actual creation.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let target = resolve_scoped_write_target(&root, path, true, Some(&anchor)).unwrap();
+            let temp_name = std::ffi::OsStr::new(".pandacode-write-probe.tmp");
+            let temp_path = root.join("src").join(temp_name);
+            let mut staged = create_scoped_temp(target.directories.last().unwrap(), temp_name).unwrap();
+            staged.write_all(b"staged bytes").unwrap();
+            staged.sync_all().unwrap();
+            let read = fs::OpenOptions::new().read(true).share_mode(7).open(&temp_path);
+            assert_eq!(read.unwrap_err().raw_os_error(), Some(32));
+            let write = fs::OpenOptions::new().write(true).share_mode(7).open(&temp_path);
+            assert_eq!(write.unwrap_err().raw_os_error(), Some(32));
+            drop(staged);
+            assert_eq!(fs::read(&temp_path).unwrap(), b"staged bytes");
+            fs::remove_file(&temp_path).unwrap();
+        }
+
         let digest = format!("{:x}", Sha256::digest(b"first"));
         assert_eq!(observe(&root, path, &anchor, &digest).unwrap(), "missing");
         create(&root, path, &anchor, "first").unwrap();

@@ -3,50 +3,79 @@ import { expect, test, type Page } from '@playwright/test';
 const sidebar = (page: Page) => page.getByRole('region', { name: 'Bots', exact: true });
 
 // Keep diagnostics out of native code; record only synthetic preview identities.
+function installChannelStageTrace(): void {
+  const w = window as Window & { __previewChannelTrace?: (event: Record<string, unknown>) => void };
+  let receipt = 0, receiptCommand: unknown = null;
+  const trace = (event: Record<string, unknown>) => {
+    if (event.stage === 'response') { receipt++; receiptCommand = event.command; }
+    console.info('[channel-stage] ' + JSON.stringify({ ...event, receipt, receiptCommand,
+      at: Math.round(performance.now()) }));
+  };
+  w.__previewChannelTrace = trace;
+  const identities = new WeakMap<Element, number>();
+  let sequence = 0, previous = '';
+  const identity = (element: Element | null) => {
+    if (!element) return null;
+    if (!identities.has(element)) identities.set(element, ++sequence);
+    return identities.get(element);
+  };
+  const snapshot = () => {
+    const inspector = document.querySelector<HTMLElement>('#inspector');
+    const dialog = document.querySelector<HTMLDialogElement>('#dialog');
+    const content = inspector?.querySelector<HTMLElement>('#inspector-content');
+    const body = dialog?.querySelector<HTMLElement>('.council-inspection-body');
+    const refresh = dialog?.querySelector<HTMLButtonElement>('.council-inspection-refresh') ?? null;
+    const bodyText = body?.textContent ?? '';
+    const state = {
+      stage: 'render', receipt, receiptCommand, inspector: identity(inspector), dialog: identity(dialog),
+      changes: Boolean(content?.querySelector('.changes-view')), changesHidden: content?.hidden,
+      inspectorHidden: inspector?.hidden, dialogOpen: dialog?.open,
+      body: identity(body ?? null), refresh: identity(refresh), disabled: refresh?.disabled,
+      ariaDisabled: refresh?.getAttribute('aria-disabled'), busy: refresh?.getAttribute('aria-busy'),
+      mismatch: Boolean(body?.querySelector('[role="alert"]')),
+      unverified: bodyText.includes('Native pass not verified'),
+      verified: bodyText.includes('Verified native pass'),
+      foreignFinding: bodyText.includes('Other Channel secret finding'),
+    };
+    const serialized = JSON.stringify(state);
+    if (serialized !== previous) { previous = serialized; trace(state); }
+  };
+  const observer = new MutationObserver(snapshot);
+  const attach = (): boolean => {
+    const inspector = document.querySelector('#inspector');
+    const dialog = document.querySelector('#dialog');
+    if (!inspector || !dialog) return false;
+    for (const target of [inspector, dialog]) observer.observe(target, { subtree: true, childList: true,
+      characterData: true, attributes: true,
+      attributeFilter: ['hidden', 'open', 'disabled', 'aria-disabled', 'aria-busy'] });
+    snapshot();
+    return true;
+  };
+  // The asynchronous application module can mount both roots after DOMContentLoaded.
+  // Observe document mounting until the real targets exist, then narrow the observer.
+  if (!attach()) {
+    const mount = new MutationObserver(() => { if (attach()) mount.disconnect(); });
+    mount.observe(document, { subtree: true, childList: true });
+  }
+  for (const event of ['pointerdown', 'click']) document.addEventListener(event, input => {
+    const target = input.target instanceof Element ? input.target.closest('.council-inspection-refresh') : null;
+    if (target) trace({ stage: event, refresh: identity(target) });
+  }, true);
+}
+
 async function traceChannelStages(page: Page): Promise<void> {
   page.on('console', message => {
     const value = message.text();
     if (value.startsWith('[channel-stage] ')) console.log(value);
   });
-  await page.addInitScript(() => {
-    const w = window as Window & { __previewChannelTrace?: (event: Record<string, unknown>) => void };
-    const trace = (event: Record<string, unknown>) => console.info('[channel-stage] ' + JSON.stringify(event));
-    w.__previewChannelTrace = trace;
-    const identities = new WeakMap<Element, number>();
-    let sequence = 0, previous = '';
-    const identity = (element: Element | null) => {
-      if (!element) return null;
-      if (!identities.has(element)) identities.set(element, ++sequence);
-      return identities.get(element);
-    };
-    const snapshot = () => {
-      const inspector = document.querySelector<HTMLElement>('#inspector');
-      const dialog = document.querySelector<HTMLDialogElement>('#dialog');
-      const refresh = dialog?.querySelector<HTMLButtonElement>('.council-inspection-refresh') ?? null;
-      const state = {
-        stage: 'render', changes: Boolean(inspector?.querySelector('.changes-view')),
-        inspectorHidden: inspector?.hidden, dialogOpen: dialog?.open,
-        refresh: identity(refresh), disabled: refresh?.disabled,
-        ariaDisabled: refresh?.getAttribute('aria-disabled'), busy: refresh?.getAttribute('aria-busy'),
-        mismatch: Boolean(dialog?.querySelector('.council-inspection-body [role="alert"]')),
-      };
-      const serialized = JSON.stringify(state);
-      if (serialized !== previous) { previous = serialized; trace(state); }
-    };
-    document.addEventListener('DOMContentLoaded', () => {
-      const observer = new MutationObserver(snapshot);
-      for (const selector of ['#inspector', '#dialog']) {
-        const target = document.querySelector(selector);
-        if (target) observer.observe(target, { subtree: true, childList: true, attributes: true,
-          attributeFilter: ['hidden', 'open', 'disabled', 'aria-disabled', 'aria-busy'] });
-      }
-      snapshot();
-    }, { once: true });
-    for (const event of ['pointerdown', 'click']) document.addEventListener(event, input => {
-      const target = input.target instanceof Element ? input.target.closest('.council-inspection-refresh') : null;
-      if (target) trace({ stage: event, refresh: identity(target) });
-    }, true);
-  });
+  await page.addInitScript(installChannelStageTrace);
+}
+
+async function traceChannelExpectation(name: string, startedAt: number, check: () => Promise<void>): Promise<void> {
+  const log = (stage: string) => console.log('[channel-stage] ' + JSON.stringify({ stage, name, elapsed: Date.now() - startedAt }));
+  log('expectation-start');
+  await check();
+  log('expectation-passed');
 }
 
 function installLateChannelPostTrace(): void {
@@ -217,6 +246,7 @@ test.describe('shared bot channels', () => {
   }
 
   test('a Channel selected during the boot queue read survives default task restoration', async ({ page }) => {
+    const startedAt = Date.now();
     const release = await holdBootQueue(page);
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
     const changes = page.locator('#inspector-content .changes-view');
@@ -225,24 +255,31 @@ test.describe('shared bot channels', () => {
     await expect(channel.locator('.bc-history')).toBeVisible();
     await expect(changes).toHaveCount(0);
     await releaseBootQueue(page, release);
-    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
-    await expect(channel.locator('.bc-history')).toBeVisible();
-    await expect(changes).toHaveCount(0);
-    await expect(page.locator('#inspector-toggle')).not.toHaveClass(/\bactive\b/);
+    await traceChannelExpectation('boot-intent-after-release', startedAt, async () => {
+      await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
+      await expect(channel.locator('.bc-history')).toBeVisible();
+      await expect(changes).toHaveCount(0);
+      await expect(page.locator('#inspector-toggle')).not.toHaveClass(/\bactive\b/);
+    });
     // Leaving the Channel must still restore the ordinary project task and its
     // inspector; merely skipping default task initialization is not sufficient.
     await page.getByRole('button', { name: 'Back to conversation' }).click();
-    await expect(channel).toHaveCount(0);
-    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
-    await expect(changes).toBeVisible();
+    await traceChannelExpectation('boot-intent-restored-changes', startedAt, async () => {
+      await expect(channel).toHaveCount(0);
+      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await expect(changes).toBeVisible();
+    });
   });
 
   test('the boot queue read restores the ordinary default without Channel intent', async ({ page }) => {
+    const startedAt = Date.now();
     const release = await holdBootQueue(page);
     await releaseBootQueue(page, release);
-    await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveCount(0);
-    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
-    await expect(page.locator('#inspector-content .changes-view')).toBeVisible();
+    await traceChannelExpectation('boot-no-intent-restored-changes', startedAt, async () => {
+      await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveCount(0);
+      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await expect(page.locator('#inspector-content .changes-view')).toBeVisible();
+    });
   });
 
   test('does not mount project Changes behind a Channel and restores Changes on return', async ({ page }) => {
@@ -2421,6 +2458,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page }) => {
+    const startedAt = Date.now();
     const own = {
       sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
       status: { state: 'reviewing', round: 1, lowest: null, target: 9, stale: false },
@@ -2497,24 +2535,32 @@ test.describe('shared bot channels', () => {
       return !!document.querySelector('#dialog[open][aria-label="Council inspection"]');
     })).toBe(true);
     const dialog = page.getByRole('dialog', { name: 'Council inspection' });
-    await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
-    await expect(dialog).not.toContainText('Other Channel secret finding');
-    await expect(dialog).not.toContainText('Verified native pass');
+    await traceChannelExpectation('initial-foreign-render', startedAt, async () => {
+      await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
+      await expect(dialog).not.toContainText('Other Channel secret finding');
+      await expect(dialog).not.toContainText('Verified native pass');
+    });
     const refresh = dialog.getByRole('button', { name: 'Refresh native evidence' });
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, own);
     await refresh.click();
-    await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
-    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await traceChannelExpectation('first-own-render', startedAt, async () => {
+      await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
+      await expect(dialog.getByRole('alert')).toHaveCount(0);
+    });
     // The same binding must remain in force across subsequent refreshes.
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, foreign);
     await refresh.click();
-    await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
-    await expect(dialog).not.toContainText('Other Channel secret finding');
-    await expect(dialog).not.toContainText('Verified native pass');
+    await traceChannelExpectation('second-foreign-render', startedAt, async () => {
+      await expect(dialog.getByRole('alert')).toContainText('Council evidence does not match this task');
+      await expect(dialog).not.toContainText('Other Channel secret finding');
+      await expect(dialog).not.toContainText('Verified native pass');
+    });
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, own);
     await refresh.click();
-    await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
-    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await traceChannelExpectation('final-own-render', startedAt, async () => {
+      await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
+      await expect(dialog.getByRole('alert')).toHaveCount(0);
+    });
   });
 
   test('closing Channel inspection erases evidence and fences a late native result', async ({ page }) => {

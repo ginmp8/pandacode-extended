@@ -1472,7 +1472,8 @@ type PreviewChannelFixtures = Window & {
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
   const fixture = window as PreviewChannelFixtures;
   if (command === 'bot_shared_channel_council_inspect' && fixture.__previewChannelCouncilInspect) {
-    return structuredClone(fixture.__previewChannelCouncilInspect(structuredClone(args))) as T;
+    const result = fixture.__previewChannelCouncilInspect(structuredClone(args));
+    return structuredClone(result instanceof Promise ? await result : result) as T;
   }
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {

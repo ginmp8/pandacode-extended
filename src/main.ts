@@ -192,6 +192,19 @@ function channelInspectionMatches(detail: SharedChannelDetail | null, binding: C
     && message.council.cycleId === binding.cycleId
     && message.council.artifactRevision === binding.artifactRevision;
 }
+/** Retire only the review UI owned by the Channel the user is leaving. */
+function retireChannelCouncilDialog(dialog: HTMLDialogElement | null, channelId: string, close: () => void): void {
+  if (!channelId || !dialog?.open) return;
+  const inspector = dialog.querySelector<HTMLElement>('.bc-council-inspector-host');
+  const acceptance = dialog.querySelector<HTMLFormElement>('.bc-council-accept-form');
+  const ownInspector = inspector?.dataset.channelId === channelId;
+  const ownAcceptance = acceptance?.dataset.channelId === channelId;
+  if (!ownInspector && !ownAcceptance) return;
+  if (ownInspector) inspector?.replaceChildren();
+  if (ownAcceptance) acceptance?.remove();
+  close();
+}
+
 let renderFrame = 0;
 /** Shows the open thread's scene behind the conversation (set once the sky mounts; `renderTranscript` calls it). */
 let showThreadScene: (id: string | null) => void = () => {};
@@ -7081,6 +7094,7 @@ function activateSharedChannel(channelId: string): void {
     return;
   }
   rememberActiveChannelDraft();
+  retireChannelCouncilDialog(document.querySelector<HTMLDialogElement>('#dialog'), state.sharedChannelId, closeModal);
   sharedChannelSettingsIntent++;
   voiceDictation.detach();
   state.sharedChannelId = channelId;
@@ -7099,6 +7113,7 @@ function leaveSharedChannel(): void {
   deferredBootChannelTask = undefined;
   sharedChannelSettingsIntent++;
   rememberActiveChannelDraft();
+  retireChannelCouncilDialog(document.querySelector<HTMLDialogElement>('#dialog'), state.sharedChannelId, closeModal);
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelFromBottom = null;
   setBackgroundDiffsPaused(false);
@@ -7484,8 +7499,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const binding: ChannelInspectionBinding = { channelId, deliveryId, sessionId: expectedSessionId,
         cycleId: message.council.cycleId, artifactRevision: message.council.artifactRevision };
       const inspector = createCouncilInspector(async includeLocalUsage => {
-        const stillCurrent = () => state.sharedChannelId !== channelId
-          || channelInspectionMatches(state.sharedChannelDetail, binding);
+        const stillCurrent = () => state.sharedChannelId === channelId
+          && channelInspectionMatches(state.sharedChannelDetail, binding);
         if (!stillCurrent()) throw new Error('Council delivery changed.');
         const result = await call<import('./architect-types').CouncilInspection>('bot_shared_channel_council_inspect',
           { channelId, deliveryId, expectedCycleId: binding.cycleId,

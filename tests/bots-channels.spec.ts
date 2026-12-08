@@ -2607,6 +2607,53 @@ test.describe('shared bot channels', () => {
     await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
   });
 
+  test('native task navigation retires the departing Channel Council inspector and its pending read', async ({ page }) => {
+    test.setTimeout(60_000);
+    const own = {
+      sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
+      status: { state: 'reviewing', round: 1, lowest: null, target: 9, stale: false },
+      verifiedPass: false, criteria: [], attempts: [], reservedChildren: [],
+    };
+    await seedCouncilDelivery(page, 'Reviewing', null);
+    await page.addInitScript(snapshot => {
+      const w = window as any;
+      w.__previewChannelCouncilInspect = (args: Record<string, unknown>) => {
+        if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one')
+          throw new Error('Unexpected Council inspection scope.');
+        if (!w.__holdDepartingCouncilRead) return snapshot;
+        return new Promise(resolve => {
+          w.__releaseDepartingCouncilRead = () => {
+            w.__departingCouncilReadResolved = true;
+            resolve(snapshot);
+          };
+        });
+      };
+    }, own);
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await page.getByRole('button', { name: 'Inspect Council evidence' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Council inspection' });
+    const retained = page.locator('#dialog .bc-council-inspector-host .council-inspection');
+    await expect(dialog.getByText('Native pass not verified', { exact: false })).toBeVisible();
+    await page.evaluate(() => { (window as any).__holdDepartingCouncilRead = true; });
+    await dialog.getByRole('button', { name: 'Refresh native evidence' }).click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseDepartingCouncilRead)).toBe('function');
+    // The native overlay can navigate without a click through the modal.
+    await page.evaluate(() => (window as any).__previewEmit('overlay-open-task', { sessionId: 'session-1' }));
+    await expect(page.locator('#prompt[data-session-id="session-1"]')).toBeVisible();
+    await expect(dialog).toBeHidden();
+    await expect(retained).toHaveCount(0);
+    await page.evaluate(async () => {
+      const w = window as any;
+      w.__holdDepartingCouncilRead = false;
+      w.__releaseDepartingCouncilRead();
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    });
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__departingCouncilReadResolved))).toBe(true);
+    await expect(retained).toHaveCount(0);
+    await expect(dialog).toBeHidden();
+  });
+
   test('bot collaboration: narrow Channel Council keeps long reviewer identities and inspection actions within the thread', async ({ page }) => {
     test.setTimeout(60_000);
     await page.setViewportSize({ width: 320, height: 640 });

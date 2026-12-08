@@ -1910,19 +1910,14 @@ test.describe('shared bot channels', () => {
       .toHaveAttribute('data-delivery-id', 'delivery-one');
     await expect(page.getByRole('button', { name: 'Inspect Council evidence' }))
       .not.toHaveAttribute('data-session-id', /.+/);
-    // The inspection belongs to its original Channel delivery even after
-    // navigating back to the ordinary conversation. A later notification from
-    // that Channel must revoke a cached pass; other Channels must not.
+    // While the owning Channel is active, its notification must revoke a
+    // cached pass; a foreign Channel notification must not. Navigation cleanup
+    // is exercised separately with a pending native read.
     await page.evaluate(snapshot => { (window as any).__channelCouncilInspectorOverride = snapshot; }, accepted);
     await refresh.click();
     await expect(dialog.getByText('Verified native pass', { exact: false })).toBeVisible();
-    await page.evaluate(() => {
-      const back = document.querySelector<HTMLButtonElement>('[data-action="close-shared-channel"]');
-      if (!back) throw new Error('Channel back navigation is unavailable');
-      back.click();
-    });
     await expect(dialog).toBeVisible();
-    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(1);
     await page.evaluate(() => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'other-channel' }));
     await expect(dialog.getByText('Verified native pass', { exact: false })).toBeVisible();
     await page.evaluate(next => {
@@ -1933,7 +1928,7 @@ test.describe('shared bot channels', () => {
     await expect(dialog.getByText('Verified native pass', { exact: false })).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
-    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(1);
   });
 
 
@@ -2652,6 +2647,69 @@ test.describe('shared bot channels', () => {
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__departingCouncilReadResolved))).toBe(true);
     await expect(retained).toHaveCount(0);
     await expect(dialog).toBeHidden();
+  });
+
+  test('Channel Back retires the bound Council inspector and rejects its late native read', async ({ page }) => {
+    test.setTimeout(60_000);
+    const accepted = {
+      sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
+      status: { state: 'passed', round: 1, lowest: 9.7, target: 9, stale: false },
+      verifiedPass: true, criteria: [], attempts: [], reservedChildren: [],
+      verifiedCompletion: { sessionId: 'channel-root', cycleId: 'channel-root:1000',
+        teamRevision: 7, round: 1, lowest: 9.7 },
+    };
+    await seedCouncilDelivery(page, 'Passed', 9.7);
+    await page.addInitScript(snapshot => {
+      const w = window as any;
+      w.__backCouncilReads = 0;
+      w.__previewChannelCouncilInspect = (args: Record<string, unknown>) => {
+        if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one'
+          || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact')
+          throw new Error('Unexpected Council inspection scope.');
+        w.__backCouncilReads++;
+        if (!w.__holdBackCouncilRead) return snapshot;
+        return new Promise(resolve => {
+          w.__releaseBackCouncilRead = () => {
+            w.__backCouncilReadResolved = true;
+            resolve(snapshot);
+          };
+        });
+      };
+    }, accepted);
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    await page.getByRole('button', { name: 'Inspect Council evidence' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Council inspection' });
+    const retained = page.locator('#dialog .bc-council-inspector-host .council-inspection');
+    await expect(dialog.getByText('Verified native pass', { exact: false })).toBeVisible();
+    await expect(retained.locator('.council-verified-completion')).toHaveCount(1);
+    await page.evaluate(() => { (window as any).__holdBackCouncilRead = true; });
+    await dialog.getByRole('button', { name: 'Refresh native evidence' }).click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBackCouncilRead)).toBe('function');
+    const readsBeforeBack = await page.evaluate(() => (window as any).__backCouncilReads);
+    // The modal blocks pointer interaction with the underlying Back button;
+    // dispatch its real action to exercise the same navigation handler.
+    await page.evaluate(() => {
+      const back = document.querySelector<HTMLButtonElement>('[data-action="close-shared-channel"]');
+      if (!back) throw new Error('Channel back navigation is unavailable');
+      back.click();
+    });
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
+    await expect(retained).toHaveCount(0);
+    await page.evaluate(async () => {
+      const w = window as any;
+      w.__holdBackCouncilRead = false;
+      w.__releaseBackCouncilRead();
+      w.__previewEmit('bot-shared-channel-changed', { channelId: 'other-channel' });
+      w.__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    });
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__backCouncilReadResolved))).toBe(true);
+    await expect(retained).toHaveCount(0);
+    await expect(page.locator('#dialog .council-verified-completion')).toHaveCount(0);
+    await expect(dialog).toBeHidden();
+    expect(await page.evaluate(() => (window as any).__backCouncilReads)).toBe(readsBeforeBack);
   });
 
   test('bot collaboration: narrow Channel Council keeps long reviewer identities and inspection actions within the thread', async ({ page }) => {

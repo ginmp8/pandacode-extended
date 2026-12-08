@@ -54,7 +54,7 @@ pub(crate) fn create(root: &Path, path: &str, anchor: &str, content: &str) -> Re
     }
     #[cfg(windows)]
     {
-        let target = resolve_scoped_write_target(root, path, true, None)?;
+        let target = resolve_scoped_write_target(root, path, true, Some(anchor))?;
         if target.anchor != anchor || target.existing.is_some() {
             return Err("Authorized checkout or destination changed; creation denied.".into());
         }
@@ -93,13 +93,7 @@ pub(crate) fn matches(root: &Path, path: &str, anchor: &str, digest: &str) -> Re
     scoped_write_parts(path)?;
     #[cfg(windows)]
     {
-        let target = resolve_scoped_write_target(root, path, true, None)?;
-        if target.anchor != anchor { return Ok(false); }
-        let Some(file) = target.existing else { return Ok(false); };
-        let mut bytes = Vec::new();
-        file.take((MAX_CONTENT_BYTES + 1) as u64).read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        Ok(bytes.len() <= MAX_CONTENT_BYTES && format!("{:x}", Sha256::digest(&bytes)) == digest)
+        Ok(observe(root, path, anchor, digest)? == "matching_bytes")
     }
     #[cfg(not(windows))]
     {
@@ -563,6 +557,14 @@ mod tests {
         assert_eq!(observe(&root, path, &anchor, &digest).unwrap(), "anchor_changed");
         assert!(create(&root, path, &anchor, "wrong checkout").is_err());
         assert!(!root.join(path).exists());
+        // A substituted parent must be rejected before opening its leaf.
+        fs::create_dir(root.join(path)).unwrap();
+        assert!(!matches(&root, path, &anchor, &digest).unwrap());
+        assert_eq!(
+            create(&root, path, &anchor, "wrong checkout").unwrap_err(),
+            "Authorized checkout or destination changed; creation denied."
+        );
+        assert!(root.join(path).is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 }

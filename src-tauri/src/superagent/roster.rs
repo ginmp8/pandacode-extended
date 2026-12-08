@@ -850,6 +850,11 @@ fn effective_team_in_snapshot(
         manual_admission_blockers.push(
             "Multi-role Team with configured Council reviewers requires native task-bound review; manual dispatch is unavailable.".into(),
         );
+        if let Err(reason) = crate::architect::validate_superagent_reviewers(
+            store, &roster.reviewer_bot_ids, &roster.coordinator_bot_id, &roster.worker_bot_ids,
+        ) {
+            manual_admission_blockers.push(format!("Native Council reviewer preflight: {reason}"));
+        }
     }
     if super::headless_dispatch::globally_paused(store)? {
         manual_admission_blockers.push(
@@ -1983,6 +1988,18 @@ mod tests {
         }).unwrap();
         let library=HashMap::from([("known".to_string(),LibraryStatus{safety:"review_required"})]);
         let view=effective_team(&store,&cfg.id,&library).unwrap();
+        assert!(view.manual_admission_blockers.iter().any(|reason|
+            reason.contains("Native Council reviewer preflight")));
+        assert!(crate::architect::validate_superagent_reviewers(
+            &store, &["lead".into(), "reviewer".into()], "lead", &["worker".into()],
+        ).unwrap_err().contains("own task"));
+        assert!(crate::architect::validate_superagent_reviewers(
+            &store, &["another-worker".into(), "reviewer".into()],
+            "lead", &["worker".into(), "another-worker".into()],
+        ).unwrap_err().contains("own task"));
+        assert!(crate::architect::validate_superagent_reviewers(
+            &store, &[], "lead", &["worker".into()],
+        ).is_ok());
         let changed_library=HashMap::from([("known".to_string(),LibraryStatus{safety:"integrity_mismatch"})]);
         let changed=effective_team(&store,&cfg.id,&changed_library).unwrap();
         assert_eq!(changed.members[1].skills[0].library_status,"installed");

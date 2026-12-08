@@ -127,6 +127,18 @@ pub(super) fn validate_roster(store: &Store, session_id: &str, council: &Council
     council.validate()?;
     if council.reviewer_bot_ids.is_empty() { return Ok(()); }
     let executor = executor(store, session_id)?;
+    match executor.as_deref() {
+        Some(id) => validate_roster_for_executors(store, council, &[id]),
+        None => validate_roster_for_executors(store, council, &[]),
+    }
+}
+
+/// Reuse the native reviewer validation for tasks with an explicit executor roster.
+pub(super) fn validate_roster_for_executors(
+    store: &Store, council: &CouncilConfig, executors: &[&str],
+) -> Result<()> {
+    council.validate()?;
+    if council.reviewer_bot_ids.is_empty() { return Ok(()); }
     let mut used = HashSet::new();
     let mut available_skills = HashSet::new();
     for id in &council.reviewer_bot_ids {
@@ -134,7 +146,8 @@ pub(super) fn validate_roster(store: &Store, session_id: &str, council: &Council
             return Err("reviewer_unavailable: repeated reviewer bot ID.".into());
         }
         let bot = bots::get(store, id).map_err(|_| format!("reviewer_unavailable: selected bot {id} was removed."))?;
-        valid_bot(&bot, executor.as_deref(), true)?;
+        let conflicting_executor = executors.iter().copied().find(|executor| *executor == id.as_str());
+        valid_bot(&bot, conflicting_executor, true)?;
         available_skills.extend(bot.skills.iter().cloned());
         if let Some(permissions) = &council.review_permissions {
             review_policy(&bot, permissions)?;

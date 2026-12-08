@@ -1571,7 +1571,7 @@ pub(super) fn set(state: &AppState, session_id: &str, council: Option<CouncilCon
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     super::refuse_mirror(&store, session_id)?;
-    if super::parent_of(&store, session_id)?.is_some() {
+    if super::ordinary_architect_session_is_owned(&store, session_id)? {
         return Err("child_council_denied: task-owned reviewer sessions cannot change Council authority or acceptance.".into());
     }
     let mut team = super::load(&store, session_id)?.ok_or("This task has no team.")?;
@@ -1769,7 +1769,7 @@ fn accept_review(
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     super::refuse_mirror(&store, session_id)?;
-    if super::parent_of(&store, session_id)?.is_some() {
+    if super::ordinary_architect_session_is_owned(&store, session_id)? {
         return Err("child_council_denied: task-owned reviewer sessions cannot change Council authority or acceptance.".into());
     }
     if !channel {

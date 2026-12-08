@@ -20,6 +20,69 @@ fn link_native_root_reviewers(store: &Store, parent_session_id: &str, workers: &
 }
 
 
+
+#[test]
+fn durable_child_ownership_denies_ordinary_native_admission_after_detachment() {
+    let (state, sid) = state_fixture();
+    let (child, retired, ordinary, config) = {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let child = store.create_session(&project, "codex", "default", "plan").unwrap().id;
+        let retired = store.create_session(&project, "codex", "default", "plan").unwrap().id;
+        let ordinary = store.create_session(&project, "codex", "default", "plan").unwrap().id;
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-child:123:bot','council_child','{}',?2)",
+            rusqlite::params![&sid, &child],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,'native-council-revoked-leaf','council_revoked_leaf','{}',?1)",
+            [&retired],
+        ).unwrap();
+        for owned in [&child, &retired] {
+            assert!(parent_of(&store, owned).unwrap().is_none());
+            assert!(check_manual(&store, owned).is_err());
+            assert!(validate_admission(&store, owned, None).is_err(),
+                "detachment must not grant an ordinary provider turn");
+            assert!(reject_task_owned_child_lead(&store, owned).is_err());
+            assert!(configure_channel_delivery(&store, owned, on(9.0, 3, 2)).is_err());
+            assert!(load(&store, owned).unwrap().is_none(),
+                "denied admission must not create a team");
+        }
+        assert!(validate_admission(&store, &ordinary, None).is_ok());
+        let config = load(&store, &sid).unwrap().unwrap().config;
+        (child, retired, ordinary, config)
+    };
+    for owned in [&child, &retired] {
+        assert!(configure_state(&state, owned, Some(config.clone()), None, None)
+            .unwrap_err().contains("managed by its architect"));
+        // A stale ordinary-shaped team cannot restore a revoked owner's authority.
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut team = new_team(owned.to_string(), config.clone());
+            team.status = "ready".into();
+            save(&store, &mut team).unwrap();
+            serde_json::to_value(load(&store, owned).unwrap().unwrap()).unwrap()
+        };
+        assert!(start_state(&state, owned, "Try ordinary work", None, None)
+            .err().unwrap().contains("child_council_denied"));
+        assert!(control_state(&state, owned, "resume").unwrap_err()
+            .contains("child_council_denied"));
+        assert!(council::set(&state, owned, None).unwrap_err()
+            .contains("child_council_denied"));
+        assert!(council::accept(&state, owned, None).unwrap_err()
+            .contains("child_council_denied"));
+        let denied = dispatch_state(&state, owned, 0, "pandacode_finish_team",
+            json!({"summary":"Try ordinary completion"}), &AtomicBool::new(false));
+        assert!(denied.err().unwrap().contains("child_council_denied"));
+        let store = state.store.lock().unwrap();
+        assert_eq!(serde_json::to_value(load(&store, owned).unwrap().unwrap()).unwrap(), before);
+    }
+    let store = state.store.lock().unwrap();
+    assert!(validate_admission(&store, &ordinary, None).is_ok());
+}
+
 #[test]
 fn native_composed_root_waves_require_fresh_worker_and_session_identities() {
     let mut team = team_with(on(9.0, 3, 0), vec![
@@ -8612,6 +8675,8 @@ fn admitted_but_unlaunched_child_recovery_revokes_old_leaf_sessions_without_reus
                 [leaf], |row| row.get(0),
             ).unwrap();
             assert_eq!(marker, 1, "retired reviewer keeps a durable denial marker");
+            assert!(validate_admission(&store, leaf, None).is_err(),
+                "actual recovered leaves must not regain ordinary provider admission");
             assert!(crate::checks::eligible_turn_check_project(&store, leaf).unwrap_err()
                 .contains("reviewer_policy_denied"),
                 "a detached child reviewer must not gain user-enabled project checks");

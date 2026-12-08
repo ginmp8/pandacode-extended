@@ -1209,17 +1209,36 @@ pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
         .optional()
         .map_err(|e| e.to_string())
 }
+/// Ordinary Architect entry points must respect both the live scheduler owner
+/// and durable Council ownership. Recovery detaches retired leaves but preserves
+/// their denial marker; a missing scheduler row must not turn a reserved child
+/// or retired leaf into an ordinary task. Read both forms in one SQL snapshot.
+pub(super) fn ordinary_architect_session_is_owned(store: &Store, sid: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=?1)
+         OR EXISTS(
+            SELECT 1 FROM architect_requests
+            WHERE parent_session_id=?1 AND key='native-council-revoked-leaf'
+              AND kind='council_revoked_leaf' AND worker_id=?1
+         ) OR EXISTS(
+            SELECT 1 FROM architect_requests
+            WHERE kind='council_child' AND worker_id=?1
+         )",
+        [sid], |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
 /// Ordinary Architect entry points never act as the owner of a reserved child Council.
 /// Child reviewers require their own task-correlated native admission and callback path.
 fn reject_task_owned_child_lead(store: &Store, parent_session_id: &str) -> Result<()> {
-    if parent_of(store, parent_session_id)?.is_some() {
+    if ordinary_architect_session_is_owned(store, parent_session_id)? {
         return Err("child_council_denied: task-owned child sessions cannot use ordinary Architect admission or callbacks.".into());
     }
     Ok(())
 }
 
 pub(crate) fn check_manual(store: &Store, sid: &str) -> Result<()> {
-    if parent_of(store, sid)?.is_some() {
+    if ordinary_architect_session_is_owned(store, sid)? {
         return Err("This worker is managed by its architect. Use the team controls.".into());
     }
     if load(store, sid)?.is_some_and(|t| active(&t.status)) {
@@ -1583,7 +1602,7 @@ pub(super) fn new_team(session_id: String, config: TeamConfig) -> TeamSnapshot {
 /// task without writing a reusable Architect profile or ordinary bot settings.
 pub(crate) fn configure_channel_delivery(store: &Store, session_id: &str, council: CouncilConfig) -> Result<()> {
     council.validate()?;
-    if load(store, session_id)?.is_some() || parent_of(store, session_id)?.is_some() {
+    if load(store, session_id)?.is_some() || ordinary_architect_session_is_owned(store, session_id)? {
         return Err("channel_council_conflict: delivery does not own a fresh task.".into());
     }
     bot_reviewers::validate_roster(store, session_id, &council)?;
@@ -1896,7 +1915,7 @@ pub(super) fn configure_state(
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
-    if parent_of(&store, session_id)?.is_some() {
+    if ordinary_architect_session_is_owned(&store, session_id)? {
         return Err("This worker is managed by its architect. Use the team controls.".into());
     }
     let existing = load(&store, session_id)?;
@@ -2136,7 +2155,7 @@ pub(crate) fn start_state(
         }
     }
     let mut team = load(&store, session_id)?.ok_or("Configure a team first.")?;
-    if parent_of(&store, session_id)?.is_some() {
+    if ordinary_architect_session_is_owned(&store, session_id)? {
         return Err("child_council_denied: a task-owned Council child cannot be started as an ordinary Architect or bot conversation.".into());
     }
     if active(&team.status)
@@ -2296,7 +2315,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
         let agents = state.agents.lock().map_err(|e| e.to_string())?;
         let store = state.store.lock().map_err(|e| e.to_string())?;
         refuse_mirror(&store, session_id)?;
-        if parent_of(&store, session_id)?.is_some() {
+        if ordinary_architect_session_is_owned(&store, session_id)? {
             return Err("child_council_denied: task-owned reviewer sessions cannot use ordinary Architect controls.".into());
         }
         // A maintenance command on the lead: Stop ends that run alone, and the team stays as it is.
@@ -2961,7 +2980,7 @@ fn dispatch_as(
     // A task-owned child cannot borrow the ordinary root tool dispatcher,
     // even if its blocked TeamSnapshot has been modified to look active.
     // Native child leaf admission must use a separate correlated authority path.
-    if parent_of(&store, sid)?.is_some() {
+    if ordinary_architect_session_is_owned(&store, sid)? {
         return Err("child_council_denied: task-owned child sessions cannot use root Architect tools.".into());
     }
     if stopped.load(Ordering::SeqCst) || !active(&team.status) || team.generation != generation {

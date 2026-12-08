@@ -2310,6 +2310,13 @@ let demandArchived = false;
   async function loadNativeSnapshot(): Promise<void> {
     nativeSnapshotGeneration++;
     recoveryInspection = null;
+    // Retire time-bound GitHub context before any native read. A failed
+    // directory, source or receipt read must not expose old source actions
+    // or linked Demand navigation as if they were freshly verified.
+    const reloadSourceTeam = sourcesLoaded ? selected : '';
+    const reloadDecisionSource = decisionSourceId;
+    sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
+    sourceIntegrity = null;
     const reloadRosterFor = roleRoster?.orchestrationId ?? retryRosterFor;
     retryRosterFor = '';
     // Retire the old roster even if a directory or Ticket read fails before
@@ -2374,17 +2381,17 @@ let demandArchived = false;
       }
       // Any native refresh invalidates this non-authoritative, time-bound scan.
       effectiveTeam = null; clearMemberActivity();
-      if (sourcesLoaded && selected) {
-        sources = await call<EventSource[]>('superagent_source_list',{ orchestrationId:selected });
-        if (!sources.some(item => item.id === decisionSourceId)) {
-          decisionSourceId = ''; decisions = [];
-        } else {
-          decisions = await call<SourceDecision[]>('superagent_source_decisions',
-            {sourceId:decisionSourceId,limit:50});
+      if (reloadSourceTeam && selected === reloadSourceTeam) {
+        const refreshedSources = await call<EventSource[]>('superagent_source_list',
+          {orchestrationId:reloadSourceTeam});
+        const refreshedDecisionId = refreshedSources.some(item => item.id === reloadDecisionSource)
+          ? reloadDecisionSource : '';
+        const refreshedDecisions = refreshedDecisionId ? await call<SourceDecision[]>('superagent_source_decisions',
+          {sourceId:refreshedDecisionId,limit:50}) : [];
+        if (selected === reloadSourceTeam) {
+          sources = refreshedSources; decisionSourceId = refreshedDecisionId;
+          decisions = refreshedDecisions; sourcesLoaded = true;
         }
-        // Native policies and cursors are mutable; never keep a prior
-        // scan visible as current after a reload or a Team change.
-        sourceIntegrity = null;
       }
       error = '';
     } catch (cause) {
@@ -2393,6 +2400,8 @@ let demandArchived = false;
       if (reloadRosterFor && reloadRosterFor === selected) retryRosterFor = selected;
       roleRoster = null; workerOrder = []; reviewerDraft = [];
       effectiveTeam = null; clearMemberActivity();
+      sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
+      sourceIntegrity = null;
       error = cause instanceof Error ? cause.message : String(cause);
     }
     finally { loading = false; if (!busy) render(); }

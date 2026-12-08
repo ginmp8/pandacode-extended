@@ -1412,6 +1412,76 @@ test('Off and Observe source controls expose durable native receipts without Aut
 });
 
 
+test('failed native refresh retires GitHub source decisions and health until reinspection', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent} = await import('/src/superagent-ui.ts');
+    const host = document.createElement('div');
+    host.id = 'sa-source-refresh-test'; document.body.appendChild(host);
+    let failure = '', deliveryId = 'delivery-old';
+    const source = {id:'source-one',orchestrationId:'team-one',repository:'test/fixture',
+      actorFilter:'trusted-bot',eventKind:'issues.opened',mode:'observe',policyRevision:1,lastSequence:2};
+    const control = mountSuperagent(host, async command => {
+      if(command===failure) throw new Error('Native source refresh unavailable: '+command);
+      if(command==='bots_list') return [
+        {id:'router',name:'Router',paused:false},{id:'worker',name:'Worker',paused:false}
+      ] as never;
+      if(command==='superagent_list') return [{
+        id:'team-one',name:'Team one',coordinatorBotId:'router',workerBotId:'worker',
+        enabled:true,policyRevision:1
+      }] as never;
+      if(command==='superagent_tickets') return [] as never;
+      if(command==='superagent_source_list') return [source] as never;
+      if(command==='superagent_source_decisions') return [{
+        sourceId:source.id,deliveryId,eventKind:source.eventKind,subjectKey:'issue:42',sequence:2,
+        decision:'observed_permitted',policyRevision:1,at:1794444000000,linkedTicketId:'ticket-1'
+      }] as never;
+      if(command==='superagent_source_integrity') return {
+        sourceId:source.id,repository:source.repository,mode:source.mode,policyRevision:1,
+        cursorKind:'github_event_identity_high_watermark',lastSequence:2,receiptCount:1,
+        permittedReceiptCount:1,maxReceiptSequence:2,cursorConsistent:true,
+        receiptCapacityReached:false,nextAction:'none',observationalOnly:true
+      } as never;
+      throw new Error('Unexpected command: '+command);
+    });
+    (window as unknown as {saSourceRefresh:(command:string)=>Promise<void>}).saSourceRefresh =
+      async command => {
+        failure = command;
+        if (!command) deliveryId = 'delivery-fresh';
+        try { await control.refresh(); } finally { failure = ''; }
+      };
+  });
+  const host = page.locator('#sa-source-refresh-test');
+  await host.getByRole('button',{name:'Sources',exact:true}).click();
+  const decisions = host.getByRole('region',{name:'Source decisions'});
+  const health = host.getByRole('region',{name:'Source integrity'});
+  const refresh = (command:string) => page.evaluate(value =>
+    (window as unknown as {saSourceRefresh:(command:string)=>Promise<void>}).saSourceRefresh(value), command);
+  for (const command of ['superagent_list','superagent_source_list','superagent_source_decisions']) {
+    await host.getByRole('button',{name:'Load sources'}).click();
+    await host.getByRole('button',{name:'View decisions'}).click();
+    await host.getByRole('button',{name:'Inspect source health'}).click();
+    await expect(decisions).toContainText('delivery-old');
+    await expect(health).toBeVisible();
+    await expect(host.getByRole('button',{name:'Open linked Demand ticket-1'})).toBeVisible();
+    await refresh(command);
+    await expect(host.getByRole('alert')).toContainText('Native source refresh unavailable: '+command);
+    await expect(host.locator('.sa-source-list')).toHaveCount(0);
+    await expect(decisions).toHaveCount(0);
+    await expect(health).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Open linked Demand ticket-1'})).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Poll authenticated GitHub'})).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Load sources'})).toBeVisible();
+  }
+  await host.getByRole('button',{name:'Load sources'}).click();
+  await host.getByRole('button',{name:'View decisions'}).click();
+  await refresh('');
+  await expect(decisions).toContainText('delivery-fresh');
+  await expect(decisions).not.toContainText('delivery-old');
+  await expect(health).toHaveCount(0);
+});
+
 test('SuperAgent preset draft survives an asynchronous native list reload', async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {

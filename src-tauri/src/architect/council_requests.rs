@@ -313,7 +313,21 @@ pub(super) fn require_active_channel_request(store: &Store, session_id: &str) ->
     }).map_err(|e| e.to_string())?;
     let deliveries = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
     match deliveries.as_slice() {
-        [] => Ok(()),
+        [] => {
+            // The request tables are keyed by delivery. Recovery can remove
+            // those rows while the isolated native Channel thread survives.
+            // A zero-row lookup is therefore not proof of ordinary ownership.
+            let isolated: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%')",
+                [session_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !isolated { return Ok(()) }
+            // A genuine pre-request Channel retains its original delivery and
+            // message policy. Reuse that native authority check rather than
+            // granting ordinary Start/Resume to a detached Channel task.
+            let (config, _, _) = frozen_config(store, session_id)?;
+            crate::bots::shared_channels::validate_delivery_council(store, session_id, &config)
+        },
         [(delivery_id, status)]
             if matches!(status.as_str(), "queued" | "in_progress")
                 && channel_request_is_current(store, delivery_id, session_id) =>

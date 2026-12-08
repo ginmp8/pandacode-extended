@@ -11544,6 +11544,49 @@ fn child_council_revocation_and_project_isolation_fail_closed() {
 
 
 #[test]
+fn orphaned_channel_thread_cannot_start_as_an_ordinary_council() {
+    let (state, sid) = state_fixture();
+    {
+        let store = state.store.lock().unwrap();
+        let mut root = load(&store, &sid).unwrap().unwrap();
+        root.status = "ready".into();
+        root.round = 0;
+        save(&store, &mut root).unwrap();
+    }
+    council::set(&state, &sid, Some(on(9.0, 3, 2))).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let now = storage::now();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('orphaned-channel-bot','Orphaned Channel bot',?1,'codex','default','plan',?2,?2)",
+            rusqlite::params![project, now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+             VALUES('orphaned-channel-bot','desktop','channel-council:missing-delivery',?1,?2)",
+            rusqlite::params![sid, now],
+        ).unwrap();
+    }
+    let before = serde_json::to_value(saved(&state, &sid)).unwrap();
+    assert!(start_state(&state, &sid, "Review a frozen artifact", None, None)
+        .expect_err("an isolated Channel thread without a delivery cannot start")
+        .contains("channel_council_scope_missing"));
+    assert_eq!(serde_json::to_value(saved(&state, &sid)).unwrap(), before);
+    {
+        let store = state.store.lock().unwrap();
+        // Only this disposable test's ordinary control removes the marker.
+        store.db.execute(
+            "UPDATE bot_threads SET external_id='ordinary-thread' WHERE session_id=?1",
+            [&sid],
+        ).unwrap();
+        assert!(council_requests::require_active_channel_request(&store, &sid).is_ok());
+    }
+    assert!(start_state(&state, &sid, "Review an ordinary task", None, None).is_ok());
+}
+
+#[test]
 fn native_task_admission_denies_channel_sessions_without_council_opt_in() {
     let (state, sid) = state_fixture();
     {
@@ -20212,6 +20255,21 @@ fn assert_m2_channel_native_file_callbacks(pin_digest: bool) {
                     assert!(request.workspace_sha256.as_ref().is_some_and(|pin| pin.len() == 64));
                     assert!(store.session(&sid).unwrap().worktree_path.is_none());
                     assert!(!shared_channels::council_callback_allowed(&store, &delivery_id).unwrap());
+                    // Exercise the pre-request legacy path without mutating the
+                    // real delivery's persisted request or revocation marker.
+                    store.db.execute_batch("SAVEPOINT legacy_channel_admission").unwrap();
+                    store.db.execute(
+                        "DELETE FROM extended_council_task_requests WHERE delivery_id=?1",
+                        [&delivery_id],
+                    ).unwrap();
+                    store.db.execute(
+                        "DELETE FROM extended_council_task_request_required WHERE delivery_id=?1",
+                        [&delivery_id],
+                    ).unwrap();
+                    assert!(council_requests::require_active_channel_request(&store, &sid).is_ok(),
+                        "a linked and authorized legacy Channel still starts");
+                    store.db.execute_batch("ROLLBACK TO legacy_channel_admission; RELEASE legacy_channel_admission").unwrap();
+                    assert!(council_requests::channel_request_is_current(&store, &delivery_id, &sid));
                     (sid, prompt, request)
                 };
                 // A project relink before the first native turn must not

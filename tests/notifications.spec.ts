@@ -132,25 +132,43 @@ test('a usage limit stays silent despite a failed run outcome', async ({ page })
 });
 
 test('a team lead waits for an explicit settled result and a pause discards its held notice', async ({ page }) => {
+  const phaseStart = performance.now();
+  const phase = (name: string) => console.log('[Team notification phase]', name, Math.round(performance.now() - phaseStart));
+  phase('body-start');
   await open(page, { 'pandacode.notifications.finished': 'true', 'pandacode.notifications.failed': 'true' });
+  phase('task-ready');
   await page.evaluate(() => { document.hasFocus = () => false; });
+  phase('background-ready');
   const publish = (status: string, revision: number) => page.evaluate(({ status, revision }) => {
     (window as any).__previewEmit('architect-event', { sessionId: 'session-1', config: { workers: [], maxParallel: 1, maxRounds: 1, maxAssignments: 1, workspace: 'shared', summaryLimit: 0 }, status, round: 1, revision, workers: [], error: null, updatedAt: Date.now() });
   }, { status, revision });
   const done = () => page.evaluate(() => (window as any).__previewEmit('agent-event', { sessionId: 'session-1', kind: 'done', text: '', data: { outcome: 'successful' } }));
   await publish('running', 100);
+  phase('running-100');
   await done();
+  phase('done-1');
   expect(await shown(page)).toEqual([]);
+  phase('silent-1-verified');
   await publish('paused', 101);
+  phase('paused-101');
   await publish('completed', 102);
+  phase('completed-102');
   expect(await shown(page)).toEqual([]);
+  phase('silent-2-verified');
   await publish('running', 103);
+  phase('running-103');
   await done();
+  phase('done-2');
   expect(await shown(page)).toEqual([]);
+  phase('silent-3-verified');
   await publish('ready', 104);
+  phase('ready-104');
   await publish('ready', 105);
+  phase('ready-105');
   await expect.poll(async () => (await shown(page)).length).toBe(1);
+  phase('one-notice-verified');
   expect(String((await shown(page))[0].title)).toContain('finished');
+  phase('finished-title-verified');
 });
 
 test('a Council ask discards a held completion rather than notifying it later', async ({ page }) => {

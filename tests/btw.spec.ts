@@ -556,14 +556,19 @@ test('model, effort and permissions change the side thread only and survive reop
   await expect(sideMode(page)).not.toHaveAttribute('data-mode', mainMode!);
   phase('permission-visible');
 
-  expect((await calls(page, 'configure_session')).map(call => call.args)).toEqual([{ sessionId: sideId, provider: 'claude', model: 'opus' }]);
-  expect((await calls(page, 'set_reasoning_effort')).map(call => call.args)).toEqual([{ sessionId: sideId, reasoningEffort: 'high' }]);
-  const modes = (await calls(page, 'update_session')).filter(call => 'mode' in call.args);
-  expect(modes.map(call => call.args.sessionId)).toEqual([sideId]);
+  // Read the three setting commands together; retain a second snapshot after the
+  // main composer checks so a late command targeting the main thread still fails.
+  const settingCalls = () => page.evaluate(() => ((window as any).__btwCalls ?? []).filter((call: any) =>
+    call.command === 'configure_session' || call.command === 'set_reasoning_effort' || (call.command === 'update_session' && 'mode' in call.args)));
+  const settings = await settingCalls();
+  expect(settings.filter((call: any) => call.command === 'configure_session').map((call: any) => call.args)).toEqual([{ sessionId: sideId, provider: 'claude', model: 'opus' }]);
+  expect(settings.filter((call: any) => call.command === 'set_reasoning_effort').map((call: any) => call.args)).toEqual([{ sessionId: sideId, reasoningEffort: 'high' }]);
+  const modes = settings.filter((call: any) => call.command === 'update_session');
+  expect(modes.map((call: any) => call.args.sessionId)).toEqual([sideId]);
   // The main composer is untouched.
   expect(await mainTrigger(page).textContent()).toBe(mainLabel);
   await expect(page.locator('#mode-picker-trigger')).toHaveAttribute('data-mode', mainMode!);
-  expect([...await calls(page, 'configure_session'), ...await calls(page, 'set_reasoning_effort'), ...modes].some(call => call.args.sessionId === main)).toBe(false);
+  expect((await settingCalls()).some((call: any) => call.args.sessionId === main)).toBe(false);
 
   phase('isolation-verified');
   // Closing and reopening the panel reads the saved side thread again.

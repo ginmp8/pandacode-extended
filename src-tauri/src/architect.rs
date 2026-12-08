@@ -1212,7 +1212,9 @@ pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
 /// Ordinary Architect entry points must respect both the live scheduler owner
 /// and durable Council ownership. Recovery detaches retired leaves but preserves
 /// their denial marker; a missing scheduler row must not turn a reserved child
-/// or retired leaf into an ordinary task. Read both forms in one SQL snapshot.
+/// or retired leaf into an ordinary task. Retained worker snapshots also
+/// protect historical recoveries that predate the durable denial marker.
+/// Read all ownership forms in one SQL snapshot.
 pub(super) fn ordinary_architect_session_is_owned(store: &Store, sid: &str) -> Result<bool> {
     store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=?1)
@@ -1223,6 +1225,10 @@ pub(super) fn ordinary_architect_session_is_owned(store: &Store, sid: &str) -> R
          ) OR EXISTS(
             SELECT 1 FROM architect_requests
             WHERE kind='council_child' AND worker_id=?1
+         ) OR EXISTS(
+            SELECT 1 FROM architect_teams AS team,
+                 json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
+            WHERE json_extract(worker.value, '$.sessionId')=?1
          )",
         [sid], |row| row.get(0),
     ).map_err(|error| error.to_string())
@@ -1658,7 +1664,7 @@ pub async fn architect_get(
 pub(crate) fn council_inspection_state(
     store: &Store, session_id: &str,
 ) -> Result<Option<council::CouncilInspection>> {
-    if parent_of(store, session_id)?.is_some() {
+    if ordinary_architect_session_is_owned(store, session_id)? {
         return Err("council_inspection_denied: worker sessions cannot inspect the parent Council.".into());
     }
     let Some(mut team) = load(store, session_id)? else { return Ok(None) };

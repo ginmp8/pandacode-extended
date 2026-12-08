@@ -8680,6 +8680,33 @@ fn admitted_but_unlaunched_child_recovery_revokes_old_leaf_sessions_without_reus
             assert!(crate::checks::eligible_turn_check_project(&store, leaf).unwrap_err()
                 .contains("reviewer_policy_denied"),
                 "a detached child reviewer must not gain user-enabled project checks");
+            assert!(council_inspection_state(&store, leaf).is_err(),
+                "a retired leaf cannot become an ordinary root inspector");
+
+            // Simulate a historical recovery from before revocation markers
+            // existed. The original persisted child snapshot still owns the
+            // detached leaf and must not grant an ordinary provider turn.
+            assert!(load(&store, &old_child).unwrap().unwrap().workers.iter()
+                .any(|worker| &worker.session_id == leaf));
+            assert_eq!(store.db.execute(
+                "DELETE FROM architect_requests WHERE parent_session_id=?1
+                 AND key='native-council-revoked-leaf' AND kind='council_revoked_leaf'
+                 AND worker_id=?1",
+                [leaf],
+            ).unwrap(), 1);
+            assert!(crate::checks::eligible_turn_check_project(&store, leaf).is_err(),
+                "historical ownership already denies project checks");
+            assert!(validate_admission(&store, leaf, None).is_err(),
+                "historical ownership must also deny ordinary provider admission");
+            assert!(configure_channel_delivery(&store, leaf, on(9.0, 3, 2)).is_err(),
+                "historical reviewer cannot own a new Channel Council");
+            assert!(council_inspection_state(&store, leaf).is_err(),
+                "historical ownership must deny ordinary root inspection");
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,'native-council-revoked-leaf','council_revoked_leaf','{}',?1)",
+                [leaf],
+            ).unwrap();
         }
         for leaf in &sibling_leaves {
             assert!(crate::checks::eligible_turn_check_project(&store, leaf).unwrap_err()

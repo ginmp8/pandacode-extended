@@ -61,14 +61,17 @@ test('native SuperAgent preset UI stays manual and imports disabled portable con
 
 for (const dispatchMode of ['direct', 'coordinated'] as const) {
 test(`explicit secondary Worker selection uses native preflight and read-only task admission (${dispatchMode})`, async ({page}) => {
-  // CI hydration, native roster loading and confirm/dispatch may exceed the short default.
-  // Keep every original assertion and action; allow the same budget as adjacent integration tests.
+  // This test injects its own native adapter and mounts the production UI.
+  // Do not concurrently boot the unrelated conversation/diff workspace: a
+  // first Details click took 46s during shell startup in the CI trace.
+  // The full-shell Orchestrations and manual dispatch journeys remain separate.
   test.setTimeout(60_000);
-  await page.goto('/?bots=sample');
+  await page.goto('/tests/fixtures/superagent-mounted.html');
+  await expect(page.locator('#app')).toHaveCount(0);
   await page.evaluate(async()=>{
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
-    const host=document.createElement('div');host.id='sa-direct-worker-test';
-    document.body.appendChild(host);
+    const host=document.getElementById('sa-direct-worker-test');
+    if (!host) throw new Error('Missing mounted SuperAgent fixture host.');
     const calls:Array<{command:string;args:unknown}>=[];
     (window as unknown as {saDirectCalls:typeof calls}).saDirectCalls=calls;
     const team={id:'team',name:'Team',coordinatorBotId:'coordinator',

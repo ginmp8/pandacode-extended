@@ -98,6 +98,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
+import { createBotPreviewRefresh } from './bot-preview-refresh';
 import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
@@ -7240,10 +7241,11 @@ function setSidebarView(view: SidebarView): void {
   if (view === 'bots') document.querySelector<HTMLInputElement>('#sidebar-bots-panel [data-bots-search]')?.focus({ preventScroll: true });
 }
 /** A bot's latest message changed; refresh the list's previews without reloading projects. */
-async function refreshBotPreviews(): Promise<void> {
-  sidebarBots = await call<import('./bots').Bot[]>('bots_list').catch(() => sidebarBots);
-  renderBots();
-}
+const refreshBotPreviews = createBotPreviewRefresh(
+  () => call<import('./bots').Bot[]>('bots_list'),
+  () => sidebarBots,
+  bots => { sidebarBots = bots; renderBots(); },
+);
 /** The bot whose workspace holds the open conversation: its own chat, a channel thread or scheduled work. */
 function botForThread(): import('./bots').Bot | undefined {
   const s = state.view === 'conversation' ? session() : undefined;

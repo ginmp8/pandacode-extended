@@ -18,6 +18,7 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
     // Vite serves transpiled JavaScript here: injected mocks must not contain TypeScript syntax.
     const source = await response.text();
     const body = source.replace(/switch\s*\(command\)\s*\{/, `
+      if (window.__firstSendTrace && ['architect_profiles', 'architect_configure', 'architect_set_council', 'architect_start', 'send_message'].includes(command)) window.__firstSendTrace('native-ingress', command, args.sessionId);
       if (command === 'architect_set_council') (window.__councilCalls ??= []).push(structuredClone(args.council));
       if (command === 'architect_start') (window.__councilStarts ??= []).push(args.text);
       if (command === 'architect_council_accept') {
@@ -27,7 +28,10 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
       if (command === 'architect_set_council' && ${delay} && (!${JSON.stringify(delaySession)} || args.sessionId === ${JSON.stringify(delaySession)})) await new Promise(done => setTimeout(done, ${delay}));
       if (${JSON.stringify(slow)}[command]) await new Promise(done => setTimeout(done, ${JSON.stringify(slow)}[command]));
       if (window.__hold?.[command]) await window.__hold[command];
-      if (${JSON.stringify(refuse)}[command]) throw new Error(${JSON.stringify(refuse)}[command]);
+      if (${JSON.stringify(refuse)}[command]) {
+        if (window.__firstSendTrace) window.__firstSendTrace('fixture-refusal', command, args.sessionId);
+        throw new Error(${JSON.stringify(refuse)}[command]);
+      }
       if (command === 'architect_get' && ${Boolean(reviewers)}) {
         const team = architect.get(args.sessionId);
         if (team?.config.council) team.config.council.reviewerBotIds = ${JSON.stringify(reviewers?.ids ?? [])};
@@ -3632,7 +3636,43 @@ test('a second Enter while Council turns on for the first send sends nothing mor
   expect(await calls(page)).toHaveLength(1);
 });
 
+function installFirstSendTrace() {
+  const w = window as any;
+  const promptIds = new WeakMap<Element, number>();
+  let nextPromptId = 0;
+  w.__firstSendTrace = (stage: string, command?: string, sessionId?: string) => {
+    const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+    if (prompt && !promptIds.has(prompt)) promptIds.set(prompt, ++nextPromptId);
+    console.log('[council-first-send] ' + JSON.stringify({ stage, command, sessionId,
+      elapsed: Math.round(performance.now()), promptId: prompt ? promptIds.get(prompt) : null,
+      length: prompt?.value.length ?? null, disabled: prompt?.disabled ?? null,
+      activeSession: document.querySelector<HTMLElement>('.composer-council-button')?.dataset.sessionId,
+      toastCount: w.__toasts?.length ?? 0 }));
+  };
+  document.addEventListener('input', event => {
+    if (event.target instanceof Element && event.target.matches('#prompt')) w.__firstSendTrace('input');
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target instanceof Element && event.target.matches('#prompt')) w.__firstSendTrace('enter');
+  }, true);
+  document.addEventListener('submit', event => {
+    if (event.target instanceof Element && event.target.matches('#composer')) w.__firstSendTrace('submit');
+  }, true);
+  let lastToast = '', lastPrompt: Element | null = null;
+  new MutationObserver(() => {
+    const prompt = document.querySelector('#prompt');
+    if (prompt !== lastPrompt) { lastPrompt = prompt; w.__firstSendTrace('prompt-replaced'); }
+    const text = document.querySelector('.toast')?.textContent ?? '';
+    if (text !== lastToast) {
+      lastToast = text;
+      if (text) w.__firstSendTrace(text === 'Council did not turn on: Council is unavailable.' ? 'expected-toast' : 'other-toast');
+    }
+  }).observe(document, { subtree: true, childList: true, characterData: true });
+}
+
 test('a failed first-send enable is shown, and the message still goes', async ({ page }) => {
+  page.on('console', message => { if (message.text().startsWith('[council-first-send] ')) console.log(message.text()); });
+  await page.addInitScript(installFirstSendTrace);
   // Every toast shown is recorded, so a toast that auto-hides or is replaced still counts: no timing.
   await page.addInitScript(() => {
     (window as any).__toasts = [];

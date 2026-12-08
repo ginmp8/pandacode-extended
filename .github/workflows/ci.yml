@@ -170,6 +170,39 @@ jobs:
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/council.spec.ts --workers=1 --shard=${{ matrix.shard }}/5
 
+      - name: Collect bounded first-send failure diagnostics
+        if: ${{ failure() }}
+        # Synthetic preview only: retain the specific regression's bounded context and trace.
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from shutil import copyfile
+
+          root = Path('test-results')
+          destination = Path('council-first-send-diagnostics')
+          remaining = 16 * 1024 * 1024
+          for name, per_file in (('error-context.md', 128 * 1024), ('trace.zip', 8 * 1024 * 1024)):
+              for source in sorted(root.glob(f'council-Council-a-failed-f-*--and-the-message-still-goes*/{name}')):
+                  if not source.is_file() or source.is_symlink():
+                      continue
+                  size = source.stat().st_size
+                  if size > min(remaining, per_file):
+                      print(f'Skipping oversized diagnostic: {source.name} ({size} bytes)')
+                      continue
+                  target = destination / source.relative_to(root)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  copyfile(source, target)
+                  remaining -= size
+          PY
+      - name: Publish first-send failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: council-first-send-diagnostics-${{ matrix.shard }}
+          path: council-first-send-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
+
   council-channel-browser:
     # The bot workflow grep does not cover the complete Channel Council matrix.
     # Run all Channel tests in isolated shards, retaining the existing gates.

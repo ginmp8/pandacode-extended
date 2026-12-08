@@ -1075,6 +1075,8 @@ test.describe('shared bot channels', () => {
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     const composer = page.locator('#shared-channel-composer');
+    const draft = composer.getByRole('textbox', { name: 'Message channel' });
+    await draft.fill('Keep the unsent message through the roster rebuild.');
     await composer.getByRole('button', { name: 'Council: off' }).click();
     const panel = composer.getByRole('dialog', { name: 'Council' });
     await panel.getByRole('switch', { name: 'Council' }).check();
@@ -1092,6 +1094,7 @@ test.describe('shared bot channels', () => {
       (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
     });
     await expect(reviewers).toHaveCount(3);
+    await expect(draft).toHaveValue('Keep the unsent message through the roster rebuild.');
     await expect(panel).toBeVisible();
     await expect(lens).toBeFocused();
     await expect(lens).toHaveValue('Permission boundary');
@@ -1107,6 +1110,7 @@ test.describe('shared bot channels', () => {
       (window as any).__previewEmit('bot-shared-channel-changed', { channelId: 'sample-launch' });
     });
     await expect(reviewers).toHaveCount(2);
+    await expect(draft).toHaveValue('Keep the unsent message through the roster rebuild.');
     await expect(panel).toBeVisible();
     await expect(panel.getByRole('switch', { name: 'Council' })).toBeFocused();
     await expect(panel.getByRole('alert')).toContainText('A selected Council reviewer is no longer available');

@@ -99,6 +99,7 @@ import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
 import { createBotPreviewRefresh } from './bot-preview-refresh';
+import { rememberChannelDraft } from './channel-draft';
 import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
@@ -2826,7 +2827,14 @@ const STEER_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="cu
 const GAUGE_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 16.5a8.5 8.5 0 1 1 15.6 0"/><path d="m12 13 3.5-4"/></svg>';
 // Cache generated markup, not the live per-message draft or open menus.
 const sharedChannelComposerMarkup = new WeakMap<HTMLFormElement, { form: string; actions: string }>();
+function rememberActiveChannelDraft(prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')): void {
+  const channelId = state.sharedChannelId;
+  rememberChannelDraft(state.sharedChannelDrafts, channelId, prompt,
+    state.sharedChannelPosting.has(channelId) || state.failedChannelCouncilDrafts.has(channelId));
+}
 function renderComposer(): void {
+  // Capture the live value before any asynchronous UI update rebuilds its form.
+  rememberActiveChannelDraft();
   refreshTeamProgress();
   syncProgressPip();
   retryRouting(session());
@@ -6997,8 +7005,7 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
     state.sharedChannelScrollTop = history.scrollTop;
     state.sharedChannelAtBottom = history.scrollHeight - history.clientHeight - history.scrollTop < 32;
   }
-  const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  rememberActiveChannelDraft();
   try {
     const detail = await readSharedChannelDetail(call, channelId, state.sharedChannelLimits.get(channelId) ?? CHANNEL_PAGE);
     if (request !== state.sharedChannelRequest || channelId !== state.sharedChannelId) return;
@@ -7073,6 +7080,7 @@ function activateSharedChannel(channelId: string): void {
     void refreshSharedChannel(channelId);
     return;
   }
+  rememberActiveChannelDraft();
   sharedChannelSettingsIntent++;
   voiceDictation.detach();
   state.sharedChannelId = channelId;
@@ -7090,8 +7098,7 @@ function leaveSharedChannel(): void {
   if (!state.sharedChannelId) return;
   deferredBootChannelTask = undefined;
   sharedChannelSettingsIntent++;
-  const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt) state.sharedChannelDrafts.set(state.sharedChannelId, prompt.value);
+  rememberActiveChannelDraft();
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelFromBottom = null;
   setBackgroundDiffsPaused(false);
@@ -7877,7 +7884,12 @@ function resizePrompt(): void {
   if (prompt.style.overflowY !== overflow) prompt.style.overflowY = overflow;
 }
 window.addEventListener('pandacode-ui-scale-change', resizePrompt);
-document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') resizePrompt(); if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.sharedChannelDrafts.set(state.sharedChannelId, input.value); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
+// Record text at capture time, before form-level listeners can redraw the composer.
+document.addEventListener('input', event => {
+  const input = event.target;
+  if (input instanceof HTMLTextAreaElement && input.id === 'shared-channel-prompt') rememberActiveChannelDraft(input);
+}, true);
+document.addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.id === 'command-query') renderCommands(input.value); if (input.id === 'prompt') resizePrompt(); if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); } });
 document.addEventListener('scroll', event => {
   if (!state.sharedChannelId) return;
   const history = (event.target as Element | null)?.closest?.('.bc-history') as HTMLElement | null;

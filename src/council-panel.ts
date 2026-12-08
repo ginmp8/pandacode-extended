@@ -929,8 +929,8 @@ type SeatState = 'passed' | 'below' | 'failed' | 'stopped' | 'attention' | 'revi
 /** A seat's score or state, in words for every reader, plus its mark. Shape and tone both differ by state, so colour never
  *  carries it alone: a check (saver) at target, a warning (full) below it, a plain cross (no tone) for a reviewer that failed. */
 function seatStatus(seat: CouncilSeatWorker, target: number, active: boolean, asking: (sessionId: string) => boolean, first?: number, { lowest = false, accepted = false } = {}): { html: string; spoken: string; tone: string; mark: string; scored: boolean; state: SeatState } {
-  const score = seat.council.score;
-  if (typeof score === 'number' && Number.isFinite(score)) {
+  const score = seatScore(seat);
+  if (score !== null) {
     const passed = score >= target, moved = first !== undefined && formatScore(first) !== formatScore(score);
     // Settled: first → final, the first muted; just the final when they match.
     const html = `${moved ? `<span class="council-first">${formatScore(first!)} → </span>` : ''}${formatScore(score)}`;

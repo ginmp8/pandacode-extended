@@ -3124,6 +3124,37 @@ test('optional selected-bot skill remains optional after Council configuration i
   await expect(panel(page).getByRole('group', { name: 'Required native skill checks' }).getByRole('checkbox', { name: 'risk-scan' })).not.toBeChecked();
 });
 
+test('Council summary never displays an invalid reviewer score as a result', async ({ page }) => {
+  await open(page, '/?council=fixing');
+  const rows = await page.evaluate(async () => {
+    const { councilSummaryHtml } = await import('/src/council-panel.ts');
+    const team: any = {
+      sessionId: 'score-integrity', status: 'completed', councilSince: 1,
+      config: { council: { target: 9, maxRounds: 10, reviewers: 3 } },
+      councilStatus: { state: 'fixing', round: 1, lowest: 9.5, target: 9, stale: false },
+      workers: [10.1, -1, 9.5].map((score, index) => ({
+        id: `seat-${index}`, name: `Reviewer ${index}`, status: 'completed', createdAt: 2,
+        council: { round: 1, lens: `Lens ${index}`, score },
+      })),
+    };
+    const doc = new DOMParser().parseFromString(councilSummaryHtml(team), 'text/html');
+    return [...doc.querySelectorAll('.council-row')].map(row => ({
+      label: row.getAttribute('aria-label'),
+      score: row.querySelector('.council-row-score')?.getAttribute('data-scored'),
+      tone: row.querySelector('.council-row-mark')?.getAttribute('data-state-tone'),
+    }));
+  });
+  expect(rows).toHaveLength(3);
+  for (const row of rows.slice(0, 2)) {
+    expect(row.label).toContain('no score');
+    expect(row.score).toBeNull();
+    expect(row.tone).toBeNull();
+  }
+  expect(rows[2].label).toContain('at target');
+  expect(rows[2].score).toBe('9.5');
+  expect(rows[2].tone).toBe('success');
+});
+
 test('selected reviewer skill receipts show native supply and optional failures without claiming execution', async ({ page }) => {
   await open(page, '/?council=fixing');
   const status = await page.evaluate(async () => {

@@ -3726,6 +3726,59 @@ test('Auto is explained, the off note is plain, and the button is busy while a s
   await expect(button(page)).toHaveAttribute('aria-busy', 'false', { timeout: 5000 });
 });
 
+test('queued Council inspection cannot start after its disclosure loses visibility', async ({ page }) => {
+  await page.goto('/?council');
+  const results = await page.evaluate(async () => {
+    const { createCouncilInspector } = await import('/src/council-inspector.ts');
+    const idle = (refresh: HTMLButtonElement): Promise<void> => new Promise(resolve => {
+      const check = () => {
+        if (!refresh.hasAttribute('aria-busy')) { observer.disconnect(); resolve(); }
+      };
+      const observer = new MutationObserver(check);
+      observer.observe(refresh, { attributes: true, attributeFilter: ['aria-busy'] });
+      check();
+    });
+    const run = async (mode: string) => {
+      const reads: boolean[] = [];
+      const dialog = document.createElement('dialog');
+      const details = createCouncilInspector(async includeLocalUsage => {
+        reads.push(Boolean(includeLocalUsage));
+        return null;
+      }, 'session-1') as HTMLDetailsElement;
+      const refresh = details.querySelector<HTMLButtonElement>('.council-inspection-refresh')!;
+      dialog.append(details);
+      document.body.append(dialog);
+      dialog.showModal();
+      try {
+        await new Promise<void>(resolve => {
+          details.addEventListener('toggle', () => { void idle(refresh).then(resolve); }, { once: true });
+          details.open = true;
+        });
+        if (mode === 'two-live-invalidations') {
+          details.dispatchEvent(new Event('council-evidence-invalidated'));
+          details.dispatchEvent(new Event('council-evidence-invalidated'));
+        } else {
+          refresh.click();
+          if (mode === 'close') dialog.close();
+          if (mode === 'detach') details.remove();
+          if (mode === 'collapse') details.open = false;
+        }
+        await idle(refresh);
+        return { reads, busy: refresh.hasAttribute('aria-busy'), disabled: refresh.disabled };
+      } finally { dialog.remove(); }
+    };
+    const results: Record<string, Awaited<ReturnType<typeof run>>> = {};
+    for (const mode of ['close', 'detach', 'collapse', 'open', 'two-live-invalidations']) results[mode] = await run(mode);
+    return results;
+  });
+  const retired = { reads: [false], busy: false, disabled: true };
+  expect(results).toEqual({
+    close: retired, detach: retired, collapse: retired,
+    open: { reads: [false, true], busy: false, disabled: false },
+    'two-live-invalidations': { reads: [false, false, false], busy: false, disabled: false },
+  });
+});
+
 test('a collapsed Council inspector cannot trap keyboard focus on its refresh action', async ({ page }) => {
   await open(page, '/?council');
   await button(page).click();

@@ -193,11 +193,22 @@ fn commit_if_current_under(
     Ok(true)
 }
 
+// The isolated gateway test uses a synthetic epoch, never the global desktop
+// lifetime of an unrelated application. The real commit gate still runs.
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    pub(crate) static TEST_NATIVE_GATEWAY_EPOCH: OpenEpoch;
+}
+
 /// Visitor is limited to a nonblocking in-memory publication. Do not await,
 /// acquire more locks, or touch SQLite, filesystem or providers inside it.
 pub(crate) fn with_open_epoch<T>(visit: impl FnOnce(Option<OpenEpoch>) -> T) -> T {
     if crate::headless::active() {
         return visit(None);
+    }
+    #[cfg(all(test, windows))]
+    if let Ok(epoch) = TEST_NATIVE_GATEWAY_EPOCH.try_with(|epoch| *epoch) {
+        return visit(Some(epoch));
     }
     let Ok(lifetime) = MAIN_LIFETIME.lock() else {
         return visit(None);

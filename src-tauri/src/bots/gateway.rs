@@ -309,6 +309,14 @@ impl std::fmt::Display for NativeDeliveryError {
     }
 }
 
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    pub(crate) static TEST_NATIVE_GATEWAY_CLAIM: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+}
+
 /// Native task delivery has its own exclusive admission. Never pass a
 /// SuperAgent assignment through the ordinary steer/queue or failover route.
 pub(crate) async fn deliver_superagent(
@@ -365,6 +373,14 @@ pub(crate) async fn deliver_superagent(
         (session_id,witness)
     };
 
+    // This rendezvous is scoped to the test's winning future. No Store,
+    // Agents or dispatch fence survives the durable claim block above.
+    #[cfg(all(test, windows))]
+    if let Ok((claimed, release)) = TEST_NATIVE_GATEWAY_CLAIM.try_with(Clone::clone) {
+        claimed.notify_one();
+        release.notified().await;
+    }
+
     let prepared: Result<(Bot,String,i64)> = (|| {
         if crate::feature_controls::get().bots_paused {
             return Err("All bots are paused in Settings > Feature controls.".into());
@@ -376,6 +392,12 @@ pub(crate) async fn deliver_superagent(
         {
             return Err("A native assignment requires an explicit text-only task, not chat controls.".into());
         }
+        // The no-provider contention fixture deliberately sends invalid text.
+        // Fail hard rather than materializing skills or starting a provider if
+        // a future regression allows that fixture past preparation validation.
+        #[cfg(all(test, windows))]
+        assert!(crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_err(),
+            "no-provider gateway fixture crossed its preparation boundary");
         let store = state.store.lock().map_err(|error| error.to_string())?;
         if !witness.still_owns(&store,&session_id)? {
             return Err("Native launch claim is stale.".into());

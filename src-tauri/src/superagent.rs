@@ -10729,6 +10729,160 @@ mod tests {
         ).unwrap();
     }
 
+    // Uses the actual native Wry AppHandle and gateway, but never starts
+    // PandaCode's setup, plugins, windows, tray, credentials or providers.
+    // This is not stock GUI lifecycle acceptance.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_gateway_duplicate_before_registration_only_owner_settles() {
+        use crate::bots::gateway::{deliver_superagent, Inbound, NativeDeliveryError, TEST_NATIVE_GATEWAY_CLAIM};
+        use std::{path::PathBuf, sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!("pandacode-gateway-{}", storage::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let checkout = scratch.0.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut store = Store::open(&scratch.0.join("fixture.sqlite3")).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+            [checkout.to_string_lossy().into_owned()],
+        ).unwrap();
+        for (id, name) in [("router","Router"),("worker","Builder")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let cfg = enabled(&store);
+        let epoch = crate::tray::OpenEpoch::test_value(41);
+        crate::tray::TEST_NATIVE_GATEWAY_EPOCH.scope(epoch, async {
+            let (ticket, launched) = admit_desktop(
+                &mut store, &cfg.id, "Isolated gateway fixture", "gateway-contention",
+                false, false, None, epoch,
+            ).unwrap();
+            assert!(launched);
+            let assignment = ticket.active_assignment_id.clone().unwrap();
+            let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+            let inbound = Inbound {
+                bot_id: "worker".into(), channel_id: CHANNEL.into(),
+                thread: ticket.id.clone(), sender_id: "local-user".into(),
+                sender_name: "Gateway fixture".into(), text: String::new(),
+                trusted: true, image_ids: None, moodboard_ids: None,
+            };
+            guard_gateway_inbound(&store, &inbound.bot_id, &inbound.thread,
+                &inbound.sender_id, inbound.trusted).unwrap();
+
+            let mut context = tauri::generate_context!();
+            context.config_mut().identifier = format!("ai.pandacode.gateway.fixture.{}", storage::id());
+            context.config_mut().app.windows.clear();
+            let app = tauri::Builder::default().any_thread()
+                .manage(crate::architect::test_app_state(store))
+                .build(context).expect("isolated windowless Wry fixture");
+            let handle = app.handle();
+            assert!(handle.webview_windows().is_empty());
+            let state = handle.state::<AppState>();
+
+            let snapshot = || {
+                let store = state.store.lock().unwrap();
+                let assignment_row = store.db.query_row(
+                    "SELECT state,session_id,bot_id,attempt,updated_at,result
+                     FROM sa_assignments WHERE id=?1",
+                    [&assignment], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
+                        row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,
+                        row.get::<_,Option<String>>(5)?)),
+                ).unwrap();
+                let turns: i64 = store.db.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=?1",
+                    [&session], |row| row.get(0),
+                ).unwrap();
+                assert!(crate::message_queue::list(&store, Some(&session)).unwrap().is_empty());
+                assert!(effects::receipt_history(&store, &ticket.id, 10).unwrap().is_empty());
+                serde_json::json!({
+                    "ticket": get_ticket(&store,&ticket.id).unwrap(),
+                    "mandate": mandate(&store,&ticket.id).unwrap(),
+                    "assignment": assignment_row,
+                    "brief": bots::brief_version_of(&store,&session).unwrap(),
+                    "turns": turns,
+                    "occupied": manual_candidate_occupied(&store,"worker","project","project").unwrap(),
+                })
+            };
+            let before = snapshot();
+            assert_eq!(before["occupied"], true);
+            assert_eq!(before["turns"], 0);
+            let claimed = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let (winner, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    TEST_NATIVE_GATEWAY_CLAIM.scope(
+                        (claimed.clone(),release.clone()),
+                        deliver_superagent(handle,inbound.clone(),&ticket,epoch),
+                    ),
+                    async {
+                        claimed.notified().await;
+                        assert!(state.agents.try_lock().unwrap().is_empty());
+                        assert!(state.store.try_lock().is_ok());
+                        // Fail immediately on a leaked dispatch fence, rather
+                        // than blocking this test's current-thread executor.
+                        let file = std::fs::OpenOptions::new().read(true).write(true)
+                            .open(scratch.0.join("fixture.superagent-effect-dispatch.lock")).unwrap();
+                        file.try_lock().expect("winner released the dispatch fence");
+                        drop(file);
+                        assert_eq!(snapshot(),before);
+                        let audit = {
+                            let store = state.store.lock().unwrap();
+                            let entries = history(&store,&ticket.id,20).unwrap();
+                            assert_eq!(entries.iter().filter(|a| a.kind=="native_dispatch_claimed").count(),1);
+                            serde_json::to_value(entries).unwrap()
+                        };
+                        let loser = deliver_superagent(handle,inbound.clone(),&ticket,epoch).await.unwrap_err();
+                        assert!(matches!(loser,NativeDeliveryError::DuplicateAlreadyClaimed));
+                        assert!(!settle_native_delivery_failure(&state,&ticket,&loser, |_| {
+                            panic!("a duplicate must not settle linked work")
+                        }).unwrap());
+                        assert!(state.agents.lock().unwrap().is_empty());
+                        assert_eq!(snapshot(),before);
+                        {
+                            let store = state.store.lock().unwrap();
+                            assert_eq!(serde_json::to_value(history(&store,&ticket.id,20).unwrap()).unwrap(),audit);
+                        }
+                        release.notify_one();
+                    }
+                )
+            }).await.expect("bounded gateway contention rendezvous");
+
+            let winner = winner.unwrap_err();
+            assert!(matches!(&winner,NativeDeliveryError::OwnedFailure{reason,..}
+                if reason == "A native assignment requires an explicit text-only task, not chat controls."));
+            assert_eq!(snapshot(),before);
+            assert!(settle_native_delivery_failure(&state,&ticket,&winner, |_| Ok(())).unwrap());
+            assert!(!settle_native_delivery_failure(&state,&ticket,&winner, |_| {
+                panic!("the same winning failure must not settle twice")
+            }).unwrap());
+            let after = snapshot();
+            assert_eq!(after["ticket"]["state"],"blocked");
+            assert_eq!(after["ticket"]["revision"],ticket.revision+1);
+            assert!(after["ticket"]["activeAssignmentId"].is_null());
+            assert_eq!(after["assignment"][0],"failed");
+            assert_eq!(after["occupied"],false);
+            assert_eq!(after["brief"],before["brief"]);
+            assert_eq!(after["turns"],before["turns"]);
+            assert_eq!(after["mandate"],before["mandate"]);
+            assert!(state.agents.lock().unwrap().is_empty());
+            let store = state.store.lock().unwrap();
+            let entries = history(&store,&ticket.id,20).unwrap();
+            assert_eq!(entries.iter().filter(|a|a.kind=="native_dispatch_claimed").count(),1);
+            assert_eq!(entries.iter().filter(|a|a.kind=="launch_failed").count(),1);
+        }).await;
+    }
+
     #[test]
     fn native_launch_claim_rejects_loser_and_only_owner_can_settle_failure() {
         let mut store = fixture();

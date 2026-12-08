@@ -6,7 +6,7 @@ import ts from 'typescript';
 // Exercise the actual preview command module with a controlled host. Each
 // fixture has its own module state, just as a fresh browser context does.
 let instance = 0;
-async function fixture(search = '?bots=sample', reenter = false) {
+async function fixture(search = '?bots=sample', reenter = false, sampleMessages) {
   const source = await readFile(new URL('../src/preview-bots.ts', import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
@@ -14,7 +14,7 @@ async function fixture(search = '?bots=sample', reenter = false) {
   const restoreLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   const restoreWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { search } });
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: { setTimeout() {} } });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { setTimeout() {}, __previewSampleChannelMessages: sampleMessages } });
   const cleanup = () => {
     if (restoreLocation) Object.defineProperty(globalThis, 'location', restoreLocation);
     else delete globalThis.location;
@@ -50,7 +50,7 @@ async function fixture(search = '?bots=sample', reenter = false) {
         }
       },
     };
-    return { invoke: command => invokeBots(command, {}, host), atCreate, release,
+    return { invoke: (command, args = {}) => invokeBots(command, args, host), atCreate, release,
       fail: () => { fail = true; }, reentrantRead: () => reentrantRead,
       counts: () => ({ projects, sessions }), cleanup };
   } catch (error) { cleanup(); throw error; }
@@ -111,6 +111,42 @@ test('ordinary non-sample preview does not initialize sample data', async () => 
   try {
     assert.deepEqual(await f.invoke('bots_list'), []);
     assert.deepEqual(await f.invoke('bot_shared_channels'), []);
+    assert.deepEqual(f.counts(), { projects: 0, sessions: 0 });
+  } finally { f.cleanup(); }
+});
+
+const sampleDelivery = () => ({
+  id: 'delivery-one', kind: 'assigned', authorBotId: null, text: '', status: 'Completed', createdAt: 1,
+  council: { cycleId: 'cycle-one', sessionId: 'channel-root', state: 'Reviewing', round: 1,
+    target: 9, lowest: null, artifactRevision: 'artifact', reviewers: [] },
+});
+
+test('sample Channel delivery is frozen into the actual preview history without a source rewrite', async () => {
+  const messages = [sampleDelivery()];
+  const expected = structuredClone(messages);
+  const f = await fixture('?bots=sample', true, messages);
+  const first = f.invoke('bot_shared_channels');
+  try {
+    await f.atCreate;
+    messages[0].council.sessionId = 'foreign-root';
+    f.release();
+    await first;
+    const detail = () => f.invoke('bot_shared_channel_detail', { channelId: 'sample-launch' });
+    const initial = await detail();
+    assert.deepEqual(initial.messages, expected);
+    initial.messages[0].council.sessionId = 'foreign-root';
+    assert.deepEqual((await detail()).messages, expected);
+    await f.invoke('bots_list');
+    assert.deepEqual((await detail()).messages, expected);
+    assert.deepEqual(f.counts(), { projects: 4, sessions: 3 });
+  } finally { f.release(); await Promise.allSettled([first, f.reentrantRead()]); f.cleanup(); }
+});
+
+test('non-sample preview ignores the sample delivery fixture', async () => {
+  const f = await fixture('', false, [sampleDelivery()]);
+  try {
+    assert.deepEqual(await f.invoke('bot_shared_channels'), []);
+    await assert.rejects(f.invoke('bot_shared_channel_detail', { channelId: 'sample-launch' }), /no longer exists/);
     assert.deepEqual(f.counts(), { projects: 0, sessions: 0 });
   } finally { f.cleanup(); }
 });

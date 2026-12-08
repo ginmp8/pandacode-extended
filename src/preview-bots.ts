@@ -131,13 +131,16 @@ function seedSamples(host: PreviewBotsHost): Promise<void> {
 }
 
 async function initializeSamples(host: PreviewBotsHost): Promise<void> {
+  // A sample-only test fixture supplies data, not a replacement module or a native verdict.
+  const fixture = window as Window & { __previewSampleChannelMessages?: SharedChannelMessage[] };
+  const messages = structuredClone(fixture.__previewSampleChannelMessages ?? []);
   const base = { instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0 };
   const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) => invokeBots<Bot>('bot_create', { input: { ...base, name, role, avatar, ...profile } }, host);
   const [waiting, working, limited, paused] = await Promise.all([make('Scout', 'Research', 'panda:5'), make('Writer', 'Drafts posts', 'panda:4'), make('Ledger', 'Finance', 'panda:7', { color: '#14b8a6', reasoningEffort: 'high', backupModels: [{ provider: 'codex', model: 'gpt-5' }], fallbackMode: 'auto', notify: false, whileWorking: 'steer', showPlan: true }), make('Dozy', 'Night shift', 'panda:8')]);
   if (!sampleChannelSeeded) {
     sampleChannelSeeded = true;
     const at = Date.now();
-    sharedChannels.set('sample-launch', { id: 'sample-launch', name: 'launch', memberIds: [waiting.id, working.id, limited.id, paused.id], leadBotId: waiting.id, archived: false, updatedAt: at, activeBotIds: [], messages: [] });
+    sharedChannels.set('sample-launch', { id: 'sample-launch', name: 'launch', memberIds: [waiting.id, working.id, limited.id, paused.id], leadBotId: waiting.id, archived: false, updatedAt: at, activeBotIds: [], messages });
   }
   await invokeBots('bot_set_paused', { botId: paused.id, paused: true }, host);
   const [ask, busy, capped] = await Promise.all([waiting, working, limited].map(bot => invokeBots<string>('bot_desktop_thread', { botId: bot.id }, host)));

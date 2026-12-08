@@ -176,16 +176,12 @@ async function seedCouncilDelivery(page: Page, state: 'Passed' | 'Reviewing' | '
 }
 
 async function seedPreviewChannelDelivery(page: Page, delivery: object): Promise<void> {
-  await page.route('**/src/preview-bots.ts*', async route => {
-    const response = await route.fetch();
-    const source = await response.text();
-    const body = source.replace(/sharedChannels\.set\(\s*['"]sample-launch['"]\s*,\s*\{[^}]*?messages:\s*\[\]/,
-      match => match.replace(/messages:\s*\[\]/, () => 'messages: [' + JSON.stringify(delivery) + ']'));
-    if (body === source) throw new Error('Sample Channel Council delivery seed was not installed.');
-    await route.fulfill({ response, body });
-  });
+  // Inject fixture data before the module boots. Rewriting a Vite module with
+  // page.route is unnecessary and disables the browser's HTTP cache.
+  await page.addInitScript(message => {
+    (window as Window & { __previewSampleChannelMessages?: object[] }).__previewSampleChannelMessages = [message];
+  }, delivery);
 }
-
 test.describe('shared bot channels', () => {
 
   test('loads actual file icons without importing the entire icon catalog in Channel preview', async ({ page }) => {

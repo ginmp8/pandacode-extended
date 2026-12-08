@@ -83,6 +83,8 @@ pub struct Summary {
     pub sha256: Option<String>,
     pub assignment_id: Option<String>,
     pub test: Option<test_gate::Summary>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub current_file_observation: Option<&'static str>,
 }
 
 fn load(store: &Store, ticket: &str) -> Result<Option<Grant>> {
@@ -98,9 +100,38 @@ fn load(store: &Store, ticket: &str) -> Result<Option<Grant>> {
     ).optional().map_err(|e| e.to_string())
 }
 
+// Observe only the original Ticket/Worker/session/checkout. Do not follow
+// remapped threads or reuse the active execution grant to inspect a new path.
+fn observe_current_file(store: &Store, grant: &Grant) -> Result<&'static str> {
+    let assignment=grant.assignment.as_deref().ok_or("Missing scoped assignment.")?;
+    let session=grant.session.as_deref().ok_or("Missing scoped session.")?;
+    let digest=grant.digest.as_deref().ok_or("Missing reserved content digest.")?;
+    let correlated:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a
+         JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sessions s ON s.id=a.session_id
+         JOIN sa_assignment_worker_authority wa ON wa.assignment_id=a.id AND wa.worker_bot_id=a.bot_id
+         WHERE a.id=?1 AND a.ticket_id=?2 AND a.session_id=?3 AND a.bot_id=?4
+         AND s.project_id=t.project_id AND s.provider='codex')",
+        params![assignment,grant.ticket,session,grant.scope.worker],|r|r.get(0)
+    ).map_err(|e|e.to_string())?;
+    if !correlated || !super::assignment_thread_current(store,session,&grant.ticket)? {
+        return Err("Original scoped file identity is unavailable.".into());
+    }
+    let native=store.session(session)?;
+    if store.workspace_root(&native.project_id,Some(session))?.as_path()!=Path::new(&grant.scope.root) {
+        return Err("Original scoped checkout is unavailable.".into());
+    }
+    scoped_create::observe(Path::new(&grant.scope.root),&grant.scope.path,&grant.scope.anchor,digest)
+}
+
 pub(crate) fn summary(store: &Store, ticket: &str) -> Result<Option<Summary>> {
     let test=test_gate::summary(store,ticket)?;
-    Ok(load(store,ticket)?.map(|g|Summary{path:g.scope.path,state:g.state,sha256:g.digest,assignment_id:g.assignment,test}))
+    Ok(load(store,ticket)?.map(|g|{
+        let current_file_observation=(g.state=="uncertain")
+            .then(||observe_current_file(store,&g).unwrap_or("unavailable"));
+        Summary{path:g.scope.path,state:g.state,sha256:g.digest,assignment_id:g.assignment,test,current_file_observation}
+    }))
 }
 
 pub(crate) fn exists(store: &Store, ticket: &str) -> Result<bool> {
@@ -329,4 +360,75 @@ pub(crate) fn host(app: tauri::AppHandle, session: String, stopped: Arc<AtomicBo
 #[cfg(all(test,windows))]
 pub(super) fn apply_fixture(store: &Store, session: &str, content: &str) -> Result<Value> {
     apply(store,session,content,||Ok(()))
+}
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    use crate::superagent::{self, NewOrchestration};
+
+    #[test]
+    fn uncertain_scoped_creation_reports_current_bytes_without_settling() {
+        let root=std::env::temp_dir().join(format!("sa-observe-{}",storage::id()));
+        let checkout=root.join("checkout");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        let path=root.join("store.sqlite3");
+        let mut store=Store::open(&path).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+            [checkout.to_str().unwrap()]).unwrap();
+        for (id,name) in [("router","Router"),("worker","Worker")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()]).unwrap();
+        }
+        let cfg=superagent::create_configuration(&store,NewOrchestration{
+            name:"Observe interrupted effect".into(),coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        store.db.execute("UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id]).unwrap();
+        let (ticket,launched)=superagent::admit(&mut store,&cfg.id,"Inspect recovery","observe",false).unwrap();
+        assert!(launched);
+        let session=superagent::assignment_session(&store,&ticket.id).unwrap().unwrap();
+        let running=superagent::get_ticket(&store,&ticket.id).unwrap();
+        let checkout=store.workspace_root("project",Some(&session)).unwrap();
+        let relative="src/new.txt";
+        let scope=Authorization{worker:"worker".into(),root:checkout.to_str().unwrap().into(),
+            anchor:scoped_create::inspect(&checkout,relative,true).unwrap(),path:relative.into(),test_command:None};
+        // Controlled crash fixture: a durable reservation and an actual native
+        // file creation, with no subsequent receipt settlement or provider run.
+        authorize(&store,&ticket,&scope).unwrap();
+        bind(&store,&ticket.id,running.active_assignment_id.as_deref().unwrap(),&session,"worker",running.revision).unwrap();
+        let digest=format!("{:x}",Sha256::digest(b"original content"));
+        store.db.execute("UPDATE sa_scoped_file_creations SET state='reserved',content_sha256=?2 WHERE ticket_id=?1",
+            params![ticket.id,digest]).unwrap();
+        assert_eq!(summary(&store,&ticket.id).unwrap().unwrap().current_file_observation,None);
+        scoped_create::create(&checkout,relative,&scope.anchor,"original content").unwrap();
+        drop(store);
+        let store=Store::open(&path).unwrap();
+        let observe=|store:&Store,expected:&str| {
+            let view=summary(store,&ticket.id).unwrap().unwrap();
+            assert_eq!(view.state,"uncertain");
+            assert_eq!(view.sha256.as_deref(),Some(digest.as_str()));
+            assert_eq!(view.current_file_observation,Some(expected));
+            assert!(!settlement_ready(store,&ticket.id,&session).unwrap());
+        };
+        observe(&store,"matching_bytes");
+        std::fs::write(checkout.join(relative),"different content").unwrap();
+        observe(&store,"different_bytes");
+        std::fs::remove_file(checkout.join(relative)).unwrap();
+        observe(&store,"missing");
+        std::fs::rename(checkout.join("src"),checkout.join("old")).unwrap();
+        std::fs::create_dir(checkout.join("src")).unwrap();
+        observe(&store,"anchor_changed");
+        assert!(store.db.execute("UPDATE sa_scoped_file_creations SET state='applied' WHERE ticket_id=?1",[&ticket.id]).is_err());
+        assert!(apply_fixture(&store,&session,"original content").is_err());
+        assert!(!checkout.join(relative).exists());
+        drop(store);
+        let reopened=Store::open_read_only(&path).unwrap();
+        observe(&reopened,"anchor_changed");
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

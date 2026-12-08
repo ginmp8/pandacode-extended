@@ -217,7 +217,16 @@ interface TicketDetails {
   council?: CouncilObservation | null;
   finalizationGate?: 'not_pending' | 'native_recheck_required' | 'council_required' | 'effects_unresolved' | 'assignment_inconsistent' | 'read_only_change_observed' | 'scoped_creation_unverified';
   unresolvedExternalEffects?: number;
-  scopedCreation?: {path:string;state:string;sha256?:string|null;assignmentId?:string|null;test?:{command:string;state:string;exitCode?:number|null;outputSha256?:string|null}|null};
+  scopedCreation?: {path:string;state:string;sha256?:string|null;assignmentId?:string|null;currentFileObservation?:string|null;test?:{command:string;state:string;exitCode?:number|null;outputSha256?:string|null}|null};
+}
+function scopedFileObservationLabel(observation: string): string {
+  switch(observation) {
+    case 'matching_bytes': return 'Matches reserved content digest.';
+    case 'missing': return 'File is absent at the original destination.';
+    case 'different_bytes': return 'Current bytes differ from the reserved digest.';
+    case 'anchor_changed': return 'Original checkout or parent directory identity changed.';
+    default: return 'Current filesystem observation unavailable.';
+  }
 }
 function multiWorkerPlan(detail: TicketDetails | null): boolean {
   const profile = detail?.admittedProfile;
@@ -959,7 +968,7 @@ let demandArchived = false;
             : ticketDetails.finalizationGate === 'native_recheck_required'
               ? 'Manual decision possible only after native authorization recheck.'
               : 'No finalization decision pending.') + '</dd></dl>' +
-        (ticketDetails.scopedCreation ? '<section role="region" aria-label="Scoped file creation"><h5>Scoped new-file authority</h5><p><code>' + safe(ticketDetails.scopedCreation.path) + '</code> · ' + safe(ticketDetails.scopedCreation.state) + '</p>' + (ticketDetails.scopedCreation.sha256 ? '<p>Reserved content SHA-256: <code>' + safe(ticketDetails.scopedCreation.sha256) + '</code></p>' : '') + (ticketDetails.scopedCreation.test ? '<p>Required native test: <code>' + safe(ticketDetails.scopedCreation.test.command) + '</code> · ' + safe(ticketDetails.scopedCreation.test.state) + (ticketDetails.scopedCreation.test.exitCode != null ? ' · exit ' + safe(String(ticketDetails.scopedCreation.test.exitCode)) : '') + '</p>' : '') + '<p>Single use; an uncertain effect is never replayed. An applied receipt, matching file bytes and any required native test proof must be verified before acceptance.</p></section>' : '') +
+        (ticketDetails.scopedCreation ? '<section role="region" aria-label="Scoped file creation"><h5>Scoped new-file authority</h5><p><code>' + safe(ticketDetails.scopedCreation.path) + '</code> · ' + safe(ticketDetails.scopedCreation.state) + '</p>' + (ticketDetails.scopedCreation.sha256 ? '<p>Reserved content SHA-256: <code>' + safe(ticketDetails.scopedCreation.sha256) + '</code></p>' : '') + (ticketDetails.scopedCreation.currentFileObservation ? '<p>Current filesystem observation (read-only): ' + safe(scopedFileObservationLabel(ticketDetails.scopedCreation.currentFileObservation)) + '</p><p>This observation does not establish who created the file, settle an uncertain receipt or authorize replay.</p>' : '') + (ticketDetails.scopedCreation.test ? '<p>Required native test: <code>' + safe(ticketDetails.scopedCreation.test.command) + '</code> · ' + safe(ticketDetails.scopedCreation.test.state) + (ticketDetails.scopedCreation.test.exitCode != null ? ' · exit ' + safe(String(ticketDetails.scopedCreation.test.exitCode)) : '') + '</p>' : '') + '<p>Single use; an uncertain effect is never replayed. An applied receipt, matching file bytes and any required native test proof must be verified before acceptance.</p></section>' : '') +
         '<section role="region" aria-label="Demand usage"><h5>Demand usage</h5>' +
         '<p>Observed provider log tokens and public API-rate estimates; missing logs or prices remain unknown.</p>' +
         '<button type="button" data-sa-load-demand-usage>Load observed usage</button>' +

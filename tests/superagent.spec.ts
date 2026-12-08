@@ -3203,6 +3203,41 @@ test('manual Demand preserves native blocked-Ticket staging without granting wri
   expect(calls.filter(name=>name==='superagent_submit')).toHaveLength(1);
 });
 
+test('uncertain scoped file observation is evidence, not settlement or replay authority', async ({page}) => {
+  await page.route('**/__superagent_scoped_observation__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_scoped_observation__');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');host.id='sa-scoped-observation';document.body.appendChild(host);
+    const calls:string[]=[];
+    (window as unknown as {scopedObservationCalls:string[]}).scopedObservationCalls=calls;
+    const ticket={id:'ticket',orchestrationId:'team',objective:'Inspect uncertain file',state:'stopped',revision:3,evidence:null};
+    mountSuperagent(host,async command=>{
+      calls.push(command);
+      if(command==='bots_list') return [{id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [{id:'team',name:'Recovery team',coordinatorBotId:'lead',workerBotId:'worker',enabled:false,policyRevision:2}] as never;
+      if(command==='superagent_tickets') return [ticket] as never;
+      if(command==='superagent_source_thread_links') return [] as never;
+      if(command==='superagent_snapshot') return {ticket,mandate:{actor:'operator',authorizationId:'manual',policyRevision:2,projectId:'project',expiresAt:1800000000000,revoked:true,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[],finalizationGate:'effects_unresolved',unresolvedExternalEffects:1,
+        scopedCreation:{path:'src/new.txt',state:'uncertain',sha256:'a'.repeat(64),currentFileObservation:'matching_bytes'}} as never;
+      throw Error('Unexpected native command: '+command);
+    });
+  });
+  const host=page.locator('#sa-scoped-observation');
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  const region=host.getByRole('region',{name:'Scoped file creation'});
+  await expect(region).toContainText('uncertain');
+  await expect(region).toContainText('Matches reserved content digest.');
+  await expect(region).toContainText('does not establish who created the file');
+  await expect(host.locator('[data-sa-accept]')).toHaveCount(0);
+  expect((await page.evaluate(()=>(window as unknown as {scopedObservationCalls:string[]}).scopedObservationCalls))
+    .every(command=>['bots_list','superagent_list','superagent_tickets','superagent_source_thread_links','superagent_snapshot'].includes(command))).toBe(true);
+});
+
 test('native-backed attempt inspector shows recorded sessions and run budgets without granting effects', async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {

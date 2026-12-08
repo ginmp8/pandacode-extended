@@ -274,7 +274,8 @@ jobs:
           $tests = @(
             'workspace::scoped_create::tests::pinned_creation_is_no_clobber_and_rejects_replaced_parent',
             'superagent::tests::scoped_creation_continues_once_and_records_real_file_bytes',
-            'superagent::tests::scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code'
+            'superagent::tests::scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code',
+            'superagent::scoped_write::tests::uncertain_scoped_creation_reports_current_bytes_without_settling'
           )
           $available = cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --list
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

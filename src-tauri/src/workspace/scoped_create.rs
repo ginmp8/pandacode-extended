@@ -34,7 +34,7 @@ pub(crate) fn inspect(root: &Path, path: &str, must_be_absent: bool) -> Result<S
     scoped_write_parts(path)?;
     #[cfg(windows)]
     {
-        let target = resolve_scoped_write_target(root, path)?;
+        let target = resolve_scoped_write_target(root, path, true, None)?;
         if must_be_absent && target.existing.is_some() {
             return Err("Only a new file may be authorized; replacement denied.".into());
         }
@@ -54,7 +54,7 @@ pub(crate) fn create(root: &Path, path: &str, anchor: &str, content: &str) -> Re
     }
     #[cfg(windows)]
     {
-        let target = resolve_scoped_write_target(root, path)?;
+        let target = resolve_scoped_write_target(root, path, true, None)?;
         if target.anchor != anchor || target.existing.is_some() {
             return Err("Authorized checkout or destination changed; creation denied.".into());
         }
@@ -67,11 +67,33 @@ pub(crate) fn create(root: &Path, path: &str, anchor: &str, content: &str) -> Re
     }
 }
 
+/// Current bytes only; never proves who installed them or settles a receipt.
+pub(crate) fn observe(root: &Path, path: &str, anchor: &str, digest: &str) -> Result<&'static str, String> {
+    scoped_write_parts(path)?;
+    #[cfg(windows)]
+    {
+        let target = resolve_scoped_write_target(root, path, false, Some(anchor))?;
+        if target.anchor != anchor { return Ok("anchor_changed"); }
+        let Some(file) = target.existing else { return Ok("missing"); };
+        let mut bytes = Vec::new();
+        file.take((MAX_CONTENT_BYTES + 1) as u64).read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(if bytes.len() <= MAX_CONTENT_BYTES && format!("{:x}", Sha256::digest(&bytes)) == digest {
+            "matching_bytes"
+        } else { "different_bytes" })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, anchor, digest);
+        Err("Scoped filesystem observation is unsupported on this platform.".into())
+    }
+}
+
 pub(crate) fn matches(root: &Path, path: &str, anchor: &str, digest: &str) -> Result<bool, String> {
     scoped_write_parts(path)?;
     #[cfg(windows)]
     {
-        let target = resolve_scoped_write_target(root, path)?;
+        let target = resolve_scoped_write_target(root, path, true, None)?;
         if target.anchor != anchor { return Ok(false); }
         let Some(file) = target.existing else { return Ok(false); };
         let mut bytes = Vec::new();
@@ -270,7 +292,7 @@ fn windows_directory_child(
 }
 
 #[cfg(windows)]
-fn resolve_scoped_write_target(root: &Path, value: &str) -> Result<ScopedWriteTarget, String> {
+fn resolve_scoped_write_target(root: &Path, value: &str, write_access: bool, expected_anchor: Option<&str>) -> Result<ScopedWriteTarget, String> {
     use std::{
         ffi::OsStr,
         os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle}},
@@ -328,7 +350,7 @@ fn resolve_scoped_write_target(root: &Path, value: &str) -> Result<ScopedWriteTa
     let root_handle = unsafe {
         CreateFileW(
             PCWSTR(volume_root_wide.as_ptr()),
-            0x80 | 0x20 | if project_names.is_empty() && parent_parts.is_empty() { 0x2 } else { 0 }, // FILE_READ_ATTRIBUTES | FILE_TRAVERSE; FILE_ADD_FILE only for a drive-root target
+            0x80 | 0x20 | if write_access && project_names.is_empty() && parent_parts.is_empty() { 0x2 } else { 0 }, // FILE_READ_ATTRIBUTES | FILE_TRAVERSE; FILE_ADD_FILE only for a drive-root target
             FILE_SHARE_MODE(0x3), // read/write sharing, deliberately no delete sharing
             None,
             OPEN_EXISTING,
@@ -347,12 +369,12 @@ fn resolve_scoped_write_target(root: &Path, value: &str) -> Result<ScopedWriteTa
     let mut directories = vec![root_directory];
 
     for (index, name) in project_names.iter().enumerate() {
-        let add_file = parent_parts.is_empty() && index + 1 == project_names.len();
+        let add_file = write_access && parent_parts.is_empty() && index + 1 == project_names.len();
         let child = windows_directory_child(directories.last().unwrap(), name, add_file)?;
         directories.push(child);
     }
     for (index, part) in parent_parts.iter().enumerate() {
-        let add_file = index + 1 == parent_parts.len();
+        let add_file = write_access && index + 1 == parent_parts.len();
         let child = windows_directory_child(directories.last().unwrap(), OsStr::new(part), add_file)?;
         directories.push(child);
     }
@@ -360,6 +382,10 @@ fn resolve_scoped_write_target(root: &Path, value: &str) -> Result<ScopedWriteTa
     let anchor = format!("{}:{}", directory_identity(&directories[project_names.len()])?, directory_identity(directories.last().unwrap())?);
     let name = OsStr::new(parts.last().ok_or("Invalid scoped write path")?)
         .encode_wide().collect::<Vec<_>>();
+    // A read-only observation never opens a leaf in a substituted parent.
+    if expected_anchor.is_some_and(|expected| expected != anchor) {
+        return Ok(ScopedWriteTarget { directories, name, anchor, existing: None });
+    }
     let existing = nt_open_relative(
         HANDLE(directories.last().unwrap().as_raw_handle()),
         OsStr::new(parts.last().unwrap()),
@@ -524,12 +550,17 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let path = "src/new.txt";
         let anchor = inspect(&root, path, true).unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"first"));
+        assert_eq!(observe(&root, path, &anchor, &digest).unwrap(), "missing");
         create(&root, path, &anchor, "first").unwrap();
+        assert_eq!(observe(&root, path, &anchor, &digest).unwrap(), "matching_bytes");
+        assert_eq!(observe(&root, path, &anchor, &format!("{:x}", Sha256::digest(b"other"))).unwrap(), "different_bytes");
         assert!(create(&root, path, &anchor, "second").is_err());
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "first");
         assert!(matches(&root, path, &anchor, &format!("{:x}", Sha256::digest(b"first"))).unwrap());
         fs::rename(root.join("src"), root.join("old")).unwrap();
         fs::create_dir(root.join("src")).unwrap();
+        assert_eq!(observe(&root, path, &anchor, &digest).unwrap(), "anchor_changed");
         assert!(create(&root, path, &anchor, "wrong checkout").is_err());
         assert!(!root.join(path).exists());
         fs::remove_dir_all(root).unwrap();

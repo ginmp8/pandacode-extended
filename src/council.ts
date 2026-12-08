@@ -170,11 +170,20 @@ export function setCouncilForNewThreads(on: boolean): void {
   try { localStorage.setItem(COUNCIL_KEY, JSON.stringify({ ...savedDefaults(), newThreads: on })); } catch { /* Kept for this window only. */ }
 }
 
+/** Presentation only: match the native required-lens threshold for this cycle. */
+export function seatReviewTarget(team: Pick<TeamSnapshot, 'config' | 'councilSince' | 'councilStatus'>, seat: Pick<CouncilSeatWorker, 'council' | 'createdAt'>): number | undefined {
+  const config = team.config.council, rootTarget = team.councilStatus?.target ?? config?.target;
+  if (!config || seat.createdAt < (team.councilSince ?? 0)) return rootTarget;
+  const normalize = (lens: string) => lens.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase();
+  const criterion = config.criteria?.find(item => item.required && normalize(item.lens) === normalize(seat.council.lens));
+  return criterion ? Math.max(config.target, rootTarget ?? config.target, criterion.target) : rootTarget;
+}
+
 /** A reviewer row's verdict, one vocabulary for the card, the thread's rows and the Workers list: at target in the success
- *  tone; below it, the warning only on its round's lowest seat once that round is complete (others, and an open round's
+ *  tone; below it, a warning on the completed round's lowest seat or a stricter required lens (other seats, and an open round's
  *  lowest, stay neutral). The target is native's (`councilStatus.target`) when it has one. */
 export function seatVerdict(team: Pick<TeamSnapshot, 'workers' | 'config' | 'councilSince' | 'councilStatus'>, seat: Pick<CouncilSeatWorker, 'council' | 'createdAt'>): { text: string; tone: '' | 'at' | 'below' } | null {
-  const score = seatScore(seat), target = team.councilStatus?.target ?? team.config.council?.target;
+  const score = seatScore(seat), target = seatReviewTarget(team, seat);
   if (score === null) return null;
   const verdict = scoreVerdict(score, target);
   if (verdict.tone !== 'below') return verdict;
@@ -182,5 +191,7 @@ export function seatVerdict(team: Pick<TeamSnapshot, 'workers' | 'config' | 'cou
   const peers = team.workers.filter(worker => worker.council?.round === seat.council.round && (worker.createdAt >= since) === current);
   const lowest = Math.min(...peers.map(worker => seatScore(worker as CouncilSeatWorker)).filter((value): value is number => value !== null));
   const status = team.councilStatus, open = current && (status?.state === 'reviewing' || status?.state === 'dispatch') && status.round === seat.council.round;
-  return { ...verdict, tone: score === lowest && !open ? 'below' : '' };
+  const rootTarget = team.councilStatus?.target ?? team.config.council?.target;
+  const stricter = target !== undefined && rootTarget !== undefined && target > rootTarget;
+  return { ...verdict, tone: !open && (score === lowest || stricter) ? 'below' : '' };
 }

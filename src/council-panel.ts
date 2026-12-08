@@ -5,7 +5,7 @@ import { teamActive, type CouncilConfig, type CouncilNestedReviewer, type TeamSn
 import type { ProviderId } from './types';
 import { createCouncilCriteriaEditor } from './council-criteria-editor';
 import { createCouncilInspector } from './council-inspector';
-import { COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilAcceptanceArgs, councilAcceptanceNeedsRevision, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
+import { COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilAcceptanceArgs, councilAcceptanceNeedsRevision, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatReviewTarget, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
 
 /* Council in the composer: the tray's settings button and panel, and one compact strip inside the prompt box (its state,
  * the reviewers on demand, and what to do next). The Agents flyout shows the same state line and rows. */
@@ -210,7 +210,7 @@ export function createCouncil(host: CouncilHost) {
     const before = heard?.sessionId === sessionId && heard.text ? heard : undefined;
     heard = { sessionId, text, scored: new Set(scored.map(seat => seat.id)) };
     if (!before || !progress) return;
-    const news = scored.filter(seat => !before.scored.has(seat.id)).map(seat => `${seat.council.lens.trim() || seat.name} scored ${outOfTen(seatScore(seat)!, progress.status.target)}`);
+    const news = scored.filter(seat => !before.scored.has(seat.id)).map(seat => `${seat.council.lens.trim() || seat.name} scored ${outOfTen(seatScore(seat)!, seatReviewTarget(team!, seat) ?? progress.status.target)}`);
     if (text !== before.text) {
       // A new state ends what the strip's last action said (a sent Keep fixing waits for native to leave asking).
       if (!(actions.get(sessionId)?.sent && native!.councilStatus?.state === 'asking')) actions.delete(sessionId);
@@ -971,8 +971,9 @@ function rowsHtml(progress: CouncilProgress, team: TeamSnapshot): string {
   const { state, status } = progress, ended = settled(state) || finishedBelow(progress, team);
   const firsts = ended ? new Map(firstAndFinal(progress.rounds).map(({ lens, first }) => [lens, first])) : null;
   return round.seats.map(seat => {
-    const lens = seat.council.lens.trim() || seat.name, lowest = seatScore(seat) !== null && seatScore(seat) === round.lowest && !provisional(progress, round);
-    const reviewerLabel = seat.reviewerBinding?.reviewerBotId ? `${seat.name} · ${lens}` : lens;
+    const lens = seat.council.lens.trim() || seat.name, score = seatScore(seat), target = seatReviewTarget(team, seat) ?? status.target;
+    const lowest = score !== null && (score === round.lowest || (target > status.target && score < target)) && !provisional(progress, round);
+    const reviewerLabel = (seat.reviewerBinding?.reviewerBotId ? `${seat.name} · ${lens}` : lens) + (target > status.target ? ` · target ${formatScore(target)}` : '');
     const skillReceipt = seat.reviewerBinding?.snapshot?.skills;
     const supplied = skillReceipt?.pins ?? [], skipped = skillReceipt?.skipped ?? [];
     const observed = seat.reviewerBinding?.skillEvidence ?? {};
@@ -989,7 +990,7 @@ function rowsHtml(progress: CouncilProgress, team: TeamSnapshot): string {
       ...skipped.map(skill => `${skill.id}: skipped (${skill.reason})`),
     ];
     const skillNote = skillSummary.length ? `<small class="council-row-skills" title="${escape(skillSummary.join('; '))}">${escape(`Skills: ${supplied.length} supplied, ${skipped.length} skipped`)}${skipped.length ? ` · ${escape(skipped.map(skill => `${skill.id}: ${skill.reason}`).join('; '))}` : ''}</small>` : '';
-    const s = seatStatus(seat, status.target, teamActive(team), () => false, firsts?.get(lens), { lowest, accepted: state === 'accepted' });
+    const s = seatStatus(seat, target, teamActive(team), () => false, firsts?.get(lens), { lowest, accepted: state === 'accepted' });
     return `<button type="button" class="council-row" data-id="${escape(seat.id)}" data-action="open-team-worker" data-worker-id="${escape(seat.id)}" aria-label="${escape(`${reviewerLabel}${skillSummary.length ? `; ${skillSummary.join('; ')}` : ''}: ${s.spoken}. Open reviewer`)}"><span class="council-row-mark"${s.tone ? ` data-state-tone="${s.tone}"` : ''}>${s.mark}</span><span class="council-row-lens">${escape(reviewerLabel)}${skillNote}</span><span class="council-row-score"${s.scored ? ` data-scored="${formatScore(seatScore(seat)!)}"` : ''}>${s.html}</span></button>`;
   }).join('');
 }

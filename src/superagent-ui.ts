@@ -378,7 +378,20 @@ let demandArchived = false;
   let memberActivityCounts: Pick<MemberActivityPage, 'assignmentCount' | 'demandCount' | 'attentionDemandCount'> | null = null;
   let memberActivityHasMore = false, memberActivityCursor: MemberActivityCursor | null = null;
   let memberActivityDemandFilter = '', memberActivityAttentionOnly = false;
+  type AttemptActivityAnchor = NativeAssignmentChatRoute & {ticketRevision:number;attempt:number};
+  let memberActivityAttempt: AttemptActivityAnchor | null = null;
+  const memberActivityAnchorCurrent = (anchor: AttemptActivityAnchor): boolean => {
+    const matches = ticketDetails?.assignments.filter(item => item.id === anchor.assignmentId);
+    return workspaceView === 'runs' && selected === anchor.teamId &&
+      inspectedTicket === anchor.ticketId && inspectedAssignmentId === anchor.assignmentId &&
+      ticketDetails?.ticket.id === anchor.ticketId &&
+      ticketDetails.ticket.orchestrationId === anchor.teamId &&
+      ticketDetails.ticket.revision === anchor.ticketRevision &&
+      matches?.length === 1 && matches[0].botId === anchor.botId &&
+      matches[0].sessionId === anchor.sessionId && matches[0].attempt === anchor.attempt;
+  };
   const clearMemberActivity = () => {
+    memberActivityAttempt = null;
     memberActivityTeamId = ''; memberActivityBotId = '';
     memberActivityItems = []; memberActivityCounts = null;
     memberActivityHasMore = false; memberActivityCursor = null;
@@ -627,6 +640,7 @@ let demandArchived = false;
 
   function render(): void {
     if (!host.isConnected) return;
+    if (memberActivityAttempt && !memberActivityAnchorCurrent(memberActivityAttempt)) clearMemberActivity();
     const nativeCount = (n: number | undefined, label: string): string =>
       typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n + ' ' + label : label + ' unavailable';
     const roleSummary = (item:Config): string =>
@@ -877,6 +891,8 @@ let demandArchived = false;
         (openAssignmentChat
           ? ' <button type="button" data-sa-open-assignment-chat="' + safe(attempt.id) +
             '">Open native chat</button>' : ' · Native chat navigation unavailable') +
+        ' <button type="button" data-sa-attempt-member-activity="' + safe(attempt.id) +
+        '">View Team activity for this attempt</button>' +
         '</dd>' +
         '<dt>Current Ticket assignment</dt><dd>' +
         (insight ? (insight.currentAssignment ? 'Yes' : 'No') : 'Unavailable') + '</dd>' +
@@ -1588,10 +1604,13 @@ let demandArchived = false;
           '<div class="sa-actions"><button type="submit" class="primary-button">Submit rejection</button>' +
           '<button type="button" data-sa-reject-cancel>Cancel</button></div></form>' : '') +
         details + '</section>' : '';
-    const memberActivityView = chosen && effectiveTeam &&
+    const memberActivityView = chosen &&
       memberActivityTeamId === chosen.id && memberActivityBotId &&
-      effectiveTeam.members.some(member => member.botId === memberActivityBotId)
-      ? '<section class="sa-pane" role="region" aria-label="Team member activity">' +
+      (memberActivityAttempt ? memberActivityAnchorCurrent(memberActivityAttempt) :
+        workspaceView === 'teams' && effectiveTeam?.orchestrationId === chosen.id &&
+        effectiveTeam.policyRevision === chosen.policyRevision &&
+        effectiveTeam.members.some(member => member.botId === memberActivityBotId))
+      ? '<section class="sa-pane" role="region" aria-label="Team member activity" tabindex="-1">' +
         '<h5>Team activity: ' + safe(botName(memberActivityBotId)) + '</h5>' +
         '<p>Actual native Assignment history for this Team only. A recorded result is not verified delivery or Council approval.</p>' +
         '<p class="sa-member-summary" role="status">' +
@@ -1962,7 +1981,7 @@ let demandArchived = false;
             ? ' disabled' : '') + '>Create disabled preset</button></form></section>' + overview + teamRoles
         : '') +
       (workspaceView === 'runs' ? globalDemands + (active ||
-        '<section class="sa-pane"><p>Select a Team from the directory to assign and inspect native Tickets.</p></section>') : '') +
+        '<section class="sa-pane"><p>Select a Team from the directory to assign and inspect native Tickets.</p></section>') + memberActivityView : '') +
       (workspaceView === 'review' ? reviewPanel : '') +
       (workspaceView === 'sources' ? (chosen ? '<section class="sa-pane">' + sourcePanel + '</section>'
         : '<section class="sa-pane"><p>Select a Team to configure its Off/Observe GitHub sources.</p></section>') : '') +
@@ -4001,6 +4020,47 @@ let demandArchived = false;
       inspectedAssignmentId = assignmentId;
       render();
       host.querySelector<HTMLElement>('.sa-assignment-inspector')?.focus({preventScroll:true});
+      return;
+    }
+    if (target.dataset.saAttemptMemberActivity) {
+      const snapshot = ticketDetails;
+      const assignment = snapshot?.assignments.find(item =>
+        item.id === target.dataset.saAttemptMemberActivity);
+      if (busy || loading || !snapshot || !assignment || !assignment.botId || !assignment.sessionId) return;
+      const anchor: AttemptActivityAnchor = {
+        teamId: snapshot.ticket.orchestrationId, ticketId: snapshot.ticket.id,
+        ticketRevision: snapshot.ticket.revision, assignmentId: assignment.id,
+        botId: assignment.botId, sessionId: assignment.sessionId, attempt: assignment.attempt,
+      };
+      if (!memberActivityAnchorCurrent(anchor)) return;
+      const generation = nativeSnapshotGeneration;
+      clearMemberActivity();
+      void work(async () => {
+        // Native history supports removed members as well as the current roster.
+        // Query the exact original Team, bot and Demand, never ambient bot history.
+        const page = await fetchMemberActivity(anchor.teamId, anchor.botId, undefined, anchor.ticketId);
+        if (generation !== nativeSnapshotGeneration || !memberActivityAnchorCurrent(anchor)) return;
+        const matching = page.items.find(item => item.assignmentId === anchor.assignmentId);
+        // An old attempt may be on a later page; do not substitute another
+        // session when the selected assignment is present or history is complete.
+        if ((matching && (matching.sessionId !== anchor.sessionId || matching.attempt !== anchor.attempt)) ||
+            (!matching && !page.hasMore)) {
+          throw new Error('Native attempt activity no longer matches the selected Assignment.');
+        }
+        memberActivityAttempt = anchor;
+        memberActivityTeamId = anchor.teamId; memberActivityBotId = anchor.botId;
+        memberActivityDemandFilter = anchor.ticketId;
+        memberActivityItems = page.items;
+        memberActivityCounts = {
+          assignmentCount: page.assignmentCount, demandCount: page.demandCount,
+          attentionDemandCount: page.attentionDemandCount,
+        };
+        memberActivityHasMore = page.hasMore; memberActivityCursor = page.nextCursor;
+      }).then(() => {
+        if (memberActivityAttempt === anchor && memberActivityAnchorCurrent(anchor)) {
+          host.querySelector<HTMLElement>('[aria-label="Team member activity"]')?.focus();
+        }
+      });
       return;
     }
     if (target.dataset.saOpenAssignmentChat) {

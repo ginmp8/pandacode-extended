@@ -4381,6 +4381,9 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
     const seen: {command:string;args?:Record<string,unknown>}[]=[];
     const routes: unknown[]=[];
     let staleChatLink = false, failNextDirectoryRead = false, holdEffectiveRead = false;
+    let remapAttemptActivity = false;
+    (window as unknown as {saRemapAttemptActivity:()=>void}).saRemapAttemptActivity =
+      () => { remapAttemptActivity = true; };
     let memberAttentionResolved = false;
     (window as unknown as {saResolveMemberAttention:()=>void}).saResolveMemberAttention =
       () => { memberAttentionResolved = true; };
@@ -4443,7 +4446,7 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
         if (args?.demandId==='ticket-old') return {
           orchestrationId:'team',botId:'worker',items:[{
             assignmentId:'a-old',ticketId:'ticket-old',orchestrationId:'team',
-            botId:'worker',sessionId:'real-session',role:'worker',attempt:1,
+            botId:'worker',sessionId:remapAttemptActivity?'remapped-session':'real-session',role:'worker',attempt:1,
             assignmentState:'finished',ticketState:'waiting_approval',createdAt:499,updatedAt:499,
             hasResult:true,chatAvailable:true
           }],assignmentCount:1,demandCount:1,attentionDemandCount:0,
@@ -4782,10 +4785,33 @@ for (const archived of [false,true]) test(`historical member Activity opens ${ar
   if (archived) await expect(host.getByRole('button',{name:'Restore Demand',exact:true})).toBeVisible();
   await expect(host.getByRole('button',{name:'Inspect attempt 1',exact:true}))
     .toHaveAttribute('aria-expanded','true');
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  await inspector.getByRole('button',{name:'View Team activity for this attempt'}).click();
+  const activity=host.getByRole('region',{name:'Team member activity'});
+  await expect(activity).toContainText('Showing Demand ticket-old');
+  await expect(activity.getByRole('button',{name:'Open demand for assignment a-new'})).toHaveCount(0);
+  await expect(activity.getByRole('button',{name:'Open chat for assignment a-old'})).toBeVisible();
+  await expect(activity).toBeFocused();
+  await activity.getByRole('button',{name:'Open chat for assignment a-old'}).click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as unknown as {saMemberActivityEvidence:()=>{routes:unknown[]}}).saMemberActivityEvidence().routes
+  )).toEqual([{teamId:'team',ticketId:'ticket-old',assignmentId:'a-old',botId:'worker',sessionId:'real-session'}]);
+  await activity.getByRole('button',{name:'Open demand for assignment a-old'}).click();
+  await expect(activity).toHaveCount(0);
+  await expect(inspector).toContainText('real-session');
+  await expect(host.getByRole('combobox',{name:'Filter Demands by Visibility'}))
+    .toHaveValue(archived?'archived':'active');
+  await page.evaluate(() => (window as unknown as {saRemapAttemptActivity:()=>void}).saRemapAttemptActivity());
+  await inspector.getByRole('button',{name:'View Team activity for this attempt'}).click();
+  await expect(host.getByText('Native attempt activity no longer matches the selected Assignment.',{exact:true})).toBeVisible();
+  await expect(activity).toHaveCount(0);
   const finalEvidence=await page.evaluate(() =>
     (window as unknown as {saMemberActivityEvidence:()=>{
       seen:Array<{command:string;args?:Record<string,unknown>}>;routes:unknown[]
     }}).saMemberActivityEvidence());
+  expect(finalEvidence.seen.some(call=>call.command==='superagent_member_activity_page' &&
+    call.args?.orchestrationId==='team' && call.args?.botId==='worker' &&
+    call.args?.demandId==='ticket-old')).toBe(true);
   expect(finalEvidence.seen.some(call=>call.command==='superagent_all_demands' &&
     (call.args?.query as {orchestrationId?:string} | undefined)?.orchestrationId==='team' &&
     Boolean((call.args?.query as {archived?:boolean} | undefined)?.archived)===archived)).toBe(true);

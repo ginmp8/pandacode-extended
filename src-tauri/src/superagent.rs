@@ -6435,6 +6435,27 @@ fn stop_with_origin(
          WHERE ticket_id=?1 AND state='running'",
         params![ticket_id,now],
     ).map_err(|e| e.to_string())?;
+    // Stop terminates the whole Demand, not merely its active Assignment.
+    // Preserve attempted/accepted WorkItems and earlier cancellation receipts;
+    // only never-dispatched plans receive a native cancellation receipt.
+    // Use the same transaction and one Ticket revision as mandate revocation.
+    let cancelled_plans = tx.execute(
+        "INSERT INTO sa_work_item_cancellations(item_id,ticket_id,request_key,cancelled_at)
+         SELECT w.id,w.ticket_id,'stop.' || lower(hex(randomblob(16))),?2
+         FROM sa_work_items w
+         WHERE w.ticket_id=?1
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_cancellations c WHERE c.item_id=w.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_attempts a WHERE a.item_id=w.id)
+           AND NOT EXISTS(SELECT 1 FROM sa_work_item_acceptances v WHERE v.item_id=w.id)",
+        params![ticket_id,now],
+    ).map_err(|e| e.to_string())?;
+    if cancelled_plans > 0 {
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'work_items_cancelled_on_stop',?2,?3)",
+            params![ticket_id,format!("Cancelled {cancelled_plans} unattempted WorkItems with the Demand; prior attempts preserved"),now],
+        ).map_err(|e| e.to_string())?;
+    }
     // Revoking a Ticket cannot prove an in-flight provider effect failed.
     // Preserve its identity and require explicit remote reconciliation.
     tx.execute(
@@ -9515,6 +9536,85 @@ mod tests {
         assert!(!context.contains(&item.id));
         assert_eq!(assignments(&store, &ticket.id, 100).unwrap().len(), 1);
         assert!(headless_dispatch::next_pending(&store).unwrap().is_none());
+    }
+
+
+    #[test]
+    fn stopping_demand_cancels_unattempted_work_items_without_rewriting_attempts() {
+        for accepted in [false, true] {
+            let mut store = fixture();
+            let cfg = enabled(&store);
+            let (ticket, started) = admit_role(
+                &mut store, &cfg.id, "Stop reviewed plan", "stop-work-items", false, true,
+            ).unwrap();
+            assert!(started);
+            let id = &ticket.id;
+            let coordinator = assignment_session(&store,id).unwrap().unwrap();
+            assert!(on_run_finished(&store,&coordinator,true,"Coordinator evidence").unwrap());
+            let prior = work_items::plan(&store,id,get_ticket(&store,id).unwrap().revision,
+                "prior","Previously cancelled plan",None).unwrap();
+            let prior = work_items::cancel(&store,id,get_ticket(&store,id).unwrap().revision,
+                &prior.id,"prior-cancellation").unwrap();
+            let root = work_items::plan(&store,id,get_ticket(&store,id).unwrap().revision,
+                "root","Inspect root",None).unwrap();
+            let child = work_items::plan(&store,id,get_ticket(&store,id).unwrap().revision,
+                "child","Inspect child",Some(&root.id)).unwrap();
+            let (other, launched) = admit_role_with_staging(
+                &mut store,&cfg.id,"Independent Demand","stop-work-items-other",false,false,true,
+            ).unwrap();
+            assert!(!launched);
+            let foreign = work_items::plan(&store,&other.id,other.revision,
+                "foreign","Independent plan",None).unwrap();
+            let (running,_,_,packet) = prepare_coordinated_worker(&mut store,id,false).unwrap();
+            assert!(packet.contains(&root.id));
+            let session = assignment_session(&store,id).unwrap().unwrap();
+            if accepted {
+                assert!(on_run_finished(&store,&session,true,"Root evidence").unwrap());
+                let waiting = get_ticket(&store,id).unwrap();
+                assert_eq!(accept(&store,id,waiting.revision).unwrap().state,"queued");
+            }
+            let before = get_ticket(&store,id).unwrap();
+            assert!(stop_with_expected_revision(&store,id,Some(before.revision+1)).is_err());
+            store.db.execute_batch(
+                "CREATE TRIGGER deny_stop_work_item_audit BEFORE INSERT ON sa_audit
+                 WHEN NEW.kind='work_items_cancelled_on_stop'
+                 BEGIN SELECT RAISE(ABORT,'test cancellation audit failure'); END;"
+            ).unwrap();
+            assert!(stop_with_expected_revision(&store,id,Some(before.revision)).is_err());
+            assert_eq!(get_ticket(&store,id).unwrap().revision,before.revision);
+            assert_eq!(get_ticket(&store,id).unwrap().state,before.state);
+            assert!(!mandate(&store,id).unwrap().revoked);
+            assert!(work_items::list(&store,id,100).unwrap().0.iter().any(|w|
+                w.id==child.id && w.state=="planned" && w.cancelled_at.is_none()));
+            store.db.execute_batch("DROP TRIGGER deny_stop_work_item_audit;").unwrap();
+
+            let (stopped,_) = stop_with_expected_revision(&store,id,Some(before.revision)).unwrap();
+            assert_eq!(stopped.state,"stopped");
+            assert_eq!(stopped.revision,before.revision+1);
+            assert!(mandate(&store,id).unwrap().revoked);
+            assert!(!on_run_finished(&store,&session,true,"Late result").unwrap());
+            assert!(stop_with_expected_revision(&store,id,Some(stopped.revision)).is_err());
+            let reopened = Store::open_read_only(&store.path).unwrap();
+            let snapshot = ticket_snapshot(&reopened,id,100).unwrap();
+            let items = &snapshot.work_items;
+            let attempted = items.iter().find(|w|w.id==root.id).unwrap();
+            assert_eq!(attempted.assignment_id,running.active_assignment_id);
+            assert_eq!(attempted.state,if accepted {"accepted"} else {"planned"});
+            assert_eq!(attempted.assignment_state.as_deref(),Some(if accepted {"finished"} else {"stopped"}));
+            assert!(attempted.cancelled_at.is_none());
+            let cancelled = items.iter().find(|w|w.id==child.id).unwrap();
+            assert_eq!(cancelled.state,"cancelled");
+            assert!(cancelled.assignment_id.is_none());
+            assert!(cancelled.cancelled_at.is_some_and(|at|at>0));
+            assert_eq!(items.iter().find(|w|w.id==prior.id).unwrap().cancelled_at,prior.cancelled_at);
+            assert!(snapshot.timeline.iter().any(|event|
+                event.key==format!("work-item:~cancel:{}",child.id) && Some(event.at)==cancelled.cancelled_at));
+            assert_eq!(snapshot.activity.iter().filter(|event|
+                event.kind=="work_items_cancelled_on_stop").count(),1);
+            assert_eq!(work_items::list(&reopened,&other.id,100).unwrap().0[0].id,foreign.id);
+            assert_eq!(work_items::list(&reopened,&other.id,100).unwrap().0[0].state,"planned");
+            assert!(!mandate(&reopened,&other.id).unwrap().revoked);
+        }
     }
 
     #[test]

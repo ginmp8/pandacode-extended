@@ -4381,6 +4381,9 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
     const seen: {command:string;args?:Record<string,unknown>}[]=[];
     const routes: unknown[]=[];
     let staleChatLink = false, failNextDirectoryRead = false, holdEffectiveRead = false;
+    let memberAttentionResolved = false;
+    (window as unknown as {saResolveMemberAttention:()=>void}).saResolveMemberAttention =
+      () => { memberAttentionResolved = true; };
     let releaseEffectiveRead: (()=>void)|undefined;
     (window as unknown as {saRejectChatLink:()=>void}).saRejectChatLink = () => { staleChatLink = true; };
     (window as unknown as {saMemberActivityEvidence:()=>unknown}).saMemberActivityEvidence=
@@ -4423,6 +4426,20 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
       }
       if (command==='superagent_member_activity_page') {
         if (args?.orchestrationId!=='team') throw Error('wrong Team requested');
+        if (args?.attentionOnly===true && args?.botId==='worker') {
+          const matches=!memberAttentionResolved && args?.demandId!=='ticket-old';
+          return {
+            orchestrationId:'team',botId:'worker',attentionOnly:true,
+            items:matches && !args?.before ? [{
+              assignmentId:'a-new',ticketId:'ticket-new',orchestrationId:'team',
+              botId:'worker',sessionId:'missing-session',role:'worker',attempt:2,
+              assignmentState:'finished',ticketState:'blocked',createdAt:500,updatedAt:501,
+              hasResult:false,chatAvailable:false
+            }] : [],
+            assignmentCount:matches?1:0,demandCount:matches?1:0,attentionDemandCount:matches?1:0,
+            hasMore:false,nextCursor:null
+          } as never;
+        }
         if (args?.demandId==='ticket-old') return {
           orchestrationId:'team',botId:'worker',items:[{
             assignmentId:'a-old',ticketId:'ticket-old',orchestrationId:'team',
@@ -4445,9 +4462,9 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
           orchestrationId:'team',botId:'worker',items:[{
             assignmentId:'a-new',ticketId:'ticket-new',orchestrationId:'team',
             botId:'worker',sessionId:'missing-session',role:'worker',attempt:2,
-            assignmentState:'finished',ticketState:'blocked',createdAt:500,updatedAt:501,
+            assignmentState:'finished',ticketState:memberAttentionResolved?'completed':'blocked',createdAt:500,updatedAt:501,
             hasResult:false,chatAvailable:false
-          }],assignmentCount:2,demandCount:2,attentionDemandCount:1,
+          }],assignmentCount:2,demandCount:2,attentionDemandCount:memberAttentionResolved?0:1,
           hasMore:true,nextCursor:{createdAt:500,assignmentId:'a-new'}
         } as never;
         return {
@@ -4456,7 +4473,7 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
             botId:'worker',sessionId:'real-session',role:'worker',attempt:1,
             assignmentState:'finished',ticketState:'waiting_approval',createdAt:499,updatedAt:499,
             hasResult:true,chatAvailable:true
-          }],assignmentCount:2,demandCount:2,attentionDemandCount:1,
+          }],assignmentCount:2,demandCount:2,attentionDemandCount:memberAttentionResolved?0:1,
           hasMore:false,nextCursor:null
         } as never;
       }
@@ -4634,6 +4651,42 @@ test('Team member Activity pages are native-backed, Team-scoped and reject unver
   expect(evidence.seen.filter(call=>call.command==='superagent_member_activity_page')).toHaveLength(3);
   expect(evidence.seen.some(call=>call.command==='superagent_member_activity_page' &&
     call.args?.demandId==='ticket-old')).toBe(true);
+  expect(evidence.seen.some(call=>/submit|dispatch|accept|grant|enable|reserve/.test(call.command))).toBe(false);
+});
+
+test('Team member activity filters attention before paging and refreshes native state', async ({page}) => {
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await roles.getByRole('button',{name:'View activity for Worker'}).click();
+  const activity=roles.getByRole('region',{name:'Team member activity'});
+  await expect(activity).toContainText('ticket-new');
+  await activity.getByRole('button',{name:'Older activity'}).click();
+  await expect(activity).toContainText('ticket-old');
+  await activity.getByRole('button',{name:'Show needs attention only'}).click();
+  await expect(activity).toContainText('Showing Demands that need attention');
+  await expect(activity).not.toContainText('ticket-old');
+  await expect(activity.locator('.sa-member-summary')).toContainText('1 assignments · 1 demands · 1 needs attention');
+  await expect(activity.getByRole('button',{name:'Older activity'})).toHaveCount(0);
+  await page.evaluate(()=>(window as unknown as {saResolveMemberAttention:()=>void}).saResolveMemberAttention());
+  await activity.getByRole('button',{name:'Refresh activity'}).click();
+  await expect(activity).toContainText('No matching Team assignments');
+  await expect(activity.locator('.sa-member-summary')).toContainText('0 assignments · 0 demands · 0 needs attention');
+  await activity.getByRole('button',{name:'Show all Demand states'}).click();
+  await expect(activity).toContainText('ticket-new');
+  await expect(activity.locator('.sa-member-summary')).toContainText('2 assignments · 2 demands · 0 needs attention');
+  const evidence=await page.evaluate(()=>
+    (window as unknown as {saMemberActivityEvidence:()=>{
+      seen:Array<{command:string;args?:Record<string,unknown>}>;routes:unknown[]
+    }}).saMemberActivityEvidence());
+  const reads=evidence.seen.filter(call=>call.command==='superagent_member_activity_page');
+  expect(reads).toHaveLength(5);
+  expect(reads.slice(2,4).every(call=>call.args?.attentionOnly===true &&
+    !call.args?.before && call.args?.orchestrationId==='team' && call.args?.botId==='worker')).toBe(true);
+  expect(reads[4].args?.attentionOnly).toBeUndefined();
+  expect(evidence.routes).toHaveLength(0);
   expect(evidence.seen.some(call=>/submit|dispatch|accept|grant|enable|reserve/.test(call.command))).toBe(false);
 });
 

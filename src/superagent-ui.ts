@@ -132,6 +132,7 @@ interface MemberActivityItem {
 interface MemberActivityPage {
   orchestrationId: string; botId: string; items: MemberActivityItem[];
   assignmentCount: number; demandCount: number; attentionDemandCount: number;
+  attentionOnly?: boolean;
   hasMore: boolean; nextCursor: MemberActivityCursor | null;
 }
 interface AssignmentChatLink {
@@ -376,12 +377,12 @@ let demandArchived = false;
   let memberActivityItems: MemberActivityItem[] = [];
   let memberActivityCounts: Pick<MemberActivityPage, 'assignmentCount' | 'demandCount' | 'attentionDemandCount'> | null = null;
   let memberActivityHasMore = false, memberActivityCursor: MemberActivityCursor | null = null;
-  let memberActivityDemandFilter = '';
+  let memberActivityDemandFilter = '', memberActivityAttentionOnly = false;
   const clearMemberActivity = () => {
     memberActivityTeamId = ''; memberActivityBotId = '';
     memberActivityItems = []; memberActivityCounts = null;
     memberActivityHasMore = false; memberActivityCursor = null;
-    memberActivityDemandFilter = '';
+    memberActivityDemandFilter = ''; memberActivityAttentionOnly = false;
   };
   let sources: EventSource[] = [], sourcesLoaded = false, decisionSourceId = '';
   let decisions: SourceDecision[] = [], threadLinks: ThreadLink[] = [];
@@ -509,10 +510,12 @@ let demandArchived = false;
   // A reused bot ID cannot make another Team's assignments visible.
   const fetchMemberActivity = async (
     teamId: string, botId: string, before?: MemberActivityCursor, demandId?: string,
+    attentionOnly = false,
   ): Promise<MemberActivityPage> => {
     const page = await call<MemberActivityPage>('superagent_member_activity_page', {
       orchestrationId: teamId, botId, limit: 25, ...(before ? {before} : {}),
       ...(demandId ? {demandId} : {}),
+      ...(attentionOnly ? {attentionOnly: true} : {}),
     });
     const ids = new Set<string>();
     const ordered = (older: MemberActivityCursor, newer: MemberActivityCursor): boolean =>
@@ -525,10 +528,13 @@ let demandArchived = false;
         page.demandCount > page.assignmentCount ||
         !Number.isSafeInteger(page.attentionDemandCount) || page.attentionDemandCount < 0 ||
         page.attentionDemandCount > page.demandCount ||
+        (page.attentionOnly ?? false) !== attentionOnly ||
+        (attentionOnly && page.attentionDemandCount !== page.demandCount) ||
         typeof page.hasMore !== 'boolean' ||
         page.items.some((entry, index) => {
           if (!entry || entry.orchestrationId !== teamId || entry.botId !== botId ||
               (demandId && entry.ticketId !== demandId) ||
+              (attentionOnly && !['blocked','failed','interrupted','inconclusive'].includes(entry.ticketState)) ||
               typeof entry.ticketId !== 'string' || !entry.ticketId ||
               typeof entry.assignmentId !== 'string' || !entry.assignmentId ||
               typeof entry.sessionId !== 'string' || !entry.sessionId ||
@@ -1593,9 +1599,15 @@ let demandArchived = false;
           ? '<strong>' + memberActivityCounts.assignmentCount + ' assignments</strong> · ' +
             '<strong>' + memberActivityCounts.demandCount + ' demands</strong> · ' +
             '<strong>' + memberActivityCounts.attentionDemandCount + ' needs attention</strong> ' +
-            '(entire recorded Team history)'
+            (memberActivityDemandFilter || memberActivityAttentionOnly
+              ? '(matching recorded Team history)' : '(entire recorded Team history)')
           : 'Loading native member summary') + '</p>' +
         '<button type="button" data-sa-member-clear>Close activity</button>' +
+        '<button type="button" data-sa-member-refresh>Refresh activity</button>' +
+        '<button type="button" data-sa-member-attention>' +
+          (memberActivityAttentionOnly ? 'Show all Demand states' : 'Show needs attention only') + '</button>' +
+        (memberActivityAttentionOnly
+          ? '<p>Showing Demands that need attention (native filtered history).</p>' : '') +
         (memberActivityDemandFilter
           ? '<p>Showing Demand ' + safe(memberActivityDemandFilter) +
             ' (native filtered history).</p>' +
@@ -1619,7 +1631,9 @@ let demandArchived = false;
             ? ' <button type="button" data-sa-member-open-chat="' + safe(item.assignmentId) +
               '" aria-label="Open chat for assignment ' + safe(item.assignmentId) + '">Open chat</button>'
             : ' · Native chat unavailable') +
-          '</li>').join('') || '<li class="sa-empty">No Team assignments recorded for this bot.</li>') +
+          '</li>').join('') || (memberActivityDemandFilter || memberActivityAttentionOnly
+            ? '<li class="sa-empty">No matching Team assignments recorded for this bot.</li>'
+            : '<li class="sa-empty">No Team assignments recorded for this bot.</li>')) +
         '</ol>' +
         (memberActivityHasMore
           ? '<button type="button" data-sa-member-older>Older activity</button>'
@@ -3378,7 +3392,7 @@ let demandArchived = false;
       if (!teamId || teamId !== selected || !botId || !memberActivityHasMore || !before) return;
       void work(async () => {
         const page = await fetchMemberActivity(teamId, botId, before,
-          memberActivityDemandFilter || undefined);
+          memberActivityDemandFilter || undefined, memberActivityAttentionOnly);
         if (selected !== teamId || memberActivityBotId !== botId) return;
         const seen = new Set(memberActivityItems.map(item => item.assignmentId));
         if (page.items.some(item => seen.has(item.assignmentId))) {
@@ -3396,15 +3410,22 @@ let demandArchived = false;
       return;
     }
 
-    if (target.hasAttribute('data-sa-member-filter-demand')) {
+    if (target.hasAttribute('data-sa-member-filter-demand') ||
+        target.hasAttribute('data-sa-member-refresh') || target.hasAttribute('data-sa-member-attention')) {
       const teamId = memberActivityTeamId, botId = memberActivityBotId;
-      const demandId = target.dataset.saMemberFilterDemand || '';
+      const filterDemand = target.hasAttribute('data-sa-member-filter-demand');
+      const demandId = filterDemand ? (target.dataset.saMemberFilterDemand || '') : memberActivityDemandFilter;
+      const attentionOnly = target.hasAttribute('data-sa-member-attention')
+        ? !memberActivityAttentionOnly : memberActivityAttentionOnly;
+      const generation = nativeSnapshotGeneration;
       if (!teamId || teamId !== selected || !botId ||
-          (demandId && !memberActivityItems.some(item => item.ticketId === demandId))) return;
+          (filterDemand && demandId && !memberActivityItems.some(item => item.ticketId === demandId))) return;
       void work(async () => {
-        const page = await fetchMemberActivity(teamId, botId, undefined, demandId || undefined);
-        if (selected !== teamId || memberActivityBotId !== botId) return;
+        const page = await fetchMemberActivity(teamId, botId, undefined, demandId || undefined, attentionOnly);
+        if (generation !== nativeSnapshotGeneration || selected !== teamId ||
+            memberActivityTeamId !== teamId || memberActivityBotId !== botId) return;
         memberActivityDemandFilter = demandId;
+        memberActivityAttentionOnly = attentionOnly;
         memberActivityItems = page.items;
         memberActivityCounts = {
           assignmentCount: page.assignmentCount, demandCount: page.demandCount,

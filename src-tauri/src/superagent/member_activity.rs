@@ -5,7 +5,7 @@ use super::{configuration, require_main_window};
 use crate::{storage::Store, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -38,11 +38,12 @@ pub struct MemberActivityPage {
     pub orchestration_id: String,
     pub bot_id: String,
     pub items: Vec<MemberActivityItem>,
-    /// Counts cover this bot's entire Team history, not just the loaded page.
+    /// Counts cover this bot's entire matching Team history, not just the loaded page.
     /// Demand counts are distinct Ticket identities across retry attempts.
     pub assignment_count: i64,
     pub demand_count: i64,
     pub attention_demand_count: i64,
+    pub attention_only: bool,
     pub has_more: bool,
     pub next_cursor: Option<MemberActivityCursor>,
 }
@@ -65,11 +66,21 @@ pub(super) fn page_for_demand(
     store: &Store, orchestration_id: &str, bot_id: &str,
     before: Option<MemberActivityCursor>, limit: i64, demand_id: Option<&str>,
 ) -> Result<MemberActivityPage> {
+    page_filtered(store, orchestration_id, bot_id, before, limit, demand_id, false)
+}
+
+/// Apply the native attention-state filter before counting or paging. It
+/// changes only observational history, never admission or execution authority.
+fn page_filtered(
+    store: &Store, orchestration_id: &str, bot_id: &str,
+    before: Option<MemberActivityCursor>, limit: i64, demand_id: Option<&str>,
+    attention_only: bool,
+) -> Result<MemberActivityPage> {
     // Detached headless transitions use a different SQLite connection.
     // Pin ownership, totals, keyset rows and chat-link checks to one
     // read-only snapshot; the next request still sees newly committed state.
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let result = page_in_snapshot(store, orchestration_id, bot_id, before, limit, demand_id)?;
+    let result = page_in_snapshot(store, orchestration_id, bot_id, before, limit, demand_id, attention_only)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
 }
@@ -77,6 +88,7 @@ pub(super) fn page_for_demand(
 fn page_in_snapshot(
     store: &Store, orchestration_id: &str, bot_id: &str,
     before: Option<MemberActivityCursor>, limit: i64, demand_id: Option<&str>,
+    attention_only: bool,
 ) -> Result<MemberActivityPage> {
     if !(1..=100).contains(&limit) {
         return Err("Team member activity page size must be between 1 and 100.".into());
@@ -116,8 +128,9 @@ fn page_in_snapshot(
                         THEN t.id END)
              FROM sa_assignments a JOIN sa_tickets t ON t.id=a.ticket_id
              WHERE t.orchestration_id=?1 AND a.bot_id=?2
-               AND (?3 IS NULL OR t.id=?3)",
-            params![orchestration_id, bot_id, demand_id],
+               AND (?3 IS NULL OR t.id=?3)
+               AND (?4=0 OR t.state IN ('blocked','failed','interrupted','inconclusive'))",
+            params![orchestration_id, bot_id, demand_id, attention_only],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(|e| e.to_string())?;
     if let Some(cursor) = &before {
@@ -157,10 +170,11 @@ fn page_in_snapshot(
            AND (?3 IS NULL OR t.id=?3)
            AND (?4 IS NULL OR a.created_at<?4 OR
                 (a.created_at=?4 AND a.id<?5))
+           AND (?7=0 OR t.state IN ('blocked','failed','interrupted','inconclusive'))
          ORDER BY a.created_at DESC,a.id DESC LIMIT ?6"
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(
-        params![orchestration_id, bot_id, demand_id, cursor_at, cursor_id, limit + 1],
+        params![orchestration_id, bot_id, demand_id, cursor_at, cursor_id, limit + 1, attention_only],
         |row| Ok(MemberActivityItem {
             assignment_id: row.get(0)?,
             ticket_id: row.get(1)?,
@@ -204,6 +218,7 @@ fn page_in_snapshot(
         assignment_count,
         demand_count,
         attention_demand_count,
+        attention_only,
         has_more,
         next_cursor,
     })
@@ -684,17 +699,18 @@ pub async fn superagent_member_assignment_chat_link(
 #[tauri::command]
 pub async fn superagent_member_activity_page(
     window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
     orchestration_id: String,
     bot_id: String,
     before: Option<MemberActivityCursor>,
     limit: Option<i64>,
     demand_id: Option<String>,
+    attention_only: Option<bool>,
 ) -> Result<MemberActivityPage> {
     require_main_window(&window)?;
+    let state = window.state::<AppState>();
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    page_for_demand(&store, &orchestration_id, &bot_id, before,
-        limit.unwrap_or(25), demand_id.as_deref())
+    page_filtered(&store, &orchestration_id, &bot_id, before,
+        limit.unwrap_or(25), demand_id.as_deref(), attention_only.unwrap_or(false))
 }
 
 
@@ -756,6 +772,14 @@ mod tests {
         assert_eq!(activity.assignment_count, 1);
         assert_eq!(activity.demand_count, 1);
         assert_eq!(activity.attention_demand_count, 0);
+        let no_attention = page_filtered(&store, &team.id, "worker", None, 1, None, true).unwrap();
+        assert!(no_attention.attention_only);
+        assert!(no_attention.items.is_empty());
+        assert_eq!(no_attention.assignment_count, 0);
+        assert_eq!(no_attention.demand_count, 0);
+        assert_eq!(no_attention.attention_demand_count, 0);
+        assert!(!no_attention.has_more);
+        assert!(no_attention.next_cursor.is_none());
         assert_eq!(page(&store, &other.id, "other-worker", None, 25)
             .unwrap().assignment_count, 0, "Team totals must not borrow another Team's assignments");
         assert_eq!(activity.items[0].ticket_id, ticket.id);
@@ -791,6 +815,18 @@ mod tests {
         assert_eq!(updated.demand_count, 1);
         assert_eq!(updated.attention_demand_count, 1,
             "Attention reflects native Ticket state, not presence of a provider result");
+        let attention = page_filtered(&store, &team.id, "worker", None, 1, Some(&ticket.id), true).unwrap();
+        assert!(attention.attention_only);
+        assert_eq!(attention.assignment_count, 1);
+        assert_eq!(attention.demand_count, 1);
+        assert_eq!(attention.attention_demand_count, 1);
+        assert_eq!(attention.items[0].ticket_state, "blocked");
+        assert_eq!(attention.items[0].ticket_id, ticket.id);
+        let next_attention = page_filtered(&store, &team.id, "worker", Some(cursor.clone()), 1, Some(&ticket.id), true).unwrap();
+        assert!(next_attention.items.is_empty());
+        assert_eq!(next_attention.assignment_count, 1);
+        assert!(page_filtered(&store, &other.id, "other-worker", None, 1, Some(&ticket.id), true).is_err());
+        assert!(page_filtered(&store, &team.id, "coordinator", Some(cursor.clone()), 1, None, true).is_err());
         // A detached process may change the Ticket while the desktop or
         // headless inspector is reading it. The page must not combine a
         // previous attention total with a newly settled row or chat link.
@@ -804,7 +840,7 @@ mod tests {
             "UPDATE sa_tickets SET state='queued' WHERE id=?1", [&ticket.id],
         ).unwrap();
         let pinned = page_in_snapshot(
-            &reader, &team.id, "worker", None, 25, Some(&ticket.id),
+            &reader, &team.id, "worker", None, 25, Some(&ticket.id), false,
         ).unwrap();
         assert_eq!(pinned.attention_demand_count, 1);
         assert_eq!(pinned.items[0].ticket_state, "blocked");
@@ -814,6 +850,10 @@ mod tests {
         ).unwrap();
         assert_eq!(fresh.attention_demand_count, 0);
         assert_eq!(fresh.items[0].ticket_state, "queued");
+        let resolved = page_filtered(&reader, &team.id, "worker", None, 1, Some(&ticket.id), true).unwrap();
+        assert!(resolved.items.is_empty());
+        assert_eq!(resolved.assignment_count, 0);
+        assert_eq!(resolved.attention_demand_count, 0);
         assert!(reader.db.is_autocommit(), "Activity inspection must release its read snapshot");
         assert!(page_for_demand(
             &reader, &other.id, "other-worker", None, 25, Some(&ticket.id),
@@ -894,6 +934,10 @@ mod tests {
         assert_eq!(history.demand_count, 1);
         assert_eq!(history.attention_demand_count, 1,
             "Native attention totals must survive reopening SQLite");
+        let reopened_attention = page_filtered(&reopened, &team.id, "worker", None, 1, None, true).unwrap();
+        assert!(reopened_attention.attention_only);
+        assert_eq!(reopened_attention.items[0].ticket_id, ticket.id);
+        assert_eq!(reopened_attention.attention_demand_count, 1);
         assert!(page(&reopened, &other.id, "other-worker", Some(cursor), 25)
             .is_err(), "Isolation must survive SQLite reopening");
     }

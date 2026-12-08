@@ -2307,9 +2307,21 @@ let demandArchived = false;
     if (!roster.workerBotIds.includes(selectedDemandWorkerId)) selectedDemandWorkerId = '';
   }
 
+  // Keep the selected Ticket ID as read-only reload intent, but retire every
+  // observation and pending human decision captured from an older native read.
+  function retireTicketObservation(): void {
+    tickets = []; ticketDetails = null; inspectedAssignmentId = '';
+    threadLinks = []; rejectingTicket = ''; confirm = null;
+    demandUsage = null; attemptUsage = null; recoveryInspection = null;
+    effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
+    runGraph = null; runGraphLoaded = false;
+    linkedDecisions = []; linkedDecisionsLoaded = false; linkedDecisionsHasMore = false;
+  }
+
   async function loadNativeSnapshot(): Promise<void> {
     nativeSnapshotGeneration++;
-    recoveryInspection = null;
+    retireTicketObservation();
+    let ticketObservationComplete = false;
     // Retire time-bound GitHub context before any native read. A failed
     // directory, source or receipt read must not expose old source actions
     // or linked Demand navigation as if they were freshly verified.
@@ -2355,10 +2367,6 @@ let demandArchived = false;
         sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
         sourceIntegrity = null;
       }
-      // A failed native read must not leave old ticket approval controls
-      // visible underneath a newly selected or reloaded preset.
-      tickets = [];
-      ticketDetails = null; inspectedAssignmentId = '';
       tickets = selected ? await call<Ticket[]>('superagent_tickets',{ orchestrationId:selected, limit:50 }) : [];
       // A Demand opened from the native cross-Team index may be older than
       // the selected Team's latest-50 page. Rehydrate only its exact native
@@ -2375,6 +2383,7 @@ let demandArchived = false;
         tickets = [historical.ticket, ...tickets];
       }
       await refreshTicketDetails();
+      ticketObservationComplete = true;
       const selectedTeam = current();
       if (selectedTeam && reloadRosterFor === selectedTeam.id) {
         await loadVerifiedRoster(selectedTeam);
@@ -2395,6 +2404,12 @@ let demandArchived = false;
       }
       error = '';
     } catch (cause) {
+      // The directory, Ticket list and selected evidence form one observation.
+      // A failure in that sequence must not expose a partial decision surface.
+      if (!ticketObservationComplete) {
+        retireTicketObservation();
+        olderActivity = []; olderActivityTicketId = ''; olderActivityHasMore = true;
+      }
       // A failed reload must not retain any roster read during the attempt.
       // Retry only the same Team's read on the next successful directory load.
       if (reloadRosterFor && reloadRosterFor === selected) retryRosterFor = selected;

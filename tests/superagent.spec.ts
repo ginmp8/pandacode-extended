@@ -6648,3 +6648,81 @@ test(`Desktop ${fault} recovery uses exact native revision and requires confirma
   ]);
 });
 }
+
+
+test('failed native Ticket refresh retires evidence and human decisions until exact rehydration', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.route('**/__superagent_ticket_refresh_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_ticket_refresh_fixture__');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div'); host.id='sa-ticket-refresh-test'; document.body.appendChild(host);
+    const calls:string[]=[];
+    let failure='',revision=3;
+    const ticket=()=>({id:'refresh-ticket',orchestrationId:'refresh-team',
+      objective:'Inspect native evidence',state:'waiting_approval',revision,evidence:'Native evidence '+revision});
+    const mounted=mountSuperagent(host,async command=>{
+      calls.push(command);
+      if(command===failure) throw Error('Native refresh unavailable: '+command);
+      if(command==='bots_list') return [{id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [{id:'refresh-team',name:'Refresh Team',
+        coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:1}] as never;
+      if(command==='superagent_tickets') return [ticket()] as never;
+      if(command==='superagent_source_thread_links') return [] as never;
+      if(command==='superagent_snapshot') return {ticket:ticket(),
+        mandate:{actor:'operator',authorizationId:'manual',policyRevision:1,
+          projectId:'fixture',expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[]} as never;
+      throw Error('Unexpected command: '+command);
+    });
+    (window as unknown as {saTicketRefresh:{refresh:(command:string)=>Promise<void>;calls:()=>string[]}}).saTicketRefresh={
+      refresh:async command=>{
+        failure=command;
+        if(!command) revision++;
+        try { await mounted.refresh(); } finally { failure=''; }
+      },
+      calls:()=>calls,
+    };
+  });
+  const host=page.locator('#sa-ticket-refresh-test');
+  const accept=host.locator('[data-sa-accept="refresh-ticket"]');
+  const reject=host.locator('[data-sa-reject="refresh-ticket"]');
+  const evidence=host.getByRole('region',{name:'Ticket evidence'});
+  const confirmation=host.getByRole('alertdialog',{name:'Confirm orchestration action'});
+  const refresh=(command:string)=>page.evaluate(value=>
+    (window as unknown as {saTicketRefresh:{refresh:(command:string)=>Promise<void>}})
+      .saTicketRefresh.refresh(value),command);
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  await expect(evidence).toContainText('Native evidence 3');
+  let revision=3;
+  for(const command of ['bots_list','superagent_list','superagent_tickets','superagent_snapshot','superagent_source_thread_links']){
+    await accept.click();
+    await expect(confirmation).toBeVisible();
+    await refresh(command);
+    await expect(host.getByRole('alert')).toContainText('Native refresh unavailable: '+command);
+    await expect(accept).toHaveCount(0);
+    await expect(reject).toHaveCount(0);
+    await expect(host.locator('[data-sa-stop="refresh-ticket"]')).toHaveCount(0);
+    await expect(evidence).toHaveCount(0);
+    await expect(confirmation).toHaveCount(0);
+    await refresh('');
+    revision++;
+    await expect(accept).toBeVisible();
+    await expect(evidence).toContainText('Native evidence '+revision);
+    await expect(confirmation).toHaveCount(0);
+  }
+  await reject.click();
+  await expect(host.locator('form[data-sa-form="reject"]')).toBeVisible();
+  await refresh('superagent_list');
+  await expect(host.locator('form[data-sa-form="reject"]')).toHaveCount(0);
+  await refresh('');
+  await expect(evidence).toContainText('Native evidence '+(revision+1));
+  await expect(host.locator('form[data-sa-form="reject"]')).toHaveCount(0);
+  const calls=await page.evaluate(()=>
+    (window as unknown as {saTicketRefresh:{calls:()=>string[]}}).saTicketRefresh.calls());
+  expect(calls.some(command=>/superagent_(accept|reject|stop|dispatch|retry)/.test(command))).toBe(false);
+});

@@ -227,9 +227,27 @@ fn configured_reviewers_match(
         .filter(|member| member.role == "reviewer")
         .map(|member| member.bot_id.as_str())
         .collect();
-    Ok(expected.is_empty() || (expected.len() == council.reviewer_bot_ids.len()
-        && expected.iter().all(|id| council.reviewer_bot_ids.iter()
-            .any(|selected| selected.as_str() == *id))))
+    if expected.is_empty() {
+        return Ok(true);
+    }
+    if expected.len() != council.reviewer_bot_ids.len()
+        || !expected.iter().all(|id| council.reviewer_bot_ids.iter()
+            .any(|selected| selected.as_str() == *id))
+    {
+        return Ok(false);
+    }
+    // Matching IDs alone do not preserve the original reviewer model,
+    // harness, mode, instructions, checkout, or assigned Skills. Reuse
+    // the admitted Team profile fence before binding or reporting review
+    // evidence. Missing, paused or changed reviewers never remove the
+    // durable requirement for a task-bound review.
+    for id in expected {
+        let Ok(bot) = crate::bots::get(store, id) else { return Ok(false); };
+        if bot.paused || super::roster::require_current_profile(store, ticket_id, "reviewer", id).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Atomically freeze a finished worker's exact ticket artifact against the
@@ -267,7 +285,7 @@ pub(super) fn bind_finished(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
              VALUES(?1,'council_roster_mismatch',?2,?3)",
             params![ticket_id,
-                "Native Council reviewer selection does not match the admitted Demand; artifact remains awaiting review",
+                "Native Council reviewer selection or current profile does not match the admitted Demand; artifact remains awaiting review",
                 storage::now()],
         ).map_err(|e| e.to_string())?;
         return Ok(());
@@ -888,6 +906,7 @@ mod tests {
             ("automatic", vec![], false),
             ("substituted", vec!["reviewer-a", "other-reviewer"], false),
             ("duplicate", vec!["reviewer-a", "reviewer-a"], false),
+            ("profile-drift", vec!["reviewer-b", "reviewer-a"], false),
             ("matching", vec!["reviewer-b", "reviewer-a"], true),
         ] {
             let mut store = fixture();
@@ -913,11 +932,19 @@ mod tests {
                 serde_json::from_str(&raw).unwrap();
             let worker = members.iter().find(|member| member.role == "worker").unwrap().clone();
             for (position, id) in ["reviewer-a", "reviewer-b"].into_iter().enumerate() {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                    params![id, storage::now()],
+                ).unwrap();
+                let bot = bots::get(&store, id).unwrap();
                 let mut reviewer = worker.clone();
                 reviewer.role = "reviewer".into();
                 reviewer.position = position;
                 reviewer.bot_id = id.into();
                 reviewer.worker_skill_prompt = None;
+                reviewer.prompt_identity_sha256 = Some(superagent::roster::prompt_identity(&bot));
+                reviewer.brief_name_sha256 = Some(superagent::roster::brief_name_identity(&bot));
                 members.push(reviewer);
             }
             store.db.execute(
@@ -930,6 +957,9 @@ mod tests {
                   '$.config.council.reviewerBotIds',json(?2)) WHERE session_id=?1",
                 params![&session, serde_json::to_string(&native_reviewers).unwrap()],
             ).unwrap();
+            if key == "profile-drift" {
+                store.db.execute("UPDATE bots SET model='changed' WHERE id='reviewer-a'", []).unwrap();
+            }
             assert!(superagent::on_run_finished(&store, &session, true, "Exact artifact").unwrap());
             let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
             assert_eq!(waiting.state, "waiting_review");
@@ -942,6 +972,21 @@ mod tests {
             ).unwrap(), if matching { 1 } else { 0 });
             assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
             if matching {
+                // An identical reviewer ID is not proof of the admitted profile.
+                // Changing its model or pausing it must invalidate the current
+                // observation without erasing the frozen review requirement.
+                store.db.execute("UPDATE bots SET model='changed' WHERE id='reviewer-a'", []).unwrap();
+                assert!(inspect(&store, &waiting).unwrap().is_none());
+                assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+                assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+                store.db.execute("UPDATE bots SET model='default',paused=1 WHERE id='reviewer-a'", []).unwrap();
+                assert!(inspect(&store, &waiting).unwrap().is_none());
+                store.db.execute("UPDATE bots SET paused=0 WHERE id='reviewer-a'", []).unwrap();
+                assert!(inspect(&store, &waiting).unwrap().unwrap().ticket_artifact_bound);
+                assert_eq!(store.db.query_row(
+                    "SELECT COUNT(*) FROM sa_council_targets WHERE ticket_id=?1",
+                    [&ticket.id], |row| row.get::<_, i64>(0),
+                ).unwrap(), 1);
                 // Changing the native roster after binding must invalidate
                 // even the advisory observation without removing the review gate.
                 store.db.execute(

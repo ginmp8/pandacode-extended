@@ -330,6 +330,7 @@ let demandArchived = false;
   let demandDraftGeneration = 0;
   let demandObjective = '', demandMode: 'coordinated' | 'direct' = 'coordinated';
   let selectedDemandWorkerId = '';
+  let scopedCreationDraft = '', scopedTestDraft = '';
   let demandAttemptLimit: number | null = null, preflightAttemptLimit: number | null = null;
   let demandDuration: number | null = null, preflightDuration: number | null = null;
   let demandPreflight: ManualPreflight | null = null;
@@ -341,6 +342,7 @@ let demandArchived = false;
   const resetDemandDraft = () => {
     demandDraftGeneration++;
     demandObjective = ''; demandMode = 'coordinated';
+    scopedCreationDraft = ''; scopedTestDraft = '';
     taskKey = crypto.randomUUID();
     selectedDemandWorkerId = ''; demandPreflight = null;
     demandAttemptLimit = null; preflightAttemptLimit = null; demandDuration = null; preflightDuration = null;
@@ -1580,7 +1582,7 @@ let demandArchived = false;
         ? 'Submit busy Demand' : 'Dispatch manually') + '</button>' +
       (manualQueueReady ? '<button type="submit" data-sa-queue-manual>Queue read-only Demand</button>' +
         (demandMode === 'coordinated' ? '<button type="submit" data-sa-continue-coordinator>Queue and continue read-only Worker</button>' +
-          (demandAttemptLimit === 1 ? '<label>Optional exact new file (Windows / local Codex only)<input name="scopedCreationPath" maxlength="1024" placeholder="src/new-file.txt"></label><label>Optional required post-creation native test<select name="scopedTestCommand"><option value="">No test requirement</option><option value="npm test">npm test</option><option value="cargo test --locked --offline">cargo test --locked --offline</option></select></label><p>Tests use the existing read-only native sandbox. Unsupported or failed tests block acceptance.</p><button type="submit" data-sa-scoped-creation>Authorize new file and queue</button>' : '') : '') : '') + '</form>' +
+          (demandAttemptLimit === 1 ? '<label>Optional exact new file (Windows / local Codex only)<input name="scopedCreationPath" maxlength="1024" placeholder="src/new-file.txt" value="' + safe(scopedCreationDraft) + '"></label><label>Optional required post-creation native test<select name="scopedTestCommand"><option value="">No test requirement</option><option value="npm test"' + (scopedTestDraft === 'npm test' ? ' selected' : '') + '>npm test</option><option value="cargo test --locked --offline"' + (scopedTestDraft === 'cargo test --locked --offline' ? ' selected' : '') + '>cargo test --locked --offline</option></select></label><p>Tests use the existing read-only native sandbox. Unsupported or failed tests block acceptance.</p><button type="submit" data-sa-scoped-creation>Authorize new file and queue</button>' : '') : '') : '') + '</form>' +
       (chosen.enabled && !manualAdmissionReady
         ? '<p role="status">Review an eligible native read-only preflight before dispatch. ' +
           'Changes to the objective, role, attempt ceiling or Team policy require a new review.</p>'
@@ -2568,6 +2570,12 @@ let demandArchived = false;
       });
       return;
     }
+    if (target instanceof HTMLSelectElement && target.name === 'scopedTestCommand' &&
+        target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
+      scopedTestDraft = target.value;
+      demandDraftGeneration++;
+      return;
+    }
     if (target instanceof HTMLSelectElement && target.name === 'demandWorkerId' &&
         target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
       selectedDemandWorkerId = target.value;
@@ -2657,6 +2665,12 @@ let demandArchived = false;
       const replacement = host.querySelector<HTMLInputElement>('[data-sa-team-search]');
       replacement?.focus({preventScroll:true});
       if (replacement && selection !== null) replacement.setSelectionRange(selection, selection);
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.name === 'scopedCreationPath' &&
+        target.closest<HTMLFormElement>('form[data-sa-form="run"]')) {
+      scopedCreationDraft = target.value;
+      demandDraftGeneration++;
       return;
     }
     if (target instanceof HTMLTextAreaElement && target.name === 'objective' &&
@@ -4965,7 +4979,9 @@ let demandArchived = false;
       const scopedCreation = submitter?.hasAttribute('data-sa-scoped-creation') === true;
       const scopedCreationPath = String(data.get('scopedCreationPath') ?? '').trim();
       const scopedTestCommand = String(data.get('scopedTestCommand') ?? '');
-      if (scopedCreation && (!scopedCreationPath || demandAttemptLimit !== 1)) {
+      if (scopedCreation && (!scopedCreationPath || demandAttemptLimit !== 1 ||
+          scopedCreationPath !== scopedCreationDraft.trim() || scopedTestCommand !== scopedTestDraft ||
+          !['','npm test','cargo test --locked --offline'].includes(scopedTestCommand))) {
         error = 'Choose one Worker attempt and one exact project-relative new-file path.'; render(); return;
       }
       const continueAfterCoordinator = scopedCreation || submitter?.hasAttribute('data-sa-continue-coordinator') === true;
@@ -4995,7 +5011,7 @@ let demandArchived = false;
         render();
         return;
       }
-      const key = taskKey;
+      const key = taskKey, confirmedGeneration = demandDraftGeneration;
       ask((scopedCreation ? 'Queue a scoped file-creation Demand for Team ' : queue ? 'Queue a read-only Demand for Team ' : reviewed.canStageBlocked ? 'Submit a manual read-only Demand for busy Team ' :
         'Start this manual read-only Demand for Team ') + selectedConfig.name +
         ' at policy revision ' + reviewed.policyRevision +
@@ -5005,8 +5021,9 @@ let demandArchived = false;
         (limit === null ? '' : ' Worker attempt ceiling: ' + limit + '.') +
         ' Authorization lifetime: ' + (duration ?? 240) + ' minutes, including queue and review.' +
         (continueAfterCoordinator ? ' After successful plain-text Coordinator advice, authorize one read-only continuation to the selected Worker. Structured plans and final evidence still require explicit review.' : '') +
-        (scopedCreation ? ' A separate native confirmation will authorize creation of exactly ' + scopedCreationPath + '; no overwrite or other write is granted.' : ' No write grant is issued.'), async () => {
-        if (selected !== selectedConfig.id || demandPreflight !== reviewed ||
+        (scopedCreation ? ' A separate native confirmation will authorize creation of exactly ' + scopedCreationPath + '; no overwrite or other write is granted. Required native test: ' + (scopedTestCommand || 'none') + '.' : ' No write grant is issued.'), async () => {
+        if ((scopedCreation && demandDraftGeneration !== confirmedGeneration) ||
+            selected !== selectedConfig.id || demandPreflight !== reviewed ||
             (isMulti && selectedDemandWorkerId !== workerId) ||
             demandObjective.trim() !== objective ||
             demandAttemptLimit !== limit || preflightAttemptLimit !== limit ||
@@ -5035,6 +5052,7 @@ let demandArchived = false;
             latest.selectedBotId !== reviewed.selectedBotId ||
             latest.attemptBudgetMs !== reviewed.attemptBudgetMs ||
             latest.teamWorkerAttemptLimit !== reviewed.teamWorkerAttemptLimit ||
+            (scopedCreation && demandDraftGeneration !== confirmedGeneration) ||
             demandAttemptLimit !== limit || demandDuration !== duration || demandPreflight !== reviewed ||
             !allowsDemandAttemptLimit(latest, limit) ||
             latest.allowedTools.length !== 0 || latest.allowedSideEffects) {
@@ -5081,6 +5099,7 @@ let demandArchived = false;
             ' was admitted, but its native Ticket could not be verified. Refresh history before retrying.');
         }
         taskKey = crypto.randomUUID(); demandObjective = ''; demandPreflight = null;
+        scopedCreationDraft = ''; scopedTestDraft = '';
         demandAttemptLimit = null; preflightAttemptLimit = null; demandDuration = null; preflightDuration = null;
         feedback = 'Native Demand ' + admitted.id +
           ' opened for inspection. Current state: ' + verifiedTicket.state +

@@ -3203,6 +3203,98 @@ test('manual Demand preserves native blocked-Ticket staging without granting wri
   expect(calls.filter(name=>name==='superagent_submit')).toHaveLength(1);
 });
 
+test('scoped creation draft survives redraw and cannot authorize an edited confirmation', async ({page}) => {
+  await page.route('**/__superagent_scoped_draft__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_scoped_draft__');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');host.id='sa-scoped-draft';document.body.appendChild(host);
+    const calls:Array<{command:string;args:unknown}>=[];
+    const state={calls,hold:false,release:undefined as (()=>void)|undefined};
+    (window as unknown as {saScopedDraft:typeof state}).saScopedDraft=state;
+    const team={id:'team',name:'Team',coordinatorBotId:'lead',workerBotId:'worker',enabled:true,policyRevision:2};
+    mountSuperagent(host,async(command,args)=>{
+      calls.push({command,args});
+      if(command==='bots_list') return [{id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [team,{...team,id:'other',name:'Other Team'}] as never;
+      if(command==='superagent_tickets') return [] as never;
+      if(command==='superagent_preflight') {
+        if(state.hold) await new Promise<void>(resolve=>{state.release=resolve;});
+        return {orchestrationId:(args as {orchestrationId:string}).orchestrationId,
+          policyRevision:2,projectId:'project',selectedRole:'coordinator',selectedBotId:'lead',
+          eligible:true,canQueueDispatch:true,allowedTools:[],allowedSideEffects:false,
+          attemptBudgetMs:60000,teamWorkerAttemptLimit:2} as never;
+      }
+      if(command==='superagent_queue_scoped_creation') throw Error('Native fixture refused creation.');
+      throw Error('Unexpected native command: '+command);
+    });
+  });
+  const host=page.locator('#sa-scoped-draft');
+  const path=host.locator('input[name="scopedCreationPath"]');
+  const command=host.locator('select[name="scopedTestCommand"]');
+  const authorize=host.getByRole('button',{name:'Authorize new file and queue'});
+  const review=host.getByRole('button',{name:'Review native preflight'});
+  const setup=async()=>{
+    await host.getByRole('textbox',{name:'Task objective'}).fill('Create one file');
+    await host.locator('select[name="demandAttemptLimit"]').selectOption('1');
+    await review.click();
+    await expect(authorize).toBeEnabled();
+  };
+  const writes=()=>page.evaluate(()=>(window as unknown as {saScopedDraft:{calls:Array<{command:string;args:unknown}>}})
+    .saScopedDraft.calls.filter(call=>call.command==='superagent_queue_scoped_creation'));
+  await host.locator('[data-sa-select="team"]').click();
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await setup();
+  await path.fill('src/new-&-file.txt');
+  await command.selectOption('npm test');
+  await authorize.click();
+  const dialog=host.getByRole('alertdialog');
+  await expect(dialog).toContainText('src/new-&-file.txt');
+  await expect(dialog).toContainText('npm test');
+  await host.getByRole('button',{name:'Cancel',exact:true}).click();
+  await expect(path).toHaveValue('src/new-&-file.txt');
+  await expect(command).toHaveValue('npm test');
+  await authorize.click();
+  await path.fill('src/changed.txt');
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host.getByRole('alert')).toContainText('Demand or Team changed before confirmation');
+  expect(await writes()).toHaveLength(0);
+  await expect(path).toHaveValue('src/changed.txt');
+  await authorize.click();
+  await page.evaluate(()=>{(window as unknown as {saScopedDraft:{hold:boolean}}).saScopedDraft.hold=true;});
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>Boolean((window as unknown as {saScopedDraft:{release?:()=>void}}).saScopedDraft.release))).toBe(true);
+  try {
+    await command.selectOption('cargo test --locked --offline');
+  } finally {
+    await page.evaluate(()=>{
+      const state=(window as unknown as {saScopedDraft:{hold:boolean;release?:()=>void}}).saScopedDraft;
+      state.hold=false;state.release?.();
+    });
+  }
+  await expect(host.getByRole('alert')).toContainText('Native admission scope or availability changed');
+  expect(await writes()).toHaveLength(0);
+  await review.click();
+  await expect(path).toHaveValue('src/changed.txt');
+  await expect(command).toHaveValue('cargo test --locked --offline');
+  await authorize.click();
+  await expect(dialog).toContainText('cargo test --locked --offline');
+  await host.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(host.getByRole('alert')).toContainText('Native fixture refused creation.');
+  const submitted=await writes();
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].args).toMatchObject({path:'src/changed.txt',testCommand:'cargo test --locked --offline',
+    input:{orchestrationId:'team',objective:'Create one file',workerBotId:'worker',maxWorkerAttempts:1,continueAfterCoordinator:true}});
+  await host.locator('[data-sa-select="other"]').click();
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await setup();
+  await expect(path).toHaveValue('');
+  await expect(command).toHaveValue('');
+  expect(await writes()).toHaveLength(1);
+});
+
 test('uncertain scoped file observation is evidence, not settlement or replay authority', async ({page}) => {
   await page.route('**/__superagent_scoped_observation__', route => route.fulfill({
     contentType:'text/html',body:'<!doctype html><html><body></body></html>',

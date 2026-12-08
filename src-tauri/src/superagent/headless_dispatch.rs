@@ -1679,9 +1679,12 @@ pub(super) fn pending_batch(store: &Store) -> Result<Vec<DispatchRequest>> {
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
-/// Shared host-authority predicate for Desktop queue selection and recovery.
+/// Rejection-only host filter for Desktop queue selection and recovery.
 /// A historical CLI intent cannot gain Desktop authority merely by reopening
-/// the application. Coordinator continuation inherits its original host.
+/// the application. A Coordinator continuation must have its own durable
+/// enqueue receipt and the admitted Desktop origin on the same Ticket.
+/// Final admission still recalculates the exact continuation key and checks
+/// the current revision, assignment, mandate and consumption CAS.
 const DESKTOP_PENDING_AUTHORITY: &str = "
     EXISTS(SELECT 1 FROM sa_desktop_plan_dispatch d
            WHERE d.request_id=sa_headless_dispatch_requests.id)
@@ -1689,11 +1692,21 @@ const DESKTOP_PENDING_AUTHORITY: &str = "
               WHERE d.request_id=sa_headless_dispatch_requests.id)
     OR EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch d
               WHERE d.request_id=sa_headless_dispatch_requests.id)
-    OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%' AND
-        EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
+    OR (sa_headless_dispatch_requests.request_key LIKE 'coordinator-next.%'
+        AND sa_headless_dispatch_requests.kind='coordinated'
+        AND EXISTS(SELECT 1 FROM sa_audit queued
+            WHERE queued.ticket_id=sa_headless_dispatch_requests.ticket_id
+              AND queued.kind='coordinator_continuation_queued'
+              AND queued.detail=sa_headless_dispatch_requests.id)
+        AND EXISTS(SELECT 1 FROM sa_native_coordinator_continuation c
+            JOIN sa_headless_dispatch_requests initial ON initial.id=c.initial_request_id
+              AND initial.ticket_id=c.ticket_id
             WHERE c.ticket_id=sa_headless_dispatch_requests.ticket_id AND c.desktop_allowed=1
-              AND (EXISTS(SELECT 1 FROM sa_desktop_manual_dispatch desktop WHERE desktop.request_id=c.initial_request_id)
-                OR EXISTS(SELECT 1 FROM sa_desktop_source_dispatch source WHERE source.request_id=c.initial_request_id))))";
+              AND initial.kind='retry' AND initial.state='admitted'
+              AND ((initial.request_key='manual-create.initial' AND EXISTS(
+                    SELECT 1 FROM sa_desktop_manual_dispatch desktop WHERE desktop.request_id=initial.id))
+                OR (initial.request_key='source-create.initial' AND EXISTS(
+                    SELECT 1 FROM sa_desktop_source_dispatch source WHERE source.request_id=initial.id)))))";
 
 /// Retire unconsumed legacy non-Desktop intents before selecting the live
 /// Desktop queue. Preserve admitted receipts and Ticket revisions; the user
@@ -2115,6 +2128,97 @@ fn settle_pending(
 #[cfg(test)]
 mod stale_capacity_tests {
     use super::*;
+
+    #[test]
+    fn desktop_recovery_requires_the_exact_queued_continuation_receipt() {
+        for tampered in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "sa-desktop-continuation-recovery-{}.sqlite3", storage::id()));
+            let mut store = Store::open(&path).unwrap();
+            store.db.execute(
+                "INSERT INTO projects(id,name,path) VALUES('project','Disposable','/tmp/disposable-superagent')",
+                [],
+            ).unwrap();
+            for (id, name) in [("router", "Router"), ("worker", "Builder")] {
+                store.db.execute(
+                    "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                     VALUES(?1,?2,'project','codex','default','plan',?3,?3)",
+                    params![id, name, storage::now()],
+                ).unwrap();
+            }
+            let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+                name: "Desktop continuation recovery".into(),
+                coordinator_bot_id: "router".into(), worker_bot_id: "worker".into(),
+            }).unwrap();
+            store.db.execute(
+                "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+                [&cfg.id],
+            ).unwrap();
+            let cfg = configuration(&store, &cfg.id).unwrap();
+            let ticket = super::super::queue_desktop_manual_demand(
+                &mut store, &super::super::QueuedManualDemandInput {
+                    orchestration_id: cfg.id.clone(), objective: "Inspect checkout".into(),
+                    request_key: "desktop-recovery-receipt".into(),
+                    expected_team_revision: cfg.policy_revision, worker_bot_id: "worker".into(),
+                    coordinated: true, max_worker_attempts: Some(1),
+                    max_duration_minutes: None, continue_after_coordinator: true,
+                },
+            ).unwrap();
+            let initial = initial_manual_request(&store, &ticket.id).unwrap().unwrap();
+            assert_eq!(pending_for_host(&store, true).unwrap()[0].id, initial.id);
+            super::super::prepare_initial_coordinator(&mut store, &initial, false).unwrap();
+            let session = super::super::assignment_session(&store, &ticket.id).unwrap().unwrap();
+            store.message(&session, "user", "Inspect checkout").unwrap();
+            store.message(&session, "assistant", "Inspect the tests").unwrap();
+            assert!(crate::bots::gateway::settle_native_turn(&store, &session, true).unwrap());
+            let queued = get_ticket(&store, &ticket.id).unwrap();
+            let request = pending_for_host(&store, true).unwrap().remove(0);
+            assert_eq!(request.expected_revision, queued.revision);
+            assert!(request.request_key.starts_with(COORDINATOR_NEXT_PREFIX));
+
+            // Keep the exact key, Ticket, revision and valid origin, but change
+            // the unadmitted receipt identity without its native enqueue audit.
+            let expected_id = if tampered {
+                let foreign = storage::id();
+                assert_eq!(store.db.execute(
+                    "UPDATE sa_headless_dispatch_requests SET id=?2 WHERE id=?1 AND state='pending'",
+                    params![&request.id, &foreign],
+                ).unwrap(), 1);
+                foreign
+            } else {
+                request.id.clone()
+            };
+            let eligible = pending_for_host(&store, true).unwrap();
+            if tampered {
+                assert!(eligible.is_empty(), "Unbound request must not enter the Desktop queue");
+            } else {
+                assert_eq!(eligible.len(), 1);
+                assert_eq!(eligible[0].id, expected_id);
+            }
+            reconcile_desktop_pending(&store).unwrap();
+            reconcile_desktop_pending(&store).unwrap();
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            reconcile_desktop_pending(&store).unwrap();
+            let receipt = by_key(&store, &ticket.id, &request.request_key).unwrap().unwrap();
+            assert_eq!(receipt.id, expected_id);
+            assert_eq!(receipt.state, if tampered { "rejected" } else { "pending" });
+            assert_eq!(receipt.rejection.as_deref(),
+                if tampered { Some("Desktop authorization required") } else { None });
+            assert_eq!(pending_for_host(&store, true).unwrap().len(), usize::from(!tampered));
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, queued.revision);
+            assert_eq!(initial_manual_request(&store, &ticket.id).unwrap().unwrap().state, "admitted");
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+                [&ticket.id], |row| row.get::<_, i64>(0),
+            ).unwrap(), 1);
+            assert_eq!(store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='headless_dispatch_rejected'",
+                [&ticket.id], |row| row.get::<_, i64>(0),
+            ).unwrap(), i64::from(tampered));
+            assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+        }
+    }
 
     #[test]
     fn poll_failure_persists_only_safe_native_reasons_and_preserves_other_intents() {

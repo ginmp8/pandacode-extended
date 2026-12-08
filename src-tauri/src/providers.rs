@@ -3130,10 +3130,19 @@ struct DesktopProviderRun {
     stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    static TEST_DESKTOP_PROVIDER_EPOCH: (Arc<Mutex<Option<crate::tray::OpenEpoch>>>, Arc<std::sync::atomic::AtomicUsize>);
+}
+
 impl DesktopProviderRun {
     fn current(&self) -> bool {
-        !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
-            && crate::tray::open_epoch() == Some(self.epoch)
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) { return false; }
+        #[cfg(all(test, windows))]
+        if let Ok(open) = TEST_DESKTOP_PROVIDER_EPOCH.try_with(|(current, _)| *current.lock().unwrap()) {
+            return open == Some(self.epoch);
+        }
+        crate::tray::open_epoch() == Some(self.epoch)
     }
 
     async fn cancelled(&self) {
@@ -3164,11 +3173,16 @@ fn spawn_provider_child(
     let child = command
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", provider))?;
+    #[cfg(all(test, windows))]
+    let _ = TEST_DESKTOP_PROVIDER_EPOCH.try_with(|(_, starts)| starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
     let group = ProcessGroup::register(child.id());
     Ok(Some((child, group)))
 }
 
 // END desktop provider launch
+
+#[cfg(all(test, windows))]
+mod desktop_process_tests;
 
 #[cfg(test)]
 mod desktop_provider_lease_tests {

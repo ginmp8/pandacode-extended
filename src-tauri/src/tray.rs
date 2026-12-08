@@ -41,6 +41,11 @@ enum MainPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OpenEpoch(u64);
 
+#[cfg(all(test, windows))]
+impl OpenEpoch {
+    pub(crate) fn test_value(value: u64) -> Self { Self(value) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShowRequest(u64);
 

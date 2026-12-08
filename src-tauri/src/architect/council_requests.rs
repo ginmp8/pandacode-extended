@@ -1446,6 +1446,8 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 /// without changing its score or team revision must invalidate a host check.
 /// Ordinary bot
 /// ownership and forbidden leaf coordinator state are authority boundaries.
+/// Pin foreign execution markers and incoming/outgoing machine ownership at
+/// every reviewer level, without hashing remote session IDs or cloud payloads.
 fn native_host_review_dependencies_snapshot(
     store: &Store, session_id: &str, cycle_id: &str,
 ) -> Result<Vec<String>> {
@@ -1462,6 +1464,8 @@ fn native_host_review_dependencies_snapshot(
                         s.reasoning_effort,s.mode,s.remote_device,s.archived,s.task_stage,s.status,
                         s.restart_interrupted,s.stop_requested,s.task_description,
                         s.resume_id IS NOT NULL,
+                        s.remote_session IS NOT NULL,s.cloud IS NOT NULL,
+                        EXISTS(SELECT 1 FROM machine_threads WHERE session_id=s.id OR parent_session_id=s.id),
                         EXISTS(SELECT 1 FROM bot_threads WHERE session_id=s.id),
                         EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=s.id),
                         EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=s.id)),
@@ -1471,6 +1475,8 @@ fn native_host_review_dependencies_snapshot(
                                    l.provider,l.model,l.reasoning_effort,l.mode,l.remote_device,l.archived,
                                    l.task_stage,l.status,l.restart_interrupted,l.stop_requested,l.task_description,
                                    l.resume_id IS NOT NULL,
+                                   l.remote_session IS NOT NULL,l.cloud IS NOT NULL,
+                                   EXISTS(SELECT 1 FROM machine_threads WHERE session_id=l.id OR parent_session_id=l.id),
                                    EXISTS(SELECT 1 FROM messages WHERE session_id=w.session_id),
                                    (SELECT json_array(m.id,length(CAST(m.content AS BLOB)),substr(m.content,?4))
                                     FROM messages AS m WHERE m.session_id=w.session_id AND m.role='assistant'
@@ -1528,6 +1534,8 @@ fn native_host_review_dependencies_snapshot(
                            s.worktree_path,s.worktree_branch,s.provider,s.model,s.reasoning_effort,
                            s.mode,s.remote_device,s.archived,s.task_stage,s.status,
                            s.restart_interrupted,s.stop_requested,s.task_description,s.resume_id IS NOT NULL,
+                           s.remote_session IS NOT NULL,s.cloud IS NOT NULL,
+                           EXISTS(SELECT 1 FROM machine_threads WHERE session_id=s.id OR parent_session_id=s.id),
                            (SELECT json_array(m.id,length(CAST(m.content AS BLOB)),substr(m.content,?3))
                             FROM messages AS m WHERE m.session_id=w.session_id AND m.role='assistant'
                             ORDER BY m.id DESC LIMIT 1),
@@ -1983,6 +1991,8 @@ mod native_snapshot_tests {
                 ("UPDATE sessions SET archived=1 WHERE id=?1", direct.id.as_str()),
                 ("UPDATE sessions SET mode='full' WHERE id=?1", direct.id.as_str()),
                 ("UPDATE sessions SET stop_requested=1 WHERE id=?1", direct.id.as_str()),
+                ("UPDATE sessions SET remote_session='foreign-mirror' WHERE id=?1", direct.id.as_str()),
+                ("UPDATE sessions SET cloud='{}' WHERE id=?1", direct.id.as_str()),
                 ("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", direct.id.as_str()),
                 ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
                   VALUES(?1,'foreign-coordinator','task','{}',?1)", direct.id.as_str()),
@@ -1996,6 +2006,17 @@ mod native_snapshot_tests {
                 assert_ne!(original_digest,
                     native_host_review_digest("unchanged root team", &snapshot()).unwrap(), "{sql}");
                 store.db.execute_batch("ROLLBACK TO root_authority_drift; RELEASE root_authority_drift").unwrap();
+                assert_eq!(admitted, snapshot());
+            }
+            for (parent, member) in [(&foreign.id, &direct.id), (&direct.id, &foreign.id)] {
+                store.db.execute_batch("SAVEPOINT root_machine_drift").unwrap();
+                store.db.execute(
+                    "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+                    params![parent, member],
+                ).unwrap();
+                assert_ne!(original_digest,
+                    native_host_review_digest("unchanged root team", &snapshot()).unwrap());
+                store.db.execute_batch("ROLLBACK TO root_machine_drift; RELEASE root_machine_drift").unwrap();
                 assert_eq!(admitted, snapshot());
             }
             store.db.execute_batch("SAVEPOINT root_descendant_drift").unwrap();
@@ -2088,6 +2109,10 @@ mod native_snapshot_tests {
                 ("UPDATE sessions SET archived=1 WHERE id=?1", child.id.as_str()),
                 ("UPDATE sessions SET stop_requested=1 WHERE id=?1", child.id.as_str()),
                 ("UPDATE sessions SET resume_id='unexpected-context' WHERE id=?1", child.id.as_str()),
+                ("UPDATE sessions SET remote_session='foreign-mirror' WHERE id=?1", child.id.as_str()),
+                ("UPDATE sessions SET cloud='{}' WHERE id=?1", child.id.as_str()),
+                ("UPDATE sessions SET remote_session='foreign-mirror' WHERE id=?1", leaf.id.as_str()),
+                ("UPDATE sessions SET cloud='{}' WHERE id=?1", leaf.id.as_str()),
                 ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
                   VALUES('snapshot-bot','direct','snapshot-thread',?1,1)", child.id.as_str()),
                 ("INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
@@ -2121,6 +2146,18 @@ mod native_snapshot_tests {
                 assert_eq!(matches(&observation), ReviewState::ReviewStateChanged, "{sql}");
                 store.db.execute_batch("ROLLBACK TO authority_drift; RELEASE authority_drift").unwrap();
                 assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+            }
+            for reviewer in [&child.id, &leaf.id] {
+                for (parent, member) in [(&foreign.id, reviewer), (reviewer, &foreign.id)] {
+                    store.db.execute_batch("SAVEPOINT child_machine_drift").unwrap();
+                    store.db.execute(
+                        "INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)",
+                        params![parent, member],
+                    ).unwrap();
+                    assert_eq!(matches(&observation), ReviewState::ReviewStateChanged);
+                    store.db.execute_batch("ROLLBACK TO child_machine_drift; RELEASE child_machine_drift").unwrap();
+                    assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
+                }
             }
             store.db.execute_batch("SAVEPOINT descendant_drift").unwrap();
             store.db.execute(

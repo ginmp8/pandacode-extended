@@ -1,5 +1,6 @@
 import { escape } from './dom';
-import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilLocalLogTotals, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
+import { apiEstimate, localLogCoverage } from './council-usage-coverage';
+import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
 function observedDuration(label: string, ms: number | null | undefined): string {
@@ -16,27 +17,6 @@ function nonNegativeCount(value: number | null | undefined): string {
 // Native Council currently emits only usageProvenance: 'unknown'. Neither a
 // numeric field nor a model claim is a verified provider billing receipt.
 const UNKNOWN_PROVIDER_USAGE = 'Provider tokens unknown · Cost unknown';
-
-function apiEstimate(amount: number): string {
-  return 'USD ' + amount.toLocaleString('en-US', { maximumSignificantDigits: 4 });
-}
-
-/** Validate native coverage before showing a subtotal; an absent sum is unknown, not zero. */
-function localLogCoverage(totals: CouncilLocalLogTotals | null | undefined): string | null {
-  if (!totals || totals.source !== 'local_harness_log'
-    || ![totals.admittedAttempts, totals.observedAttempts, totals.pricedAttempts]
-      .every(n => Number.isSafeInteger(n) && n >= 0)
-    || totals.pricedAttempts > totals.observedAttempts || totals.observedAttempts > totals.admittedAttempts) return null;
-  const tokens = totals.observedAttempts > 0 && typeof totals.observedTokens === 'number'
-    && Number.isSafeInteger(totals.observedTokens) && totals.observedTokens > 0
-    ? totals.observedTokens + ' observed tokens' : 'Observed tokens unknown';
-  const estimate = totals.pricedAttempts > 0 && totals.priceSource === 'bundled_litellm'
-    && typeof totals.estimatedApiCostUsd === 'number' && Number.isFinite(totals.estimatedApiCostUsd)
-    && totals.estimatedApiCostUsd >= 0 ? 'Estimated API cost for priced observations: ' + apiEstimate(totals.estimatedApiCostUsd)
-    : 'API cost estimate unknown';
-  return totals.observedAttempts + '/' + totals.admittedAttempts + ' admitted attempts observed · ' + tokens
-    + ' · ' + estimate + ' (' + totals.pricedAttempts + '/' + totals.observedAttempts + ' observed reviewers priced)';
-}
 
 /** The native aggregate includes retired attempts, but only current reservations may expose leaves. */
 function composedAttemptBreakdown(total: number, retired: number | null | undefined): string {
@@ -574,9 +554,11 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     : '';
   const logInputs = Array.isArray(inspection.localLogObservations) ? inspection.localLogObservations : null;
   const logSeats = [
-    ...validAttempts.map(attempt => ({ attempt, location: 'Root' })),
+    ...validAttempts.map(attempt => ({ attempt, location: 'Root',
+      reviewerSource: attempt.reviewerSource, childSessionId: null })),
     ...childReservations.flatMap(child => (Array.isArray(child.leafAttempts) ? child.leafAttempts : [])
-      .map(attempt => ({ attempt, location: 'Child ' + child.botId }))),
+      .map(attempt => ({ attempt, location: 'Child ' + child.botId,
+        reviewerSource: 'nested_child', childSessionId: child.childSessionId }))),
   ];
   const logCounts = new Map<string, number>();
   for (const sample of logInputs ?? []) {
@@ -591,14 +573,15 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       || logCounts.get(sample.workerId) !== 1) return [];
     const matches = logSeats.filter(({ attempt }) => attempt?.workerId === sample.workerId);
     if (matches.length !== 1) return [];
-    const { attempt, location } = matches[0];
+    const { attempt, location, reviewerSource, childSessionId } = matches[0];
     if (attempt.provider !== sample.provider || !['completed', 'failed', 'stopped'].includes(attempt.status)
       || !Number.isSafeInteger(attempt.round) || attempt.round < 1) return [];
     const estimate = sample.priceSource === 'bundled_litellm'
       && typeof sample.estimatedApiCostUsd === 'number'
       && Number.isFinite(sample.estimatedApiCostUsd) && sample.estimatedApiCostUsd >= 0
       ? sample.estimatedApiCostUsd : null;
-    return [{ location, round: attempt.round, estimate, html: '<li>' + escape(location + ' · Round ' + attempt.round + ' · ' + attempt.name
+    return [{ location, reviewerSource, childSessionId, round: attempt.round,
+      tokenCount: sample.tokenCount, estimate, html: '<li>' + escape(location + ' · Round ' + attempt.round + ' · ' + attempt.name
       + ' · ' + sample.provider + ' · ' + sample.tokenCount + ' observed tokens'
       + (estimate === null ? ' · API cost estimate unknown' : ' · Estimated API cost ' + apiEstimate(estimate))) + '</li>' }];
   }).slice(0, 128);
@@ -620,8 +603,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   const costGroupsHtml = [locationGroups, roundGroups].map(groups =>
     '<ul>' + Array.from(groups, ([name, rows]) => '<li>' + escape(name + ': ' + costSummary(rows)) + '</li>').join('') + '</ul>').join('');
   const nativeLog = inspection.localLogUsage;
-  const rootCoverage = localLogCoverage(nativeLog?.root);
-  const composedCoverage = localLogCoverage(nativeLog?.composed);
+  const rootCoverage = localLogCoverage(nativeLog?.root, logRows.filter(row => row.childSessionId === null));
+  const composedCoverage = localLogCoverage(nativeLog?.composed, logRows);
   const nativeLogHtml = nativeLog && rootCoverage && composedCoverage
     && nativeLog.root.admittedAttempts === inspection.usage?.uniqueAttempts
     && nativeLog.root.observedAttempts === logRows.filter(row => row.location === 'Root').length
@@ -632,11 +615,13 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       + '<ul>' + (Array.isArray(nativeLog.byRoundSource) ? nativeLog.byRoundSource : []).flatMap(group => {
         if (!group || !Number.isSafeInteger(group.round) || group.round < 1
           || !['automatic', 'direct_bot', 'nested_child'].includes(group.reviewerSource)) return [];
-        const coverage = localLogCoverage(group.usage);
+        const coverage = localLogCoverage(group.usage, logRows.filter(row =>
+          row.round === group.round && row.reviewerSource === group.reviewerSource));
         return coverage ? ['<li>' + escape('Round ' + group.round + ' · ' + group.reviewerSource.replace('_', ' ') + ': ' + coverage) + '</li>'] : [];
       }).join('') + (Array.isArray(nativeLog.children) ? nativeLog.children : []).flatMap(group => {
         const matches = childReservations.filter(child => group && child.childSessionId === group.childSessionId);
-        const coverage = localLogCoverage(group?.usage);
+        const coverage = localLogCoverage(group?.usage, logRows.filter(row =>
+          row.childSessionId === group?.childSessionId));
         return coverage && matches.length === 1
           ? ['<li>' + escape('Child ' + matches[0].botId + ': ' + coverage) + '</li>'] : [];
       }).join('') + '</ul></div>' : '';

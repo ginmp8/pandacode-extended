@@ -4293,4 +4293,29 @@ test('native local usage coverage keeps missing attempts and estimated billing d
   await expect(usage).not.toContainText('Round 2 · direct bot');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Provider tokens unknown');
   await expect(panel(page).locator('.council-usage-totals')).toContainText('Cost unknown');
+  // Re-render through the same production inspector with an internally
+  // plausible but inconsistent native subtotal. The individual log rows
+  // remain valid and must not inherit fabricated token/cost sums.
+  const corrupt = await page.evaluate(async data => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const native = data.localLogUsage;
+    const inflated = { ...native.root, observedTokens: 99999, estimatedApiCostUsd: 98765 };
+    const root = councilInspectionHtml({ ...data, localLogUsage: {
+      ...native, root: inflated, composed: inflated,
+    } });
+    const round = councilInspectionHtml({ ...data, localLogUsage: {
+      ...native, byRoundSource: [{ round: 1, reviewerSource: 'automatic', usage: inflated }],
+    } });
+    return { root, round };
+  }, inspection);
+  for (const html of [corrupt.root, corrupt.round]) {
+    expect(html).not.toContain('99999 observed tokens');
+    expect(html).not.toContain('98,770');
+    expect(html).not.toContain('98,765');
+    expect(html).toContain('123 observed tokens');
+    expect(html).toContain('Estimated API cost USD 0.0123');
+  }
+  expect(corrupt.root).not.toContain('council-local-log-coverage');
+  expect(corrupt.round).toContain('council-local-log-coverage');
+  expect(corrupt.round).not.toContain('Round 1 · automatic: 1/3 admitted attempts observed');
 });

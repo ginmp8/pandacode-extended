@@ -30,6 +30,196 @@ static ANCHOR: Mutex<Option<(Rect, f64)>> = Mutex::new(None);
 /// Clicking the icon blurs the open popover first; that click must not reopen it.
 static BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Main workspace visibility is distinct from minimization and process lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainPhase {
+    Closed,
+    Open,
+    Exiting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenEpoch(u64);
+
+#[cfg(all(test, windows))]
+impl OpenEpoch {
+    pub(crate) fn test_value(value: u64) -> Self { Self(value) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShowRequest(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CloseRequest(u64);
+
+struct MainLifetime {
+    phase: MainPhase,
+    close_generation: u64,
+    admission_generation: u64,
+    draining: Option<CloseRequest>,
+}
+
+impl MainLifetime {
+    const fn new() -> Self {
+        Self {
+            phase: MainPhase::Closed,
+            close_generation: 0,
+            admission_generation: 0,
+            draining: None,
+        }
+    }
+
+    fn open_epoch(&self) -> Option<OpenEpoch> {
+        (self.phase == MainPhase::Open && self.draining.is_none())
+            .then_some(OpenEpoch(self.admission_generation))
+    }
+
+    fn begin_show(&self) -> Option<ShowRequest> {
+        (self.phase != MainPhase::Exiting).then_some(ShowRequest(self.close_generation))
+    }
+
+    fn may_show(&self, request: ShowRequest) -> bool {
+        self.begin_show() == Some(request)
+    }
+
+    // A visible desktop cannot admit work until its exact close drain retires.
+    fn shown(&mut self, request: ShowRequest) -> bool {
+        if !self.may_show(request) {
+            return false;
+        }
+        self.phase = MainPhase::Open;
+        true
+    }
+
+    fn close(&mut self) -> Option<CloseRequest> {
+        if self.phase == MainPhase::Exiting {
+            return None;
+        }
+        let Some(generation) = self.close_generation.checked_add(1) else {
+            self.exit();
+            return None;
+        };
+        self.close_generation = generation;
+        self.phase = MainPhase::Closed;
+        let request = CloseRequest(generation);
+        self.draining = Some(request);
+        Some(request)
+    }
+
+    fn may_hide(&self, request: CloseRequest) -> bool {
+        self.phase == MainPhase::Closed && self.close_generation == request.0
+    }
+
+    fn close_is_current(&self, request: CloseRequest) -> bool {
+        self.phase != MainPhase::Exiting && self.draining == Some(request)
+    }
+
+    fn finish_drain(&mut self, request: CloseRequest) -> bool {
+        if !self.close_is_current(request) {
+            return false;
+        }
+        let Some(generation) = self.admission_generation.checked_add(1) else {
+            self.exit();
+            return false;
+        };
+        self.admission_generation = generation;
+        self.draining = None;
+        true
+    }
+
+    fn exit(&mut self) {
+        self.phase = MainPhase::Exiting;
+        self.draining = None;
+    }
+}
+
+// Window operations run on the UI loop; only the exact retirement callback
+// acknowledges a close off that loop. No window or Store operation holds this lock.
+static MAIN_LIFETIME: Mutex<MainLifetime> = Mutex::new(MainLifetime::new());
+// Separate from the in-memory lifetime and physical spawn leases. Only the
+// final SQLite commit may hold this gate; prepare the transaction and acquire
+// Store/dispatch locks first. Close/Exit acquire it before invalidating an epoch.
+static DESKTOP_COMMIT_GATE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn mark_main_exiting() {
+    let _commit = lock(&DESKTOP_COMMIT_GATE);
+    crate::providers::with_desktop_provider_launch_lease(|| lock(&MAIN_LIFETIME).exit());
+}
+
+fn mark_main_closed() -> Option<CloseRequest> {
+    let _commit = lock(&DESKTOP_COMMIT_GATE);
+    crate::providers::with_desktop_provider_launch_lease(|| lock(&MAIN_LIFETIME).close())
+}
+
+/// Publish a prepared native test reservation or settlement only in its
+/// original epoch. The lifetime mutex is not held across SQLite I/O and no
+/// provider launch lease is taken here. A stale transaction rolls back.
+pub(crate) fn commit_test_epoch(
+    expected: OpenEpoch,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    commit_epoch_under(&DESKTOP_COMMIT_GATE, expected, open_epoch, tx)
+}
+
+/// Publish a prepared desktop settlement under the same gate as Close/Exit.
+/// The predicate must compare the originally captured epoch, and must not
+/// acquire Store, Agents, or a provider lease. A stale transaction rolls back.
+pub(crate) fn commit_desktop_if_current(
+    still_current: impl FnOnce() -> bool,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    commit_if_current_under(&DESKTOP_COMMIT_GATE, still_current, tx)
+}
+
+fn commit_epoch_under(
+    gate: &Mutex<()>,
+    expected: OpenEpoch,
+    current: impl FnOnce() -> Option<OpenEpoch>,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    commit_if_current_under(gate, || current() == Some(expected), tx)
+}
+
+fn commit_if_current_under(
+    gate: &Mutex<()>,
+    still_current: impl FnOnce() -> bool,
+    tx: rusqlite::Transaction<'_>,
+) -> crate::Result<bool> {
+    let _commit = gate.lock().map_err(|error| error.to_string())?;
+    if !still_current() {
+        return Ok(false);
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+// The isolated gateway test uses a synthetic epoch, never the global desktop
+// lifetime of an unrelated application. The real commit gate still runs.
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    pub(crate) static TEST_NATIVE_GATEWAY_EPOCH: OpenEpoch;
+}
+
+/// Visitor is limited to a nonblocking in-memory publication. Do not await,
+/// acquire more locks, or touch SQLite, filesystem or providers inside it.
+pub(crate) fn with_open_epoch<T>(visit: impl FnOnce(Option<OpenEpoch>) -> T) -> T {
+    if crate::headless::active() {
+        return visit(None);
+    }
+    #[cfg(all(test, windows))]
+    if let Ok(epoch) = TEST_NATIVE_GATEWAY_EPOCH.try_with(|epoch| *epoch) {
+        return visit(Some(epoch));
+    }
+    let Ok(lifetime) = MAIN_LIFETIME.lock() else {
+        return visit(None);
+    };
+    visit(lifetime.open_epoch())
+}
+
+pub(crate) fn open_epoch() -> Option<OpenEpoch> {
+    with_open_epoch(|epoch| epoch)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -96,17 +286,97 @@ fn rebuild(app: &AppHandle) {
 fn on_menu(app: &AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         "show" => show(app),
-        "quit" => app.exit(0),
+        "quit" => quit(app),
         _ => {}
     }
 }
 
-pub fn show(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Stamp explicit Show before it is queued, so an intervening Close wins.
+pub(crate) fn request_main_show() -> Result<ShowRequest, String> {
+    if crate::headless::active() {
+        return Err("The workspace window is unavailable in serve mode.".into());
     }
+    lock(&MAIN_LIFETIME).begin_show().ok_or_else(|| "PandaCode is exiting.".into())
+}
+
+pub(crate) fn check_main_show(request: ShowRequest) -> Result<(), String> {
+    if !lock(&MAIN_LIFETIME).may_show(request) {
+        return Err("A newer Close or Exit superseded this window request.".into());
+    }
+    Ok(())
+}
+
+/// Must run on the UI thread, as must the CloseRequested handler.
+pub(crate) fn show_main_on_ui(app: &AppHandle, request: ShowRequest) -> Result<WebviewWindow, String> {
+    check_main_show(request)?;
+    let window = app.get_webview_window("main")
+        .ok_or("The workspace window is unavailable.")?;
+    // Preserve the tray's best-effort unminimize/focus behavior on platforms
+    // that do not support every window operation. Only show admits a generation.
+    if let Err(error) = window.unminimize() {
+        eprintln!("Could not unminimize PandaCode: {error}");
+    }
+    check_main_show(request)?;
+    window.show().map_err(|error| error.to_string())?;
+    // Successful show restores visibility, not an outstanding admission drain.
+    if !lock(&MAIN_LIFETIME).shown(request) {
+        return Err("A newer Close or Exit superseded this window request.".into());
+    }
+    if let Err(error) = window.set_focus() {
+        eprintln!("Could not focus PandaCode: {error}");
+    }
+    Ok(window)
+}
+
+fn show_with(app: &AppHandle, after: impl FnOnce(&WebviewWindow) -> Result<(), String> + Send + 'static) {
+    let Ok(request) = request_main_show() else { return };
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = show_main_on_ui(&handle, request).and_then(|window| after(&window)) {
+            eprintln!("Could not open PandaCode: {error}");
+        }
+    }) {
+        eprintln!("Could not schedule PandaCode window: {error}");
+    }
+}
+
+pub fn show(app: &AppHandle) {
+    show_with(app, |_| Ok(()));
+}
+
+fn quit(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        mark_main_exiting();
+        handle.exit(0);
+    }) {
+        eprintln!("Could not schedule PandaCode quit: {error}");
+    }
+}
+
+/// True when closing the main window quits the app rather than hiding it (see `hide_on_close`).
+pub(crate) fn main_close_quits(app: &AppHandle) -> bool {
+    close_quits(cfg!(target_os = "linux"), app.tray_by_id(ID).is_some())
+}
+
+fn close_quits(linux: bool, has_tray: bool) -> bool {
+    linux || !has_tray
+}
+
+fn retire_closed_epoch(app: &AppHandle, request: CloseRequest) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let current = || MAIN_LIFETIME.lock().is_ok_and(|lifetime| lifetime.close_is_current(request));
+        match crate::superagent::interrupt_desktop_attempts(&state.store, &state.agents, current) {
+            Ok(()) => {
+                if let Ok(mut lifetime) = MAIN_LIFETIME.lock() {
+                    let _ = lifetime.finish_drain(request);
+                }
+            }
+            Err(error) => eprintln!("SuperAgent desktop close remains blocked: {error}"),
+        }
+    });
 }
 
 /// Closing the main window hides it, so `show` and every other path that brings it back still
@@ -114,20 +384,42 @@ pub fn show(app: &AppHandle) {
 /// Linux always quits: a tray icon can exist yet be invisible (GNOME without an appindicator
 /// extension, many Wayland compositors), which would leave agents running with no way back.
 pub(crate) fn hide_on_close(window: &WebviewWindow) {
+    // Setup observes the initial native window, not a resumed provider.
+    if !crate::headless::active() && window.is_visible().unwrap_or(false) {
+        if let Ok(request) = request_main_show() {
+            let _ = lock(&MAIN_LIFETIME).shown(request);
+        }
+    }
     let main = window.clone();
     window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            mark_main_exiting();
+            return;
+        }
         let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
         api.prevent_close();
-        if cfg!(target_os = "linux") || main.app_handle().tray_by_id(ID).is_none() {
+        if main_close_quits(main.app_handle()) {
+            mark_main_exiting();
             main.app_handle().exit(0);
-        } else if cfg!(target_os = "macos") && main.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        let Some(request) = mark_main_closed() else { return };
+        retire_closed_epoch(main.app_handle(), request);
+        if cfg!(target_os = "macos") && main.is_fullscreen().unwrap_or(false) {
             // Hiding a window in native fullscreen leaves its black Space behind.
-            // ponytail: a fixed wait for the exit animation; a reopen inside it is hidden again.
+            // A later successful show invalidates this close before its deferred hide.
             let _ = main.set_fullscreen(false);
             let main = main.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(FULLSCREEN_EXIT).await;
-                let _ = main.hide();
+                let handle = main.app_handle().clone();
+                let _ = handle.run_on_main_thread(move || {
+                    // Check and hide in the same UI-thread closure, never on the timer thread.
+                    let may_hide = lock(&MAIN_LIFETIME).may_hide(request);
+                    if may_hide {
+                        let _ = main.hide();
+                    }
+                });
             });
         } else {
             let _ = main.hide();
@@ -290,8 +582,9 @@ fn snapshot(sessions: &[Session], projects: &HashMap<String, String>, unseen: &B
 pub(crate) fn tray_open(app: AppHandle, session_id: String) {
     lock(&UNSEEN).remove(&session_id);
     hide(&app);
-    show(&app);
-    let _ = app.emit_to("main", "tray-open-session", session_id);
+    show_with(&app, move |window| {
+        window.emit("tray-open-session", session_id).map_err(|error| error.to_string())
+    });
     refresh(&app);
 }
 
@@ -313,7 +606,7 @@ pub(crate) fn tray_hide(app: AppHandle) {
 
 #[tauri::command]
 pub(crate) fn tray_quit(app: AppHandle) {
-    app.exit(0);
+    quit(&app);
 }
 
 /// Fits the window to its content; the page scrolls inside past `MAX_HEIGHT`.
@@ -362,6 +655,105 @@ fn refresh_usage(app: &AppHandle, refresh_now: bool) {
 mod tests {
     use super::*;
 
+    fn show_fixture(lifetime: &mut MainLifetime) {
+        let show = lifetime.begin_show().unwrap();
+        assert!(lifetime.may_show(show));
+        assert!(lifetime.shown(show));
+    }
+
+    #[test]
+    fn reopened_main_window_invalidates_deferred_hide_and_awaits_exact_drain() {
+        let mut lifetime = MainLifetime::new();
+        assert_eq!(lifetime.open_epoch(), None);
+        show_fixture(&mut lifetime);
+        let first = lifetime.open_epoch().unwrap();
+        let close = lifetime.close().unwrap();
+        assert_eq!(lifetime.open_epoch(), None);
+        assert!(lifetime.may_hide(close));
+
+        show_fixture(&mut lifetime);
+        assert!(!lifetime.may_hide(close));
+        assert_eq!(lifetime.open_epoch(), None);
+        assert!(lifetime.close_is_current(close));
+        assert!(lifetime.finish_drain(close));
+        let reopened = lifetime.open_epoch().unwrap();
+        assert_ne!(first, reopened);
+        show_fixture(&mut lifetime);
+        assert_eq!(lifetime.open_epoch(), Some(reopened));
+    }
+
+    #[test]
+    fn a_second_close_supersedes_the_old_show_hide_and_drain() {
+        let mut lifetime = MainLifetime::new();
+        show_fixture(&mut lifetime);
+        let a = lifetime.close().unwrap();
+        let queued_show = lifetime.begin_show().unwrap();
+        assert!(lifetime.shown(queued_show));
+        let b = lifetime.close().unwrap();
+
+        assert!(!lifetime.may_show(queued_show));
+        assert!(!lifetime.shown(queued_show));
+        assert!(!lifetime.may_hide(a));
+        assert!(!lifetime.close_is_current(a));
+        assert!(!lifetime.finish_drain(a));
+        assert!(lifetime.may_hide(b));
+
+        show_fixture(&mut lifetime);
+        assert_eq!(lifetime.open_epoch(), None);
+        assert!(lifetime.finish_drain(b));
+        assert!(lifetime.open_epoch().is_some());
+    }
+
+    #[test]
+    fn main_window_exit_is_terminal_even_with_pending_hide_show_and_drain() {
+        let mut lifetime = MainLifetime::new();
+        show_fixture(&mut lifetime);
+        let close = lifetime.close().unwrap();
+        let pending_show = lifetime.begin_show().unwrap();
+        lifetime.exit();
+
+        assert!(!lifetime.may_hide(close));
+        assert!(!lifetime.may_show(pending_show));
+        assert!(!lifetime.shown(pending_show));
+        assert_eq!(lifetime.begin_show(), None);
+        assert!(!lifetime.finish_drain(close));
+        assert_eq!(lifetime.close(), None);
+        assert_eq!(lifetime.open_epoch(), None);
+    }
+
+    #[test]
+    fn desktop_test_commit_rejects_original_epoch_after_close_and_reopen() {
+        let mut lifetime = MainLifetime::new();
+        show_fixture(&mut lifetime);
+        let original = lifetime.open_epoch().unwrap();
+        let gate = Mutex::new(());
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE receipts(value TEXT);").unwrap();
+
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('before close')", []).unwrap();
+        assert!(commit_epoch_under(&gate, original, || lifetime.open_epoch(), tx).unwrap());
+
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('stale settlement')", []).unwrap();
+        let closed = lifetime.close().unwrap();
+        show_fixture(&mut lifetime);
+        assert!(lifetime.finish_drain(closed));
+        assert!(!commit_epoch_under(&gate, original, || {
+            assert!(gate.try_lock().is_err(), "the final epoch check must own the commit gate");
+            lifetime.open_epoch()
+        }, tx).unwrap());
+        let current = lifetime.open_epoch().unwrap();
+        assert_ne!(original, current);
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO receipts VALUES('new epoch')", []).unwrap();
+        assert!(commit_epoch_under(&gate, current, || lifetime.open_epoch(), tx).unwrap());
+        let values: i64 = db.query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get(0)).unwrap();
+        assert_eq!(values, 2);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM receipts WHERE value='stale settlement'", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn tray_position_centers_under_icon_and_clamps() {
         let area = (0.0, 25.0, 1440.0, 875.0);
@@ -370,5 +762,13 @@ mod tests {
         assert_eq!(position((0.0, 0.0, 20.0, 24.0), (340.0, 400.0), area, 6.0).0, 6.0);
         // A bottom taskbar icon opens the popover above it.
         assert_eq!(position((700.0, 870.0, 40.0, 30.0), (340.0, 400.0), (0.0, 0.0, 1440.0, 870.0), 6.0), (550.0, 464.0));
+    }
+
+    #[test]
+    fn closing_the_main_window_quits_on_linux_or_without_a_menu_bar_item() {
+        assert!(close_quits(true, true), "Linux quits even with a tray icon");
+        assert!(close_quits(true, false));
+        assert!(close_quits(false, false), "nothing could reopen the window");
+        assert!(!close_quits(false, true), "macOS and Windows with a menu bar item only hide");
     }
 }

@@ -168,3 +168,26 @@ dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
 .bots-soul-error{margin:0}
 /* A native select wears the .settings-select look: same fill, border and radius, with the chevron drawn from --muted instead of the system arrow. */
 .bots-detail select,.bots-detail .bs-row>select{appearance:none;-webkit-appearance:none;border-radius:var(--radius-sm);background-color:color-mix(in srgb,var(--text) 6%,transparent);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5'/%3E%3C/svg%3E");background-position:calc(100% - 10px) 50%;background-repeat:no-repeat;padding-right:var(--space-3)}
+
+/* Extended: local channel history settings stay separate from external Connections. */
+.bs-history-explanation{margin:8px 2px 12px;font-size:var(--text-sm);line-height:1.5;color:var(--muted)}
+.bs-channel-history-empty{padding:16px;margin:0;font-size:var(--text-sm);color:var(--muted)}
+
+/* Extended: optional channel communication guidance under Instructions. */
+.bs-communication-examples{margin:12px 0 0;padding:10px 12px;border:1px solid var(--ds-border, var(--border));border-radius:var(--radius-md)}
+.bs-communication-examples summary{cursor:pointer;font-weight:600;color:var(--text)}
+.bs-communication-examples[open] summary{margin-bottom:8px}
+.bs-communication-examples p{margin:10px 0 4px;font-size:var(--text-sm);color:var(--muted)}
+.bs-communication-examples code{display:block;overflow-wrap:anywhere;white-space:pre-wrap;font-size:12px;color:var(--text);padding:8px;background:var(--ds-fill);border-radius:var(--radius-sm)}
+.bs-communication-examples small{display:block;margin-top:12px;line-height:1.5;color:var(--muted)}
+
+/* SuperAgent work uses the bot's original Conversations tab and native thread IDs. */
+.bots-superagent-threads,.bots-ordinary-threads{display:grid;gap:10px;margin-bottom:18px}
+.bots-conversations-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.bots-conversations-heading h3{margin:0;font-size:var(--text-sm);font-weight:650;color:var(--text)}
+.bots-conversations-heading small{font-size:var(--text-xs);color:var(--muted)}
+.bots-superagent-threads>p{color:var(--muted);font-size:var(--text-sm);margin:0;line-height:1.5}
+.bots-superagent-threads .bots-items,.bots-ordinary-threads .bots-items{margin:0}
+.bots-superagent-threads .bots-items li{border-color:var(--ds-border-strong);background:var(--ds-card-inner)}
+.bots-superagent-threads .bots-items b{overflow-wrap:anywhere}
+@media(max-width:600px){.bots-conversations-heading{align-items:flex-start;flex-direction:column;gap:4px}}

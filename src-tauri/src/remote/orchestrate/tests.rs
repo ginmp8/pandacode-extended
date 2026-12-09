@@ -214,14 +214,14 @@ fn version_36_adds_machine_threads() {
         store.db.execute_batch("DROP TABLE machine_threads; ALTER TABLE sessions DROP COLUMN restart_interrupted; ALTER TABLE sessions DROP COLUMN stop_requested; PRAGMA user_version=35;").unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (37, 37));
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
     let columns: i64 = store.db.query_row("SELECT (SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('restart_interrupted','stop_requested'))+(SELECT COUNT(*) FROM pragma_table_info('machine_threads') WHERE name='reported_by')", [], |r| r.get(0)).unwrap();
     assert_eq!(columns, 3);
     // Running the step again (a half-applied upgrade) changes nothing.
     store.db.execute_batch("PRAGMA user_version=35;").unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
     let indexed: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='machine_threads_parent')", [], |r| r.get(0)).unwrap();
     assert!(indexed);
     let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -626,10 +626,15 @@ fn startup_gives_back_wakes_cut_off_by_a_quit() {
 
 #[test]
 fn an_unread_answer_in_memory_is_delivered_by_recovery() {
-    let (store, _, _) = store();
-    let session = format!("task-{}", uuid::Uuid::new_v4());
+    let (other_store, _, foreign) = store();
+    let (store, _, session) = store();
     assert!(links::restore_answer(&session, "The user answered.".into()));
-    assert!(recover_wakes(&store, &Default::default()).unwrap().contains(&session));
+    assert!(links::restore_answer(&foreign, "Another store's answer.".into()));
+    let wakes = recover_wakes(&store, &Default::default()).unwrap();
+    assert!(wakes.contains(&session));
+    assert!(!wakes.contains(&foreign), "a foreign store cannot wake this task");
+    assert!(recover_wakes(&other_store, &Default::default()).unwrap().contains(&foreign));
+    links::take_answer(&foreign);
     let running: std::collections::HashSet<String> = [session.clone()].into();
     assert!(!recover_wakes(&store, &running).unwrap().contains(&session), "not while it runs");
     links::take_answer(&session);

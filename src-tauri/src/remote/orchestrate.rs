@@ -792,7 +792,15 @@ pub(super) fn recover_wakes(store: &Store, running: &std::collections::HashSet<S
     // An answer already unread here (its wake was refused while the task was busy, say).
     for session in links::answered_sessions() {
         if !running.contains(&session) && !woken.contains(&session) {
-            woken.push(session);
+            // The unread-answer registry is process-wide. Only wake tasks owned by
+            // this store; a deleted or foreign session cannot be launched here.
+            let owned: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [&session], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if owned {
+                woken.push(session);
+            }
         }
     }
     Ok(woken)

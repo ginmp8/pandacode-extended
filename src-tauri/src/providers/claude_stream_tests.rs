@@ -713,6 +713,8 @@ fn a_start_after_the_list_does_not_count_the_agent_twice() {
 }
 
 /// A turn for a prompt the CLI is slow to take: the whole long wait must stay stoppable.
+/// This fixture invokes POSIX sh, matching the Unix-only run_process test helper.
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_ends_the_long_wait_for_an_owed_prompt_at_once() {
     use std::sync::Arc;
@@ -1382,7 +1384,7 @@ fn parallel_first_runs_share_one_help_probe() {
     std::fs::write(&script, format!("#!/bin/sh\necho x >> '{}'\nsleep 0.2\necho --include-hook-events\n", count.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::thread::scope(|scope| {
-        let runs: Vec<_> = (0..4).map(|_| scope.spawn(|| super::claude_lists_hook_events(&tokio::process::Command::new(&script)))).collect();
+        let runs: Vec<_> = (0..4).map(|_| scope.spawn(|| super::claude_lists_hook_events(&tokio::process::Command::new(&script), None))).collect();
         assert!(runs.into_iter().all(|run| run.join().unwrap()));
     });
     assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 const memory = new Map();
 globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, String(value)), removeItem: key => memory.delete(key) };
-const { COUNCIL_KEY, seatVerdict, formatScore, finishedBelow, outOfTen, councilAsking, councilDefaults, councilNotice, councilProgress, councilRounds, councilForNewThreads, councilStateText, firstAndFinal, provisional, saveCouncilDefaults, scoreVerdict, setCouncilForNewThreads } = await import('../src/council.ts');
+const { councilAcceptanceNeedsRevision, councilAcceptanceArgs, COUNCIL_KEY, seatVerdict, formatScore, finishedBelow, outOfTen, councilAsking, councilDefaults, councilNotice, councilProgress, councilRounds, councilForNewThreads, councilStateText, firstAndFinal, provisional, saveCouncilDefaults, scoreVerdict, setCouncilForNewThreads } = await import('../src/council.ts');
 const { createPreviewArchitect } = await import('../src/preview-architect.ts');
 
 let nextId = 0;
@@ -13,6 +13,25 @@ const team = (workers, council = { target: 9, maxRounds: 3, reviewers: 0 }, extr
 /** A snapshot carrying the status native sends: the webview reads it, never derives it. */
 const native = (status, workers = [], council = { target: 9.5, maxRounds: 10, reviewers: 0 }) =>
   councilProgress(team(workers, council, { councilStatus: { round: 1, lowest: null, target: council.target, stale: false, notice: null, ...status } }));
+
+test('revision-bound direct acceptance is opt-in for composed modes, strategies and custom criteria', () => {
+  const defaults = { target: 9, maxRounds: 10, reviewers: 0 };
+  for (const [policy, required] of [
+    [{}, false], [{ strategy: 'parallel', criteriaSource: 'architect' }, false],
+    [{ reviewerBotIds: ['one', 'two'] }, false], [{ strategy: 'escalated' }, true],
+    [{ strategy: 'two_phase' }, true], [{ criteriaSource: 'user' }, true],
+    [{ criteriaSource: 'hybrid' }, true], [{ nestedBotReviewers: [{ botId: 'one' }] }, true],
+    [{ automaticReviewers: 1 }, true],
+  ]) {
+    assert.equal(councilAcceptanceNeedsRevision({ ...defaults, ...policy }), required);
+    assert.deepEqual(councilAcceptanceArgs('root', required ? '7' : undefined),
+      required ? { sessionId: 'root', expectedRevision: 7 } : { sessionId: 'root' });
+  }
+  for (const invalid of ['', 'NaN', '-1', '1.5', '9007199254740992']) {
+    assert.throws(() => councilAcceptanceArgs('root', invalid), /Invalid Council review revision/);
+  }
+  assert.deepEqual(councilAcceptanceArgs('root', '0'), { sessionId: 'root', expectedRevision: 0 });
+});
 
 test('rounds group the current cycle, oldest first, and drop unscored abandoned or older reviewers', () => {
   const rounds = councilRounds(team([

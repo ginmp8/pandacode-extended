@@ -11,6 +11,22 @@ export const COUNCIL_ROUNDS = [3, 5, 10, 25] as const;
 export const COUNCIL_REVIEWERS = [0, 2, 3, 4, 5] as const;
 const DEFAULTS: CouncilConfig = { target: 9, maxRounds: 10, reviewers: 0 };
 
+/** Original automatic/selected-bot parallel Council keeps its legacy acceptance path. */
+export function councilAcceptanceNeedsRevision(council: CouncilConfig): boolean {
+  return (council.strategy ?? 'parallel') !== 'parallel'
+    || (council.criteriaSource ?? 'architect') !== 'architect'
+    || Boolean(council.nestedBotReviewers?.length)
+    || (council.automaticReviewers ?? 0) > 0;
+}
+/** Bind acceptance to the rendered review, never to a freshly fetched replacement. */
+export function councilAcceptanceArgs(sessionId: string, rawRevision: string | undefined, reason?: string): { sessionId: string; expectedRevision?: number; reason?: string } {
+  const expectedRevision = rawRevision === undefined ? undefined : Number(rawRevision);
+  if (rawRevision !== undefined && (!/^\d+$/.test(rawRevision) || !Number.isSafeInteger(expectedRevision))) {
+    throw new Error('Invalid Council review revision. Inspect the current review before accepting.');
+  }
+  return { sessionId, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(reason === undefined ? {} : { reason }) };
+}
+
 export type CouncilSeatWorker = TeamWorker & { council: NonNullable<TeamWorker['council']> };
 /** A round as shown: its seats and their lowest score. Whether it is done is native's to say (`councilStatus`). */
 export interface CouncilRound { number: number; seats: CouncilSeatWorker[]; lowest: number | null }
@@ -18,10 +34,11 @@ export interface CouncilRound { number: number; seats: CouncilSeatWorker[]; lowe
 export interface CouncilProgress { council: CouncilConfig; rounds: CouncilRound[]; latest: CouncilRound | undefined; state: CouncilState; status: CouncilStatus }
 type CouncilTeam = Pick<TeamSnapshot, 'workers' | 'config' | 'councilSince' | 'councilStatus'>;
 
-export const seatScore = (seat: Pick<CouncilSeatWorker, 'council'>): number | null => {
-  const { score } = seat.council;
-  return typeof score === 'number' && Number.isFinite(score) ? score : null;
-};
+/** Validate a reported native score before formatting it; never derive approval here. */
+export const nativeCouncilScore = (score: unknown): number | null =>
+  typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 10 ? score : null;
+export const seatScore = (seat: Pick<CouncilSeatWorker, 'council'>): number | null =>
+  nativeCouncilScore(seat.council.score);
 /** Every score and target, on screen and read aloud, has one decimal: 9.0, 9.5, 10.0. */
 export const formatScore = (score: number): string => (Math.round(score * 10) / 10).toFixed(1);
 /** A score against the target, for names and announcements: "9.6 out of 10 (target 9.5)". */
@@ -101,6 +118,8 @@ export function councilStateText({ council, status, rounds: cycle }: CouncilProg
     // Accepted while the latest round has no score: the last complete round's lowest, else just "Accepted".
     case 'accepted': { const last = status.lowest ?? [...cycle].reverse().find(round => round.lowest !== null)?.lowest; return last === undefined || last === null ? 'Accepted' : `Accepted at ${formatScore(last)}`; }
     case 'limit': return `${changedAfterPass ? `Stopped at round limit: changed after passing at ${lowest}` : 'Stopped at round limit'} (${status.round}${rounds})`;
+    // An unavailable native child Council is never an inferred pass or a finished review.
+    case 'blocked': return 'Council blocked · ' + (status.notice ?? 'Required native review is unavailable');
   }
 }
 
@@ -152,11 +171,20 @@ export function setCouncilForNewThreads(on: boolean): void {
   try { localStorage.setItem(COUNCIL_KEY, JSON.stringify({ ...savedDefaults(), newThreads: on })); } catch { /* Kept for this window only. */ }
 }
 
+/** Presentation only: match the native required-lens threshold for this cycle. */
+export function seatReviewTarget(team: Pick<TeamSnapshot, 'config' | 'councilSince' | 'councilStatus'>, seat: Pick<CouncilSeatWorker, 'council' | 'createdAt'>): number | undefined {
+  const config = team.config.council, rootTarget = team.councilStatus?.target ?? config?.target;
+  if (!config || seat.createdAt < (team.councilSince ?? 0)) return rootTarget;
+  const normalize = (lens: string) => lens.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase();
+  const criterion = config.criteria?.find(item => item.required && normalize(item.lens) === normalize(seat.council.lens));
+  return criterion ? Math.max(config.target, rootTarget ?? config.target, criterion.target) : rootTarget;
+}
+
 /** A reviewer row's verdict, one vocabulary for the card, the thread's rows and the Workers list: at target in the success
- *  tone; below it, the warning only on its round's lowest seat once that round is complete (others, and an open round's
+ *  tone; below it, a warning on the completed round's lowest seat or a stricter required lens (other seats, and an open round's
  *  lowest, stay neutral). The target is native's (`councilStatus.target`) when it has one. */
 export function seatVerdict(team: Pick<TeamSnapshot, 'workers' | 'config' | 'councilSince' | 'councilStatus'>, seat: Pick<CouncilSeatWorker, 'council' | 'createdAt'>): { text: string; tone: '' | 'at' | 'below' } | null {
-  const score = seatScore(seat), target = team.councilStatus?.target ?? team.config.council?.target;
+  const score = seatScore(seat), target = seatReviewTarget(team, seat);
   if (score === null) return null;
   const verdict = scoreVerdict(score, target);
   if (verdict.tone !== 'below') return verdict;
@@ -164,5 +192,7 @@ export function seatVerdict(team: Pick<TeamSnapshot, 'workers' | 'config' | 'cou
   const peers = team.workers.filter(worker => worker.council?.round === seat.council.round && (worker.createdAt >= since) === current);
   const lowest = Math.min(...peers.map(worker => seatScore(worker as CouncilSeatWorker)).filter((value): value is number => value !== null));
   const status = team.councilStatus, open = current && (status?.state === 'reviewing' || status?.state === 'dispatch') && status.round === seat.council.round;
-  return { ...verdict, tone: score === lowest && !open ? 'below' : '' };
+  const rootTarget = team.councilStatus?.target ?? team.config.council?.target;
+  const stricter = target !== undefined && rootTarget !== undefined && target > rootTarget;
+  return { ...verdict, tone: !open && (score === lowest || stricter) ? 'below' : '' };
 }

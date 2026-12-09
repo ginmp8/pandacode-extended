@@ -20,7 +20,7 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 toml = { version = "=0.9.12", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1.53.3", features = ["full"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
@@ -34,7 +34,7 @@ base64 = "0.22"
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 chacha20poly1305 = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls-no-provider"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -13,7 +13,7 @@ const NONCE: usize = 24;
 pub(crate) type Key = [u8; 32];
 
 pub(crate) fn generate() -> StaticSecret {
-    StaticSecret::random_from_rng(OsRng)
+    StaticSecret::random()
 }
 
 pub(crate) fn encode_secret(secret: &StaticSecret) -> String {
@@ -133,6 +133,16 @@ pub(crate) fn same(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_x25519_key_preserves_rfc7748_public_key() {
+        // RFC 7748 section 6.1: persisted keys must remain interoperable across upgrades.
+        let private: [u8; 32] = [0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a];
+        let expected: [u8; 32] = [0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a, 0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a];
+        let secret = decode_secret(&STANDARD.encode(private)).unwrap();
+        assert_eq!(encode_secret(&secret), STANDARD.encode(private));
+        assert_eq!(public_key(&secret), STANDARD.encode(expected));
+    }
 
     #[test]
     fn both_sides_derive_the_same_key_and_round_trip() {

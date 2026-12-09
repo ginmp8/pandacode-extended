@@ -1351,14 +1351,19 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
     if active == 0 {
         // A Council-enabled assignment with a lost cycle link must never
         // silently fall back to ordinary completion or callback behavior.
-        let requested: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_requests r ON r.message_id=d.message_id
-             WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
-            [session_id], |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        if requested != 0 {
-            return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its native cycle."));
+        let messages: Vec<String> = {
+            let mut stmt = store.db.prepare(
+                "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries
+                 WHERE session_id=?1 AND status IN ('queued','in_progress')",
+            ).map_err(|error| error.to_string())?;
+            let rows = stmt.query_map([session_id], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|error| error.to_string())?
+        };
+        for message_id in messages {
+            if shared_channels::channel_message_requires_council(store, &message_id)? {
+                return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its native cycle."));
+            }
         }
         return Ok(ChannelCouncilOutcome::Ordinary);
     }
@@ -1397,12 +1402,28 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
     if frozen != format!("cycle:{}",team.council_since) {
         return Ok(ChannelCouncilOutcome::Waiting);
     }
+    // An issued request with a foreign session is corrupt, not a legacy
+    // delivery. Reject stale native authority before claiming settlement.
+    let required = crate::architect::council_requests::channel_request_required(store, &delivery_id)?;
+    if required && !crate::architect::council_requests::channel_request_is_current(
+        store, &delivery_id, session_id,
+    ) {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery has a stale native task request."));
+    }
     match team.status.as_str() {
+        "completed" if !crate::architect::root_session_allows_council_proof(store, &team) =>
+            Ok(ChannelCouncilOutcome::Denied("Native root Council session is unavailable or revoked.")),
         "completed" if !crate::architect::council_evidence_is_current(store, &team) =>
             Ok(ChannelCouncilOutcome::Denied("Council evidence changed after the last native review.")),
         "completed" => match team.council_status.as_ref() {
             Some(status) if status.state == "passed" && !status.stale
-                && crate::architect::verified_council_pass(store, &team) => Ok(ChannelCouncilOutcome::Approved),
+                && crate::architect::verified_council_pass(store, &team) => {
+                    if required && !crate::architect::council_requests::native_channel_terminal_reports_current(store, &team) {
+                        Ok(ChannelCouncilOutcome::Denied("Council callback report identity is missing or stale."))
+                    } else {
+                        Ok(ChannelCouncilOutcome::Approved)
+                    }
+                },
             Some(status) if status.state == "limit" => Ok(ChannelCouncilOutcome::Waiting),
             Some(status) if status.state == "accepted" && !status.stale => {
                 let proof: Option<(String, i64, i64, i64)> = store.db.query_row(
@@ -1410,7 +1431,8 @@ pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result
                      FROM extended_channel_council_acceptances a
                      JOIN extended_channel_council_deliveries c ON c.delivery_id=a.delivery_id
                      JOIN bot_shared_channel_deliveries d ON d.id=a.delivery_id
-                     WHERE d.session_id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id",
+                     WHERE d.session_id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id
+                       AND a.actor='local_user'",
                     [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
                 ).optional().map_err(|error| error.to_string())?;
                 if proof.is_some_and(|(_, since, revision, changed)| {

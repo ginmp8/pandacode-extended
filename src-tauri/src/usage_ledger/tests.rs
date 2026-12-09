@@ -317,3 +317,175 @@ fn live_local_logs() {
     let ledger_bytes = serde_json::to_vec(&ledger).unwrap().len();
     println!("first scan {first:?}, rescan {again:?}, rows {}, cache {cache_bytes} B, payload {ledger_bytes} B, unpriced {unpriced:?}", ledger.rows.len());
 }
+
+#[test]
+fn council_log_observation_requires_exclusive_window_and_deduplicates_identical_replies() {
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "test-model": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        "free-model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+    })));
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_600_000, ended_at: 7_200_000,
+    };
+    let record = Record { key: Some(7), hour: 1, model: "test-model".into(), input: 10, output: 5, ..Record::default() };
+    let sample = council_log_sample(&scope, &[record.clone(), record.clone()], &book).unwrap();
+    assert_eq!(sample.0.token_count, 15);
+    assert_eq!(sample.0.source, "local_harness_log");
+    assert_eq!(sample.0.price_source, Some("bundled_litellm"));
+    assert!((sample.0.estimated_api_cost_usd.unwrap() - 0.02).abs() < 1e-10);
+    let unknown = Record { key: Some(8), model: "unlisted-model".into(), ..record.clone() };
+    let partial = council_log_sample(&scope, &[record.clone(), unknown], &book).unwrap().0;
+    assert_eq!(partial.token_count, 30);
+    assert_eq!(partial.estimated_api_cost_usd, None);
+    assert_eq!(partial.price_source, None);
+    let free = Record { model: "free-model".into(), ..record.clone() };
+    assert_eq!(council_log_sample(&scope, &[free], &book).unwrap().0.estimated_api_cost_usd, Some(0.0));
+    let all_counters = Record {
+        cache_read: 2, cache_write: 3, cache_write_1h: 4, ..record.clone()
+    };
+    assert_eq!(council_log_sample(&scope, &[all_counters], &book).unwrap().0.token_count, 24);
+    let mut conflicting = record.clone();
+    conflicting.output = 8;
+    assert!(council_log_sample(&scope, &[record.clone(), conflicting], &book).is_none());
+    let mut outside = record.clone();
+    outside.hour = 0;
+    assert!(council_log_sample(&scope, &[record.clone(), outside], &book).is_none());
+    let mut missing = record.clone();
+    missing.key = None;
+    assert!(council_log_sample(&scope, &[missing], &book).is_none());
+    let mut overflow = record.clone();
+    overflow.input = u64::MAX;
+    assert!(council_log_sample(&scope, &[overflow], &book).is_none());
+    assert!(council_log_sample(&scope, &[], &book).is_none());
+    let codex = CouncilLogScope { agent: Agent::Codex, ..scope.clone() };
+    let codex_record = Record { key: None, ..record };
+    assert_eq!(council_log_sample(&codex, &[codex_record.clone(), codex_record], &book).unwrap().0.token_count, 30);
+}
+
+#[test]
+fn council_log_records_require_embedded_identity_and_exact_attempt_window() {
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_610_000, ended_at: 3_620_000,
+    };
+    let reply = |id: &str, timestamp: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(&claude(
+            "message", "request", timestamp, json!({"input_tokens": 10, "output_tokens": 5}),
+        )).unwrap();
+        value["sessionId"] = json!(id);
+        value.to_string()
+    };
+    let valid = reply(&scope.link, "1970-01-01T01:00:15.000Z");
+    assert_eq!(council_log_records(&scope, &valid).unwrap().len(), 1);
+    // Filename correlation alone must not attribute a copied foreign reply.
+    let foreign = reply("foreign", "1970-01-01T01:00:15.000Z");
+    assert!(council_log_records(&scope, &format!("{valid}\n{foreign}")).is_none());
+    let mut zero: serde_json::Value = serde_json::from_str(&foreign).unwrap();
+    zero["message"]["usage"] = json!({"input_tokens": 0, "output_tokens": 0});
+    assert!(council_log_records(&scope, &format!("{valid}\n{zero}")).is_none());
+    zero["sessionId"] = json!(&scope.link);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{zero}")).unwrap().len(), 1);
+    zero["timestamp"] = json!("1970-01-01T01:00:20.001Z");
+    assert!(council_log_records(&scope, &format!("{valid}\n{zero}")).is_none());
+    for timestamp in ["1970-01-01T01:00:09.999Z", "1970-01-01T01:00:20.001Z"] {
+        assert!(council_log_records(&scope, &reply(&scope.link, timestamp)).is_none());
+    }
+    let missing = claude("message", "request", "1970-01-01T01:00:15Z",
+        json!({"input_tokens": 10, "output_tokens": 5}));
+    assert!(council_log_records(&scope, &missing).is_none());
+
+    let scope = CouncilLogScope { agent: Agent::Codex, ..scope };
+    let header = |id: &str| json!({"type": "session_meta", "payload": {"id": id}}).to_string();
+    let own = header(&scope.link);
+    let context = codex_context("test-model");
+    let token = codex_tokens("1970-01-01T01:00:15Z", 15, 10, 0, 5);
+    let valid = format!("{own}\n{context}\n{token}");
+    assert_eq!(council_log_records(&scope, &valid).unwrap().len(), 1);
+    assert!(council_log_records(&scope, &format!("{}\n{context}\n{token}", header("foreign"))).is_none());
+    assert!(council_log_records(&scope, &format!("{context}\n{token}")).is_none());
+    assert!(council_log_records(&scope, &format!("{valid}\n{own}")).is_none());
+    let outside = codex_tokens("1970-01-01T01:00:20.001Z", 30, 10, 0, 5);
+    assert!(council_log_records(&scope, &format!("{valid}\n{outside}")).is_none());
+
+    let duplicate = codex_tokens("1970-01-01T01:00:16Z", 15, 10, 0, 5);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{duplicate}")).unwrap().len(), 1);
+    let outside_duplicate = codex_tokens("1970-01-01T01:00:20.001Z", 15, 10, 0, 5);
+    assert!(council_log_records(&scope, &format!("{valid}\n{outside_duplicate}")).is_none());
+    let conflicting = codex_tokens("1970-01-01T01:00:16Z", 15, 9, 0, 6);
+    assert!(council_log_records(&scope, &format!("{valid}\n{conflicting}")).is_none());
+    let next = codex_tokens("1970-01-01T01:00:17Z", 30, 10, 0, 5);
+    assert_eq!(council_log_records(&scope, &format!("{valid}\n{duplicate}\n{next}")).unwrap().len(), 2);
+    let gap = codex_tokens("1970-01-01T01:00:17Z", 45, 10, 0, 5);
+    let reset = codex_tokens("1970-01-01T01:00:17Z", 10, 8, 0, 2);
+    for invalid in [gap, reset] {
+        assert!(council_log_records(&scope, &format!("{valid}\n{invalid}")).is_none());
+    }
+    assert!(council_log_records(&scope, &format!("{own}\n{context}\n{next}")).is_none());
+}
+
+#[test]
+fn council_log_observation_rejects_malformed_or_clamped_counters() {
+    let scope = CouncilLogScope {
+        worker_id: "worker".into(), session_id: "review".into(), agent: Agent::Claude,
+        link: "8f0e7c5a-1111-4222-8333-444455556666".into(),
+        started_at: 3_610_000, ended_at: 3_620_000,
+    };
+    let reply = |id: &str, usage: serde_json::Value| {
+        let mut entry: serde_json::Value = serde_json::from_str(&claude(
+            id, id, "1970-01-01T01:00:15Z", usage,
+        )).unwrap();
+        entry["sessionId"] = json!(&scope.link);
+        entry.to_string()
+    };
+    let valid = reply("valid", json!({"input_tokens":10,"output_tokens":5}));
+    let split = reply("split", json!({
+        "input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2,
+        "cache_creation_input_tokens":3,"cache_creation":{
+            "ephemeral_1h_input_tokens":2,"ephemeral_5m_input_tokens":1
+        }
+    }));
+    let records = council_log_records(&scope, &format!("{valid}\n{split}")).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].checked_tokens(), Some(20));
+    assert_eq!(records[1].cache_write_1h, 2);
+    for malformed in [
+        json!({"input_tokens":-1,"output_tokens":5}),
+        json!({"input_tokens":10,"output_tokens":"5"}),
+        json!({"input_tokens":10}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":null}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":3,
+            "cache_creation":{"ephemeral_1h_input_tokens":4}}),
+        json!({"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":3,
+            "cache_creation":{"ephemeral_1h_input_tokens":1,"ephemeral_5m_input_tokens":1}}),
+        json!({"input_tokens":u64::MAX,"output_tokens":1}),
+    ] {
+        let bad = reply("malformed", malformed);
+        assert!(council_log_records(&scope, &format!("{valid}\n{bad}")).is_none());
+    }
+    // The tolerant parser skips placeholder models and overflows. A nonzero
+    // skipped reply must not leave a misleading partial Council observation.
+    let skipped = reply("skipped", json!({"input_tokens":10,"output_tokens":5}))
+        .replace("claude-opus-5-5", "<synthetic>");
+    assert!(council_log_records(&scope, &format!("{valid}\n{skipped}")).is_none());
+
+    let scope = CouncilLogScope { agent: Agent::Codex, ..scope };
+    let header = json!({"type":"session_meta","payload":{"id":&scope.link}});
+    let context = codex_context("test-model");
+    let turn = codex_tokens("1970-01-01T01:00:15Z", 15, 10, 3, 5);
+    let valid = format!("{header}\n{context}\n{turn}");
+    let records = council_log_records(&scope, &valid).unwrap();
+    assert_eq!(records[0].cache_read, 3);
+    for malformed in [
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":11"),
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":-1"),
+        turn.replace("\"cached_input_tokens\":3", "\"cached_input_tokens\":3,\"cache_write_input_tokens\":8"),
+        turn.replace("\"reasoning_output_tokens\":2", "\"reasoning_output_tokens\":6"),
+        turn.replace("\"reasoning_output_tokens\":2", "\"reasoning_output_tokens\":\"2\""),
+    ] {
+        assert_ne!(malformed, turn);
+        assert!(council_log_records(&scope, &format!("{header}\n{context}\n{malformed}")).is_none());
+    }
+}

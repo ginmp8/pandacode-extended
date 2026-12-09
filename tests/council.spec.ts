@@ -4420,7 +4420,10 @@ test('native local usage coverage keeps missing attempts and estimated billing d
     const round = councilInspectionHtml({ ...data, localLogUsage: {
       ...native, byRoundSource: [{ round: 1, reviewerSource: 'automatic', usage: inflated }],
     } });
-    return { root, round };
+    const retry = councilInspectionHtml({ ...data, attempts: data.attempts.map(attempt =>
+      attempt.workerId === 'log-a' ? { ...attempt, attempt: 2 } : attempt),
+    });
+    return { root, round, retry };
   }, inspection);
   for (const html of [corrupt.root, corrupt.round]) {
     expect(html).not.toContain('99999 observed tokens');
@@ -4432,4 +4435,11 @@ test('native local usage coverage keeps missing attempts and estimated billing d
   expect(corrupt.root).not.toContain('council-local-log-coverage');
   expect(corrupt.round).toContain('council-local-log-coverage');
   expect(corrupt.round).not.toContain('Round 1 · automatic: 1/3 admitted attempts observed');
+  // Native scopes reject retries; the display must not attribute ambiguous local
+  // logs to a reused worker identity, even if the supplied totals agree.
+  expect(corrupt.retry).not.toContain('123 observed tokens');
+  expect(corrupt.retry).not.toContain('Estimated API cost USD 0.0123');
+  expect(corrupt.retry).not.toContain('council-local-log-coverage');
+  expect(corrupt.retry).toContain('Local usage unavailable for current reviewers.');
+  expect(corrupt.retry).toContain('Native attempts: 3');
 });

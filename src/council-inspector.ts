@@ -580,6 +580,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     if (matches.length !== 1) return [];
     const { attempt, location, reviewerSource, childSessionId } = matches[0];
     if (attempt.provider !== sample.provider || !['completed', 'failed', 'stopped'].includes(attempt.status)
+      // Native log scopes exclude retries because one worker can span multiple attempts.
+      || attempt.attempt !== 1
       || !Number.isSafeInteger(attempt.round) || attempt.round < 1) return [];
     const estimate = sample.priceSource === 'bundled_litellm'
       && typeof sample.estimatedApiCostUsd === 'number'

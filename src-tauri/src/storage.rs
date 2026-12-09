@@ -163,6 +163,22 @@ type Result<T> = std::result::Result<T, String>;
 /// database older than this, so the guard reads this constant, never a literal.
 pub const SCHEMA_VERSION: i64 = 76;
 
+/// The independent SuperAgent implementations reused schema version numbers.
+/// Do not migrate or recover a database containing the other lineage's native
+/// grant, retry, or test receipts: this build cannot reconcile their authority.
+pub(crate) fn reject_incompatible_superagent_schema(db: &Connection) -> Result<()> {
+    let marker: Option<String> = db.query_row(
+        "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN ('sa_worker_write_grants','sa_headless_retry_requests','sa_demand_test_runs') ORDER BY name LIMIT 1",
+        [], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    if let Some(marker) = marker {
+        return Err(format!(
+            "Incompatible SuperAgent database schema ({marker}); use the originating PandaCode build until a reconciled migration is available."
+        ));
+    }
+    Ok(())
+}
+
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
 
 /// Once the sidebar has been arranged by hand, a New task published by its first prompt goes to
@@ -238,6 +254,7 @@ impl Store {
         if version != SCHEMA_VERSION {
             return Err(format!("Database schema {version} differs from expected {SCHEMA_VERSION}; open PandaCode to migrate it."));
         }
+        reject_incompatible_superagent_schema(&db)?;
         Ok(Self {
             db,
             path: path.into(),
@@ -295,6 +312,8 @@ impl Store {
 
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        // Detect incompatible receipt ownership before bootstrap or recovery writes.
+        reject_incompatible_superagent_schema(&db)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -314,6 +333,7 @@ impl Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
             // Another app instance may have migrated while this one waited.
+            reject_incompatible_superagent_schema(&migration)?;
             let version: i64 = migration
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(|e| e.to_string())?;
@@ -975,6 +995,7 @@ impl Store {
             migration.commit().map_err(|e| e.to_string())?;
         }
         let recovery = db.transaction().map_err(|e| e.to_string())?;
+        reject_incompatible_superagent_schema(&recovery)?;
         // Only rows from before typed coordination existed are eligible for the
         // narrowly scoped legacy display projection. New user copies stay user text.
         Self::record_legacy_prompt_cutoff(&recovery)?;
@@ -4078,6 +4099,50 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+
+    #[test]
+    fn incompatible_superagent_receipt_lineage_refuses_open_without_recovery() {
+        let dir = std::env::temp_dir().join(format!("pandacode-sa-lineage-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for marker in ["sa_worker_write_grants", "sa_headless_retry_requests", "sa_demand_test_runs"] {
+            for version in [70_i64, SCHEMA_VERSION] {
+                let path = dir.join(format!("{marker}-{version}.db"));
+                let session_id = {
+                    let store = Store::open(&path).unwrap();
+                    let project = store.add_project(&dir).unwrap();
+                    let session = store.create_session(&project.id, "claude", "sonnet", "ask").unwrap();
+                    store.db.execute("UPDATE sessions SET status='running' WHERE id=?1", [&session.id]).unwrap();
+                    store.db.execute_batch(&format!(
+                        "CREATE TABLE {marker}(receipt TEXT NOT NULL); INSERT INTO {marker} VALUES ('preserve');"
+                    )).unwrap();
+                    store.db.pragma_update(None, "user_version", version).unwrap();
+                    session.id
+                };
+                let before = std::fs::read(&path).unwrap();
+                let err = Store::open(&path).err().expect("incompatible receipt lineage must be rejected");
+                assert!(err.contains("Incompatible SuperAgent database schema") && err.contains(marker), "{err}");
+                if version == SCHEMA_VERSION {
+                    let err = Store::open_read_only(&path).err().expect("same-version foreign schema must be rejected");
+                    assert!(err.contains(marker), "{err}");
+                    let err = crate::superagent::headless_queue_demand(&path, "missing-team", "Guard probe", "guard-probe")
+                        .expect_err("detached admission must reject foreign receipts");
+                    assert!(err.contains(marker), "{err}");
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), before, "rejected opens must not write the database");
+                let db = Connection::open(&path).unwrap();
+                assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), version);
+                assert_eq!(db.query_row("SELECT status FROM sessions WHERE id=?1", [&session_id], |row| row.get::<_, String>(0)).unwrap(), "running");
+                assert_eq!(db.query_row(&format!("SELECT receipt FROM {marker}"), [], |row| row.get::<_, String>(0)).unwrap(), "preserve");
+            }
+        }
+        // Clean current databases and the ordinary read-only lookup still work.
+        let clean = dir.join("clean.db");
+        drop(Store::open(&clean).unwrap());
+        assert!(Store::open_read_only(&clean).is_ok());
+        assert!(Store::open(&clean).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

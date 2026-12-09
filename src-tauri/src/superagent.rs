@@ -2652,6 +2652,7 @@ fn open_headless_transition_store(database_path: &std::path::Path) -> Result<Sto
     if version != storage::SCHEMA_VERSION {
         return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", storage::SCHEMA_VERSION));
     }
+    storage::reject_incompatible_superagent_schema(&db)?;
     Ok(Store { db, path: database_path.into() })
 }
 

@@ -78,6 +78,21 @@ async function traceChannelExpectation(name: string, startedAt: number, check: (
   log('expectation-passed');
 }
 
+function inspectS2Draft(form: Element, { stage, submit }: { stage: string; submit: boolean }): void {
+  const target = form as HTMLFormElement;
+  const read = () => {
+    const live = document.querySelector<HTMLFormElement>('#shared-channel-composer');
+    const input = live?.querySelector<HTMLInputElement>('input[name="councilForceEscalation"]');
+    return { owner: live?.dataset.channelId ?? null, sameForm: live === target,
+      checked: input?.checked ?? null, disabled: input?.disabled ?? null,
+      submitted: live ? new FormData(live).get('councilForceEscalation') : null,
+      open: live?.querySelector('.bc-council-panel')?.matches(':popover-open') ?? false };
+  };
+  const before = read();
+  if (submit) target.requestSubmit();
+  console.info('[channel-s2-draft] ' + JSON.stringify({ stage, before, after: read() }));
+}
+
 function installLateChannelPostTrace(): void {
   const w = window as Window & { __traceLateChannelPost?: (stage: string, event?: Event) => void; __releaseLaunchPost?: () => void };
   const identities = new WeakMap<Element, number>();
@@ -95,6 +110,7 @@ function installLateChannelPostTrace(): void {
     const targetButton = target?.closest('button[type=submit]') ?? null;
     const hit = event instanceof MouseEvent ? document.elementFromPoint(event.clientX, event.clientY)?.closest('button[type=submit]') ?? null : null;
     console.info('[late-channel-post] ' + JSON.stringify({ stage, at: Math.round(performance.now()),
+      owner: form?.dataset.channelId ?? null,
       form: identity(form), send: identity(send), targetForm: identity(target?.closest('form') ?? null),
       targetButton: identity(targetButton), hit: identity(hit), draftLength: prompt?.value.length ?? null,
       disabled: send?.disabled ?? null, installed: typeof w.__releaseLaunchPost === 'function' }));
@@ -839,10 +855,13 @@ test.describe('shared bot channels', () => {
     await create.getByRole('button', { name: 'Create channel' }).click();
     await expect(sidebar(page).getByRole('button', { name: '#followup' })).toBeVisible();
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
-    await page.getByRole('textbox', { name: 'Message channel' }).fill('Review the first Channel only.');
+    // The previous Channel can still own the composer while navigation settles.
+    // Bind the real fill and pointer press to the intended native Channel.
+    const launchComposer = page.locator('#shared-channel-composer[data-channel-id="sample-launch"]');
+    await launchComposer.getByRole('textbox', { name: 'Message channel' }).fill('Review the first Channel only.');
     // Hold a real pointer press across a detail refresh. Replacing the form
     // between mouse-down and mouse-up loses the click instead of posting.
-    const send = page.locator('#shared-channel-composer button[type=submit]');
+    const send = launchComposer.locator('button[type=submit]');
     await expect(send).toBeEnabled();
     await send.hover();
     await page.mouse.down();
@@ -1175,6 +1194,10 @@ test.describe('shared bot channels', () => {
     const origin = origins[(modeIndex + strategyIndex) % origins.length];
     test(`shared Channel Council matrix ${mode.mode}/${strategy}/${origin} submits explicit sources`, async ({ page }) => {
       test.setTimeout(60_000);
+      const traceS2 = mode.mode === 'M7' && strategy === 'escalated';
+      if (traceS2) page.on('console', message => {
+        if (message.text().startsWith('[channel-s2-draft] ')) console.log(message.text());
+      });
       await page.route('**/src/preview.ts*', async route => {
         const response = await route.fetch();
         const source = await response.text();
@@ -1257,16 +1280,17 @@ test.describe('shared bot channels', () => {
         await panel.getByRole('combobox', { name: 'Review strategy' }).selectOption('parallel');
         await expect(policy).toHaveValue('on_trigger');
       }
-      if (mode.mode === 'M7' && strategy === 'escalated') {
+      if (traceS2) {
+        await composer.evaluate(inspectS2Draft, { stage: 'before-rejected-submits', submit: false });
         // A native trigger may need a second round even with immediate escalation off.
         const rounds = panel.getByRole('spinbutton', { name: 'Custom max rounds' });
         await rounds.fill('1');
-        await composer.evaluate(form => (form as HTMLFormElement).requestSubmit());
+        await composer.evaluate(inspectS2Draft, { stage: 'reject-root-rounds', submit: true });
         expect(await page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(0);
         await rounds.fill('10');
         const childRounds = panel.locator('input[name="councilChildMaxRounds"]').nth(2);
         await childRounds.fill('1');
-        await composer.evaluate(form => (form as HTMLFormElement).requestSubmit());
+        await composer.evaluate(inspectS2Draft, { stage: 'reject-child-rounds', submit: true });
         expect(await page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(0);
         await childRounds.fill('10');
         // Three required criteria fit the three root seats, but not the two child leaves.
@@ -1275,15 +1299,18 @@ test.describe('shared bot channels', () => {
           await panel.getByRole('textbox', { name: 'Criterion ID' }).last().fill(id);
           await panel.getByRole('textbox', { name: 'Review lens' }).last().fill(id);
         }
-        await composer.evaluate(form => (form as HTMLFormElement).requestSubmit());
+        await composer.evaluate(inspectS2Draft, { stage: 'reject-criteria-capacity', submit: true });
         expect(await page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(0);
         await panel.getByRole('button', { name: 'Remove criterion' }).last().click();
         await panel.getByRole('button', { name: 'Remove criterion' }).last().click();
         await page.keyboard.press('Escape');
+        await composer.evaluate(inspectS2Draft, { stage: 'after-escape', submit: false });
         await refreshUnchangedChannel(page);
         composer = page.locator('#shared-channel-composer');
+        await composer.evaluate(inspectS2Draft, { stage: 'after-refresh', submit: false });
         await composer.getByRole('button', { name: 'Council: on' }).click();
         panel = composer.getByRole('dialog', { name: 'Council' });
+        await composer.evaluate(inspectS2Draft, { stage: 'after-reopen', submit: false });
         await expect(panel.getByRole('checkbox', { name: 'Require immediate S2 escalation' })).not.toBeChecked();
       }
       await composer.locator('button[type=submit]').click();

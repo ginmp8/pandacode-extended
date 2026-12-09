@@ -165,6 +165,17 @@ async function refreshUnchangedChannel(page: Page, channelId?: string): Promise<
   }, form)).toBe(true);
 }
 
+// Evidence-only scenarios do not exercise the project Changes view. Start with
+// a supported persisted Files preference to avoid warming unrelated diff grammars.
+// Leave the explicit boot/Changes restoration scenarios on the normal default.
+async function preferFilesForChannelEvidence(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    if (localStorage.getItem('pandacode.inspector.tabs') === null) {
+      localStorage.setItem('pandacode.inspector.tabs', JSON.stringify({ open: ['files'], selected: 'files' }));
+    }
+  });
+}
+
 async function showBots(page: Page): Promise<void> {
   // Channel scenarios exercise the real Channel controls, not the sidebar toggle.
   // Start in the persisted Bots view to avoid spending their timeout on unrelated
@@ -2489,6 +2500,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('Channel native inspection never replaces its bound delivery with a foreign root result: tampered DOM cannot dispatch inspection', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await seedCouncilDelivery(page, 'Reviewing', null);
     await page.addInitScript(() => {
       const w = window as Window & {
@@ -2532,6 +2544,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     const startedAt = Date.now();
     const own = {
       sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,

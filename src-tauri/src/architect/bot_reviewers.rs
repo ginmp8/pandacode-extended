@@ -215,10 +215,17 @@ fn round_reviewers(store: &Store, team: &TeamSnapshot, round: usize, check_execu
     let config = team.config.council.as_ref().ok_or("Council is off.")?;
     config.validate()?;
     let key = format!("native-reviewer-round:{}:{round}", team.council_since);
-    let saved: Option<String> = store.db.query_row(
-        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+    // An occupied round slot is not a missing snapshot, even if another
+    // request kind or worker owns it. Reject before freezing any new inputs.
+    let saved: Option<Option<String>> = store.db.query_row(
+        "SELECT CASE WHEN kind='reviewer_round' AND worker_id='' THEN content ELSE NULL END FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
         rusqlite::params![team.session_id, key], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
+    let saved = match saved {
+        Some(None) => return Err("reviewer_session_mismatch: frozen reviewer round has invalid native ownership.".into()),
+        Some(Some(content)) => Some(content),
+        None => None,
+    };
     if let Some(raw) = saved {
         let frozen: Vec<SelectedReviewer> = serde_json::from_str(&raw)
             .map_err(|_| "reviewer_session_mismatch: invalid frozen reviewer round.".to_string())?;
@@ -424,6 +431,58 @@ pub(super) fn recover_roster_change(team: &mut TeamSnapshot, next: &Option<Counc
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frozen_reviewer_round_rejects_foreign_ownership_without_replacing_it() {
+        use super::super::reviewer_security::{ReviewerBotContext, ReviewerToolPolicy};
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let ids = vec!["review-one".to_string(), "review-two".to_string()];
+        let mut team = super::super::new_team(session.id.clone(), super::super::TeamConfig {
+            auto: false, roster_only: false, name: None, workers: Vec::new(), catalog: Vec::new(),
+            max_parallel: 3, max_rounds: 5, max_assignments: 10, workspace: "shared".into(),
+            summary_limit: 2000, lead_guidance: None,
+            council: Some(CouncilConfig { reviewer_bot_ids: ids.clone(), ..Default::default() }),
+        });
+        team.council_since = 100;
+        let reviewers: Vec<SelectedReviewer> = ids.iter().map(|id| SelectedReviewer {
+            id: id.clone(), roster_bot_ids: ids.clone(),
+            profile: WorkerProfile {
+                id: format!("bot-{id}"), name: id.clone(), provider: "codex".into(),
+                model: "gpt-5".into(), reasoning_effort: None,
+            },
+            context: ReviewerBotContext {
+                bot_created_at: Some(1), name: id.clone(), role: "Reviewer".into(),
+                instructions: "Inspect".into(), goals: String::new(), soul: String::new(),
+                reasoning_effort: String::new(), skill_ids: Vec::new(),
+            },
+            tool_policy: ReviewerToolPolicy::NativeReadOnly, skills: None,
+        }).collect();
+        let key = "native-reviewer-round:100:1";
+        let raw = serde_json::to_string(&reviewers).unwrap();
+        super::super::record_request(&store, &session.id, key, "reviewer_round", &raw, "").unwrap();
+        assert_eq!(round_reviewers(&store, &team, 1, false, None).unwrap(), reviewers);
+
+        for (kind, owner) in [("reviewer_round", "foreign-seat"), ("dispatch", ""), ("dispatch", "foreign-seat")] {
+            store.db.execute(
+                "UPDATE architect_requests SET kind=?3,worker_id=?4 WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![session.id, key, kind, owner],
+            ).unwrap();
+            let error = round_reviewers(&store, &team, 1, false, None).unwrap_err();
+            assert!(error.contains("invalid native ownership"), "{error}");
+            let saved: (String, String, String) = store.db.query_row(
+                "SELECT kind,content,worker_id FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![session.id, key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(saved, (kind.to_string(), raw.clone(), owner.to_string()));
+        }
+        store.db.execute(
+            "UPDATE architect_requests SET kind='reviewer_round',worker_id='' WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![session.id, key],
+        ).unwrap();
+        assert_eq!(round_reviewers(&store, &team, 1, false, None).unwrap(), reviewers);
+    }
+
     #[test]
     fn executor_and_paused_bots_are_never_reviewers() {
         let bot = bots::Bot {

@@ -2,7 +2,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, base/development]
+    # Keep exact-head CI available on the Council branch while its draft PR has merge conflicts.
+    # Remove the temporary branch exception before integration; all existing gates remain required.
+    branches: [main, base/development, feat/issue-147-council-cg]
   workflow_dispatch:
 permissions:
   contents: read

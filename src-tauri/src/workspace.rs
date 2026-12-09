@@ -1,5 +1,6 @@
 use serde::Serialize;
 mod file_search;
+pub(crate) mod scoped_create;
 mod text_search;
 pub use file_search::search_files;
 pub use text_search::{search_text, TextSearchResult};

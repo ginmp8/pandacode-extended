@@ -21,7 +21,16 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
       if (command === 'architect_council_accept') (window.__councilAccepts ??= []).push(args.sessionId);
       if (command === 'architect_set_council' && ${delay} && (!${JSON.stringify(delaySession)} || args.sessionId === ${JSON.stringify(delaySession)})) await new Promise(done => setTimeout(done, ${delay}));
       if (${JSON.stringify(slow)}[command]) await new Promise(done => setTimeout(done, ${JSON.stringify(slow)}[command]));
-      if (window.__hold?.[command]) await window.__hold[command];
+      if (window.__firstSendProbe && (command === 'architect_start' || command === 'send_message')) {
+        window.__firstSendProbe.sends.push({ command, sessionId: args.sessionId, text: args.text });
+      }
+      if (window.__hold?.[command]) {
+        if (command === 'architect_profiles' && window.__firstSendProbe) {
+          const prompt = document.querySelector('#prompt');
+          window.__firstSendProbe.ingress.push({ sessionId: prompt?.dataset.sessionId, draft: prompt?.value, keyCount: window.__firstSendProbe.keys.length });
+        }
+        await window.__hold[command];
+      }
       if (${JSON.stringify(refuse)}[command]) throw new Error(${JSON.stringify(refuse)}[command]);
       if (command === 'architect_get' && ${Boolean(reviewers)}) {
         const team = architect.get(args.sessionId);
@@ -551,16 +560,55 @@ test('with Classic team setup, a first send starts no automatic team for Council
 
 test('a second Enter while Council turns on for the first send sends nothing more', async ({ page }) => {
   await open(page);
-  await newThreadsOn(page);
-  // The team's start waits on a request the test holds, then releases: no timers.
-  await page.evaluate(() => { (window as any).__hold = { architect_profiles: new Promise(done => { (window as any).__release = done; }) }; });
+  await ready(page);
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent' });
-  await prompt.fill('Add a search box');
-  await prompt.press('Enter');
-  await prompt.press('Enter');
-  await page.evaluate(() => (window as any).__release());
-  await expect.poll(() => page.evaluate(() => (window as any).__councilStarts ?? [])).toEqual(['Add a search box']);
+  const previousSession = await prompt.getAttribute('data-session-id');
+  expect(previousSession).toBeTruthy();
+  await newThreadsOn(page);
+  // A stable textarea can still belong to the old thread while New task awaits IPC.
+  await expect(prompt).not.toHaveAttribute('data-session-id', previousSession!);
+  await expect(prompt).toBeEnabled();
+  const sessionId = await prompt.getAttribute('data-session-id');
+  expect(sessionId).toBeTruthy();
+  const draft = 'Add a search box';
+  // Record the actual key ingress independently of the held native preview call.
+  // A composer replacement must neither move nor erase the draft before dispatch.
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__firstSendProbe = { keys: [], ingress: [], sends: [] };
+    document.addEventListener('keydown', event => {
+      const target = event.target;
+      if (event.key === 'Enter' && target instanceof HTMLTextAreaElement && target.id === 'prompt') {
+        w.__firstSendProbe.keys.push({ sessionId: target.dataset.sessionId, draft: target.value });
+      }
+    }, true);
+    w.__hold = { architect_profiles: new Promise(done => { w.__release = done; }) };
+  });
+  const probe = () => page.evaluate(() => (window as any).__firstSendProbe);
+  const key = { sessionId, draft };
+  const ingress = { ...key, keyCount: 1 };
+  try {
+    await prompt.fill(draft);
+    await expect(prompt).toHaveAttribute('data-session-id', sessionId!);
+    await expect(prompt).toHaveValue(draft);
+    await prompt.press('Enter');
+    await expect.poll(async () => (await probe()).keys).toEqual([key]);
+    await expect.poll(async () => (await probe()).ingress).toEqual([ingress]);
+    // The first send is actually blocked in team setup, not merely assumed to be in flight.
+    await expect(prompt).toHaveAttribute('data-session-id', sessionId!);
+    await expect(prompt).toHaveValue(draft);
+    expect((await probe()).sends).toEqual([]);
+    await prompt.press('Enter');
+    await expect.poll(async () => (await probe()).keys).toEqual([key, key]);
+    expect((await probe()).ingress).toEqual([ingress]);
+    expect((await probe()).sends).toEqual([]);
+  } finally {
+    await page.evaluate(() => (window as any).__release());
+  }
+  await expect.poll(() => page.evaluate(() => (window as any).__councilStarts ?? [])).toEqual([draft]);
   expect(await calls(page)).toHaveLength(1);
+  // Count both send entrypoints: no silent ordinary fallback or second submission.
+  expect((await probe()).sends).toEqual([{ command: 'architect_start', sessionId, text: draft }]);
 });
 
 test('a failed first-send enable is shown, and the message still goes', async ({ page }) => {
@@ -909,20 +957,78 @@ for (const used of [25, 30]) test(`at ${used} used rounds there is no empty Rais
   await expect(panel(page)).toHaveCount(0);
 });
 
+/** Read state and rendered cue together. WebKit can return raw empty content before hydration;
+ * that is not the quoted empty CSS string generated by the actual pseudo-element. */
+const readTrayCue = (page: Page) => button(page).locator('.council-glyph').evaluate(node => {
+  const style = getComputedStyle(node, '::after');
+  return {
+    label: node.closest('button')?.getAttribute('aria-label') ?? null,
+    cue: node.getAttribute('data-cue'),
+    content: style.content,
+    width: style.width,
+    height: style.height,
+    sessionId: node.closest('button')?.getAttribute('data-session-id') ?? null,
+  };
+});
+const hasCueContent = (content: string) => content.trim() !== '' && content !== 'none' && content !== 'normal';
+const hasCueDot = (sample: Awaited<ReturnType<typeof readTrayCue>>) =>
+  hasCueContent(sample.content) && sample.width === '6px' && sample.height === '6px';
+
+/** Keep the original dot polling budget and distinguish missing state from CSS failure. */
+async function expectPassedTrayCue(page: Page, scenario: 'isolated' | 'sequence'): Promise<void> {
+  let last: Awaited<ReturnType<typeof readTrayCue>> | undefined;
+  try {
+    await expect(button(page)).toHaveAccessibleName('Council: Passed at 9.5');
+    await expect(button(page).locator('.council-glyph')).toHaveAttribute('data-cue', 'settled');
+    await expect.poll(async () => {
+      last = await readTrayCue(page);
+      return last.label === 'Council: Passed at 9.5' && last.cue === 'settled'
+        && last.sessionId === 'session-1' && hasCueDot(last);
+    }).toBe(true);
+    expect(last).toMatchObject({ label: 'Council: Passed at 9.5', cue: 'settled', sessionId: 'session-1' });
+  } finally {
+    console.info('Council passed tray cue:', JSON.stringify({ scenario, url: page.url(), sample: last ?? null }));
+  }
+}
+
+test('the tray cue dot appears on an isolated passed route', async ({ page }) => {
+  await open(page, '/?council=passed');
+  await expectPassedTrayCue(page, 'isolated');
+});
+
 test('the tray button is settings only: no score badge, a cue dot when asking or settled', async ({ page }) => {
   await open(page, '/?council');
   await expect(button(page).locator('b')).toHaveCount(0);
   await expect(button(page)).toHaveAccessibleName('Council: Round 2 of 10 · reviewing');
-  const dot = () => button(page).locator('.council-glyph').evaluate(node => getComputedStyle(node, '::after').content !== 'none');
-  await expect.poll(dot).toBe(false);
+  const expectAbsent = async (scenario: 'reviewing' | 'accepted') => {
+    let first: Awaited<ReturnType<typeof readTrayCue>> | undefined;
+    let last: Awaited<ReturnType<typeof readTrayCue>> | undefined;
+    try {
+      await expect.poll(async () => {
+        last = await readTrayCue(page);
+        first ??= last;
+        return last.cue === '' && !hasCueContent(last.content);
+      }).toBe(true);
+    } finally {
+      console.info('Council absent tray cue:', JSON.stringify({
+        scenario, url: page.url(), first: first ?? null, last: last ?? null,
+        cueEmpty: last ? last.cue === '' : null,
+        contentAbsent: last ? !hasCueContent(last.content) : null,
+      }));
+    }
+  };
+  await expectAbsent('reviewing');
   await open(page, '/?council=asking');
   await expect(button(page)).toHaveAccessibleName('Council needs you');
-  await expect.poll(dot).toBe(true);
+  await expect.poll(async () => {
+    const sample = await readTrayCue(page);
+    return sample.cue === 'asking' && hasCueDot(sample);
+  }).toBe(true);
   await open(page, '/?council=passed');
-  await expect.poll(dot).toBe(true);
+  await expectPassedTrayCue(page, 'sequence');
   await open(page, '/?council=accepted');
   await expect(button(page)).toHaveAccessibleName(/^Council: Accepted/);
-  await expect.poll(dot).toBe(false);
+  await expectAbsent('accepted');
 });
 
 test('in the thread, reviewers are ordinary worker rows with their verdict as status', async ({ page }) => {

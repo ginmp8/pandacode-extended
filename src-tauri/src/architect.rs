@@ -950,6 +950,18 @@ pub(crate) fn configure_channel_delivery(store: &Store, session_id: &str, counci
     save(store, &mut team)
 }
 
+/// Validate configured SuperAgent reviewers without creating sessions or granting
+/// execution authority. The task-bound native review lifecycle is separate.
+pub(crate) fn validate_superagent_reviewers(
+    store: &Store, reviewer_ids: &[String], coordinator_id: &str, worker_ids: &[String],
+) -> Result<()> {
+    if reviewer_ids.is_empty() { return Ok(()); }
+    let council = CouncilConfig { reviewer_bot_ids: reviewer_ids.to_vec(), ..Default::default() };
+    let executors: Vec<&str> = std::iter::once(coordinator_id)
+        .chain(worker_ids.iter().map(String::as_str)).collect();
+    bot_reviewers::validate_roster_for_executors(store, &council, &executors)
+}
+
 /// Check every selected reviewer against the complete originating message's
 /// executor roster and current channel membership, also on retries/reassignment.
 pub(crate) fn validate_channel_reviewers(

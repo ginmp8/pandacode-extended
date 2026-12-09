@@ -112,10 +112,16 @@ jobs:
             --grep "bot manifests|bot collaboration|bot actions menu aligns|switches directly from a shared channel to a bot conversation|resized bot settings textareas" --workers=1
 
 
-  superagent-browser:
-    name: SuperAgent Orchestrations UI (Playwright)
+  superagent-browser-shards:
+    name: SuperAgent Orchestrations UI (Playwright, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    # Preserve the full suite and one worker per runner. Independent shards
+    # avoid the single-job deadline hiding failed assertions and unrun tests.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -127,7 +133,32 @@ jobs:
       - name: Verify SuperAgent native presets and manual orchestration UI
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/superagent.spec.ts --workers=1
+            npx playwright test tests/superagent.spec.ts --workers=1 --shard=${{ matrix.shard }}/3
+      - name: Retain failing SuperAgent browser evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: superagent-browser-failure-shard-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
+
+  superagent-browser:
+    # Retain the existing check name and require every shard to succeed.
+    name: SuperAgent Orchestrations UI (Playwright)
+    runs-on: ubuntu-22.04
+    needs: superagent-browser-shards
+    if: ${{ always() }}
+    timeout-minutes: 5
+    steps:
+      - name: Require every SuperAgent browser shard to pass
+        env:
+          SHARD_RESULT: ${{ needs.superagent-browser-shards.result }}
+        run: |
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::SuperAgent browser shards did not all succeed ($SHARD_RESULT)"
+            exit 1
+          fi
 
   council-bot-selected-browser:
     name: Council configured reviewer selection (focused Playwright)
@@ -144,7 +175,15 @@ jobs:
       - name: Verify selected bot, scoped grant and keyboard acceptance
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/council.spec.ts --grep 'selected|scoped reviewer|panel places itself|an action that fails|motion: nothing on load' --workers=1
+            npx playwright test tests/council.spec.ts --grep 'selected|scoped reviewer|panel places itself|an action that fails|motion: nothing on load|the tray button is settings only|the tray cue dot appears on an isolated passed route' --workers=1
+      - name: Retain failing Council browser evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: council-browser-failure-focused
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
 
   council-bot-reviewers-browser:
     # Run every Council browser test, partitioned across independent CI runners to
@@ -168,6 +207,14 @@ jobs:
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/council.spec.ts --workers=1 --shard=${{ matrix.shard }}/3
+      - name: Retain failing Council browser evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: council-browser-failure-shard-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
 
   customize-skills-browser:
     # Run the Skills regressions independently, even when an unrelated Bots test fails.
@@ -243,6 +290,24 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- skills::customize
       - name: Exercise GitHub acquisition and ref handling on Windows
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- skills::github
+      # The Linux suite and Windows Clippy do not execute Windows-only filesystem effects.
+      # Reuse the existing native Windows test binary; fail if any expected fixture is absent.
+      - name: Verify SuperAgent native scoped creation on Windows
+        shell: pwsh
+        run: |
+          $tests = @(
+            'workspace::scoped_create::tests::pinned_creation_is_no_clobber_and_rejects_replaced_parent',
+            'superagent::tests::scoped_creation_continues_once_and_records_real_file_bytes',
+            'superagent::tests::scoped_creation_native_test_requires_exact_post_write_start_and_terminal_code',
+            'superagent::scoped_write::tests::uncertain_scoped_creation_reports_current_bytes_without_settling'
+          )
+          $available = cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in $tests) {
+            if ($available -notcontains "${test}: test") { throw "Missing required native test: $test" }
+            cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- $test --exact
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   router:
     # x86_64 Linux builds without ONNX Runtime (see `panda_onnx` in src-tauri/build.rs), so Panda Router's

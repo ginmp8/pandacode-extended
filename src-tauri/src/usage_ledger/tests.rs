@@ -176,6 +176,125 @@ fn task_usage_sums_only_linked_session_logs_and_honors_since() {
 }
 
 #[test]
+fn assignment_usage_excludes_other_providers_and_noncanonical_rollout_names() {
+    let id = "aaaa1111-b222-4c33-8d44-555566667777";
+    let links = vec![id.to_owned()];
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    for (path, agent, input) in [
+        (format!("/logs/{id}.jsonl"), Agent::Claude, 100),
+        (format!("/logs/rollout-2026-09-26T08-58-01-{id}.jsonl"), Agent::Codex, 7),
+        (format!("/logs/rollout-2026-09-26T08-58-01-x{id}.jsonl"), Agent::Codex, 999),
+        (format!("/logs/unrelated-{id}.jsonl"), Agent::Codex, 999),
+    ] {
+        cache.files.insert(path, FileEntry {
+            agent: Some(agent),
+            records: vec![Record {
+                key: None, hour: 2, model: "m".into(), class: 0, input,
+                cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 1,
+            }],
+            ..FileEntry::default()
+        });
+    }
+    let codex = task_usage_from_matching_cache(&cache, 0, &|agent, path| {
+        assignment_log_matches(Agent::Codex, &links, agent, path)
+    });
+    assert_eq!((codex.input, codex.output), (7, 1));
+    let claude = task_usage_from_matching_cache(&cache, 0, &|agent, path| {
+        assignment_log_matches(Agent::Claude, &links, agent, path)
+    });
+    assert_eq!((claude.input, claude.output), (100, 1));
+    // Ordinary task usage retains its pre-existing behavior.
+    assert_eq!(task_usage_from_cache(&cache, &links, 0).input, 2105);
+}
+
+#[test]
+fn demand_usage_deduplicates_resumed_replies_and_reports_missing_links() {
+    let first = "8f0e7c5a-1111-4222-8333-444455556666";
+    let second = "aaaa1111-b222-4c33-8d44-555566667777";
+    let missing = "bbbb1111-b222-4c33-8d44-555566667777";
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let record = |input, key| Record {
+        key: Some(key), hour: 2, model: "m".into(), class: 0, input,
+        cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 1,
+    };
+    for (id, records) in [
+        (first, vec![record(10, 7)]),
+        (second, vec![record(10, 7), record(20, 8)]),
+        ("unrelated", vec![record(999, 9)]),
+    ] {
+        cache.files.insert(format!("/logs/{id}.jsonl"), FileEntry {
+            agent: Some(Agent::Claude), records, ..FileEntry::default()
+        });
+    }
+    let assignments = vec![
+        (Agent::Claude, vec![first.into()]),
+        (Agent::Claude, vec![second.into(), missing.into()]),
+        (Agent::Codex, vec![first.into()]),
+    ];
+    let price_book = PriceBook::from_prices(parse_prices(&json!({
+        "m": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (usage, observed) = demand_usage_from_cache(&cache, &assignments, &price_book);
+    let estimate = usage.cost_estimate.as_ref().unwrap();
+    assert_eq!(estimate.estimated_usd, Some(8.5));
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (2, 0));
+    assert_eq!(estimate.source, super::pricing::Source::Bundled);
+    assert_eq!(estimate.fetched_at, None);
+    let unpriced = PriceBook::from_prices(HashMap::new());
+    let (unknown_price, _) = demand_usage_from_cache(&cache, &assignments, &unpriced);
+    let estimate = unknown_price.cost_estimate.unwrap();
+    assert_eq!(estimate.estimated_usd, None);
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (0, 2));
+    assert_eq!((usage.input, usage.output), (30, 2), "Copied reply counts only once");
+    assert_eq!(observed, 1, "Missing links and wrong provider are not complete evidence");
+    let (unknown, count) = demand_usage_from_cache(&cache, &[], &price_book);
+    assert!(unknown.cost_estimate.is_none());
+    assert!(unknown.last_used.is_none());
+    assert_eq!(count, 0);
+    cache.files.get_mut(&format!("/logs/{second}.jsonl")).unwrap().records[1].model = "unlisted".into();
+    let (mixed, _) = demand_usage_from_cache(&cache, &assignments, &price_book);
+    let estimate = mixed.cost_estimate.unwrap();
+    assert_eq!(estimate.estimated_usd, Some(3.0));
+    assert_eq!((estimate.priced_records, estimate.unpriced_records), (1, 1));
+    assert!(task_usage_from_cache(&cache, &[first.into()], 0).cost_estimate.is_none());
+}
+
+#[test]
+fn historical_demand_usage_matches_large_native_log_union_without_cross_provider_leaks() {
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let mut assignments = Vec::new();
+    for i in 0..105 {
+        let id = format!("aaaa1111-b222-4c33-8d44-{i:012}");
+        let agent = if i % 2 == 0 { Agent::Claude } else { Agent::Codex };
+        let name = if agent == Agent::Claude {
+            id.clone()
+        } else {
+            format!("rollout-2026-09-26T08-58-01-{id}")
+        };
+        let record = Record {
+            key: None, hour: 2, model: "m".into(), class: 0, input: 1,
+            cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 1,
+        };
+        cache.files.insert(format!("/logs/{name}.jsonl"), FileEntry {
+            agent: Some(agent), records: vec![record.clone()], ..FileEntry::default()
+        });
+        // A different provider with the same suffix and a non-rollout
+        // Codex filename cannot contribute even when the UUID is known.
+        cache.files.insert(format!("/foreign/unrelated-{id}.jsonl"), FileEntry {
+            agent: Some(Agent::Codex), records: vec![record], ..FileEntry::default()
+        });
+        assignments.push((agent, vec![id]));
+    }
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "m": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (usage, observed) = demand_usage_from_cache(&cache, &assignments, &book);
+    assert_eq!(observed, 105);
+    assert_eq!((usage.input, usage.output), (105, 105));
+    assert_eq!(usage.cost_estimate.unwrap().estimated_usd, Some(78.75));
+}
+
+#[test]
 fn model_names_are_shared_between_records_and_survive_a_cache_round_trip() {
     let first = parse::claude_line(&claude("msg_1", "req_1", "2026-09-26T08:58:01Z", json!({"input_tokens":1}))).unwrap();
     let second = parse::claude_line(&claude("msg_2", "req_2", "2026-09-26T08:58:02Z", json!({"input_tokens":1}))).unwrap();
@@ -207,6 +326,81 @@ fn sample_logs(root: &Path) -> (Roots, Vec<String>, PathBuf) {
     let roots = vec![(Agent::Claude, vec![claude_root]), (Agent::Codex, vec![codex_root])];
     let links = vec!["8f0e7c5a-1111-4222-8333-444455556666".to_string(), "aaaa1111-b222-4c33-8d44-555566667777".to_string()];
     (roots, links, linked)
+}
+
+#[test]
+fn detached_demand_usage_reads_native_logs_without_persisting_shared_cache() {
+    let root = std::env::temp_dir().join(format!("pandacode-detached-usage-{}", uuid::Uuid::new_v4()));
+    let (roots, links, linked) = sample_logs(&root);
+    let cache_file = cache_path(&root);
+    std::fs::write(&cache_file, b"existing live-host cache").unwrap();
+    let assignments = vec![
+        (Agent::Claude, vec![links[0].clone()]),
+        (Agent::Codex, vec![links[1].clone()]),
+    ];
+    let book = pricing::PriceBook::bundled();
+    let (first, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!((first.input, first.cache_read, first.output), (830, 1200, 200));
+    assert!(first.cost_estimate.is_some());
+    assert_eq!(std::fs::read(&cache_file).unwrap(), b"existing live-host cache");
+    std::fs::remove_file(&linked).unwrap();
+    let (after, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 1);
+    assert_eq!(after.input, 800);
+    assert_eq!(std::fs::read(&cache_file).unwrap(), b"existing live-host cache");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn native_usage_deduplicates_archived_copies_and_excludes_conflicting_log_identity() {
+    let root = std::env::temp_dir().join(format!("pandacode-native-usage-copies-{}", uuid::Uuid::new_v4()));
+    let (mut roots, links, _) = sample_logs(&root);
+    let assignments = vec![
+        (Agent::Claude, vec![links[0].clone()]),
+        (Agent::Codex, vec![links[1].clone()]),
+    ];
+    // Binary-exact fixture prices keep equality assertions independent of
+    // HashMap traversal order and public price-list revisions.
+    let book = PriceBook::from_prices(parse_prices(&json!({
+        "claude-opus-5-5": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5},
+        "gpt-6-astra": {"input_cost_per_token": 0.25, "output_cost_per_token": 0.5}
+    })));
+    let (baseline, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!(baseline.input, 830);
+    let filename = format!("rollout-2026-09-20T10-00-00-{}.jsonl", links[1]);
+    let original = roots[1].1[0].join("2026").join("09").join("20").join(&filename);
+    let archive = root.join("codex").join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    let copy = archive.join(&filename);
+    std::fs::copy(&original, &copy).unwrap();
+    roots[1].1.push(archive);
+    let (duplicated, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 2);
+    assert_eq!(duplicated, baseline, "Identical archived usage must not be billed twice");
+
+    let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (baseline.clone(), 2));
+    let keep = |agent, path: &Path| assignment_log_matches(Agent::Codex, &links[1..], agent, path);
+    assert_eq!(native_assignment_usage_from_cache(&cache, 0, &keep).input, 800);
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&copy).unwrap();
+    writeln!(file, "{}", codex_tokens("2026-09-20T12:05:00Z", 3_000, 300, 0, 40)).unwrap();
+    drop(file);
+    let (partial, observed) = scan_detached_demand_usage(&roots, 0, &assignments, &book);
+    assert_eq!(observed, 1, "Conflicting copies cannot establish complete attribution");
+    assert_eq!(partial.input, 30, "The independent Claude assignment remains observable");
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (partial, 1));
+    assert!(native_assignment_usage_from_cache(&cache, 0, &keep).last_used.is_none());
+
+    std::fs::remove_file(&copy).unwrap();
+    refresh_cache(&mut cache, &roots, 0);
+    assert_eq!(demand_usage_from_cache(&cache, &assignments, &book), (baseline.clone(), 2));
+    assert_eq!(scan_detached_demand_usage(&roots, 0, &assignments, &book), (baseline, 2));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

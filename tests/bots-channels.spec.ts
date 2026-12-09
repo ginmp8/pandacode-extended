@@ -80,13 +80,28 @@ async function traceChannelExpectation(name: string, startedAt: number, check: (
 
 function inspectS2Draft(form: Element, { stage, submit }: { stage: string; submit: boolean }): void {
   const target = form as HTMLFormElement;
+  const w = window as Window & { __channelS2DraftTrace?: { identities: WeakMap<Element, number>; sequence: number } };
+  const trace = w.__channelS2DraftTrace ??= { identities: new WeakMap(), sequence: 0 };
+  const identity = (node: Element | null | undefined): number | null => {
+    if (!node) return null;
+    if (!trace.identities.has(node)) trace.identities.set(node, ++trace.sequence);
+    return trace.identities.get(node)!;
+  };
   const read = () => {
     const live = document.querySelector<HTMLFormElement>('#shared-channel-composer');
     const input = live?.querySelector<HTMLInputElement>('input[name="councilForceEscalation"]');
+    const enabled = live?.querySelector<HTMLInputElement>('input[name="councilEnabled"]');
+    const trigger = live?.querySelector<HTMLButtonElement>('.bc-council-trigger');
+    const panel = live?.querySelector('.bc-council-panel');
+    const data = live ? new FormData(live) : null;
     return { owner: live?.dataset.channelId ?? null, sameForm: live === target,
+      at: Math.round(performance.now()), formId: identity(live), triggerId: identity(trigger), panelId: identity(panel),
+      enabled: enabled?.checked ?? null, enabledSubmitted: data?.get('councilEnabled') ?? null,
+      triggerLabel: trigger?.getAttribute('aria-label') ?? null, triggerDisabled: trigger?.disabled ?? null,
+      triggerExpanded: trigger?.getAttribute('aria-expanded') ?? null,
       checked: input?.checked ?? null, disabled: input?.disabled ?? null,
-      submitted: live ? new FormData(live).get('councilForceEscalation') : null,
-      open: live?.querySelector('.bc-council-panel')?.matches(':popover-open') ?? false };
+      submitted: data?.get('councilForceEscalation') ?? null,
+      open: panel?.matches(':popover-open') ?? false };
   };
   const before = read();
   if (submit) target.requestSubmit();
@@ -1314,6 +1329,7 @@ test.describe('shared bot channels', () => {
         expect(await page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(0);
         await panel.getByRole('button', { name: 'Remove criterion' }).last().click();
         await panel.getByRole('button', { name: 'Remove criterion' }).last().click();
+        await composer.evaluate(inspectS2Draft, { stage: 'before-escape', submit: false });
         await page.keyboard.press('Escape');
         await composer.evaluate(inspectS2Draft, { stage: 'after-escape', submit: false });
         await refreshUnchangedChannel(page);

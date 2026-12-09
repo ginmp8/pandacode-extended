@@ -243,7 +243,10 @@ jobs:
           root = Path("test-results")
           destination = Path("channel-failure-diagnostics")
           remaining = 32 * 1024 * 1024
-          for pattern, per_file in (("*/error-context.md", 128 * 1024), ("*/trace.zip", 16 * 1024 * 1024)):
+          trace_count = sum(1 for source in root.glob("*/trace.zip") if source.is_file() and not source.is_symlink())
+          # Retain the complete trace of a lone failure within the existing total budget.
+          trace_limit = remaining if trace_count == 1 else 16 * 1024 * 1024
+          for pattern, per_file in (("*/error-context.md", 128 * 1024), ("*/trace.zip", trace_limit)):
               for source in sorted(root.glob(pattern)):
                   if not source.is_file() or source.is_symlink():
                       continue

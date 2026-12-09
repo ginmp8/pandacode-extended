@@ -234,22 +234,27 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     && Number.isFinite(proof.lowest) && proof.lowest >= 0 && proof.lowest <= 10 && proof.lowest === inspection.status.lowest
     && proof.lowest >= inspection.status.target && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
   // A historical user exception is not authorization for a newer revision.
-  // The read-only presenter must never promote stale acceptance to a current gate.
-  const verdict = inspection.status.state === 'accepted' && !inspection.status.stale && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence
-    ? 'Accepted by user (not a native pass)'
-    : verified ? 'Verified native pass' : 'Native pass not verified';
+  // Native legacy and Channel acceptances may omit the direct-task record;
+  // when supplied, a contradictory record must not support current acceptance.
   const exception = inspection.directAcceptance;
-  const exceptionHtml = verdict === 'Accepted by user (not a native pass)' && exception
+  const exceptionValid = exception != null
     && typeof inspection.sessionId === 'string' && inspection.sessionId.length > 0
     && exception.sessionId === inspection.sessionId && exception.cycleStartedAt === inspection.cycleStartedAt
     && Number.isSafeInteger(exception.displayedRevision) && exception.displayedRevision >= 0
     && Number.isSafeInteger(inspection.teamRevision) && exception.displayedRevision < inspection.teamRevision
     && exception.actor === 'local_user' && typeof exception.reason === 'string'
     && exception.reason === exception.reason.trim() && [...exception.reason].length >= 8
-    && [...exception.reason].length <= 1024 && !/\p{Cc}/u.test(exception.reason)
+    && [...exception.reason].length <= 1024 && !/\p{Cc}/u.test(exception.reason);
+  const invalidException = exception != null && !exceptionValid;
+  const verdict = inspection.status.state === 'accepted' && !inspection.status.stale && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !invalidException
+    ? 'Accepted by user (not a native pass)'
+    : verified ? 'Verified native pass' : 'Native pass not verified';
+  const exceptionHtml = verdict === 'Accepted by user (not a native pass)' && exception && exceptionValid
     ? '<section aria-label="Direct user acceptance record"><h4>User acceptance exception</h4>' +
       '<p>Local user · Accepted revision ' + escape(String(exception.displayedRevision)) +
       ' · Not a verified native pass.</p><p>' + escape(exception.reason) + '</p></section>' : '';
+  const acceptanceWarning = inspection.status.state === 'accepted' && invalidException
+    ? '<p role="status">The direct user acceptance record does not match this review. Refresh native evidence before relying on the recorded acceptance.</p>' : '';
   const modeLabels: Record<CouncilInspection['mode'], string> = {
     m1: 'Architect', m2: 'Bots', m3: 'Bots + Architect',
     m4: 'Bots with own Architect', m5: 'Bots with own Architect + Architect',
@@ -711,7 +716,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   return '<div class="council-inspection-detail"><p><strong>' + escape(verdict) +
     '</strong> · ' + (inspection.status.stale ? 'Stale revision' : 'Status at last native inspection') +
     ': ' + escape(inspection.status.state) + ' · Revision ' + escape(String(inspection.teamRevision)) +
-    '</p>' + exceptionHtml + criteriaHtml + observedCriteriaHtml +
+    '</p>' + exceptionHtml + acceptanceWarning + criteriaHtml + observedCriteriaHtml +
     passWarning + conflictWarning + pendingPhaseWarning + completion + sourceBreakdown + strategyHtml + usageHtml + composedHtml + localUsageHtml + groupHtml + allGroupsHtml + (hidden ? '<p>' + hidden + ' older attempts are not shown.</p>' : '') +
     (attempts || '<p>No valid-round reviewer attempts are available.</p>') + malformedRoundsHtml + childScopeWarning + childHtml + findingScopeWarning + findingTriageHtml + findingsHtml + historicalHtml + '</div>';
 }

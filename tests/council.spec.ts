@@ -798,6 +798,27 @@ test('Council inspector shows only current task-bound direct user acceptance rea
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
 });
 
+test('Council inspector does not present a contradictory direct acceptance record as current acceptance', async ({ page }) => {
+  const inspection = {
+    mode: 'm3', strategy: 'parallel', criteriaSource: 'hybrid',
+    sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 9,
+    status: { state: 'accepted', round: 1, lowest: 7, target: 9, stale: false },
+    verifiedPass: false, criteria: [], attempts: [],
+    directAcceptance: { sessionId: 'other-task', cycleStartedAt: 1000, displayedRevision: 8,
+      actor: 'local_user', reason: 'Foreign task acceptance reason' },
+  };
+  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  await button(page).click();
+  await panel(page).getByText('Review evidence and usage').click();
+  const inspector = panel(page).locator('.council-inspection');
+  await expect(inspector.getByText('Native pass not verified', { exact: true })).toBeVisible();
+  await expect(inspector).toContainText('The direct user acceptance record does not match this review.');
+  await expect(inspector).not.toContainText('Accepted by user (not a native pass)');
+  await expect(inspector).not.toContainText('Verified native pass');
+  await expect(inspector).not.toContainText('Foreign task acceptance reason');
+  await expect(inspector.getByRole('region', { name: 'Direct user acceptance record' })).toHaveCount(0);
+});
+
 test('Council inspector presents native TOML syntax evidence without promoting a Council pass', async ({ page }) => {
   const inspection = {
     mode: 'm3', strategy: 'parallel', criteriaSource: 'user',

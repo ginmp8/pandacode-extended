@@ -203,7 +203,7 @@ a JSON-quoted instruction not to use it. `none`: nothing reaches the agent. Iden
 | Codex | blocked | blocked | blocked / blocked | session `skills.config` name selectors; the user's config is untouched |
 | OpenCode | blocked | blocked | asked / **none** | skill permission denies for every agent (`opencode_agents.rs`), also through `OPENCODE_PERMISSION` and as `"<name> *"` keys so later layers can't reorder them; consoles have no reminder channel |
 | Pi, OMP, Grok, Muse, Hermes | asked | asked | asked / asked | reminder; consoles use a system-prompt flag, Muse `run.developer_prompt`, Hermes `HERMES_EPHEMERAL_SYSTEM_PROMPT` |
-| Kimi, Antigravity, DeepSeek, Command Code, Kilo, ZCode, GitHub Copilot, Devin (and any other) | asked | none | asked / none | reminder in tasks only |
+| Kimi, Antigravity, DeepSeek, Command Code, Kilo, ZCode, GitHub Copilot, Devin, Cursor (and any other) | asked | none | asked / none | reminder in tasks only |
 | Cline | asked | **none** | asked / none | reminder in tasks; `cline --system` would replace the whole system prompt |
 
 - The task reminder is appended to each turn's prompt; on a turn starting with `/<name>` or `/skill:<name>` of an
@@ -259,6 +259,12 @@ a JSON-quoted instruction not to use it. `none`: nothing reaches the agent. Iden
 - **Result note:** compares the add's answer with the list already on the page (harness, scope, project, location),
   never counting a flagged skill as installed: `Installed 2 skills for Claude Code · 1 skill off for review.`,
   `1 skill quarantined for review.`, or **Already installed.**
+- **Composer catalog:** add, restore, uninstall and undo forget the `/` menu's cached scan for the scope they changed
+  (`skills_changed` in `slash_commands.rs`: that checkout, or every checkout for a user-level change, including a failed
+  add that left a folder behind), so a new skill's command is listed the next time the menu opens instead of after the
+  five-minute cache or a project switch. Switching needs no rescan: switches are applied when a catalog is read.
+  Harnesses that advertise their own commands push the change too; DeepSeek Harness publishes no command frames, so for
+  it this invalidation is the only signal the menu gets.
 
 ## Privacy
 

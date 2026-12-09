@@ -49,6 +49,12 @@ test('native SuperAgent manual dispatch requires opt-in and supports explicit re
   await dialog.getByRole('combobox',{name:'Coordinator'}).selectOption({label:'Scout'});
   await dialog.getByRole('combobox',{name:'Worker'}).selectOption({label:'Writer'});
   await dialog.getByRole('button',{name:'Create disabled preset'}).click();
+  // Native creation and its list refresh can outlive Playwright's default
+  // assertion timeout on cold runners. Wait for the native operation to settle
+  // before checking the same persisted preset and disabled dispatch gate.
+  await expect(dialog.locator('#superagent-host')).toHaveAttribute('aria-busy','false', {timeout:20_000});
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(dialog.locator('.sa-list .sa-item strong')).toHaveText('Issue Resolution');
   await expect(dialog.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
   await dialog.getByRole('button',{name:'Enable manual'}).click();
   await dialog.getByRole('button',{name:'Confirm',exact:true}).click();
@@ -88,16 +94,28 @@ test('native SuperAgent preset edit and deletion require unused disabled configu
   await sidebar.getByRole('button',{name:'Bot actions'}).click();
   await sidebar.getByRole('menuitem',{name:'Orchestrations'}).click();
   const dialog=page.getByRole('dialog',{name:'Orchestrations'});
-  await dialog.getByRole('textbox',{name:'Name'}).fill('Safe default');
+  await expect(dialog.locator('#superagent-host')).toHaveAttribute('aria-busy','false');
+  const name=dialog.getByRole('textbox',{name:'Name'});
+  await name.fill('Safe default');
   await dialog.getByRole('combobox',{name:'Coordinator'}).selectOption({label:'Scout'});
   await dialog.getByRole('combobox',{name:'Worker'}).selectOption({label:'Writer'});
+  await expect(name).toHaveValue('Safe default');
   await dialog.getByRole('button',{name:'Create disabled preset'}).click();
+  // Wait for the native create and list refresh, not merely the click. An
+  // absent editor must report the real mutation error instead of timing out.
+  await expect(dialog.locator('#superagent-host')).toHaveAttribute('aria-busy','false',{timeout:20_000});
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(dialog.locator('.sa-list .sa-item strong')).toHaveText('Safe default');
   await dialog.getByRole('textbox',{name:'Preset title'}).fill('Safely renamed');
   await dialog.getByRole('button',{name:'Save preset'}).click();
+  await expect(dialog.locator('#superagent-host')).toHaveAttribute('aria-busy','false',{timeout:20_000});
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
   await expect(dialog.locator('.sa-list .sa-item strong')).toHaveText('Safely renamed');
   await expect(dialog.getByRole('button',{name:'Enable manual'})).toBeVisible();
   await dialog.getByRole('button',{name:'Delete unused'}).click();
   await dialog.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect(dialog.locator('#superagent-host')).toHaveAttribute('aria-busy','false',{timeout:20_000});
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
   await expect(dialog.getByText('No orchestrations created.')).toBeVisible();
 });
 
@@ -298,16 +316,47 @@ test('SuperAgent preset draft survives an asynchronous native list reload', asyn
     });
   });
   const host = page.locator('#sa-preset-draft-test');
+  await expect(host).toHaveAttribute('aria-busy','true');
+  await expect(host.getByRole('button',{name:'Create disabled preset'})).toBeDisabled();
   await host.getByRole('combobox',{name:'Example preset'}).selectOption('Software Development');
   const name = host.getByRole('textbox',{name:'Name',exact:true});
   await expect(name).toHaveValue('Software Development');
   await name.fill('Custom original name');
   await page.evaluate(() => window.dispatchEvent(new Event('sa-release-native-list')));
+  await expect(host).toHaveAttribute('aria-busy','false');
   await expect(host.getByText('No orchestrations created.')).toBeVisible();
   await expect(name).toHaveValue('Custom original name');
   await expect(host.getByRole('combobox',{name:'Example preset'})).toHaveValue('Software Development');
 });
 
+
+test('SuperAgent keeps the newly created preset selected after a stale list response', async ({page}) => {
+  await page.goto('/?bots=sample');
+  await page.evaluate(async () => {
+    const {mountSuperagent} = await import('/src/superagent-ui.ts');
+    const host = document.createElement('div');
+    host.id = 'sa-stale-create-list-test'; document.body.appendChild(host);
+    const created = {id:'created',name:'Fresh preset',coordinatorBotId:'router',
+      workerBotId:'worker',enabled:false,policyRevision:1};
+    mountSuperagent(host, async command => {
+      if (command === 'bots_list') return [
+        {id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false},
+      ] as never;
+      if (command === 'superagent_list') return [] as never;
+      if (command === 'superagent_create') return created as never;
+      if (command === 'superagent_tickets') return [] as never;
+      throw new Error('Unexpected command: ' + command);
+    });
+  });
+  const host = page.locator('#sa-stale-create-list-test');
+  await host.getByRole('textbox',{name:'Name'}).fill('Fresh preset');
+  await host.getByRole('combobox',{name:'Coordinator'}).selectOption('router');
+  await host.getByRole('combobox',{name:'Worker'}).selectOption('worker');
+  await host.getByRole('button',{name:'Create disabled preset'}).click();
+  await expect(host.getByRole('button',{name:'Enable manual'})).toBeVisible();
+  await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
+});
 
 test('SuperAgent links explicit GitHub source threads to the selected Ticket without dispatch', async ({page}) => {
   await page.goto('/?bots=sample');
@@ -358,4 +407,104 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
   await expect(host.getByText('Private fixture')).toBeVisible();
   await expect.poll(()=>page.evaluate(
     ()=>(window as unknown as {saDispatchCount:()=>number}).saDispatchCount())).toBe(0);
+});
+
+test('SuperAgent requests one automatic read-only worker only after explicit confirmation', async ({ page }) => {
+  test.setTimeout(60_000);
+  // Load only the real UI module; the preview adapter below observes the
+  // IPC arguments without running a native worker or a user workspace.
+  await page.route('**/sa-continuation-intent-preview', route => route.fulfill({
+    contentType: 'text/html', body: '<!doctype html><title>SuperAgent consent preview</title>',
+  }));
+  await page.goto('/sa-continuation-intent-preview');
+  await page.evaluate(async () => {
+    const { mountSuperagent } = await import('/src/superagent-ui.ts');
+    const host = document.createElement('div');
+    host.id = 'sa-continuation-intent-test';
+    document.body.appendChild(host);
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const preset = { id: 'preset-one', name: 'Read-only project', coordinatorBotId: 'router',
+      workerBotId: 'worker', enabled: false, policyRevision: 1 };
+    mountSuperagent(host, async (command, args) => {
+      if (command === 'bots_list') return [
+        { id: 'router', name: 'Scout', paused: false },
+        { id: 'worker', name: 'Writer', paused: false },
+      ] as never;
+      if (command === 'superagent_list') return [{ ...preset }] as never;
+      if (command === 'superagent_tickets') return [] as never;
+      if (command === 'superagent_set_enabled') {
+        preset.enabled = true;
+        return null as never;
+      }
+      if (command === 'superagent_submit' || command === 'superagent_submit_coordinated') {
+        calls.push({ command, args });
+        return null as never;
+      }
+      throw new Error('Unexpected command: ' + command);
+    });
+    Object.assign(window, { saContinuationCalls: () => calls });
+  });
+  const calls = () => page.evaluate(() =>
+    (window as unknown as { saContinuationCalls: () => unknown[] }).saContinuationCalls());
+  const host = page.locator('#sa-continuation-intent-test');
+  const objective = host.getByRole('textbox', { name: 'Task objective' });
+  const continuation = host.getByRole('button', { name: 'Start with one automatic worker' });
+  const manual = host.getByRole('button', { name: 'Dispatch manually' });
+  const dispatch = host.getByRole('combobox', { name: 'Dispatch' });
+  const confirm = host.getByRole('alertdialog', { name: 'Confirm orchestration action' });
+  await expect(continuation).toBeDisabled();
+  await host.getByRole('button', { name: 'Enable manual' }).click();
+  await confirm.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(continuation).toBeEnabled();
+  await expect(dispatch).toHaveValue('coordinated');
+
+  await objective.fill('Review local project files');
+  await continuation.click();
+  await expect(confirm).toContainText('Scout');
+  await expect(confirm).toContainText('Writer');
+  await expect(confirm).toContainText('read-only');
+  await expect(confirm).toContainText('final evidence still requires your approval');
+  await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  expect(await calls()).toEqual([]);
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirm).toHaveCount(0);
+  expect(await calls()).toEqual([]);
+  await expect(objective).toHaveValue('Review local project files');
+  await manual.click();
+  await expect.poll(calls).toEqual([{
+    command: 'superagent_submit_coordinated',
+    args: { orchestrationId: 'preset-one', objective: 'Review local project files',
+      requestKey: expect.any(String) },
+  }]);
+
+  await objective.fill('Inspect a fixture directly');
+  await dispatch.selectOption('direct');
+  await expect(continuation).toHaveCount(0);
+  await manual.click();
+  await expect.poll(calls).toEqual([
+    { command: 'superagent_submit_coordinated', args: {
+      orchestrationId: 'preset-one', objective: 'Review local project files',
+      requestKey: expect.any(String) } },
+    { command: 'superagent_submit', args: {
+      orchestrationId: 'preset-one', objective: 'Inspect a fixture directly',
+      requestKey: expect.any(String) } },
+  ]);
+
+  await dispatch.selectOption('coordinated');
+  await objective.fill('Analyze the fixture once');
+  await continuation.click();
+  await expect(confirm).toBeVisible();
+  expect(await calls()).toHaveLength(2);
+  await confirm.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(calls).toEqual([
+    { command: 'superagent_submit_coordinated', args: {
+      orchestrationId: 'preset-one', objective: 'Review local project files',
+      requestKey: expect.any(String) } },
+    { command: 'superagent_submit', args: {
+      orchestrationId: 'preset-one', objective: 'Inspect a fixture directly',
+      requestKey: expect.any(String) } },
+    { command: 'superagent_submit_coordinated', args: {
+      orchestrationId: 'preset-one', objective: 'Analyze the fixture once',
+      requestKey: expect.any(String), continueWorker: true } },
+  ]);
 });

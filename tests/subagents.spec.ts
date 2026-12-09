@@ -119,6 +119,22 @@ async function subagentSurface(element: Locator) {
 }
 
 test.describe('subagents', () => {
+  test('a damaged saved child stays listed without being counted as running', async ({ page }) => {
+    const damaged = child('damaged', 'Unavailable', {
+      status: 'unreadable' as Subagent['status'],
+      response: 'Saved child snapshot is unavailable.',
+    });
+    const healthy = child('healthy', 'Reviewer', { status: 'completed', response: 'Done' });
+    await installSubagents(page, { 'session-1': [damaged, healthy] }, true);
+    await trigger(page).click();
+    await expect(panel(page).locator('.subagent-row')).toHaveCount(2);
+    await expect(row(page, 'damaged')).toContainText('Unavailable');
+    await expect(row(page, 'damaged').locator('.subagent-row-status')).toHaveText('Stopped');
+    await expect(row(page, 'healthy').locator('.subagent-row-status')).toHaveText('Completed');
+    await row(page, 'damaged').click();
+    await expect(response(page)).toContainText('Saved child snapshot is unavailable.');
+  });
+
   test('lists every subagent and settles one past the old cap of 64', async ({ page }) => {
     await page.goto('/');
     await expect(page.locator('.task-item.selected')).toBeVisible();

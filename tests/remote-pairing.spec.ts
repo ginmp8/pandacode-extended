@@ -169,3 +169,199 @@ test('a failed decision keeps the prompt and says why', async ({ page }) => {
   await expect(prompt).toBeVisible();
   await expect(prompt.getByRole('button', { name: 'Approve' })).toBeEnabled();
 });
+
+for (const reject of [false, true]) {
+  test(`Remote access preserves a newer Connect-off event when an older status read ${reject ? 'fails' : 'resolves'}`, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async reject => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, (value: unknown) => void>();
+      const enabled = { configured: true, signedIn: false, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: false,
+        device: { id: 'local', name: 'Local', fingerprint: 'fixture-key' } };
+      let resolveStatus!: (value: typeof enabled) => void, rejectStatus!: (reason: Error) => void;
+      const pending = new Promise<typeof enabled>((resolve, reject) => { resolveStatus = resolve; rejectStatus = reject; });
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => command === 'remote_status' ? pending : Promise.resolve([]),
+        listen: async (name: string, listener: (value: unknown) => void) => { listeners.set(name, listener); return () => { listeners.delete(name); }; },
+        notify() {}, openUrl: async () => {},
+      });
+      try {
+        listeners.get('remote://status')!({ ...enabled, connectionEnabled: false });
+        if (reject) rejectStatus(new Error('obsolete status error')); else resolveStatus(enabled);
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        return {
+          checked: root.querySelector<HTMLInputElement>('#remote-connection')?.checked,
+          paused: root.textContent?.includes('Connect is off. Turn it on to sign in.'),
+          staleError: root.textContent?.includes('obsolete status error'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, reject);
+    expect(observed).toEqual({ checked: false, paused: true, staleError: false });
+  });
+}
+
+for (const scenario of ['devices-reply', 'devices-error', 'grants-reply', 'grants-error', 'off-on'] as const) {
+  test('Remote access discards superseded device/grant snapshots: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const enabled = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'fixture' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' } };
+      const device = { id: 'peer', name: 'Current peer', platform: 'Linux', fingerprint: enabled.device.fingerprint, host: false, online: true, lastSeen: null, current: false };
+      const oldDevice = { ...device, id: 'old', name: 'Obsolete peer' };
+      const grant = { deviceId: device.id, name: device.name, platform: device.platform, fingerprint: device.fingerprint, online: true, requested: false, scope: 'blocked' };
+      const target = scenario.startsWith('grants') ? 'remote_device_grants' : 'remote_devices';
+      let begin!: () => void, resolveRead!: (value: unknown) => void, rejectRead!: (reason: Error) => void;
+      const started = new Promise<void>(resolve => { begin = resolve; });
+      const pending = new Promise<unknown>((resolve, reject) => { resolveRead = resolve; rejectRead = reject; });
+      let held = false;
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === target && !held) { held = true; begin(); return pending; }
+          if (command === 'remote_status') return Promise.resolve(enabled);
+          if (command === 'remote_devices') return Promise.resolve([device]);
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      try {
+        await started;
+        if (scenario === 'off-on') {
+          emit('remote://status', { ...enabled, connectionEnabled: false });
+          emit('remote://presence', [oldDevice]);
+          emit('remote://device-grants', [{ ...grant, scope: 'control' }]);
+          emit('remote://status', enabled);
+        } else if (target === 'remote_devices') emit('remote://presence', [device]);
+        else emit('remote://device-grants', [grant]);
+        if (scenario.endsWith('error')) rejectRead(new Error('obsolete snapshot error'));
+        else resolveRead(target === 'remote_devices' ? [oldDevice] : [{ ...grant, scope: 'control' }]);
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        return {
+          obsolete: !!root.querySelector('[data-device="old"]'),
+          current: !!root.querySelector('[data-device="peer"]'),
+          access: root.querySelector<HTMLSelectElement>('[data-grant="peer"]')?.value ?? null,
+          staleError: root.textContent?.includes('obsolete snapshot error'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({ obsolete: false, current: scenario !== 'off-on', access: scenario.startsWith('grants') ? 'blocked' : null, staleError: false });
+  });
+}
+
+for (const scenario of ['off-on', 'off-on-error', 'signout-signin', 'host-off-on', 'new-request', 'ordinary'] as const) {
+  test('Remote access discards pairing-code replies from retired hosting contexts: ' + scenario, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async scenario => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, Set<(value: unknown) => void>>();
+      const emit = (name: string, value: unknown) => { for (const listener of listeners.get(name) ?? []) listener(value); };
+      const enabled = { configured: true, signedIn: true, connectionEnabled: true, hostEnabled: true,
+        notifyEnabled: false, remoteFullAccess: false, connected: true, account: { login: 'fixture' },
+        device: { id: 'local', name: 'Local', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' } };
+      const pending: { resolve: (value: unknown) => void; reject: (reason: Error) => void }[] = [];
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === 'remote_pair_code') return new Promise<unknown>((resolve, reject) => pending.push({ resolve, reject }));
+          if (command === 'remote_status') return Promise.resolve(enabled);
+          if (command === 'orchestration_status') return Promise.resolve({ enabled: false, links: [] });
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => {
+          let group = listeners.get(name);
+          if (!group) { group = new Set(); listeners.set(name, group); }
+          group.add(listener);
+          return () => group!.delete(listener);
+        },
+        notify() {}, openUrl: async () => {},
+      });
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+      const request = () => root.querySelector<HTMLButtonElement>('[data-code-new]')!.click();
+      const value = (code: string) => ({ code, scope: 'control', expiresAt: Date.now() + 600_000 });
+      try {
+        await flush();
+        request();
+        if (scenario !== 'ordinary') {
+          const retired = scenario === 'signout-signin' ? { ...enabled, signedIn: false }
+            : scenario === 'host-off-on' ? { ...enabled, hostEnabled: false }
+            : { ...enabled, connectionEnabled: false };
+          emit('remote://status', retired);
+          emit('remote://status', enabled);
+        }
+        if (scenario === 'new-request') {
+          request();
+          pending[1].resolve(value('222222'));
+          await flush();
+        }
+        if (scenario === 'off-on-error') pending[0].reject(new Error('obsolete pairing error'));
+        else pending[0].resolve(value('111111'));
+        await flush();
+        return { code: root.querySelector('output[aria-label="Pairing code"]')?.textContent?.replace(/\s/g, '') ?? null,
+          staleError: root.textContent?.includes('obsolete pairing error') };
+      } finally { dispose(); root.remove(); }
+    }, scenario);
+    expect(observed).toEqual({ code: scenario === 'new-request' ? '222222' : scenario === 'ordinary' ? '111111' : null, staleError: false });
+  });
+}
+
+for (const step of ['start', 'finish'] as const) {
+  test('Remote access ignores sign-in replies after Connect is switched off: ' + step, async ({ page }) => {
+    await page.goto('/');
+    const observed = await page.evaluate(async step => {
+      const { mountRemoteSettings } = await import('/src/remote-settings.ts' as string);
+      const root = document.createElement('div');
+      document.body.append(root);
+      const listeners = new Map<string, (value: unknown) => void>();
+      const enabled = { configured: true, signedIn: false, connectionEnabled: true, hostEnabled: false,
+        notifyEnabled: false, remoteFullAccess: false, connected: false,
+        device: { id: 'local', name: 'Local', fingerprint: 'fixture-key' } };
+      const started = { userCode: 'FIXTURE', verificationUri: 'https://example.test', expiresIn: 60 };
+      let resolveRead!: (value: unknown) => void;
+      const pending = new Promise<unknown>(resolve => { resolveRead = resolve; });
+      let opened = 0, finishes = 0;
+      const dispose = mountRemoteSettings(root, {
+        call: (command: string) => {
+          if (command === 'remote_status') return Promise.resolve(enabled);
+          if (command === 'remote_sign_in_start') return step === 'start' ? pending : Promise.resolve(started);
+          if (command === 'remote_sign_in_finish') { finishes++; return pending; }
+          return Promise.resolve([]);
+        },
+        listen: async (name: string, listener: (value: unknown) => void) => { listeners.set(name, listener); return () => { listeners.delete(name); }; },
+        notify() {}, openUrl: async () => { opened++; },
+      });
+      const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+      try {
+        await flush();
+        root.querySelector<HTMLButtonElement>('[data-sign-in]')!.click();
+        await flush();
+        listeners.get('remote://status')!({ ...enabled, connectionEnabled: false });
+        resolveRead(step === 'start' ? started : { ...enabled, signedIn: true });
+        await flush();
+        return {
+          opened, finishes,
+          checked: root.querySelector<HTMLInputElement>('#remote-connection')?.checked,
+          paused: root.textContent?.includes('Connect is off. Turn it on to sign in.'),
+          staleCode: !!root.querySelector('[data-cancel]'),
+        };
+      } finally { dispose(); root.remove(); }
+    }, step);
+    expect(observed).toEqual({ opened: step === 'start' ? 0 : 1, finishes: step === 'start' ? 0 : 1,
+      checked: false, paused: true, staleCode: false });
+  });
+}

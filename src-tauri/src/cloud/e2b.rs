@@ -225,15 +225,17 @@ pub fn connect(key: &str, _options: &Value) -> Result<()> {
     }
     block(E2b::new(None, None, key.into()).api(reqwest::Method::GET, "/v2/sandboxes?limit=1", None))?;
     super::set_secret("e2b_key", key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("e2b".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("e2b".into(), BTreeMap::from([("detail".into(), "API key saved".into())]));
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("e2b_key");
-    let mut settings = super::settings();
-    settings.providers.remove("e2b");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("e2b");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(E2b::connected()?))

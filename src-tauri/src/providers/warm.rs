@@ -34,7 +34,13 @@ fn spares() -> std::sync::MutexGuard<'static, HashMap<String, Spare>> {
 
 /// Only plain Claude Code: key-based relays carry per-launch credentials.
 pub fn supported(config: &RunConfig) -> bool {
+    // A reviewer or child Council coordinator is bound to one native task,
+    // artifact and grant. Its warm process must never survive into another
+    // admission even when the model, prompt and advertised tools look equal.
     config.provider == "claude" && config.goal.is_none() && config.skill.is_none()
+        && !config.reviewer_boundary && config.reviewer_policy.is_none()
+        && config.native_reviewer_host.is_none()
+        && !super::is_worker_run(&config.session_id)
 }
 
 /// Everything that shapes the launch: the command line, the folder and the tool catalog.
@@ -45,7 +51,7 @@ pub(super) fn key(config: &RunConfig, tools: &[Value]) -> String {
 /// `connection` is the task's named connection and its revision, or empty for the global setup.
 fn key_with(config: &RunConfig, tools: &[Value], connection: &str) -> String {
     let disabled = crate::skill_manager::disabled_for(&config.session_id);
-    key_with_disabled(config, tools, connection, &disabled)
+    key_with_disabled(config, tools, connection, &disabled, &mcp_host::stdio_servers(&config.session_id))
 }
 
 fn key_with_disabled(
@@ -53,6 +59,7 @@ fn key_with_disabled(
     tools: &[Value],
     connection: &str,
     disabled: &std::collections::BTreeSet<String>,
+    stdio: &[mcp_host::Stdio],
 ) -> String {
     json!({
         "namedConnection": connection,
@@ -66,8 +73,11 @@ fn key_with_disabled(
         "environment": crate::provider_settings::environment_fingerprint(&config.provider),
         // So do the telemetry opt-outs (`privacy.rs`).
         "telemetryOff": super::privacy::telemetry_off(),
+        // So does a saved executable location.
         "executable": crate::provider_settings::executable_override(&config.provider),
         "externalMcpServers": crate::feature_controls::get().external_mcp_servers,
+        // So does turning Colab's MCP on or off: its server rides `--mcp-config`.
+        "stdioMcp": stdio.iter().map(|server| json!([server.name, server.command, server.args])).collect::<Vec<_>>(),
     })
     .to_string()
 }
@@ -148,16 +158,18 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
     config.cwd = external_path(&config.cwd);
     // Switches, settings and the reminder's skill scan are read off the runtime.
     let catalog = tools.clone();
-    let (config, key, disabled) = crate::blocking(move || {
+    let (config, key, disabled, stdio) = crate::blocking(move || {
         let disabled = crate::skill_manager::disabled_for(&config.session_id);
         let config = prepared(config, &disabled);
+        let stdio = mcp_host::stdio_servers(&config.session_id);
         let key = key_with_disabled(
             &config,
             &catalog,
             &crate::connections::warm_key(&config.session_id, &config.provider),
             &disabled,
+            &stdio,
         );
-        Ok((config, key, disabled))
+        Ok((config, key, disabled, stdio))
     })
     .await?;
     let mut command = command(&path)?;
@@ -176,14 +188,17 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
         };
         let sink: Sink = Arc::new(|_| {});
         let server = mcp_host::Server::start_with_approvals(placeholder, config.session_id.clone(), sink, &config.mode).await?;
-        command.args(["--mcp-config", &server.claude_config().to_string()]);
         Some(server)
     };
+    // The same `--mcp-config` a cold launch builds, Colab's MCP included.
+    let servers = mcp_host::claude_mcp_config(server.as_ref().map(mcp_host::Server::claude_config), &stdio);
     if !crate::feature_controls::get().external_mcp_servers {
         command.arg("--strict-mcp-config");
-        if server.is_none() {
-            command.args(["--mcp-config", r#"{"mcpServers":{}}"#]);
-        }
+    }
+    if let Some(servers) = servers {
+        command.args(["--mcp-config", &servers.to_string()]);
+    } else if !crate::feature_controls::get().external_mcp_servers {
+        command.args(["--mcp-config", r#"{"mcpServers":{}}"#]);
     }
     command
         .current_dir(&config.cwd)
@@ -236,8 +251,8 @@ mod tests {
         let none = std::collections::BTreeSet::new();
         let disabled = std::collections::BTreeSet::from(["alpha".into()]);
         assert_ne!(
-            key_with_disabled(&config, &[], "", &none),
-            key_with_disabled(&config, &[], "", &disabled)
+            key_with_disabled(&config, &[], "", &none, &[]),
+            key_with_disabled(&config, &[], "", &disabled, &[])
         );
     }
 
@@ -251,8 +266,8 @@ mod tests {
         let spare = prepared(base.clone(), &disabled);
         assert!(spare.instructions.contains("Friendly skill"));
         assert_eq!(
-            key_with_disabled(&spare, &[], "", &disabled),
-            key_with_disabled(&cold, &[], "", &disabled)
+            key_with_disabled(&spare, &[], "", &disabled, &[]),
+            key_with_disabled(&cold, &[], "", &disabled, &[])
         );
         // Applying twice (spare prepared, then adopted by run_inner) changes nothing.
         assert_eq!(
@@ -301,6 +316,37 @@ mod tests {
         assert!(supported(&base));
         assert!(!supported(&crate::providers::tests::config("glm")));
         assert!(!supported(&RunConfig { skill: Some(("review".into(), PathBuf::from("/skills/review"))), ..base.clone() }));
+    }
+
+    #[test]
+    fn native_council_reviewers_and_child_coordinators_never_use_warm_processes() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        let mut config = crate::providers::tests::config("claude");
+        assert!(supported(&config));
+        config.mode = "plan".into();
+        config.reviewer_boundary = true;
+        config.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+        assert!(!supported(&config), "ordinary read-only Council reviewer is task-bound");
+        config.native_reviewer_host = Some(crate::providers::NativeReviewerHostKind::Evidence);
+        assert!(!supported(&config), "native evidence host cannot be reused between tasks");
+        config.native_reviewer_host = Some(crate::providers::NativeReviewerHostKind::ChildCoordinator);
+        assert!(!supported(&config), "native child coordinator host cannot be warmed across cycles");
+        config.reviewer_boundary = false;
+        config.reviewer_policy = None;
+        assert!(!supported(&config), "a stray host marker cannot warm an ordinary session");
+    }
+
+    #[test]
+    fn toggling_colab_mcp_starts_the_next_turn_cold() {
+        let config = crate::providers::tests::config("claude");
+        let none = std::collections::BTreeSet::new();
+        let colab = |args: &str| vec![mcp_host::Stdio::new(mcp_host::COLAB_MCP, "/bin/uvx".into(), vec![args.into()])];
+        let off = key_with_disabled(&config, &[], "", &none, &[]);
+        let on = key_with_disabled(&config, &[], "", &none, &colab("colab-mcp"));
+        assert_ne!(off, on);
+        assert_eq!(on, key_with_disabled(&config, &[], "", &none, &colab("colab-mcp")));
+        assert_ne!(on, key_with_disabled(&config, &[], "", &none, &colab("other")));
+        assert_eq!(miss(true, &off, &on, Duration::from_secs(1)).as_deref(), Some("changed: stdioMcp"));
     }
 
     #[test]

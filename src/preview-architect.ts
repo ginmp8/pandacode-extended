@@ -1,7 +1,7 @@
 import type { CouncilConfig, ModelSelection, TeamConfig, TeamLibrary, TeamMessage, TeamMessagePage, TeamSetup, TeamSnapshot, TeamWorker, WorkerProfile } from './architect-types';
 import type { AgentEvent, Message, MessagePage, ProviderId, ProviderModel, Session } from './types';
 import { workerQueueReason } from './worker-scheduling.ts';
-import { formatScore } from './council.ts';
+import { formatScore, newCouncilComposition, validateCouncilComposition } from './council.ts';
 import type { CouncilStatus } from './architect-types';
 
 interface PreviewHost {
@@ -20,6 +20,7 @@ interface TeamRun { snapshot: TeamSnapshot; runs: WorkerRun[]; batchStart: numbe
 
 const storageKey = 'pandacode.preview.architect-configs';
 const libraryKey = 'pandacode.preview.architect-library';
+const showcase = typeof location !== 'undefined' && new URLSearchParams(location.search).has('workers');
 const sampleNotice = 'Browser preview — sample output only. No model, command, or file operation is running.';
 
 /** The preview demonstrates coordination without starting any model or shell. */
@@ -33,7 +34,7 @@ export function createPreviewArchitect(host: PreviewHost) {
     return Number(value);
   }
   function validateSelection(selection: ModelSelection): ModelSelection {
-    if (!selection || !['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'omp', 'github-copilot', 'muse', 'devin', 'hermes'].includes(selection.provider) || typeof selection.model !== 'string' || selection.model.length > 200) throw new Error('Choose a valid architect harness and model.');
+    if (!selection || !['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'alibaba', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'omp', 'github-copilot', 'muse', 'devin', 'hermes', 'cursor', 'zcode'].includes(selection.provider) || typeof selection.model !== 'string' || selection.model.length > 200) throw new Error('Choose a valid architect harness and model.');
     const models = host.models(selection.provider);
     const model = selection.model ? models.find(model => model.id === selection.model) : models[0];
     if (selection.reasoningEffort != null && (typeof selection.reasoningEffort !== 'string' || selection.reasoningEffort.length > 32 || model && !model.reasoningEfforts?.some(effort => effort.id === selection.reasoningEffort))) throw new Error('This architect model does not support that reasoning effort.');
@@ -53,6 +54,12 @@ export function createPreviewArchitect(host: PreviewHost) {
   /** Like the native command: a sane range, or a refusal. */
   function validCouncil(council: CouncilConfig): CouncilConfig {
     if (!council || typeof council.target !== 'number' || !(council.target > 0 && council.target <= 10)) throw new Error('A council target is between 0 and 10.');
+    if (council.composition) {
+      const errors = validateCouncilComposition(council.composition, council.target);
+      if (errors.length) throw new Error(`council_composition_invalid: ${errors[0]}`);
+      if (council.composition.strategy === 'two_phase' && council.maxRounds < 2)
+        throw new Error('S3 two-phase Council requires at least two review rounds.');
+    }
     const ids = council.reviewerBotIds ?? [];
     const permissions = council.reviewPermissions;
     if (permissions && (!ids.length || !/^[a-zA-Z0-9-]{1,128}$/.test(permissions.authorizationId)
@@ -60,7 +67,7 @@ export function createPreviewArchitect(host: PreviewHost) {
         || permissions.grants[0].action !== 'call' || permissions.grants[0].resourceArgument !== 'path'
         || !/^[^/:\\]+(?:\u002f[^/:\\]+)*$/.test(permissions.grants[0].resource)
         || permissions.grants[0].resource.split('/').some(part => part === '..' || !part))) throw new Error('Scoped reviewer access requires an exact relative file and native authorization.');
-    if (!Array.isArray(ids) || (ids.length > 0 && (ids.length < 2 || ids.length > 8 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id))))) throw new Error('Select 2 to 8 distinct reviewer bots.');
+    if (!Array.isArray(ids) || (ids.length > 0 && ((!council.composition && ids.length < 2) || ids.length > 8 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id))))) throw new Error('Select 2 to 8 distinct reviewer bots.');
     // Match native Council: optional skill roles are task-scoped and must survive reloads.
     const optionalSkills = council.optionalSkillIds ?? [];
     if (!Array.isArray(optionalSkills) || optionalSkills.length > 32
@@ -75,7 +82,7 @@ export function createPreviewArchitect(host: PreviewHost) {
         || new Set(checks).size !== checks.length) {
       throw new Error('Native check requirements must name unique mandatory selected-bot skills.');
     }
-    return { target: council.target, maxRounds: integer(council.maxRounds, 1, 100, 'Council rounds'), reviewers: integer(council.reviewers, 0, 8, 'Council reviewers'), ...(ids.length ? { reviewerBotIds: [...ids] } : {}), ...(optionalSkills.length ? { optionalSkillIds: [...optionalSkills] } : {}), ...(checks.length ? { requiredCheckSkillIds: [...checks] } : {}), ...(permissions ? { reviewPermissions: permissions } : {}) };
+    return { target: council.target, maxRounds: integer(council.maxRounds, 1, 100, 'Council rounds'), reviewers: integer(council.reviewers, 0, 8, 'Council reviewers'), ...(ids.length ? { reviewerBotIds: [...ids] } : {}), ...(optionalSkills.length ? { optionalSkillIds: [...optionalSkills] } : {}), ...(checks.length ? { requiredCheckSkillIds: [...checks] } : {}), ...(permissions ? { reviewPermissions: permissions } : {}), ...(council.composition !== undefined ? { composition: council.composition ? structuredClone(council.composition) : null } : {}) };
   }
   function validate(config: TeamConfig): TeamConfig {
     // Auto teams carry an optional roster (the lead picks models); configured teams name at least one profile.
@@ -86,7 +93,7 @@ export function createPreviewArchitect(host: PreviewHost) {
       if (!profile || typeof profile.id !== 'string' || !profile.id.trim() || profile.id.length > 100 || ids.has(profile.id)) throw new Error('Worker profile IDs must be unique.');
       ids.add(profile.id);
       if (typeof profile.name !== 'string' || !profile.name.trim() || profile.name.length > 80) throw new Error('Worker names must be 1–80 characters.');
-      if (!['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'omp', 'github-copilot', 'muse', 'devin', 'hermes'].includes(profile.provider) || typeof profile.model !== 'string' || profile.model.length > 200) throw new Error('Choose a valid worker harness and model.');
+      if (!['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'alibaba', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'omp', 'github-copilot', 'muse', 'devin', 'hermes', 'cursor', 'zcode'].includes(profile.provider) || typeof profile.model !== 'string' || profile.model.length > 200) throw new Error('Choose a valid worker harness and model.');
       const models = host.models(profile.provider);
       const model = profile.model ? models.find(model => model.id === profile.model) : models[0];
       if (profile.reasoningEffort != null && (typeof profile.reasoningEffort !== 'string' || profile.reasoningEffort.length > 32 || model && !model.reasoningEfforts?.some(effort => effort.id === profile.reasoningEffort))) throw new Error('This worker model does not support that reasoning effort.');
@@ -168,6 +175,34 @@ export function createPreviewArchitect(host: PreviewHost) {
     if (!library.lastSetup.config.auto) Object.assign(parent, structuredClone(library.lastSetup.architect));
     configs.set(parent.id, structuredClone(library.lastSetup.config)); persist();
   }
+  /** `?workers`: a running team with a worker in every state, for the compact workers list. */
+  function seedShowcase(parent: Session): void {
+    const now = Date.now(), minute = 60_000;
+    const profiles: WorkerProfile[] = [
+      { id: 'builder', name: 'Builder', provider: 'codex', model: 'gpt-6-astra', reasoningEffort: 'high' },
+      { id: 'reviewer', name: 'Reviewer', provider: 'claude', model: 'sonnet', reasoningEffort: 'medium' },
+      { id: 'scout', name: 'Scout', provider: 'claude', model: 'haiku', reasoningEffort: null },
+    ];
+    const config: TeamConfig = { auto: true, workers: profiles, maxParallel: 3, maxRounds: 4, maxAssignments: 8, workspace: 'shared', summaryLimit: 1800 };
+    const sample = (id: string, profile: number, name: string, changes: Partial<TeamWorker>): TeamWorker => ({
+      ...profiles[profile], id, name, sessionId: `${parent.id}-showcase-${id}`, profileId: profiles[profile].id, status: 'running',
+      assignment: `${name}: sample assignment. Explore the relevant files, make one focused change and report back with a concise summary.\n\n${sampleNotice}`,
+      summary: '', dependsOn: [], files: [`src/${id}.ts`], attempt: 1, createdAt: now - 4 * minute, updatedAt: now - minute, ...changes,
+    });
+    const workers: TeamWorker[] = [
+      // A follow-up: created a while ago, its current run started two minutes back.
+      sample('search', 0, 'Make search results stream as they arrive', { createdAt: now - 26 * minute, startedAt: now - 2 * minute }),
+      sample('styles', 0, 'Compact the results list styles', { reasoningEffort: 'xhigh', attempt: 2, createdAt: now - 95_000 }),
+      sample('tests', 1, 'Review the search tests', { status: 'completed', summary: 'Added three cases for empty, partial and streamed results; all pass.', createdAt: now - 80 * minute, updatedAt: now - 5 * minute }),
+      sample('index', 1, 'Rebuild the index on change', { status: 'failed', attempt: 2, error: 'The sample build step failed: index.ts has a type error.', note: 'Asked for high effort; this model ran at medium.', createdAt: now - 12 * minute, updatedAt: now - 7 * minute }),
+      sample('docs', 2, 'Document the search shortcuts', { status: 'queued', dependsOn: ['search'], readOnly: true, note: 'Claude Haiku 4.5 has no reasoning effort setting, so it runs at its default.' }),
+      sample('audit', 2, 'Audit search accessibility', { status: 'stopped', createdAt: now - 27 * 60 * minute, updatedAt: now - 60 * minute }),
+    ];
+    const runs = workers.map((worker): WorkerRun => ({ worker, output: '', cursor: 0, messages: [{ id: host.nextMessageId(), sessionId: worker.sessionId, role: 'user', content: worker.assignment, createdAt: worker.createdAt }] }));
+    teams.set(parent.id, { snapshot: { sessionId: parent.id, config, status: 'running', round: 1, revision: 1, workers, updatedAt: now }, runs, batchStart: 0, messages: [] });
+    // The legacy fallback: an older host that does not auto-approve asks the user directly.
+    window.setTimeout(() => host.agent({ sessionId: workers[1].sessionId, kind: 'approval', requestId: 'showcase-approval', text: `Run \`npm run lint\` in the shared checkout? ${sampleNotice}` }), 250);
+  }
   /** What native sends, set explicitly: the mock keeps no copy of native's state machine. */
   const status = (council: CouncilConfig, over: Partial<CouncilStatus> = {}): CouncilStatus => ({ state: 'waiting', round: 0, lowest: null, target: council.target, stale: false, notice: null, ...over });
   /** Rests the team asking the user, as native does: status 'asking' with native's notice, and a refusal for the lead in
@@ -189,6 +224,7 @@ export function createPreviewArchitect(host: PreviewHost) {
   function active(team: TeamRun | undefined): boolean { return !!team && ['running', 'waiting', 'paused'].includes(team.snapshot.status); }
   function get(sessionId: unknown): TeamSnapshot | null {
     const parent = host.parent(sessionId);
+    if (showcase && !teams.has(parent.id)) seedShowcase(parent);
     let team = teams.get(parent.id);
     const config = configs.get(parent.id);
     if (!team && config) {
@@ -463,7 +499,7 @@ export function createPreviewArchitect(host: PreviewHost) {
   }
   /** `?council` in the preview: a team partway through a council, in the named state. */
   function seedCouncil(sessionId: string, kind: string): void {
-    const parent = host.parent(sessionId), council = { target: 9.5, maxRounds: kind === 'limit' ? 2 : 10, reviewers: 0 };
+    const parent = host.parent(sessionId), council = { target: 9.5, maxRounds: kind === 'limit' ? 2 : 10, reviewers: 0, ...(['composition', 'ledger'].includes(kind) ? { composition: newCouncilComposition() } : {}) };
     const rounds: Record<string, (number | null)[][]> = {
       fixing: [[8.3, 9.1, 8.8]],
       finished: [[8.3, 9.1, 8.8]],
@@ -471,6 +507,7 @@ export function createPreviewArchitect(host: PreviewHost) {
       accepted: [[8.3, 9.1, 8.8]],
       passed: [[8.3, 9.1, 8.8], [9.5, 9.6, 9.7]],
       limit: [[8.3, 9.1, 8.8], [8.7, 9.6, 9]],
+      ledger: [[9.6, 9.8]],
     };
     const lenses = ['Correctness', 'Security', 'User experience'], models = host.models(parent.provider);
     // What native reports for each scenario.
@@ -478,6 +515,7 @@ export function createPreviewArchitect(host: PreviewHost) {
       fixing: { state: 'fixing', round: 1, lowest: 8.3, stale: true }, finished: { state: 'fixing', round: 1, lowest: 8.3 }, asking: { state: 'fixing', round: 1, lowest: 8.3 },
       passed: { state: 'passed', round: 2, lowest: 9.5 }, limit: { state: 'limit', round: 2, lowest: 8.7 },
       accepted: { state: 'accepted', round: 1, lowest: 8.3 }, cycle: { state: 'reviewing', round: 1, lowest: 9.2 },
+      ledger: { state: 'passed', round: 1, lowest: 9.6 },
     };
     const base = Date.now() - 3_600_000;
     const profile = { provider: parent.provider, model: models[0]?.id ?? parent.model, reasoningEffort: null };
@@ -497,6 +535,50 @@ export function createPreviewArchitect(host: PreviewHost) {
     const asking = kind === 'asking';
     if (asking) host.append(parent.id, 'assistant', 'Round 1 scored 8.3 on correctness: the search index still rebuilds on every keystroke. **Should I keep fixing, or would you like to lower the target to 8.5?**');
     const snapshot: TeamSnapshot = { sessionId: parent.id, config, status: running ? 'running' : asking ? 'ready' : 'completed', round: 1, revision: 1, councilSince, workers, updatedAt: Date.now() };
+    if (kind === 'ledger') {
+      const cycleId = `${parent.id}:${councilSince}`, childCycleId = 'nested-review-task:1';
+      const rootSeat = seats.find(worker => worker.council?.lens === 'Security') ?? seats[0];
+      rootSeat.reviewerBinding = { reviewerBotId: 'reviewer-alpha', councilCycleId: cycleId, artifactRevision: 'preview-revision-1' };
+      const finding = (id: string, findingCycle: string, round: number, seatId: string, artifactDigest: string, summary: string): NonNullable<TeamSnapshot['councilFindings']>[number] => ({
+        id, cycleId: findingCycle, roundId: `${findingCycle}:${round}`, seatId, artifactDigest, criterionId: 'security', severity: 'high', category: 'Security', summary, title: 'Verified security finding', explanation: summary,
+        evidenceRefs: ['src/main.ts'], locationStatus: 'verified', location: { file: 'src/main.ts', line: 42 }, suggestedFix: 'Keep the workspace read bounded.',
+      });
+      const usage = (id: string, childId: string | null, reviewerId: string, roundId: string, seatId: string, scope: 'root' | 'child', rootId = cycleId): NonNullable<TeamSnapshot['councilUsage']>[number] => ({
+        id, rootCycleId: rootId, childCycleId: childId, attemptId: `attempt-${id}`, reviewerId, roundId, seatId, scope, phase: 'review', strategy: 'parallel',
+        startedAtMs: Date.now() - 1200, finishedAtMs: Date.now(), queueWaitMs: { status: 'measured', value: 100 }, elapsedMs: { status: 'provider_estimated', value: 1100 },
+        retries: { status: 'measured', value: 0 }, escalations: { status: 'measured', value: 0 }, provider: 'codex', model: 'gpt-6', harness: 'codex',
+        inputTokens: { status: 'unknown' }, outputTokens: { status: 'provider_estimated', value: 250 }, requestCount: { status: 'measured', value: 1 }, terminalStatus: 'passed',
+        budgetConsumption: { concurrentLeaves: { status: 'measured', value: 1 }, leafReviews: { status: 'measured', value: 2 }, estimatedCostMicros: { status: 'calculated_estimated', value: 125000 } },
+        costEstimate: { amountMicros: 125000, currency: 'USD', pricingSource: 'Preview fixture', pricingVersion: 'v1', calculatedAtMs: Date.now() },
+      });
+      const rootFindingId = 'preview-finding-root', childFindingId = 'preview-finding-child';
+      snapshot.councilFindings = [
+        finding(rootFindingId, cycleId, 1, rootSeat.id, 'sha256:root-artifact', 'A current root-cycle issue.'),
+        finding(childFindingId, childCycleId, 1, 'nested-review-seat', 'sha256:root-artifact', 'A finding from the correlated child Council.'),
+        finding('preview-finding-old', `${parent.id}:older-cycle`, 1, 'old-seat', 'sha256:old-artifact', 'This earlier-cycle finding must stay hidden.'),
+      ];
+      snapshot.councilFindingDispositions = [
+        { findingId: rootFindingId, disposition: 'waived_by_authorized_human', actorId: 'local-user', rationale: 'Accepted as a documented preview exception.', timestampMs: Date.now(), artifactLinks: ['src/main.ts'] },
+        { findingId: 'preview-finding-old', disposition: 'addressed', actorId: 'old-cycle-user', rationale: 'Earlier cycle only.', timestampMs: Date.now() - 5000, artifactLinks: [] },
+      ];
+      snapshot.councilChildReceipts = [
+        { rootCycleId: cycleId, parentSeatId: rootSeat.id, childCycleId, botId: 'reviewer-nested', artifactRevision: 'preview-revision-1', policyFingerprint: 'preview-policy', status: 'passed', minScore: 9.6, leafScoreRefs: ['score:child'], findingsRefs: [childFindingId], evidenceRefs: ['src/main.ts'], snapshotFingerprint: 'preview-snapshot' },
+        { rootCycleId: `${parent.id}:older-cycle`, parentSeatId: 'old-seat', childCycleId: 'old-child:1', botId: 'old-reviewer', artifactRevision: 'old-revision', policyFingerprint: 'old-policy', status: 'stale', leafScoreRefs: [], findingsRefs: [], evidenceRefs: [], snapshotFingerprint: 'old-snapshot' },
+      ];
+      snapshot.councilChildLeaves = [
+        { rootCycleId: cycleId, parentSeatId: rootSeat.id, childCycleId, roundId: `${childCycleId}:1`, seatId: 'nested-review-seat', reviewerId: 'codex child reviewer', attempt: 1, status: 'completed', score: 9.6 },
+        { rootCycleId: `${parent.id}:older-cycle`, parentSeatId: 'old-seat', childCycleId: 'old-child:1', roundId: 'old-child:1:1', seatId: 'old-leaf', reviewerId: 'old reviewer', attempt: 1, status: 'completed', score: 10 },
+      ];
+      snapshot.councilCriterionOutcomes = [
+        { schemaVersion: 1, rootCycleId: cycleId, taskId: 'nested-review-task', taskCycleId: childCycleId, childCycleId, round: 1, seatId: 'nested-review-seat', parentSeatId: rootSeat.id, attempt: 1, artifactRevision: 'preview-revision-1', outcome: { criterionId: 'security', score: 9.6, verifiedEvidenceRefs: ['src/main.ts'] } },
+      ];
+      snapshot.councilReviewReceipts = [
+        { schemaVersion: 1, requestId: 'preview-request-root', cycleId, taskId: parent.id, assignmentId: rootSeat.id, policyFingerprint: 'preview-policy', artifactDigest: 'sha256:root-artifact', verdict: 'passed', findingsRefs: [rootFindingId], evidenceRefs: ['src/main.ts'], terminalRevision: 1, idempotencyKey: 'preview-terminal-root' },
+        { schemaVersion: 1, requestId: 'preview-request-child', cycleId: childCycleId, taskId: 'nested-review-task', assignmentId: 'nested-review-seat', policyFingerprint: 'preview-child-policy', artifactDigest: 'sha256:child-artifact', verdict: 'passed', findingsRefs: [childFindingId], evidenceRefs: ['src/main.ts'], terminalRevision: 1, idempotencyKey: 'preview-terminal-child' },
+        { schemaVersion: 1, requestId: 'preview-request-old', cycleId: `${parent.id}:older-cycle`, taskId: parent.id, assignmentId: 'old-seat', policyFingerprint: 'old-policy', artifactDigest: 'old-artifact', verdict: 'stale', findingsRefs: ['preview-finding-old'], evidenceRefs: [], terminalRevision: 1, idempotencyKey: 'old-terminal' },
+      ];
+      snapshot.councilUsage = [usage('root', null, 'reviewer-alpha', `${cycleId}:1`, rootSeat.id, 'root'), usage('child', childCycleId, 'reviewer-nested', `${childCycleId}:1`, 'nested-review-seat', 'child'), usage('old', 'old-child:1', 'old-reviewer', `${parent.id}:older-cycle:1`, 'old-seat', 'root', `${parent.id}:older-cycle`)];
+    }
     const runs = workers.map(worker => {
       const run: WorkerRun = { worker, output: sampleNotice, cursor: sampleNotice.length, messages: [] };
       workerMessage(run, 'user', worker.assignment); workerMessage(run, 'assistant', worker.council?.score != null ? `Score: ${worker.council.score}/10. ${sampleNotice}` : sampleNotice);

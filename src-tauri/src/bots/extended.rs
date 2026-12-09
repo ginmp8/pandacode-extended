@@ -256,6 +256,26 @@ mod tests {
         assert!(!enabled(&f.store, &scout.id).unwrap());
     }
     #[test]
+    fn refused_resume_does_not_replay_fresh_context_bot_history() {
+        let f = fixture();
+        let bot = bot(&f, "Scout");
+        let (session, _) = super::super::thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout").unwrap();
+        f.store.message(&session, "user", "Earlier private question").unwrap();
+        f.store.resume(&session, "lost-session").unwrap();
+        set(&f.store, &bot.id, true).unwrap();
+        assert!(crate::stale_resume::recover(&f.store, &session, &["lost-session"]).unwrap());
+        let task = f.store.session(&session).unwrap();
+        assert!(task.resume_id.is_none());
+        assert!(!crate::context_recovery::pending(&f.store, &task).unwrap());
+        let (prompt, through) = crate::context_recovery::prepare(&f.store, &task, "New request").unwrap();
+        assert_eq!(prompt, "New request");
+        assert!(through.is_none());
+        let prompt = prepare_turn(&f.store, &session, "New request").unwrap().unwrap();
+        assert!(!prompt.contains("Earlier private question"));
+        assert_eq!(f.store.messages(&session, None).unwrap().len(), 1);
+    }
+
+    #[test]
     fn fresh_turn_preserves_history_active_status_queue_memories_and_schedule() {
         let f = fixture();
         let bot = bot(&f, "Scout");

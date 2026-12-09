@@ -25,15 +25,15 @@ const MAX_TRIES: u8 = 5;
 pub(crate) const REDEEM: &str = "pair.redeem";
 const INVALID_CODE: &str = "That pairing code is not valid or has expired.";
 
-const VIEW: [&str; 18] = [
-    "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "projects.icons", "providers.list", "providers.models",
-    "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "batch",
+const VIEW: [&str; 22] = [
+    "subscribe", "tasks.list", "task.messages", "task.changes", "task.diff", "task.attachment", "task.workspaceImage", "files.grep", "projects.icons", "providers.list", "providers.models",
+    "task.team", "task.workerMessages", "bots.list", "bot.thread", "task.startStatus", "task.pull", "task.pullDiff", "slash.list", "usage.get", "batch", "host.hello",
 ];
-const CONTROL: [&str; 10] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect"];
+const CONTROL: [&str; 11] = ["task.send", "task.steer", "task.stop", "task.teamResume", "task.configure", "approval.respond", "input.respond", "image.put", "task.cancelStart", "task.pullDetect", "slash.resolve"];
 /// Needs `full`: starting work, merging, and acting as a bot. Anything not listed anywhere
 /// is `full`-only too.
 #[cfg(test)]
-const FULL_ONLY: [&str; 4] = ["task.start", "task.pullMerge", "bot.message", "bot.pause"];
+const FULL_ONLY: [&str; 6] = ["task.start", "task.pullMerge", "bot.message", "bot.pause", "terminal.list", "orchestration.respond"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +140,8 @@ struct Grants {
     code: Option<Code>,
     /// `id|fingerprint` pairs already announced in this run.
     announced: HashSet<String>,
+    // Process-local grant epochs distinguish revoke/regrant at the same scope.
+    revisions: BTreeMap<String, u64>,
     dirty: bool,
 }
 
@@ -162,7 +164,17 @@ impl Grants {
         }
     }
 
+    fn revision(&self, device: &str) -> u64 {
+        self.revisions.get(device).copied().unwrap_or_default()
+    }
+
+    fn advance_revision(&mut self, device: &str) {
+        let revision = self.revisions.entry(device.to_owned()).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+
     fn set(&mut self, peer: &Peer, scope: Scope) {
+        self.advance_revision(&peer.id);
         self.store.devices.insert(peer.id.clone(), Entry { scope, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
         self.announced.remove(&format!("{}|{}", peer.id, peer.fingerprint));
         self.dirty = true;
@@ -172,6 +184,7 @@ impl Grants {
     fn note_pending(&mut self, peer: &Peer) -> bool {
         let waiting = self.store.devices.get(&peer.id).is_some_and(|entry| entry.scope == Scope::Pending && entry.fingerprint == peer.fingerprint && entry.name == peer.name);
         if !waiting {
+            self.advance_revision(&peer.id);
             self.store.devices.insert(peer.id.clone(), Entry { scope: Scope::Pending, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
             self.dirty = true;
         }
@@ -195,7 +208,9 @@ impl Grants {
             return;
         }
         for peer in peers.iter().filter(|peer| !peer.fingerprint.is_empty()) {
-            self.store.devices.entry(peer.id.clone()).or_insert_with(|| Entry { scope: Scope::Full, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
+            if !self.store.devices.contains_key(&peer.id) {
+                self.set(peer, Scope::Full);
+            }
         }
         self.store.adopt = false;
         self.dirty = true;
@@ -341,6 +356,37 @@ pub(crate) fn check(app: &tauri::AppHandle, device: &str, method: &str) -> Resul
     }
 }
 
+/// The approved scope `device` holds here as `host.hello` reports it (`view`, `control` or
+/// `full`); `None` for a pending, blocked or unknown device. Never announces a pending one.
+pub(crate) fn scope_name(app: &tauri::AppHandle, device: &str) -> Option<&'static str> {
+    scope_revision(app, device).0
+}
+
+/// Scope and local grant epoch from the same grant-store read.
+pub(super) fn scope_revision(app: &tauri::AppHandle, device: &str) -> (Option<&'static str>, u64) {
+    let snap = snapshot(app);
+    let peer = snap.peers.iter().find(|peer| peer.id == device);
+    with(&snap.dir, |grants| {
+        (peer.and_then(|peer| approved_name(grants.scope_of(peer))), grants.revision(device))
+    })
+}
+
+fn approved_name(scope: Scope) -> Option<&'static str> {
+    matches!(scope, Scope::View | Scope::Control | Scope::Full).then(|| scope.name())
+}
+
+/// The narrowest scope that may call `method` (`view`, `control` or `full`), as `host.hello`
+/// lists it: anything unlisted is `full`-only, as in [`Scope::allows`].
+pub(crate) fn method_access(method: &str) -> &'static str {
+    if Scope::View.allows(method) {
+        "view"
+    } else if Scope::Control.allows(method) {
+        "control"
+    } else {
+        "full"
+    }
+}
+
 /// Host side of `pair.redeem`: the device sent the code shown here. Returns `{scope}`.
 pub(crate) fn redeem(app: &tauri::AppHandle, device: &str, params: &Value) -> Result<Value> {
     let snap = snapshot(app);
@@ -376,6 +422,9 @@ pub async fn remote_set_device_grant(app: tauri::AppHandle, device_id: String, s
     let snap = snapshot(&app);
     let peer = snap.peers.iter().find(|peer| peer.id == device_id).ok_or(super::UNKNOWN_DEVICE)?;
     with(&snap.dir, |grants| grants.set(peer, scope));
+    if approved_name(scope).is_none() {
+        super::host::unsubscribe(&app, &device_id);
+    }
     emit_grants(&app);
     Ok(())
 }
@@ -427,8 +476,22 @@ mod tests {
     }
 
     #[test]
+    fn grant_revision_changes_after_revoke_and_regrant_without_affecting_other_devices() {
+        let mut grants = Grants::default();
+        let phone = granted(&mut grants, "phone", "aa11", Scope::Full);
+        let laptop = granted(&mut grants, "laptop", "bb22", Scope::View);
+        let original = grants.revision(&phone.id);
+        let other = grants.revision(&laptop.id);
+        grants.set(&phone, Scope::Blocked);
+        grants.set(&phone, Scope::Full);
+        assert_eq!(grants.scope_of(&phone), Scope::Full);
+        assert_ne!(grants.revision(&phone.id), original);
+        assert_eq!(grants.revision(&laptop.id), other);
+    }
+
+    #[test]
     fn scope_matrix_covers_every_host_method() {
-        for method in super::super::host::METHODS {
+        for method in super::super::host::METHODS.into_iter().chain(["host.hello"]) {
             let listed = VIEW.contains(&method) || CONTROL.contains(&method) || FULL_ONLY.contains(&method) || method == REDEEM;
             assert!(listed, "{method} is not classified in grants.rs");
         }
@@ -437,7 +500,7 @@ mod tests {
             assert!(seen.insert(*method), "{method} is listed twice");
         }
         for method in VIEW.iter().chain(&CONTROL) {
-            assert!(super::super::host::METHODS.contains(method), "{method} is not a host method");
+            assert!(super::super::host::is_method(method), "{method} is not a host method");
         }
     }
 

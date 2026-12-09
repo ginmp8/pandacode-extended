@@ -175,7 +175,15 @@ jobs:
       - name: Verify selected bot, scoped grant and keyboard acceptance
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/council.spec.ts --grep 'selected|scoped reviewer|panel places itself|an action that fails|motion: nothing on load' --workers=1
+            npx playwright test tests/council.spec.ts --grep 'selected|scoped reviewer|panel places itself|an action that fails|motion: nothing on load|the tray button is settings only|the tray cue dot appears on an isolated passed route' --workers=1
+      - name: Retain failing Council browser evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: council-browser-failure-focused
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
 
   council-bot-reviewers-browser:
     # Run every Council browser test, partitioned across independent CI runners to
@@ -199,6 +207,14 @@ jobs:
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/council.spec.ts --workers=1 --shard=${{ matrix.shard }}/3
+      - name: Retain failing Council browser evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: council-browser-failure-shard-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 7
 
   customize-skills-browser:
     # Run the Skills regressions independently, even when an unrelated Bots test fails.

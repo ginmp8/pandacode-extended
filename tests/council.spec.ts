@@ -1000,11 +1000,24 @@ test('the tray button is settings only: no score badge, a cue dot when asking or
   await open(page, '/?council');
   await expect(button(page).locator('b')).toHaveCount(0);
   await expect(button(page)).toHaveAccessibleName('Council: Round 2 of 10 · reviewing');
-  const absent = async () => {
-    const sample = await readTrayCue(page);
-    return sample.cue === '' && !hasCueContent(sample.content);
+  const expectAbsent = async (scenario: 'reviewing' | 'accepted') => {
+    let first: Awaited<ReturnType<typeof readTrayCue>> | undefined;
+    let last: Awaited<ReturnType<typeof readTrayCue>> | undefined;
+    try {
+      await expect.poll(async () => {
+        last = await readTrayCue(page);
+        first ??= last;
+        return last.cue === '' && !hasCueContent(last.content);
+      }).toBe(true);
+    } finally {
+      console.info('Council absent tray cue:', JSON.stringify({
+        scenario, url: page.url(), first: first ?? null, last: last ?? null,
+        cueEmpty: last ? last.cue === '' : null,
+        contentAbsent: last ? !hasCueContent(last.content) : null,
+      }));
+    }
   };
-  await expect.poll(absent).toBe(true);
+  await expectAbsent('reviewing');
   await open(page, '/?council=asking');
   await expect(button(page)).toHaveAccessibleName('Council needs you');
   await expect.poll(async () => {
@@ -1015,7 +1028,7 @@ test('the tray button is settings only: no score badge, a cue dot when asking or
   await expectPassedTrayCue(page, 'sequence');
   await open(page, '/?council=accepted');
   await expect(button(page)).toHaveAccessibleName(/^Council: Accepted/);
-  await expect.poll(absent).toBe(true);
+  await expectAbsent('accepted');
 });
 
 test('in the thread, reviewers are ordinary worker rows with their verdict as status', async ({ page }) => {

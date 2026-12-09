@@ -1161,7 +1161,7 @@ pub(crate) fn summaries(store: &Store) -> Result<Vec<BotSummary>> {
         .map(|bot| {
             let desktop_session = store
                 .db
-                .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", params![bot.id, DESKTOP], |r| r.get(0))
+                .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?3", params![bot.id, DESKTOP, DESKTOP], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?;
             let last_message = match desktop_session.as_deref() { Some(session) => last_message(store, session)?, None => None };

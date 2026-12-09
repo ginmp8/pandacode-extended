@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const platforms = ci.split('\n  rust-platforms:')[1];
+const platforms = ci.split('\n  rust-platforms:\n')[1]?.split(/\n  [\w-]+:\s*(?:\n|$)/)[0];
 
 test('release-profile audio smoke reaches all upstream platforms with required macOS capture', () => {
   assert.ok(platforms, 'Rust platform matrix must be present');
   assert.match(platforms, /if: runner\.os == 'macOS' \|\| matrix\.target == 'windows-x86_64' \|\| matrix\.target == 'linux-aarch64'/);
   assert.match(platforms, /PANDACODE_REQUIRE_REAL_MIC: \$\{\{ runner\.os != 'Windows' && '1' \|\| '' \}\}/);
-  assert.match(platforms, /timeout-minutes: 75/, 'Upstream cold macOS release smoke allowance must remain');
+  const job = platforms.split('\n    steps:\n')[0];
+  const audio = platforms.split('\n      - name: Real audio smoke (release profile)\n')[1]?.split(/\n      - /)[0];
+  assert.ok(audio, 'The matrix release-audio step must be present');
+  assert.deepEqual(job.match(/^    timeout-minutes: .*$/gm), [
+    "    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 150 || 120 }}",
+  ], 'The platform job must reserve 150 minutes on macOS and 120 elsewhere');
+  assert.deepEqual(audio.match(/^        timeout-minutes: .*$/gm), [
+    "        timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 120 || 75 }}",
+  ], 'The release-audio step must reserve 120 minutes on macOS and 75 elsewhere');
   assert.match(platforms, /name: Release startup smoke tests \(Windows arm64\)/);
 });
 

@@ -2166,6 +2166,26 @@ let demandArchived = false;
           !/^[a-f0-9]{64}$/.test(item.payloadSha256))) {
       throw new Error('Native effect receipt page changed or is inconsistent; refresh the Demand and inspect again.');
     }
+    // The native page uses immutable created_at/effect_key descending order.
+    // Validate every row, including terminal pages with no continuation cursor.
+    const keys = new Set<string>();
+    let previous = cursor;
+    let pending = 0, uncertain = 0;
+    for (const item of page.receipts) {
+      if (keys.has(item.effectKey) || (previous &&
+          !(item.createdAt < previous.createdAt ||
+            (item.createdAt === previous.createdAt && item.effectKey < previous.effectKey)))) {
+        throw new Error('Native effect receipt page overlaps or is out of order; inspect again.');
+      }
+      keys.add(item.effectKey);
+      previous = item;
+      if (item.state === 'pending') pending++;
+      if (item.state === 'uncertain') uncertain++;
+    }
+    if (pending > page.pendingTotal || uncertain > page.uncertainTotal ||
+        (page.pendingTotal > 0 && !page.requiresLiveHostVerification)) {
+      throw new Error('Native effect receipt counts or recovery requirements are inconsistent; inspect again.');
+    }
     const last = page.receipts[page.receipts.length - 1];
     if (page.nextCursor !== null && (!last || page.nextCursor.createdAt !== last.createdAt ||
         page.nextCursor.effectKey !== last.effectKey ||

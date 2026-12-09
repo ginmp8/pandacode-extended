@@ -232,6 +232,7 @@ jobs:
         if: ${{ failure() }}
         # These browser tests use synthetic preview Channels, not live user data.
         # Retain only bounded failure context and traces, never the full report.
+        # Exact shard-1 failures emitted 10,074,049 and 14,203,530 byte traces.
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -239,8 +240,8 @@ jobs:
 
           root = Path("test-results")
           destination = Path("channel-failure-diagnostics")
-          remaining = 16 * 1024 * 1024
-          for pattern, per_file in (("*/error-context.md", 128 * 1024), ("*/trace.zip", 8 * 1024 * 1024)):
+          remaining = 32 * 1024 * 1024
+          for pattern, per_file in (("*/error-context.md", 128 * 1024), ("*/trace.zip", 16 * 1024 * 1024)):
               for source in sorted(root.glob(pattern)):
                   if not source.is_file() or source.is_symlink():
                       continue
@@ -279,12 +280,47 @@ jobs:
       - name: Exercise deterministic boot queue interleaving and control
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'boot queue read'
+            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'boot queue read' --output=playwright-report/channel-focused-boot
       - name: Exercise foreign-root evidence refresh in a separate invocation
         if: ${{ !cancelled() && steps.channel_browser_install.outcome == 'success' }}
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
-            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'Channel native inspection never replaces its bound delivery with a foreign root result'
+            npx playwright test tests/bots-channels.spec.ts --workers=1 --grep 'Channel native inspection never replaces its bound delivery with a foreign root result' --output=playwright-report/channel-focused-evidence
+
+      - name: Collect bounded focused Channel diagnostics
+        if: ${{ failure() }}
+        # These browser tests use synthetic preview Channels, not live user data.
+        # Retain only bounded failure context and traces, never the full report.
+        # Exact shard-1 failures emitted 10,074,049 and 14,203,530 byte traces.
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from shutil import copyfile
+
+          root = Path("playwright-report")
+          destination = Path("channel-focused-diagnostics")
+          remaining = 32 * 1024 * 1024
+          for pattern, per_file in (("channel-focused-*/*/error-context.md", 128 * 1024), ("channel-focused-*/*/trace.zip", 16 * 1024 * 1024)):
+              for source in sorted(root.glob(pattern)):
+                  if not source.is_file() or source.is_symlink():
+                      continue
+                  size = source.stat().st_size
+                  if size > min(remaining, per_file):
+                      print(f"Skipping oversized diagnostic: {source.name} ({size} bytes)")
+                      continue
+                  target = destination / source.relative_to(root)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  copyfile(source, target)
+                  remaining -= size
+          PY
+      - name: Publish focused Channel diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: channel-focused-diagnostics
+          path: channel-focused-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
 
   customize-skills-browser:
     # Run the Skills regressions independently, even when an unrelated Bots test fails.

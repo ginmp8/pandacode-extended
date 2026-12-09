@@ -2221,7 +2221,8 @@ test('cross-Team Demands index is native-backed and opens only the original Team
         enabled:true,policyRevision:3},
     ];
     const run={id:'demand-b',orchestrationId:'team-b',objective:'Inspect build logs',
-      state:'waiting_approval',revision:4,updatedAt:1794470400000,evidence:'private'};
+      state:'waiting_approval',revision:4,updatedAt:1794470400000,evidence:'private',
+      cancelledWorkItemCount:1};
     mountSuperagent(host,async(command,args)=>{
       calls.push(command);
       if(command==='bots_list')return [
@@ -2233,6 +2234,7 @@ test('cross-Team Demands index is native-backed and opens only the original Team
       if(command==='superagent_all_demands')return [{
         id:run.id,orchestrationId:run.orchestrationId,objective:run.objective,
         state:run.state,revision:run.revision,updatedAt:run.updatedAt,
+        cancelledWorkItemCount:run.cancelledWorkItemCount,
         sourceOrigin:{repository:'owner/repo',repositoryId:'456',subjectKey:'issue:42',
           eventKind:'issues.opened',deliveryId:'5000099001'},
       }] as never;
@@ -2258,11 +2260,14 @@ test('cross-Team Demands index is native-backed and opens only the original Team
   await expect(board).toBeVisible();
   await expect(board.getByRole('region',{name:'Awaiting decision Demands'})).toContainText('Inspect build logs');
   await expect(board.getByRole('region',{name:'Awaiting decision Demands'}))
+    .toContainText('1 planned WorkItem cancelled (not executed)');
+  await expect(board.getByRole('region',{name:'Awaiting decision Demands'}))
     .toContainText('GitHub intake (historical): owner/repo issue:42');
   await expect(board.getByRole('region',{name:'Working Demands'})).toContainText('No Demands in this state.');
   await global.getByRole('button',{name:'List',exact:true}).click();
   await expect(board).toHaveCount(0);
   await expect(global.locator('.sa-global-demand-list')).toContainText('Performance');
+  await expect(global.locator('.sa-global-demand-list')).toContainText('1 planned WorkItem cancelled (not executed)');
   await expect(global.locator('.sa-global-demand-list')).toContainText('GitHub intake (historical): owner/repo issue:42');
   await global.getByRole('button',{name:'Board',exact:true}).click();
   await expect(board).toBeVisible();
@@ -2275,6 +2280,8 @@ test('cross-Team Demands index is native-backed and opens only the original Team
   await expect(host.getByRole('combobox',{name:'Dispatch'})).toHaveValue('coordinated');
   await expect(host.getByRole('region',{name:'Ticket evidence'}))
     .toContainText('Ticket ID');
+  await expect(host.getByRole('region',{name:'Ticket evidence'}))
+    .toContainText('1 planned WorkItem cancelled (not executed)');
   const calls=await page.evaluate(()=>(window as unknown as {saCrossCalls:string[]}).saCrossCalls);
   expect(calls.filter(value=>value==='superagent_all_demands')).toHaveLength(1);
   expect(calls.filter(value=>value==='superagent_accept'||value==='superagent_submit')).toHaveLength(0);

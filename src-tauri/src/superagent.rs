@@ -511,6 +511,8 @@ pub struct Ticket {
     pub evidence: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Explicitly cancelled plan items are not executed deliverables.
+    pub cancelled_work_item_count: i64,
 }
 
 fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
@@ -519,12 +521,14 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         objective: row.get(3)?, actor: row.get(4)?, state: row.get(5)?,
         revision: row.get(6)?, active_assignment_id: row.get(7)?,
         evidence: row.get(8)?, created_at: row.get(9)?, updated_at: row.get(10)?,
+        cancelled_work_item_count: row.get(11)?,
     })
 }
 
 fn get_ticket(store: &Store, id: &str) -> Result<Ticket> {
     store.db.query_row(
-        "SELECT id,orchestration_id,request_key,objective,actor,state,revision,active_assignment_id,evidence,created_at,updated_at
+        "SELECT id,orchestration_id,request_key,objective,actor,state,revision,active_assignment_id,evidence,created_at,updated_at,
+                (SELECT COUNT(*) FROM sa_work_item_cancellations c WHERE c.ticket_id=sa_tickets.id)
          FROM sa_tickets WHERE id=?1", [id], ticket_row,
     ).optional().map_err(|e| e.to_string())?
         .ok_or_else(|| "SuperAgent ticket not found.".into())
@@ -540,7 +544,8 @@ fn list_tickets(store: &Store, config_id: &str, limit: i64) -> Result<Vec<Ticket
     configuration(store, config_id)?;
     let mut stmt = store.db.prepare(
         "SELECT id,orchestration_id,request_key,objective,actor,state,revision,
-                active_assignment_id,evidence,created_at,updated_at
+                active_assignment_id,evidence,created_at,updated_at,
+                (SELECT COUNT(*) FROM sa_work_item_cancellations c WHERE c.ticket_id=sa_tickets.id)
          FROM sa_tickets WHERE orchestration_id=?1
            AND NOT EXISTS(SELECT 1 FROM sa_demand_archives a WHERE a.ticket_id=sa_tickets.id)
          ORDER BY created_at DESC,id DESC LIMIT ?2"
@@ -579,6 +584,8 @@ pub struct DemandIndex {
     /// Immutable project chosen when this Ticket was admitted, never the Team's current project.
     pub project_id: String,
     pub archived: bool,
+    /// Number of immutable cancellation receipts for this Demand.
+    pub cancelled_work_item_count: i64,
     /// Original authenticated, operator-selected intake, not a live subscription.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_origin: Option<events::DemandOrigin>,
@@ -716,7 +723,8 @@ fn list_all_demands_page_in_snapshot(
     }
     let mut stmt = store.db.prepare(
         "SELECT t.id,t.orchestration_id,t.objective,t.state,t.revision,t.updated_at,t.project_id,
-            EXISTS(SELECT 1 FROM sa_demand_archives a WHERE a.ticket_id=t.id)
+            EXISTS(SELECT 1 FROM sa_demand_archives a WHERE a.ticket_id=t.id),
+            (SELECT COUNT(*) FROM sa_work_item_cancellations c WHERE c.ticket_id=t.id)
          FROM sa_tickets t JOIN sa_orchestrations o ON o.id=t.orchestration_id
          WHERE (?2 IS NULL OR t.updated_at < ?2
                 OR (t.updated_at=?2 AND t.id < ?3))
@@ -733,6 +741,7 @@ fn list_all_demands_page_in_snapshot(
         id: row.get(0)?, orchestration_id: row.get(1)?, objective: row.get(2)?,
         state: row.get(3)?, revision: row.get(4)?, updated_at: row.get(5)?,
         project_id: row.get(6)?, archived: row.get::<_, i64>(7)? != 0,
+        cancelled_work_item_count: row.get(8)?,
         source_origin: None,
     })).map_err(|e| e.to_string())?;
     let mut page = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -809,7 +818,8 @@ fn list_review_inbox_page_in_snapshot(
         }
     }
     let mut stmt = store.db.prepare(
-        "SELECT t.id,t.orchestration_id,t.objective,t.state,t.revision,t.updated_at,t.project_id
+        "SELECT t.id,t.orchestration_id,t.objective,t.state,t.revision,t.updated_at,t.project_id,
+            (SELECT COUNT(*) FROM sa_work_item_cancellations c WHERE c.ticket_id=t.id)
          FROM sa_tickets t JOIN sa_orchestrations o ON o.id=t.orchestration_id
          WHERE t.state IN ('waiting_approval','waiting_review')
            AND (?2 IS NULL OR t.updated_at < ?2 OR (t.updated_at=?2 AND t.id < ?3))
@@ -821,6 +831,7 @@ fn list_review_inbox_page_in_snapshot(
             id: row.get(0)?, orchestration_id: row.get(1)?, objective: row.get(2)?,
             state: row.get(3)?, revision: row.get(4)?, updated_at: row.get(5)?,
             project_id: row.get(6)?, archived: false,
+            cancelled_work_item_count: row.get(7)?,
             source_origin: None,
         }),
     ).map_err(|e| e.to_string())?;
@@ -24134,6 +24145,49 @@ console.log("scoped file verified");
             .filter(|item| item.state == "planned").count(), 1);
     }
 
+
+    #[test]
+    fn cancelled_work_items_remain_visible_in_native_demand_projections_after_completion() {
+        let mut store = fixture();
+        let cfg = enabled(&store);
+        let (ticket, started) = admit_role(
+            &mut store, &cfg.id, "Inspect original project", "cancelled-delivery", false, true,
+        ).unwrap();
+        assert!(started);
+        assert_eq!(ticket.cancelled_work_item_count, 0);
+        let coordinator = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &coordinator, true, "Coordinator evidence").unwrap());
+        let root = work_items::plan(&store, &ticket.id,
+            get_ticket(&store, &ticket.id).unwrap().revision,
+            "root", "Inspect root", None).unwrap();
+        let child = work_items::plan(&store, &ticket.id,
+            get_ticket(&store, &ticket.id).unwrap().revision,
+            "child", "Inspect child", Some(&root.id)).unwrap();
+        let revision = get_ticket(&store, &ticket.id).unwrap().revision;
+        work_items::cancel(&store, &ticket.id, revision, &child.id, "cancel-child").unwrap();
+        let (_, _, _, packet) = prepare_coordinated_worker(&mut store, &ticket.id, false).unwrap();
+        assert!(packet.contains(root.id.as_str()));
+        assert!(!packet.contains(child.id.as_str()));
+        let worker = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &worker, true, "Root evidence").unwrap());
+        let waiting = get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_approval");
+        assert_eq!(waiting.cancelled_work_item_count, 1);
+        let review = list_review_inbox(&store, 50).unwrap();
+        assert_eq!(review.iter().find(|item| item.id == ticket.id).unwrap().cancelled_work_item_count, 1);
+        let accepted = accept(&store, &ticket.id, waiting.revision).unwrap();
+        assert_eq!(accepted.state, "completed");
+        assert_eq!(accepted.cancelled_work_item_count, 1);
+        let reopened = Store::open_read_only(&store.path).unwrap();
+        let snapshot = ticket_snapshot(&reopened, &ticket.id, 50).unwrap();
+        assert_eq!(snapshot.ticket.cancelled_work_item_count, 1);
+        let local = list_tickets(&reopened, &cfg.id, 50).unwrap();
+        assert_eq!(local.iter().find(|item| item.id == ticket.id).unwrap().cancelled_work_item_count, 1);
+        let global = list_all_demands(&reopened, 50).unwrap();
+        assert_eq!(global.iter().find(|item| item.id == ticket.id).unwrap().cancelled_work_item_count, 1);
+        assert_eq!(snapshot.work_items.iter().filter(|item| item.state == "cancelled").count(), 1);
+        assert!(!snapshot.mandate.allowed_side_effects);
+    }
 
     #[test]
     fn native_work_items_require_individual_attempt_and_operator_acceptance() {

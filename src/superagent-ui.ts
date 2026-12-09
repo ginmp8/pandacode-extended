@@ -31,12 +31,19 @@ interface EffectiveTeam {
   orchestrationId:string; policyRevision:number; enabled:boolean;
   executionReady:boolean; grantsIssued:boolean; manualAdmissionBlockers:string[]; members:EffectiveMember[];
 }
-interface Ticket { id: string; orchestrationId: string; objective: string; state: string; revision: number; evidence: string | null }
+interface Ticket { id: string; orchestrationId: string; objective: string; state: string; revision: number; evidence: string | null; cancelledWorkItemCount?: number }
 interface DemandOrigin { repository: string; repositoryId: string; subjectKey: string;
   eventKind: string; deliveryId: string }
 interface DemandIndex { id: string; orchestrationId: string; objective: string;
   state: string; revision: number; updatedAt: number; projectId?: string; archived?: boolean;
-  sourceOrigin?: DemandOrigin }
+  sourceOrigin?: DemandOrigin; cancelledWorkItemCount?: number }
+// This is native cancellation evidence, not a new lifecycle state or a claim
+// that every original requirement was delivered by a completed Demand.
+function cancelledWorkItemsNote(count: number | undefined): string {
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) return '';
+  return ' · ' + count + ' planned WorkItem' + (count === 1 ? '' : 's') +
+    ' cancelled (not executed)';
+}
 interface DemandQuery { limit?: number; beforeUpdatedAt?: number; beforeId?: string;
   orchestrationId?: string; stateFilter?: string; searchQuery?: string; projectId?: string; archived?: boolean }
 interface Preview { wouldCreate: string[]; unchanged: string[]; importedPresetsDisabled: boolean; reviewDigest: string }
@@ -946,7 +953,8 @@ let demandArchived = false;
       ? '<section class="sa-pane" role="region" aria-label="Ticket evidence">' +
         '<h4>Ticket evidence</h4><p>Read-only native snapshot. Model output is not task approval.</p>' +
         '<dl><dt>Ticket ID</dt><dd><code>' + safe(inspected.id) + '</code></dd>' +
-        '<dt>State / revision</dt><dd>' + safe(inspected.state) + ' / ' + inspected.revision + '</dd>' +
+        '<dt>State / revision</dt><dd>' + safe(inspected.state) + ' / ' + inspected.revision +
+        safe(cancelledWorkItemsNote(ticketDetails.ticket.cancelledWorkItemCount)) + '</dd>' +
         '<dt>Actor</dt><dd>' + safe(ticketDetails.mandate.actor) + '</dd>' +
         '<dt>Authorization</dt><dd><code>' + safe(ticketDetails.mandate.authorizationId) + '</code></dd>' +
         '<dt>Project / policy</dt><dd>' + safe(ticketDetails.mandate.projectId) + ' / ' +
@@ -1384,7 +1392,7 @@ let demandArchived = false;
       const team = presets.find(item => item.id === demand.orchestrationId);
       return '<li class="sa-demand-card"><div><strong>' + safe(demand.objective) +
         '</strong><small>' + safe(team?.name ?? 'Unknown Team') +
-        ' · ' + safe(demand.state) + ' · Revision ' +
+        ' · ' + safe(demand.state) + safe(cancelledWorkItemsNote(demand.cancelledWorkItemCount)) + ' · Revision ' +
         demand.revision + ' · Project ' + safe(demand.projectId ?? 'Unknown') +
         ' · Updated ' + safe(activityTime(demand.updatedAt)) +
         '</small><small>' + safe(demandOriginLabel(demand)) +
@@ -1590,7 +1598,7 @@ let demandArchived = false;
       '<div class="sa-title"><h4>Tickets</h4><button type="button" data-sa-refresh>Refresh</button></div>' +
       '<ul class="sa-tickets">' + (tickets.map(ticket =>
         '<li><div><strong>' + safe(ticket.objective) + '</strong><small>' + safe(ticket.state) +
-        ' · Revision ' + ticket.revision + '</small></div>' +
+        ' · Revision ' + ticket.revision + safe(cancelledWorkItemsNote(ticket.cancelledWorkItemCount)) + '</small></div>' +
         '<button type="button" data-sa-inspect-ticket="' + safe(ticket.id) +
         '" aria-expanded="' + (ticket.id === inspectedTicket) + '">View evidence</button>' +
         recoveryControls(ticket) +
@@ -1827,7 +1835,7 @@ let demandArchived = false;
           safe(presets.find(team => team.id === item.orchestrationId)?.name ?? 'Unknown Team') +
           ' · ' + safe(item.state === 'waiting_approval' ? 'Human decision' :
             'Awaiting native Council (not approved)') + ' · Revision ' +
-          item.revision + '</small><small>' + safe(demandOriginLabel(item)) +
+          item.revision + safe(cancelledWorkItemsNote(item.cancelledWorkItemCount)) + '</small><small>' + safe(demandOriginLabel(item)) +
           '</small></div><button type="button" data-sa-open-demand="' +
           safe(item.id) + '">Open demand</button>' +
           (item.state === 'waiting_approval'
@@ -4489,7 +4497,8 @@ let demandArchived = false;
             throw new Error('Native acceptance returned an inconsistent Ticket; inspect the latest history.');
           }
           feedback = 'Native human acceptance recorded for Demand ' + currentDecision.id +
-            (accepted.state === 'completed' ? '. Demand completed.' : '. WorkItems remain; dispatch the next ready item.') +
+            (accepted.state === 'completed' ? '. Demand completed' +
+              cancelledWorkItemsNote(accepted.cancelledWorkItemCount) + '.' : '. WorkItems remain; dispatch the next ready item.') +
             ' No Council verdict or external effect was inferred.';
         } finally {
           // IPC may fail after committing a native decision; never retain an

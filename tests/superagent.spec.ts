@@ -3271,7 +3271,7 @@ test('manual Demand preserves native blocked-Ticket staging without granting wri
     host.id='sa-stage-blocked-test'; document.body.appendChild(host);
     const calls:string[]=[];
     const tickets:Array<Record<string,unknown>>=[];
-    mountSuperagent(host, async (command) => {
+    mountSuperagent(host, async (command,args) => {
       calls.push(command);
       if(command==='bots_list') return [
         {id:'router',name:'Router',paused:false},
@@ -3282,6 +3282,15 @@ test('manual Demand preserves native blocked-Ticket staging without granting wri
         enabled:true,policyRevision:3,
       }] as never;
       if(command==='superagent_tickets') return tickets as never;
+      if(command==='superagent_snapshot' || command==='superagent_source_thread_links') {
+        const ticket=tickets.find(item=>item.id===args?.ticketId);
+        if(!ticket || ticket.id!=='blocked-ticket' || ticket.orchestrationId!=='team')
+          throw Error('Unexpected blocked Ticket identity');
+        if(command==='superagent_source_thread_links') return [] as never;
+        return {ticket,mandate:{actor:'operator',authorizationId:'manual',policyRevision:3,
+          projectId:'project',expiresAt:1800000000000,revoked:false,
+          allowedTools:[],allowedSideEffects:false},assignments:[],activity:[],timeline:[]} as never;
+      }
       if(command==='superagent_preflight') return {
         orchestrationId:'team',policyRevision:3,projectId:'project',
         selectedBotId:'worker',selectedRole:'worker',
@@ -3308,15 +3317,25 @@ test('manual Demand preserves native blocked-Ticket staging without granting wri
   await host.getByRole('button',{name:'Submit busy Demand'}).click();
   await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'}))
     .toContainText('may start immediately');
+  await expect(host.getByRole('alertdialog',{name:'Confirm orchestration action'}))
+    .toContainText('No write grant is issued.');
   const before=await page.evaluate(() =>
     (window as unknown as {saBlockedCalls:()=>string[]}).saBlockedCalls());
   expect(before.filter(name=>name==='superagent_submit')).toHaveLength(0);
   await host.getByRole('button',{name:'Confirm',exact:true}).click();
   await expect(host.locator('.sa-tickets')).toContainText('blocked');
+  const evidence=host.getByRole('region',{name:'Ticket evidence'});
+  await expect(evidence.getByText('blocked-ticket',{exact:true})).toBeVisible();
+  await expect(evidence.getByText('blocked / 1',{exact:true})).toBeVisible();
+  await expect(evidence).toContainText('No side effects allowed');
+  await expect(evidence).toContainText('Tools: none');
   const calls=await page.evaluate(() =>
     (window as unknown as {saBlockedCalls:()=>string[]}).saBlockedCalls());
   expect(calls.filter(name=>name==='superagent_preflight')).toHaveLength(2);
   expect(calls.filter(name=>name==='superagent_submit')).toHaveLength(1);
+  expect(calls.filter(name=>name==='superagent_snapshot')).toHaveLength(1);
+  expect(calls.filter(name=>name==='superagent_source_thread_links')).toHaveLength(1);
+  expect(calls.some(name=>/superagent_(queue_scoped_creation|dispatch|retry|accept|reject)/.test(name))).toBe(false);
 });
 
 test('scoped creation draft survives redraw and cannot authorize an edited confirmation', async ({page}) => {
@@ -5882,7 +5901,12 @@ test('creating a distinct Team after a delayed native ACK clears the previous De
 });
 
 test('new Team ACK retries a stale directory read without duplicating creation',async({page})=>{
-  await page.goto('/?bots=sample');
+  // This is a mounted native-ACK contract test, not a full-shell journey.
+  // Keep its original timeout and exact read/write counts independent of boot.
+  await page.route('**/__superagent_team_ack__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_team_ack__');
   await page.evaluate(async()=>{
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
     const host=document.createElement('div');host.id='sa-create-ack';document.body.appendChild(host);
@@ -6663,6 +6687,8 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
     let failure='',revision=3;
     const ticket=()=>({id:'refresh-ticket',orchestrationId:'refresh-team',
       objective:'Inspect native evidence',state:'waiting_approval',revision,evidence:'Native evidence '+revision});
+    const audit=()=>({id:revision,kind:'revision_observed',detail:'Native refresh evidence at revision '+revision,
+      at:1800000000000+revision});
     const mounted=mountSuperagent(host,async command=>{
       calls.push(command);
       if(command===failure) throw Error('Native refresh unavailable: '+command);
@@ -6675,7 +6701,8 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
       if(command==='superagent_snapshot') return {ticket:ticket(),
         mandate:{actor:'operator',authorizationId:'manual',policyRevision:1,
           projectId:'fixture',expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
-        assignments:[],activity:[]} as never;
+        assignments:[],activity:[audit()],timeline:[{at:audit().at,key:'audit:'+audit().id,
+          label:audit().kind,detail:audit().detail,assignmentId:null}]} as never;
       throw Error('Unexpected command: '+command);
     });
     (window as unknown as {saTicketRefresh:{refresh:(command:string)=>Promise<void>;calls:()=>string[]}}).saTicketRefresh={
@@ -6697,7 +6724,13 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
       .saTicketRefresh.refresh(value),command);
   await host.getByRole('button',{name:'Demands / Runs'}).click();
   await host.getByRole('button',{name:'View evidence'}).click();
-  await expect(evidence).toContainText('Native evidence 3');
+  const expectRevision=async(revision:number)=>{
+    await expect(evidence.getByText('refresh-ticket',{exact:true})).toBeVisible();
+    await expect(evidence.getByText('waiting_approval / '+revision,{exact:true})).toBeVisible();
+    await expect(evidence.getByRole('region',{name:'Task timeline'}))
+      .toContainText('Native refresh evidence at revision '+revision);
+  };
+  await expectRevision(3);
   let revision=3;
   for(const command of ['bots_list','superagent_list','superagent_tickets','superagent_snapshot','superagent_source_thread_links']){
     await accept.click();
@@ -6712,7 +6745,7 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
     await refresh('');
     revision++;
     await expect(accept).toBeVisible();
-    await expect(evidence).toContainText('Native evidence '+revision);
+    await expectRevision(revision);
     await expect(confirmation).toHaveCount(0);
   }
   await reject.click();
@@ -6720,7 +6753,7 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
   await refresh('superagent_list');
   await expect(host.locator('form[data-sa-form="reject"]')).toHaveCount(0);
   await refresh('');
-  await expect(evidence).toContainText('Native evidence '+(revision+1));
+  await expectRevision(revision+1);
   await expect(host.locator('form[data-sa-form="reject"]')).toHaveCount(0);
   const calls=await page.evaluate(()=>
     (window as unknown as {saTicketRefresh:{calls:()=>string[]}}).saTicketRefresh.calls());

@@ -2946,6 +2946,54 @@ test.describe('shared bot channels', () => {
     await expect(page.getByRole('dialog', { name: 'Channel settings' })).toBeVisible();
   });
 
+  test('a pressed Channel row cannot be retargeted by an archive refresh', async ({ page }) => {
+    await showBots(page);
+    await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
+    const followupId = await page.evaluate(async path => {
+      const { invoke } = await import(path);
+      const launch = await invoke('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const followup = await invoke('bot_shared_channel_create', { name: 'followup', memberIds: launch.memberIds.slice(0, 1) });
+      return followup.id;
+    }, '/src/preview.ts');
+    const active = sidebar(page).getByRole('group', { name: 'Channels', exact: true });
+    const launch = active.getByRole('button', { name: '#launch' });
+    const followup = active.getByRole('button', { name: '#followup' });
+    await expect(active.getByRole('button')).toHaveCount(2);
+    await expect(active.getByRole('button').first()).toHaveAccessibleName('#launch');
+    await launch.hover();
+    const original = await launch.elementHandle();
+    expect(original).not.toBeNull();
+    const bounds = await launch.boundingBox();
+    if (!bounds) throw new Error('Expected a visible Channel row.');
+    await page.evaluate(() => {
+      const clicks: string[] = [];
+      (window as any).__pressedChannelClicks = clicks;
+      document.addEventListener('click', event => {
+        const row = event.target instanceof Element ? event.target.closest<HTMLElement>('.channel-row[data-channel]') : null;
+        if (row?.dataset.channel) clicks.push(row.dataset.channel);
+      }, true);
+    });
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.down();
+    try {
+      await page.evaluate(async path => {
+        const { invoke } = await import(path);
+        await invoke('bot_shared_channel_archive', { channelId: 'sample-launch', archived: true });
+      }, '/src/preview.ts');
+      await expect(followup).toBeVisible();
+      await expect(launch).toHaveCount(0);
+      await expect(sidebar(page).getByRole('group', { name: 'Deleted channels' }).getByRole('button', { name: '#launch' })).toBeVisible();
+      expect(await page.evaluate(old => ({ connected: old?.isConnected, channel: old?.getAttribute('data-channel') }), original)).toEqual({ connected: false, channel: 'sample-launch' });
+    } finally {
+      await page.mouse.up();
+    }
+    expect(await page.evaluate(() => (window as any).__pressedChannelClicks)).toEqual([]);
+    const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
+    await expect(channel).toHaveCount(0);
+    await followup.click();
+    await expect(channel).toHaveAttribute('data-channel-id', followupId);
+  });
+
   test('late Channel list cannot undo a newer archive in the sidebar', async ({ page }) => {
     await page.route('**/src/preview-bots.ts*', async route => {
       const response = await route.fetch();

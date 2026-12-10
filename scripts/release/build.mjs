@@ -8,7 +8,8 @@
 // signature; Windows and Linux builds are unsigned. With TAURI_SIGNING_PRIVATE_KEY
 // (the release workflow's secret) the build also produces the signed update file and
 // its `.sig` for the in-app updater.
-import { readFile, writeFile, mkdir, copyFile, readdir, readlink, mkdtemp, rmdir, chmod } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, copyFile, readdir, readlink, mkdtemp, rmdir, chmod, unlink } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -64,13 +65,40 @@ export function buildPlan(releaseTarget, inherited, platform = process.platform,
   if (releaseTarget.startsWith('windows-')) {
     // A local STATIC_VCRUNTIME=false must not produce an installer that only
     // starts on machines with the Visual C++ redistributable installed.
-    return plan(config, { ...env, STATIC_VCRUNTIME: 'true' }, 'unsigned', { ...shared, windows: { webviewInstallMode: { type: 'downloadBootstrapper', silent: true }, nsis: { installMode: 'currentUser' } } });
+    return plan(config, { ...env, STATIC_VCRUNTIME: 'true' }, 'unsigned', {
+      ...shared,
+      externalBin: [`target/${config.triple}/release/pandacode-mcp`],
+      windows: { webviewInstallMode: { type: 'downloadBootstrapper', silent: true }, nsis: { installMode: 'currentUser' } },
+    }, { build: { beforeBuildCommand: null } });
   }
   return plan(config, env, 'unsigned', shared);
 }
 
-function plan(config, env, mode, bundle) {
-  return { env, signing: { mode }, updater: bundle.createUpdaterArtifacts, args: ['build', '--target', config.triple, '--bundles', config.bundles, '--config', JSON.stringify({ bundle })] };
+export async function withStagedMcpSidecar(source, staged, bundle) {
+  // Do not replace or remove a sidecar prepared by another build.
+  await copyFile(source, staged, fsConstants.COPYFILE_EXCL);
+  try {
+    return await bundle();
+  } finally {
+    await unlink(staged).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+export async function buildWindowsWithMcp(config, env, bundle, execute = run) {
+  // The adapter links the desktop library, whose release context embeds dist.
+  // Run the existing type-check and frontend build before compiling the adapter.
+  await execute('npm', ['run', 'build'], { env, shell: true });
+  await execute('cargo', ['build', '--locked', '--release', '--manifest-path', resolve(root, 'src-tauri/Cargo.toml'), '--target', config.triple, '--bin', 'pandacode-mcp'], { env });
+  const targetDir = resolve(env.CARGO_TARGET_DIR, config.triple, 'release');
+  return withStagedMcpSidecar(
+    resolve(targetDir, 'pandacode-mcp.exe'),
+    resolve(targetDir, `pandacode-mcp-${config.triple}.exe`),
+    bundle,
+  );
+}
+
+function plan(config, env, mode, bundle, overrides = {}) {
+  return { env, signing: { mode }, updater: bundle.createUpdaterArtifacts, args: ['build', '--target', config.triple, '--bundles', config.bundles, '--config', JSON.stringify({ ...overrides, bundle })] };
 }
 
 export function builtArtifact(names, releaseVersion, releaseTarget) {
@@ -148,7 +176,12 @@ async function main() {
   const build = buildPlan(releaseTarget, process.env);
   // Execute Node directly: npm.cmd is not an executable for spawn() on Windows.
   const tauriCli = resolve(root, 'node_modules/@tauri-apps/cli/tauri.js');
-  await run(process.execPath, [tauriCli, ...build.args], { env: build.env });
+  const bundle = () => run(process.execPath, [tauriCli, ...build.args], { env: build.env });
+  if (releaseTarget.startsWith('windows-')) {
+    await buildWindowsWithMcp(config, build.env, bundle);
+  } else {
+    await bundle();
+  }
   const bundleRoot = resolve(root, 'src-tauri/target', config.triple, 'release/bundle');
   const bundleDir = resolve(bundleRoot, config.bundleDir);
   const source = resolve(bundleDir, builtArtifact(await readdir(bundleDir), releaseVersion, releaseTarget));

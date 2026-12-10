@@ -1,5 +1,8 @@
 use serde_json::{json, Value};
 
+#[path = "local_mcp/pairing.rs"]
+pub mod pairing;
+
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_REQUEST_BYTES: usize = 64 * 1024;
@@ -20,7 +23,11 @@ pub struct AuthenticatedClient {
 
 impl AuthenticatedClient {
     pub(crate) fn from_local_transport(id: String) -> Result<Self, String> {
-        if id.is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control) {
+        if id.is_empty()
+            || id.starts_with(pairing::ID_PREFIX)
+            || id.chars().count() > 128
+            || id.chars().any(char::is_control)
+        {
             return Err("Invalid authenticated client identity".into());
         }
         Ok(Self { id })
@@ -63,9 +70,10 @@ impl<E: ToolExecutor> Protocol<E> {
             Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
         };
         let id = request.get("id").cloned();
-        if id.as_ref().is_some_and(|value| {
-            !value.is_string() && !value.is_i64() && !value.is_u64()
-        }) {
+        if id
+            .as_ref()
+            .is_some_and(|value| !value.is_string() && !value.is_i64() && !value.is_u64())
+        {
             return Some(rpc_error(Value::Null, -32600, "Invalid request ID"));
         }
         if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
@@ -443,7 +451,10 @@ mod tests {
         let at_limit = format!("{ping}{}", " ".repeat(MAX_TOOL_REQUEST_BYTES - ping.len()));
         assert_eq!(protocol.handle(&at_limit).unwrap()["id"], 11);
         let request = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#;
-        let oversized = format!("{request}{}", " ".repeat(MAX_TOOL_REQUEST_BYTES - request.len() + 1));
+        let oversized = format!(
+            "{request}{}",
+            " ".repeat(MAX_TOOL_REQUEST_BYTES - request.len() + 1)
+        );
         let response = protocol.handle(&oversized).unwrap();
         assert_eq!(response["error"]["code"], -32600);
         assert!(response["id"].is_null());
@@ -463,7 +474,9 @@ mod tests {
             let request = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
             assert_eq!(protocol.handle(&request.to_string()).unwrap()["id"], id);
         }
-        assert!(protocol.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(protocol
+            .handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none());
     }
 
     #[test]

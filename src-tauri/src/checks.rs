@@ -150,30 +150,9 @@ pub(crate) fn eligible_turn_check_project(
     store: &crate::storage::Store, session_id: &str,
 ) -> crate::Result<String> {
     let session = store.session(session_id)?;
-    if crate::architect::parent_of(store, session_id)?.is_some() {
-        return Err("reviewer_policy_denied: task-owned Architect workers cannot run project checks.".into());
-    }
-    // Recovery detaches retired child reviewer grants from architect_workers.
-    // The session survives for audit and must never become a normal task with
-    // project-level execution rights. Also recognize pre-marker retired leaves
-    // through their original child TeamSnapshot. A durable child reservation
-    // also restricts its coordinator if the scheduler ownership row is missing.
-    let restricted: i64 = store.db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM architect_requests
-            WHERE parent_session_id=?1 AND key='native-council-revoked-leaf'
-              AND kind='council_revoked_leaf' AND worker_id=?1
-         ) OR EXISTS(
-            SELECT 1 FROM architect_requests
-            WHERE kind='council_child' AND worker_id=?1
-         ) OR EXISTS(
-            SELECT 1 FROM architect_teams AS team,
-                 json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
-            WHERE json_extract(worker.value, '$.sessionId')=?1
-         )",
-        [session_id], |row| row.get(0),
-    ).map_err(|error| error.to_string())?;
-    if restricted != 0 {
+    // Use the same durable ownership boundary as ordinary Architect entry
+    // points, including native-issued reviewer pins after scheduler loss.
+    if crate::architect::ordinary_architect_session_is_owned(store, session_id)? {
         return Err("reviewer_policy_denied: task-owned or retired reviewers cannot run project checks.".into());
     }
     Ok(session.project_id)
@@ -905,6 +884,65 @@ mod tests {
             rusqlite::params![&root.id, &ordinary.id],
         ).unwrap();
         assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+        assert_eq!(eligible_turn_check_project(&store, &ordinary.id).unwrap(), project.id);
+    }
+
+    #[test]
+    fn native_turn_checks_deny_retained_reviewer_pin_without_scheduler_or_team() {
+        let temp = Scratch::new("retained-reviewer-check-denial");
+        let store = crate::storage::Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(temp.path()).unwrap();
+        let root = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let leaf = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let ordinary = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let queued_root = store.workspace_root(&project.id, Some(&leaf.id)).unwrap();
+        validate_ordinary_turn_check_scope(&store, &leaf.id, &project.id, &queued_root).unwrap();
+        let grant = json!({
+            "councilCycleId": format!("{}:123", root.id),
+            "seatId": "review-seat",
+            "nativeSessionId": &leaf.id,
+            "artifactRevision": "frozen",
+            "toolPolicy": "native_read_only"
+        }).to_string();
+        // The durable grant is deliberately the only retained ownership form.
+        // Its worker_id is a logical seat, not the native session ID.
+        for (kind, key) in [
+            ("reviewer_authority", "native-reviewer-authority:review-seat"),
+            ("dispatch", "native-reviewer-authority:review-seat"),
+            ("reviewer_authority", "retained-record"),
+        ] {
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,?2,?3,?4,'review-seat')",
+                rusqlite::params![&root.id, key, kind, &grant],
+            ).unwrap();
+            assert!(crate::architect::parent_of(&store, &leaf.id).unwrap().is_none());
+            assert!(crate::architect::check_manual(&store, &leaf.id).is_err());
+            assert!(eligible_turn_check_project(&store, &leaf.id).unwrap_err()
+                .contains("reviewer_policy_denied"));
+            assert!(validate_ordinary_turn_check_scope(&store, &leaf.id, &project.id, &queued_root)
+                .unwrap_err().contains("reviewer_policy_denied"));
+            assert_eq!(eligible_turn_check_project(&store, &root.id).unwrap(), project.id);
+            assert_eq!(eligible_turn_check_project(&store, &ordinary.id).unwrap(), project.id);
+            store.db.execute(
+                "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                rusqlite::params![&root.id, key],
+            ).unwrap();
+        }
+        // Unrelated dispatch JSON or a historical unpinned grant does not
+        // assign an ordinary session to a Council.
+        for (kind, key, content) in [
+            ("dispatch", "ordinary-dispatch", grant.as_str()),
+            ("reviewer_authority", "native-reviewer-authority:legacy", r#"{"seatId":"legacy"}"#),
+            ("reviewer_authority", "native-reviewer-authority:malformed", "{"),
+        ] {
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,?2,?3,?4,'review-seat')",
+                rusqlite::params![&root.id, key, kind, content],
+            ).unwrap();
+        }
+        assert_eq!(eligible_turn_check_project(&store, &leaf.id).unwrap(), project.id);
         assert_eq!(eligible_turn_check_project(&store, &ordinary.id).unwrap(), project.id);
     }
 

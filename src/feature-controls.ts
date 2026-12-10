@@ -1,4 +1,5 @@
 import { call, preview } from './bridge';
+import { mountLocalMcpClients } from './local-mcp-client-settings';
 
 type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused' | 'localMcpEnabled';
 type Flags = Record<Flag, boolean>;
@@ -22,9 +23,12 @@ export function mountFeatureControls(host: HTMLElement): () => void {
   let error = '';
   let pairing: PendingPairing | null = null;
   const desktopWindows = !preview && /Windows/i.test(navigator.userAgent);
+  let disposeClients: (() => void) | undefined;
 
   const render = (focus = ''): void => {
     if (disposed) return;
+    disposeClients?.();
+    disposeClients = undefined;
     host.replaceChildren();
     const group = document.createElement('div');
     group.className = 'settings-group';
@@ -124,6 +128,12 @@ export function mountFeatureControls(host: HTMLElement): () => void {
       group.append(notice);
     }
     host.append(group);
+    if (desktopWindows && flags && !pending) {
+      const clients = document.createElement('section');
+      clients.className = 'settings-group';
+      host.append(clients);
+      disposeClients = mountLocalMcpClients(clients, call);
+    }
     if (focus) host.querySelector<HTMLInputElement>('input[data-feature="' + focus + '"],input[data-direct-routes]')?.focus({ preventScroll: true });
   };
 
@@ -167,5 +177,5 @@ export function mountFeatureControls(host: HTMLElement): () => void {
   host.addEventListener('change', change);
   render();
   void reload();
-  return () => { disposed = true; pairing = null; host.removeEventListener('change', change); host.replaceChildren(); };
+  return () => { disposed = true; pairing = null; disposeClients?.(); host.removeEventListener('change', change); host.replaceChildren(); };
 }

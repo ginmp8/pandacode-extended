@@ -48,7 +48,7 @@ pub(super) fn require_active_pairing(store: &Store, client_id: &str) -> Result<(
 }
 
 pub fn clients(store: &Store) -> Result<Vec<Client>> {
-    let mut statement = store.db.prepare("SELECT id,display_name,granted,global_scope,last_seen FROM local_mcp_clients ORDER BY display_name COLLATE NOCASE,id")
+    let mut statement = store.db.prepare("SELECT c.id,c.display_name,c.granted,c.global_scope,c.last_seen,p.revoked FROM local_mcp_clients c LEFT JOIN local_mcp_pairings p ON p.client_id=c.id ORDER BY c.display_name COLLATE NOCASE,c.id")
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
@@ -58,19 +58,30 @@ pub fn clients(store: &Store) -> Result<Vec<Client>> {
                 row.get::<_, bool>(2)?,
                 row.get::<_, bool>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, Option<bool>>(5)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut result = Vec::new();
     for row in rows {
-        let (client_id, display_name, granted, global_scope, last_seen) =
+        let (client_id, display_name, granted, global_scope, last_seen, revoked) =
             row.map_err(|error| error.to_string())?;
-        let capabilities = client_capabilities(store, &client_id)?;
-        let project_ids = client_projects(store, &client_id)?;
+        let state = match (revoked, granted) {
+            (None, _) => "legacy",
+            (Some(true), _) => "revoked",
+            (Some(false), true) => "granted",
+            (Some(false), false) => "pending",
+        };
+        let granted = state == "granted";
+        let (capabilities, project_ids) = if granted {
+            (client_capabilities(store, &client_id)?, client_projects(store, &client_id)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         result.push(Client {
             client_id,
             identity: display_name,
-            state: if granted { "granted" } else { "pending" },
+            state,
             project_scope: if granted && global_scope {
                 "all_projects"
             } else if granted {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
@@ -141,4 +142,51 @@ test('Windows installer smoke probes first launch and recovery with the same iso
 test('the startup check looks for the installer where the build leaves it', () => {
   assert.equal(bundleDirectory('windows-x86_64', '/repo'), join('/repo', 'src-tauri/target', 'x86_64-pc-windows-msvc', 'release/bundle', 'nsis'));
   assert.equal(bundleDirectory('linux-x86_64', '/repo'), join('/repo', 'src-tauri/target', 'x86_64-unknown-linux-gnu', 'release/bundle', 'appimage'));
+});
+
+test('Windows recovery does not launch again without confirmed initial process exit', async () => {
+  let child;
+  let attempted = 0;
+  try {
+    await assert.rejects(observeWindowsStartupAndRecovery(process.execPath, process.env, tmpdir(), async (exe, _args, options) => {
+      attempted++;
+      await observeProcess(exe, ['-e', 'setInterval(() => {}, 1000)'], {
+        ...options, durationMs: 100, stdio: 'ignore', terminationTimeoutMs: 100,
+        terminate: async owned => { child = owned; },
+      });
+    }), /Windows packaged initial launch: .*termination.*not confirmed/i);
+    assert.equal(attempted, 1);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      child.kill('SIGKILL');
+      await exited;
+    }
+  }
+});
+
+test('startup observation waits for delayed exit after termination returns', async () => {
+  let child;
+  let exited = false;
+  let timer;
+  try {
+    await observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      env: process.env, cwd: tmpdir(), durationMs: 100, stdio: 'ignore', terminationTimeoutMs: 5000,
+      terminate: async owned => {
+        child = owned;
+        child.once('exit', () => { exited = true; });
+        timer = setTimeout(() => child.kill('SIGKILL'), 100);
+      },
+    });
+    assert.equal(exited, true, 'return requires the actual child exit event');
+  } finally {
+    clearTimeout(timer);
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const stopped = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      child.kill('SIGKILL');
+      await stopped;
+    }
+  }
 });

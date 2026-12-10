@@ -109,7 +109,7 @@ async function killTree(child, platform) {
   }
 }
 
-export async function observeProcess(command, args, { env, cwd, durationMs, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit' }) {
+export async function observeProcess(command, args, { env, cwd, durationMs, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit', terminate = killTree, terminationTimeoutMs = 5000 }) {
   const child = spawn(command, args, { env, cwd, shell: false, detached: platform !== 'win32', windowsHide: true, windowsVerbatimArguments, stdio });
   let timer;
   const ended = new Promise(resolve => {
@@ -129,9 +129,25 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
     }
   } finally {
     clearTimeout(timer);
-    // Completed installers need no termination; startup processes are always stopped.
-    if (!expectExit || child.exitCode === null) await killTree(child, platform);
-    process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    // A termination request is not proof of exit. In particular, taskkill
+    // can return before the observed process has delivered its exit event.
+    try {
+      if (!expectExit || child.exitCode === null) {
+        await terminate(child, platform);
+        if (child.pid) {
+          const result = await Promise.race([ended, new Promise(resolve => {
+            timer = setTimeout(() => resolve(null), terminationTimeoutMs);
+          })]);
+          if (!result || result.error) {
+            child.unref();
+            throw new Error('App termination was not confirmed before the startup-smoke deadline.', { cause: result?.error });
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    }
   }
 }
 

@@ -117,6 +117,13 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && child.status === 'child_escalation_evidence_ready_root_pending'
       && (child.automaticEscalationTriggers ?? []).some(reason =>
         ['below_target', 'high_severity_finding', 'required_criterion', 'conflicting_verdict', 'required_evidence'].includes(reason));
+    // A failed first wave has no passing receipt, but its native attempt
+    // roster still identifies reviewers that cannot be reused in round two.
+    const projectedAttempts = child.leafAttempts;
+    const firstWaveIds = Array.isArray(projectedAttempts)
+      ? projectedAttempts.filter(attempt => attempt?.round === 1).map(attempt => attempt.workerId) : [];
+    const secondWaveIds = Array.isArray(projectedAttempts)
+      ? projectedAttempts.filter(attempt => attempt?.round === 2).map(attempt => attempt.workerId) : [];
     const escalationCorrelated = escalationReceipt && (correlated || triggeredWithoutPassingFirst)
       && escalationReceipt.rootCycleId === child.rootCycleId
       && escalationReceipt.childSessionId === child.childSessionId
@@ -130,7 +137,15 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && Array.isArray(freshIds) && freshIds.length === child.requiredLeafReviewers
       && freshIds.length >= 2 && freshIds.length <= 8
       && new Set(freshIds).size === freshIds.length
-      && freshIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id));
+      && freshIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id))
+      && (!triggeredWithoutPassingFirst || projectedAttempts === undefined || (
+        Array.isArray(projectedAttempts)
+        && projectedAttempts.length === 2 * child.requiredLeafReviewers
+        && firstWaveIds.length === child.requiredLeafReviewers
+        && secondWaveIds.length === child.requiredLeafReviewers
+        && new Set([...firstWaveIds, ...secondWaveIds]).size === projectedAttempts.length
+        && firstWaveIds.every(id => typeof id === 'string' && id.trim().length > 0)
+        && secondWaveIds.every(id => freshIds.includes(id))));
     const challengeReceipt = child.verifiedChallengeReceipt;
     const challenge = challengeReceipt?.phaseTwo;
     const challengeIds = challenge?.leafWorkerIds ?? [];

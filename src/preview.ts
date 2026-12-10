@@ -1465,6 +1465,7 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
 
 type PreviewChannelFixtures = Window & {
   __previewChannelTrace?: (event: Record<string, unknown>) => void;
+  __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
   __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
   __previewBootQueueGate?: (args: Record<string, unknown>) => Promise<void>;
 };
@@ -1488,6 +1489,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
   if (command.startsWith('superagent_')) return (await import('./preview-superagent')).invokeSuperagent<T>(command, args, () => invoke<any[]>('bots_list', {}));
+  // Observe the real preview command ingress without rewriting a Vite module
+  // in flight or intercepting the actual Channel post response.
+  if (command === 'bot_shared_channel_post') fixture.__previewChannelPostTrace?.(structuredClone(args));
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); return p; },

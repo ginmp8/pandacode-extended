@@ -60,6 +60,11 @@ function installChannelStageTrace(): void {
   for (const event of ['pointerdown', 'click']) document.addEventListener(event, input => {
     const target = input.target instanceof Element ? input.target.closest('.council-inspection-refresh') : null;
     if (target) trace({ stage: event, refresh: identity(target) });
+    const navigation = input.target instanceof Element
+      ? input.target.closest<HTMLButtonElement>('[data-action="open-shared-channel"], [data-action="close-shared-channel"]') : null;
+    if (navigation) trace({ stage: event, navigation: navigation.dataset.action,
+      channelId: navigation.dataset.channel ?? navigation.dataset.breadcrumbChannelId,
+      target: identity(navigation), sessionId: document.querySelector('#prompt')?.getAttribute('data-session-id') });
   }, true);
 }
 
@@ -269,10 +274,14 @@ test.describe('shared bot channels', () => {
     page.once('close', release);
     await page.addInitScript(() => localStorage.setItem('pandacode.project', 'project-1'));
     await showBots(page);
-    await expect.poll(() => ingress.length > 0).toBe(true);
+    // The held queue and the independently populated sidebar do not depend on
+    // one another. Witness both before allowing the actual navigation.
+    await Promise.all([
+      expect.poll(() => ingress.length > 0).toBe(true),
+      expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible(),
+    ]);
     expect(ingress[0]?.sessionId).toBeUndefined();
     await expect(page.locator('html')).not.toHaveAttribute('data-preview-boot-complete', 'true');
-    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
     return release;
   }
 
@@ -289,22 +298,33 @@ test.describe('shared bot channels', () => {
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
     const changes = page.locator('#inspector-content .changes-view');
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
-    await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
-    await expect(channel.locator('.bc-history')).toBeVisible();
+    // The two positive assertions describe the same Channel, with no intervening
+    // mutation. Keep the negative inspector check after its identity is proven.
+    await Promise.all([
+      expect(channel).toHaveAttribute('data-channel-id', 'sample-launch'),
+      expect(channel.locator('.bc-history')).toBeVisible(),
+    ]);
     await expect(changes).toHaveCount(0);
     await releaseBootQueue(page, release);
     await traceChannelExpectation('boot-intent-after-release', startedAt, async () => {
-      await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
-      await expect(channel.locator('.bc-history')).toBeVisible();
-      await expect(changes).toHaveCount(0);
-      await expect(page.locator('#inspector-toggle')).not.toHaveClass(/\bactive\b/);
+      await Promise.all([
+        expect(channel).toHaveAttribute('data-channel-id', 'sample-launch'),
+        expect(channel.locator('.bc-history')).toBeVisible(),
+      ]);
+      await Promise.all([
+        expect(changes).toHaveCount(0),
+        expect(page.locator('#inspector-toggle')).not.toHaveClass(/\bactive\b/),
+      ]);
     });
     // Leaving the Channel must still restore the ordinary project task and its
     // inspector; merely skipping default task initialization is not sufficient.
     await page.getByRole('button', { name: 'Back to conversation' }).click();
     await traceChannelExpectation('boot-intent-restored-changes', startedAt, async () => {
-      await expect(channel).toHaveCount(0);
-      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await Promise.all([
+        expect(channel).toHaveCount(0),
+        expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1'),
+      ]);
+      // Changes must still be visible for the restored task, not merely any task.
       await expect(changes).toBeVisible();
     });
   });
@@ -1357,6 +1377,107 @@ test.describe('shared bot channels', () => {
       ]);
     });
   }
+
+  test('M7/escalated/user Channel draft survives refresh and reopen before one post', async ({ page }) => {
+    // This independent fixture has the same deadline as the matrix, but skips
+    // the matrix's negative-validation journey. That journey remains unchanged.
+    test.setTimeout(60_000);
+    await preferFilesForChannelEvidence(page);
+    await page.addInitScript(() => {
+      const w = window as Window & { __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
+        __channelCouncilPosts?: Record<string, unknown>[] };
+      const posts: Record<string, unknown>[] = [];
+      w.__channelCouncilPosts = posts;
+      w.__previewChannelPostTrace = args => { posts.push(args); };
+    });
+    await showBots(page);
+    await sidebar(page).getByRole('button', { name: '#launch' }).click();
+    const composer = page.locator('#shared-channel-composer');
+    const trigger = composer.locator('.bc-council-trigger');
+    await trigger.click();
+    const panel = composer.getByRole('dialog', { name: 'Council' });
+    await expect(panel).toBeVisible();
+    // Seed through the actual form's input/change listeners, not its internal
+    // state or a detached DOM. Real Escape, refresh, reopen and send follow.
+    const selectedIds = await composer.evaluate(element => {
+      const form = element as HTMLFormElement;
+      const set = (control: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string | boolean) => {
+        if (!control || control.matches(':disabled')) throw new Error(`Inactive draft control: ${control?.name}`);
+        if (typeof value === 'boolean') {
+          if (!(control instanceof HTMLInputElement)) throw new Error('Expected an input');
+          control.checked = value;
+        } else control.value = value;
+        control.dispatchEvent(new Event('input', { bubbles: true }));
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const input = (name: string) => form.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+      const select = (name: string) => form.querySelector<HTMLSelectElement>(`select[name="${name}"]`)!;
+      set(input('councilEnabled'), true);
+      set(form.querySelector<HTMLInputElement>('input[name="councilMode"][value="selected"]')!, true);
+      const bots = form.querySelectorAll<HTMLInputElement>('input[name="councilReviewer"]');
+      const roles = form.querySelectorAll<HTMLSelectElement>('select[name="councilReviewerRole"]');
+      set(bots[1], true); set(bots[2], true);
+      set(roles[1], 'direct'); set(roles[2], 'nested');
+      set(input('councilAutomaticReviewers'), '1');
+      set(select('councilStrategy'), 'escalated');
+      set(input('councilForceEscalation'), false);
+      set(select('councilCriteriaSource'), 'user');
+      set(input('councilCriterionId'), 'security');
+      set(input('councilCriterionLens'), 'Permission boundary');
+      set(input('councilCriterionEvidence'), true);
+      set(form.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')!, 'Review this task.');
+      if (!form.checkValidity()) throw new Error('The seeded M7 draft must be valid.');
+      input('councilCriterionLens').focus();
+      return [bots[1].value, bots[2].value];
+    });
+    const refs = await composer.evaluateHandle(form => ({ form,
+      trigger: form.querySelector('.bc-council-trigger'), panel: form.querySelector('.bc-council-panel') }));
+    const assertDraft = async (open: boolean) => {
+      expect(await page.evaluate(old => {
+        const form = document.querySelector<HTMLFormElement>('#shared-channel-composer');
+        const trigger = form?.querySelector<HTMLButtonElement>('.bc-council-trigger');
+        const panel = form?.querySelector('.bc-council-panel');
+        const data = form ? new FormData(form) : null;
+        return { owner: form?.dataset.channelId, active: document.querySelector<HTMLElement>('.bc-channel')?.dataset.channelId, sameForm: form === old.form,
+          sameTrigger: Boolean(trigger && trigger === old.trigger), samePanel: Boolean(panel && panel === old.panel),
+          enabled: form?.querySelector<HTMLInputElement>('input[name="councilEnabled"]')?.checked,
+          enabledSubmitted: data?.get('councilEnabled'), force: form?.querySelector<HTMLInputElement>('input[name="councilForceEscalation"]')?.checked,
+          label: trigger?.getAttribute('aria-label'), disabled: trigger?.disabled,
+          expanded: trigger?.getAttribute('aria-expanded'), open: panel?.matches(':popover-open'),
+          text: data?.get('text'), strategy: data?.get('councilStrategy'), origin: data?.get('councilCriteriaSource'),
+          selected: data?.getAll('councilReviewer'), posts: (window as any).__channelCouncilPosts?.length ?? 0 };
+      }, refs)).toEqual({ owner: 'sample-launch', active: 'sample-launch', sameForm: true, sameTrigger: true, samePanel: true,
+        enabled: true, enabledSubmitted: 'on', force: false, label: 'Council: on', disabled: false,
+        expanded: String(open), open, text: 'Review this task.', strategy: 'escalated', origin: 'user', selected: selectedIds, posts: 0 });
+    };
+    await assertDraft(true);
+    await page.keyboard.press('Escape');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await assertDraft(false);
+    await refreshUnchangedChannel(page, 'sample-launch');
+    await assertDraft(false);
+    await composer.getByRole('button', { name: 'Council: on' }).click();
+    await expect(panel).toBeVisible();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await assertDraft(true);
+    await composer.locator('button[type=submit]').click();
+    await expect.poll(() => page.evaluate(() => (window as any).__channelCouncilPosts?.length ?? 0)).toBe(1);
+    // Also witness the actual preview history update before the final count.
+    await expect(page.locator('.bc-history').getByText('Review this task.', { exact: true })).toBeVisible();
+    const posts = await page.evaluate(() => (window as any).__channelCouncilPosts);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].channelId).toBe('sample-launch');
+    expect(posts[0].text).toBe('Review this task.');
+    const posted = posts[0].council;
+    expect(posted.strategy).toBe('escalated');
+    expect(posted.forceEscalation ?? false).toBe(false);
+    expect(posted.automaticReviewers).toBe(1);
+    expect(posted.reviewers).toBe(0);
+    expect(posted.reviewerBotIds).toEqual([selectedIds[0]]);
+    expect(posted.nestedBotReviewers).toEqual([{ botId: selectedIds[1], childReviewers: 2, childTarget: 9, childMaxRounds: 10 }]);
+    expect(posted.criteriaSource).toBe('user');
+    expect(posted.criteria).toEqual([{ id: 'security', lens: 'Permission boundary', target: 9, required: true, evidenceRequired: true }]);
+  });
 
   test('Channel Council authors mandatory native file criteria and retains drafts across refresh', async ({ page }) => {
     test.setTimeout(60_000);

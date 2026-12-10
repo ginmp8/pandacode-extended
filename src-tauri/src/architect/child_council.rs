@@ -2868,9 +2868,22 @@ fn child_attempt_history_in_cycle(
         }
         let recorded = usize::try_from(grants)
             .map_err(|_| "child_council_stale: invalid historical leaf grant count.")?;
-        // Neither a removed snapshot entry nor a deleted authority row may
-        // refund a previously admitted reviewer attempt.
-        let admitted = child.workers.len().max(recorded);
+        // A retired snapshot and its durable grants can lose different seats.
+        // Count the union of their known identities without double-counting
+        // matching seats, while retaining both original conservative count floors.
+        let distinct: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT worker_id AS seat_id FROM architect_requests
+                WHERE parent_session_id=?1 AND kind='reviewer_authority'
+                UNION
+                SELECT json_extract(worker.value,'$.id') AS seat_id
+                FROM json_each((SELECT content FROM architect_teams WHERE session_id=?1), '$.workers') AS worker
+            )",
+            [&child_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        let distinct = usize::try_from(distinct)
+            .map_err(|_| "child_council_stale: invalid historical leaf identity count.")?;
+        let admitted = child.workers.len().max(recorded).max(distinct);
         history.push((child, admitted));
     }
     Ok(history)

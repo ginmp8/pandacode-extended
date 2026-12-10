@@ -9065,6 +9065,28 @@ fn paused_started_child_recovery_revokes_partial_transcripts_and_reissues_native
     assert!(council::require_composed_attempt_budget(&root, child_attempts, remaining_total).is_ok());
     assert!(council::require_composed_attempt_budget(&root, child_attempts, remaining_total + 1)
         .unwrap_err().contains("admitted root and child reviewer attempts"));
+
+    // Losing different records from the retired snapshot and its authority
+    // roster must not refund either seat. Both count floors alone now see one
+    // attempt, but the two surviving identities represent distinct attempts.
+    assert_eq!(retired.workers.len(), 2);
+    let grant_to_remove = retired.workers[1].id.clone();
+    retired.workers.remove(0);
+    save(&store, &mut retired).unwrap();
+    assert_eq!(store.db.execute(
+        "DELETE FROM architect_requests
+         WHERE parent_session_id=?1 AND kind='reviewer_authority' AND worker_id=?2",
+        rusqlite::params![&old_child, grant_to_remove],
+    ).unwrap(), 1);
+    assert!(child_council::require_total_attempt_capacity(&store, &root, remaining_child).is_ok(),
+        "matching historical identities must not be double-counted");
+    let error = child_council::require_total_attempt_capacity(&store, &root, remaining_child + 1)
+        .unwrap_err();
+    assert!(error.contains("admitted child reviewer attempts"), "{error}");
+    assert!(child_council::require_composed_root_attempt_capacity(&store, &root, remaining_total).is_ok());
+    let error = child_council::require_composed_root_attempt_capacity(&store, &root, remaining_total + 1)
+        .unwrap_err();
+    assert!(error.contains("admitted root and child reviewer attempts"), "{error}");
 }
 
 

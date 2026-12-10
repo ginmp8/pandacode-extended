@@ -1,0 +1,1366 @@
+use super::{
+    receipts, AdmissionGate, AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure,
+};
+use crate::{AppState, Result};
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::oneshot;
+
+static SERVICE_TASK: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
+    OnceLock::new();
+static ADMISSIONS: OnceLock<AdmissionGate> = OnceLock::new();
+static UI_REPLIES: OnceLock<Mutex<HashMap<String, oneshot::Sender<Value>>>> = OnceLock::new();
+const MAX_PENDING_UI_REQUESTS: usize = 16;
+
+#[cfg(target_os = "windows")]
+const PAIRING_FRAME_LIMIT: usize = 256;
+#[cfg(target_os = "windows")]
+const PAIRING_ACK: &[u8] = b"paired-v1";
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PairingHello {
+    client_id: String,
+    credential: String,
+}
+
+fn admissions() -> &'static AdmissionGate {
+    ADMISSIONS.get_or_init(AdmissionGate::default)
+}
+
+fn admit(client_id: &str) -> Result<super::AdmissionPermit<'static>> {
+    admissions()
+        .admit(client_id, crate::feature_controls::get().local_mcp_enabled)
+        .map_err(|error| error.to_string())
+}
+
+fn block_client_and_wait(client_id: &str) -> Result<super::AdmissionBarrier<'static>> {
+    let barrier = admissions()
+        .block_client(client_id)
+        .map_err(|error| error.to_string())?;
+    barrier.wait_for_idle().map_err(|error| error.to_string())?;
+    Ok(barrier)
+}
+
+fn service_task() -> &'static Mutex<Option<tauri::async_runtime::JoinHandle<()>>> {
+    SERVICE_TASK.get_or_init(|| Mutex::new(None))
+}
+
+fn ui_replies() -> &'static Mutex<HashMap<String, oneshot::Sender<Value>>> {
+    UI_REPLIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    enabled: bool,
+    clients: Vec<receipts::Client>,
+    projects: Vec<ProjectSummary>,
+}
+
+fn snapshot(store: &crate::storage::Store) -> Result<Snapshot> {
+    let projects = receipts::registered_projects(store)?
+        .into_iter()
+        .map(|project| ProjectSummary {
+            id: project.id,
+            name: project.name,
+        })
+        .collect();
+    Ok(Snapshot {
+        enabled: crate::feature_controls::get().local_mcp_enabled,
+        clients: receipts::clients(store)?,
+        projects,
+    })
+}
+
+#[tauri::command]
+pub async fn local_mcp_clients_get(state: State<'_, AppState>) -> Result<Snapshot> {
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    snapshot(&store)
+}
+
+/// One-shot reply path for native requests to the first-party main webview.
+#[tauri::command]
+pub async fn local_mcp_ui_reply(request_id: String, response: Value) -> Result<()> {
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err("invalid_arguments: local MCP UI request ID is invalid.".into());
+    }
+    let sender = ui_replies()
+        .lock()
+        .map_err(|_| "Local MCP UI reply lock was poisoned.")?
+        .remove(&request_id)
+        .ok_or("ui_unavailable: the local MCP UI request has expired.")?;
+    sender
+        .send(response)
+        .map_err(|_| "ui_unavailable: the local MCP UI request has expired.".into())
+}
+
+async fn request_ui(
+    app: &AppHandle,
+    operation: &str,
+    session_id: &str,
+    settings: Option<Value>,
+) -> Result<Value> {
+    let request_id = crate::storage::id();
+    let (sender, receiver) = oneshot::channel();
+    {
+        let mut pending = ui_replies()
+            .lock()
+            .map_err(|_| "Local MCP UI reply lock was poisoned.")?;
+        if pending.len() >= MAX_PENDING_UI_REQUESTS {
+            return Err("ui_unavailable: too many local MCP settings requests are waiting for the main window.".into());
+        }
+        pending.insert(request_id.clone(), sender);
+    }
+    let event = json!({
+        "requestId":request_id,
+        "operation":operation,
+        "sessionId":session_id,
+        "settings":settings
+    });
+    if let Err(error) = app.emit_to("main", "local-mcp-ui-request", event) {
+        ui_replies()
+            .lock()
+            .map_err(|_| "Local MCP UI reply lock was poisoned.")?
+            .remove(&request_id);
+        return Err(format!("ui_unavailable: the main window could not receive this settings request: {error}"));
+    }
+    let response = match tokio::time::timeout(Duration::from_secs(8), receiver).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => return Err("ui_unavailable: the main window closed before replying to this settings request.".into()),
+        Err(_) => {
+            ui_replies()
+                .lock()
+                .map_err(|_| "Local MCP UI reply lock was poisoned.")?
+                .remove(&request_id);
+            return Err("ui_unavailable: the main window did not reply to this settings request in time.".into());
+        }
+    };
+    if response.get("ok") == Some(&Value::Bool(true)) {
+        response
+            .get("value")
+            .cloned()
+            .ok_or_else(|| "ui_unavailable: the main window returned no settings value.".into())
+    } else {
+        Err(response
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .unwrap_or("the main window could not apply the requested settings")
+            .to_owned())
+    }
+}
+
+#[tauri::command]
+pub async fn local_mcp_client_grant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+    capabilities: Vec<String>,
+    project_ids: Vec<String>,
+) -> Result<Snapshot> {
+    let _barrier = block_client_and_wait(&client_id)?;
+    let live = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let previous = receipts::clients(&store)?
+            .into_iter()
+            .find(|client| client.client_id == client_id);
+        let removes_authority = previous.as_ref().is_some_and(|previous| {
+            previous
+                .capabilities
+                .iter()
+                .any(|capability| !capabilities.contains(capability))
+        });
+        let live = if removes_authority {
+            receipts::live_task_ids(&store, &client_id)?
+        } else {
+            Vec::new()
+        };
+        receipts::grant_client(&store, &client_id, &capabilities, &project_ids)?;
+        live
+    };
+    let mut stop_error = None;
+    for session_id in live {
+        if let Err(error) =
+            crate::stop_session(app.clone(), app.state::<AppState>(), session_id).await
+        {
+            stop_error.get_or_insert(error);
+        }
+    }
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    if let Some(error) = stop_error {
+        return Err(format!("The reduced grant was saved, but at least one running task could not be stopped: {error}"));
+    }
+    snapshot(&store)
+}
+
+#[tauri::command]
+pub async fn local_mcp_client_revoke(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<Snapshot> {
+    let _barrier = block_client_and_wait(&client_id)?;
+    let live = match (|| -> Result<Vec<String>> {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let tasks = receipts::live_task_ids(&store, &client_id)?;
+        receipts::revoke_client(&store, &client_id)?;
+        Ok(tasks)
+    })() {
+        Ok(tasks) => tasks,
+        Err(error) => return Err(error),
+    };
+    let mut stop_error = None;
+    for session_id in live {
+        if let Err(error) =
+            crate::stop_session(app.clone(), app.state::<AppState>(), session_id).await
+        {
+            stop_error.get_or_insert(error);
+        }
+    }
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    if let Some(error) = stop_error {
+        return Err(format!("Client access was revoked, but at least one running task could not be stopped: {error}"));
+    }
+    snapshot(&store)
+}
+
+pub(crate) fn set_enabled(app: &AppHandle, enabled: bool) -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        return if enabled {
+            Err("App-wide local MCP is currently supported only on Windows.".into())
+        } else {
+            admissions().transition(false, || Ok(()))
+        };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        admissions().transition(enabled, || {
+            let mut current = service_task()
+                .lock()
+                .map_err(|_| "Local MCP lifecycle lock was poisoned.")?;
+            if enabled {
+                if current.is_none() {
+                    let handle = app.clone();
+                    *current = Some(tauri::async_runtime::spawn(async move {
+                        if let Err(error) = run_listener(handle).await {
+                            eprintln!("Local MCP named-pipe service stopped: {error}");
+                        }
+                    }));
+                }
+            } else if let Some(task) = current.take() {
+                task.abort();
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Turn the listener off first, drain admitted MCP calls, and stop any tasks
+/// that were started by MCP. A failed stop leaves the service disabled.
+pub(crate) async fn disable_and_stop(app: &AppHandle) -> Result<()> {
+    set_enabled(app, false)?;
+    let live = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::live_task_ids_all(&store)?
+    };
+    let mut stop_error = None;
+    for session_id in live {
+        if let Err(error) =
+            crate::stop_session(app.clone(), app.state::<AppState>(), session_id).await
+        {
+            stop_error.get_or_insert(error);
+        }
+    }
+    if let Some(error) = stop_error {
+        return Err(format!("Local MCP is disabled, but at least one task could not be stopped: {error}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn stop(app: &AppHandle) {
+    let _ = set_enabled(app, false);
+}
+
+pub async fn run_stdio() -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err(
+            "The app-wide local MCP stdio adapter is currently supported only on Windows.".into(),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use super::transport;
+        use tokio::{
+            io::{AsyncWriteExt, BufReader},
+            net::windows::named_pipe::ClientOptions,
+        };
+        let name = transport::pipe_name().map_err(|error| error.to_string())?;
+        let mut last_error = None;
+        let mut pipe = None;
+        for _ in 0..30 {
+            match ClientOptions::new().open(&name) {
+                Ok(connected) => {
+                    pipe = Some(connected);
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let pipe = pipe.ok_or_else(|| {
+            format!(
+                "PandaCode local MCP is unavailable or disabled: {}",
+                last_error.unwrap_or_else(|| "named pipe not found".into())
+            )
+        })?;
+        // Never forward credentials to a process that merely registered the pipe name.
+        use std::os::windows::io::AsRawHandle;
+        transport::verify_pipe_server(windows::Win32::Foundation::HANDLE(pipe.as_raw_handle() as _))
+            .map_err(|_| "The local pipe is not owned by the installed PandaCode desktop.")?;
+        let hello = PairingHello {
+            client_id: std::env::var("PANDACODE_LOCAL_MCP_CLIENT_ID")
+                .map_err(|_| "Pair this MCP client in PandaCode before connecting.")?,
+            credential: std::env::var("PANDACODE_LOCAL_MCP_CLIENT_CREDENTIAL")
+                .map_err(|_| "Pair this MCP client in PandaCode before connecting.")?,
+        };
+        let mut frame = serde_json::to_vec(&hello).map_err(|_| "Invalid pairing proof.")?;
+        if frame.len() >= PAIRING_FRAME_LIMIT {
+            return Err("Invalid pairing proof.".into());
+        }
+        frame.push(b'\n');
+        let (pipe_read, mut pipe_write) = tokio::io::split(pipe);
+        let mut pipe_reader = BufReader::new(pipe_read);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            pipe_write.write_all(&frame).await.map_err(|_| "Pairing failed.")?;
+            pipe_write.flush().await.map_err(|_| "Pairing failed.")?;
+            match read_line_bounded(&mut pipe_reader, 32).await {
+                Ok(Some(reply)) if reply == PAIRING_ACK => Ok(()),
+                _ => Err("PandaCode did not accept this client pairing."),
+            }
+        }).await.map_err(|_| "PandaCode pairing timed out.")??;
+        drop(frame);
+        drop(hello);
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut stdout = tokio::io::stdout();
+        loop {
+            let Some(line) = read_line_bounded(&mut stdin, super::MAX_TOOL_REQUEST_BYTES).await?
+            else {
+                return Ok(());
+            };
+            let expects_response = serde_json::from_slice::<Value>(&line)
+                .map_or(true, |request| request.get("id").is_some());
+            pipe_write
+                .write_all(&line)
+                .await
+                .map_err(|error| error.to_string())?;
+            pipe_write
+                .write_all(b"\n")
+                .await
+                .map_err(|error| error.to_string())?;
+            pipe_write
+                .flush()
+                .await
+                .map_err(|error| error.to_string())?;
+            if expects_response {
+                let Some(response) =
+                    read_line_bounded(&mut pipe_reader, super::MAX_TOOL_RESULT_BYTES * 2 + 4096)
+                        .await?
+                else {
+                    return Err("PandaCode closed the MCP connection before replying.".into());
+                };
+                stdout
+                    .write_all(&response)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                stdout
+                    .write_all(b"\n")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                stdout.flush().await.map_err(|error| error.to_string())?;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn run_listener(app: AppHandle) -> Result<()> {
+    use super::transport;
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::Win32::Foundation::HANDLE;
+
+    let name = transport::pipe_name().map_err(|error| error.to_string())?;
+    let app_executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut first = true;
+    loop {
+        let mut options = ServerOptions::new();
+        options.reject_remote_clients(true).max_instances(16);
+        if first {
+            options.first_pipe_instance(true);
+        }
+        let pipe = match transport::create_server(&options, &name) {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                eprintln!("Local MCP pipe could not be created: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        first = false;
+        pipe.connect().await.map_err(|error| error.to_string())?;
+        let raw = pipe.as_raw_handle();
+        if transport::identify_pipe_client(HANDLE(raw as _), &app_executable).is_err() {
+            continue;
+        }
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = handle_connection(handle, pipe).await {
+                eprintln!("Local MCP pipe connection ended: {error}");
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn handle_connection(
+    app: AppHandle,
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Result<()> {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let (read_half, mut write_half) = tokio::io::split(pipe);
+    let mut reader = BufReader::new(read_half);
+    let frame = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_line_bounded(&mut reader, PAIRING_FRAME_LIMIT),
+    )
+    .await
+    .map_err(|_| "PandaCode pairing timed out.")??
+    .ok_or("Missing PandaCode pairing proof.")?;
+    let hello: PairingHello = serde_json::from_slice(&frame)
+        .map_err(|_| "Invalid PandaCode pairing proof.")?;
+    let client = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|_| "Local MCP store unavailable.")?;
+        super::pairing::store::authenticate(&store.db, &hello.client_id, &hello.credential)
+            .map_err(|_| "Local MCP pairing state unavailable.")?
+            .ok_or("PandaCode did not accept this client pairing.")?
+    };
+    drop(frame);
+    drop(hello);
+    write_half.write_all(PAIRING_ACK).await.map_err(|_| "Pairing failed.")?;
+    write_half.write_all(b"\n").await.map_err(|_| "Pairing failed.")?;
+    write_half.flush().await.map_err(|_| "Pairing failed.")?;
+    let mut protocol = Protocol::new(client, DesktopExecutor { app });
+    loop {
+        let Some(line) = read_line_bounded(&mut reader, super::MAX_TOOL_REQUEST_BYTES).await?
+        else {
+            return Ok(());
+        };
+        let input = std::str::from_utf8(&line).map_err(|_| "MCP request must be UTF-8.")?;
+        if let Some(response) = protocol.handle(input).await {
+            let mut response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+            if response.len() > super::MAX_TOOL_RESULT_BYTES * 2 + 4096 {
+                return Err("MCP response exceeds the configured output limit.".into());
+            }
+            response.push(b'\n');
+            write_half
+                .write_all(&response)
+                .await
+                .map_err(|error| error.to_string())?;
+            write_half
+                .flush()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn read_line_bounded<R>(
+    reader: &mut tokio::io::BufReader<R>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|error| error.to_string())?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err("MCP request ended before its newline delimiter.".into())
+            };
+        }
+        let count = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |position| position + 1);
+        if line.len().saturating_add(count) > limit {
+            return Err("MCP request exceeds the 64 KiB limit.".into());
+        }
+        let has_newline = available.get(count.saturating_sub(1)) == Some(&b'\n');
+        line.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if has_newline {
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(line));
+        }
+    }
+}
+
+struct DesktopExecutor {
+    app: AppHandle,
+}
+
+impl ToolExecutor for DesktopExecutor {
+    fn call<'a>(
+        &'a mut self,
+        client: &'a AuthenticatedClient,
+        name: &'a str,
+        arguments: &'a Value,
+    ) -> ToolCall<'a> {
+        Box::pin(async move {
+            self.call_inner(client, name, arguments)
+                .await
+                .map_err(tool_failure)
+        })
+    }
+}
+
+fn tool_failure(error: String) -> ToolFailure {
+    const CODES: &[&str] = &[
+        "client_not_granted",
+        "capability_required",
+        "app_scope_required",
+        "full_access_denied",
+        "project_not_granted",
+        "project_not_found",
+        "project_conflict",
+        "task_not_owned",
+        "task_not_pending",
+        "task_not_running",
+        "idempotency_conflict",
+        "receipt_pending",
+        "invalid_arguments",
+        "invalid_cursor",
+        "unsupported_tool",
+        "service_disabled",
+        "ui_unavailable",
+        "workspace_busy",
+        "work_limit",
+    ];
+    let (code, message) = CODES
+        .iter()
+        .find_map(|code| {
+            error
+                .strip_prefix(&format!("{code}:"))
+                .map(|message| (*code, message.trim()))
+        })
+        .unwrap_or(("local_mcp_error", error.as_str()));
+    ToolFailure {
+        code: code.into(),
+        message: message.into(),
+        retryable: matches!(code, "receipt_pending" | "ui_unavailable"),
+    }
+}
+
+impl DesktopExecutor {
+    async fn call_inner(
+        &mut self,
+        client: &AuthenticatedClient,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let _admission = admit(client.id())?;
+        {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|_| "Local MCP store unavailable.")?;
+            receipts::require_active_pairing(&store, client.id())?;
+        }
+        match name {
+            "list_projects" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                receipts::authorize(&store, client.id(), "read", None, false)?;
+                let projects = receipts::projects_for_client(&store, client.id())?.into_iter().map(|project| json!({"projectId":project.id,"name":project.name})).collect::<Vec<_>>();
+                Ok(json!({"projects":projects}))
+            }
+            "create_project" => self.create_project(client, args),
+            "register_project" => self.register_project(client, args),
+            "list_tasks" => self.list_tasks(client, args),
+            "create_task" => self.create_task(client, args),
+            "submit_turn" => self.submit_turn(client, args).await,
+            "configure_task" | "get_task_settings" => self.task_settings(client, name, args).await,
+            "get_task_status" => self.get_task_status(client, args),
+            "cancel_task" => self.cancel_task(client, args).await,
+            _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),
+        }
+    }
+
+    fn register_project(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let path_argument = args["path"].as_str().expect("schema requires path");
+        let key = args["idempotency_key"].as_str().expect("schema requires idempotency_key");
+        let hash = receipts::payload_hash(args)?;
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::authorize(&store, client.id(), "manageProjects", None, false)?;
+        let path = existing_project_directory(path_argument)?;
+        match receipts::claim(&store, client.id(), "register_project", key, &hash)? {
+            receipts::ReceiptClaim::Replay(result) => return Ok(result),
+            receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different register_project payload.".into()),
+            receipts::ReceiptClaim::Pending => {
+                if let Some(project) = registered_project_at(&store, &path)? {
+                    let result = project_result(&project, false);
+                    receipts::complete(&store, client.id(), "register_project", key, &result)?;
+                    drop(store);
+                    notify_projects_changed(&self.app);
+                    return Ok(result);
+                }
+                return Err("receipt_pending: this register_project request is still being reconciled; it will not register a second project.".into());
+            }
+            receipts::ReceiptClaim::New => {}
+        }
+        let project = match store.add_project(&path) {
+            Ok(project) => project,
+            Err(error) => {
+                receipts::abandon(&store, client.id(), "register_project", key, &hash)?;
+                return Err(error);
+            }
+        };
+        let result = project_result(&project, false);
+        if let Err(error) = receipts::complete(&store, client.id(), "register_project", key, &result) {
+            return Err(error);
+        }
+        drop(store);
+        notify_projects_changed(&self.app);
+        Ok(result)
+    }
+
+    fn create_project(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let parent_argument = args["parent_path"].as_str().expect("schema requires parent_path");
+        let name = args["name"].as_str().expect("schema requires name");
+        let key = args["idempotency_key"].as_str().expect("schema requires idempotency_key");
+        let hash = receipts::payload_hash(args)?;
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::authorize(&store, client.id(), "manageProjects", None, false)?;
+        let parent = existing_project_directory(parent_argument)?;
+        validate_project_name(name)?;
+        let path = parent.join(name);
+        match receipts::claim(&store, client.id(), "create_project", key, &hash)? {
+            receipts::ReceiptClaim::Replay(result) => return Ok(result),
+            receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different create_project payload.".into()),
+            receipts::ReceiptClaim::Pending => {
+                if let Some(project) = registered_project_at(&store, &path)? {
+                    let result = project_result(&project, true);
+                    receipts::complete(&store, client.id(), "create_project", key, &result)?;
+                    drop(store);
+                    notify_projects_changed(&self.app);
+                    return Ok(result);
+                }
+                if !creation_marker_matches(&path, &hash) {
+                    return Err("receipt_pending: this create_project request is still being reconciled; the existing path will not be adopted or overwritten.".into());
+                }
+            }
+            receipts::ReceiptClaim::New => {
+                if let Some(project) = registered_project_at(&store, &path)? {
+                    let result = project_result(&project, false);
+                    receipts::complete(&store, client.id(), "create_project", key, &result)?;
+                    drop(store);
+                    notify_projects_changed(&self.app);
+                    return Ok(result);
+                }
+                if let Err(error) = std::fs::create_dir(&path) {
+                    receipts::abandon(&store, client.id(), "create_project", key, &hash)?;
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Err("project_conflict: the requested project path already exists and will not be changed.".into());
+                    }
+                    return Err(format!("Could not create the project folder: {error}"));
+                }
+                if let Err(error) = write_creation_marker(&path, &hash) {
+                    let _ = std::fs::remove_dir(&path);
+                    receipts::abandon(&store, client.id(), "create_project", key, &hash)?;
+                    return Err(error);
+                }
+            }
+        }
+        let project = match store.add_project(&path) {
+            Ok(project) => project,
+            Err(error) => {
+                if creation_marker_matches(&path, &hash) {
+                    let _ = std::fs::remove_file(creation_marker(&path));
+                    let _ = std::fs::remove_dir(&path);
+                    receipts::abandon(&store, client.id(), "create_project", key, &hash)?;
+                }
+                return Err(error);
+            }
+        };
+        if creation_marker_matches(&path, &hash) {
+            let _ = std::fs::remove_file(creation_marker(&path));
+        }
+        let result = project_result(&project, true);
+        receipts::complete(&store, client.id(), "create_project", key, &result)?;
+        drop(store);
+        notify_projects_changed(&self.app);
+        Ok(result)
+    }
+
+    fn list_tasks(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let project_id = args["project_id"]
+            .as_str()
+            .ok_or("invalid_arguments: project_id is required.")?;
+        let offset = match args.get("cursor").and_then(Value::as_str) {
+            Some(cursor) if !cursor.is_empty() => cursor.parse::<u32>().map_err(|_| {
+                "invalid_cursor: cursor must be a numeric page offset under 10000.".to_string()
+            })?,
+            _ => 0,
+        };
+        if offset > 10_000 {
+            return Err("invalid_cursor: cursor must be a numeric page offset under 10000.".into());
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .min(100) as u32;
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::authorize(&store, client.id(), "read", Some(project_id), false)?;
+        let mut statement = store.db.prepare("SELECT id,title,status,task_stage,updated_at FROM sessions WHERE project_id=?1 AND archived=0 AND draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY updated_at DESC,id DESC LIMIT ?2 OFFSET ?3")
+            .map_err(|error| error.to_string())?;
+        let rows = statement.query_map(rusqlite::params![project_id, limit as i64 + 1, offset as i64], |row| {
+            Ok(json!({"taskId":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"stage":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?}))
+        }).map_err(|error| error.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|error| error.to_string())?;
+        let mut items = rows;
+        let has_more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        let next_cursor = has_more.then(|| (offset + limit).to_string());
+        Ok(json!({"items":items,"nextCursor":next_cursor}))
+    }
+
+    fn create_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let project_id = args["project_id"]
+            .as_str()
+            .ok_or("invalid_arguments: project_id is required.")?;
+        let provider = args["provider"]
+            .as_str()
+            .ok_or("invalid_arguments: provider is required.")?;
+        let model = args["model"]
+            .as_str()
+            .ok_or("invalid_arguments: model is required.")?;
+        let title = args["title"]
+            .as_str()
+            .ok_or("invalid_arguments: title is required.")?;
+        let description = args["description"].as_str().unwrap_or_default();
+        let mode = args.get("mode").and_then(Value::as_str);
+        let key = args["idempotency_key"]
+            .as_str()
+            .ok_or("invalid_arguments: idempotency_key is required.")?;
+        let hash = receipts::payload_hash(args)?;
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        crate::architect::profiles::create_local_mcp_task(
+            &store,
+            client.id(),
+            project_id,
+            provider,
+            model,
+            mode,
+            title,
+            description,
+            key,
+            &hash,
+        )
+    }
+
+    async fn submit_turn(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let task_id = args["task_id"]
+            .as_str()
+            .ok_or("invalid_arguments: task_id is required.")?
+            .to_owned();
+        let prompt = args["prompt"]
+            .as_str()
+            .ok_or("invalid_arguments: prompt is required.")?
+            .to_owned();
+        let key = args["idempotency_key"]
+            .as_str()
+            .ok_or("invalid_arguments: idempotency_key is required.")?
+            .to_owned();
+        let hash = receipts::payload_hash(args)?;
+        {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            receipts::authorize(&store, client.id(), "submitTurn", None, false)?;
+            let task = receipts::task_for_client(&store, client.id(), &task_id, "submitTurn")?;
+            let claim = receipts::claim(&store, client.id(), "submit_turn", &key, &hash)?;
+            match claim {
+                receipts::ReceiptClaim::Replay(result) => {
+                    if result.get("_mcpTerminalError").is_some() {
+                        return Err("submit_failed: submit_turn could not start the task; retrying this key will not launch another run.".into());
+                    }
+                    return Ok(result);
+                }
+                receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different submit_turn payload.".into()),
+                receipts::ReceiptClaim::Pending => {
+                    let last_user_message: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&task_id], |row| row.get(0)).optional().map_err(|error| error.to_string())?;
+                    if last_user_message.as_deref() == Some(prompt.as_str()) {
+                        let result = json!({"taskId":task_id,"status":task.status,"replayed":true});
+                        receipts::complete(&store, client.id(), "submit_turn", &key, &result)?;
+                        return Ok(result);
+                    }
+                    return Err("receipt_pending: this submit_turn may already have started; it will not start a second run.".into());
+                }
+                receipts::ReceiptClaim::New => {}
+            }
+            if task.archived || task.task_stage != "pending" || !matches!(task.status.as_str(), "idle")
+            {
+                receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
+                return Err("task_not_pending: submit_turn requires an idle pending task.".into());
+            }
+            let message_exists: bool = store
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)",
+                    [&task_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if message_exists {
+                receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
+                return Err(
+                    "task_not_pending: submit_turn requires an idle task with no previous turns."
+                        .into(),
+                );
+            }
+        }
+        let saver_context = match request_ui(
+            &self.app,
+            "token_saver.context",
+            &task_id,
+            None,
+        )
+        .await
+        {
+            Ok(value) => value.as_str().map(str::to_owned).ok_or_else(|| {
+                "ui_unavailable: Token Saver returned an invalid context block.".to_string()
+            }),
+            Err(error) => Err(error),
+        };
+        let saver_context = match saver_context {
+            Ok(context) => context,
+            Err(error) => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|lock_error| lock_error.to_string())?;
+                receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
+                return Err(error);
+            }
+        };
+        let prompt = format!("{prompt}{saver_context}");
+        if let Err(_error) = crate::send_prompt(
+            self.app.clone(),
+            self.app.state::<AppState>(),
+            task_id.clone(),
+            prompt,
+            None,
+        )
+        .await
+        {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            let terminal_error = json!({"_mcpTerminalError":{"code":"submit_failed","message":"submit_turn could not start the task."}});
+            receipts::complete(&store, client.id(), "submit_turn", &key, &terminal_error)?;
+            return Err("submit_failed: submit_turn could not start the task; retrying this key will not launch another run.".into());
+        }
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let status: String = store
+            .db
+            .query_row(
+                "SELECT status FROM sessions WHERE id=?1",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let result = json!({"taskId":task_id,"status":status});
+        receipts::complete(&store, client.id(), "submit_turn", &key, &result)?;
+        Ok(result)
+    }
+
+    fn get_task_status(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let task_id = args["task_id"]
+            .as_str()
+            .ok_or("invalid_arguments: task_id is required.")?;
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::authorize(&store, client.id(), "read", None, false)?;
+        let task = store.session(task_id)?;
+        receipts::authorize(&store, client.id(), "read", Some(&task.project_id), false)?;
+        Ok(
+            json!({"taskId":task.id,"projectId":task.project_id,"title":task.title,"status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at}),
+        )
+    }
+
+    async fn task_settings(
+        &self,
+        client: &AuthenticatedClient,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let task_id = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .ok_or("invalid_arguments: task_id is required.")?;
+        if name == "get_task_settings" {
+            let mut result = {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                receipts::authorize(&store, client.id(), "read", None, false)?;
+                let task = store.session(task_id)?;
+                receipts::authorize(&store, client.id(), "read", Some(&task.project_id), false)?;
+                super::task_settings::execute(&store.db, client.id(), name, args)?
+            };
+            match request_ui(&self.app, "token_saver.get", task_id, None).await {
+                Ok(saver) => apply_token_saver_snapshot(&mut result, saver),
+                Err(error) => set_token_saver_unavailable(&mut result, &error),
+            }
+            return Ok(result);
+        }
+
+        let (owner_setting, core_result) = {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            receipts::authorize(&store, client.id(), "configureTasks", None, false)?;
+            let task = receipts::task_for_client(&store, client.id(), task_id, "configureTasks")?;
+            let (draft, resume_id, has_messages): (bool, Option<String>, bool) = store
+                .db
+                .query_row(
+                    "SELECT draft,resume_id,EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| error.to_string())?;
+            if task.archived
+                || task.task_stage != "pending"
+                || task.status != "idle"
+                || draft
+                || resume_id.is_some()
+                || has_messages
+            {
+                return Err("task_not_pending: configure_task requires an idle pending task.".into());
+            }
+            let owner_settings = ["worktree", "attachments", "token_saver", "team", "council"]
+                .into_iter()
+                .filter(|field| args.get(*field).is_some())
+                .collect::<Vec<_>>();
+            if owner_settings.len() > 1 {
+                return Err("invalid_arguments: configure one native-owned setting group per configure_task call.".into());
+            }
+            let owner_setting = owner_settings.first().copied();
+            let has_core_change = ["provider", "model", "reasoning_effort", "mode", "project_id"]
+                .iter()
+                .any(|field| args.get(*field).is_some());
+            if owner_setting.is_some_and(|field| field != "attachments") && has_core_change {
+                return Err("invalid_arguments: configure core task fields separately from worktree, Token Saver, Team, or Council changes.".into());
+            }
+            if owner_setting == Some("attachments") {
+                return Err("unsupported_tool: attachments are per-turn context; configure_task does not change them.".into());
+            }
+            if matches!(owner_setting, Some("team" | "council")) {
+                receipts::authorize(&store, client.id(), "teams", Some(&task.project_id), false)?;
+            }
+            let mut core_args = args.clone();
+            if let Some(field) = owner_setting {
+                core_args
+                    .as_object_mut()
+                    .expect("validated task settings are an object")
+                    .remove(field);
+            }
+            let result = if owner_setting.is_some() {
+                // Owner-specific paths must not rewrite the native session fields.
+                Value::Null
+            } else {
+                super::task_settings::execute(&store.db, client.id(), name, &core_args)?
+            };
+            (owner_setting, result)
+        };
+        match owner_setting {
+            None => {
+                if ["provider", "model", "reasoning_effort", "mode", "project_id"]
+                    .iter()
+                    .any(|field| args.get(*field).is_some())
+                {
+                    let _ = self.app.emit("sessions-changed", json!({}));
+                }
+                Ok(core_result)
+            }
+            Some("worktree") => {
+                let requested = &args["worktree"];
+                if requested["action"].as_str() != Some("attach") {
+                    return Err("unsupported_tool: configure_task can attach this pending task to a worktree; create a separate native worktree task in PandaCode.".into());
+                }
+                let branch = requested["branch"].as_str().expect("schema requires worktree.branch").to_owned();
+                let base = requested.get("base").and_then(Value::as_str).map(str::to_owned);
+                let existing = requested.get("existing").and_then(Value::as_bool);
+                let task = crate::attach_worktree(
+                    self.app.state::<AppState>(),
+                    task_id.to_owned(),
+                    branch,
+                    base,
+                    existing,
+                )
+                .await?;
+                let _ = self.app.emit("sessions-changed", json!({}));
+                Ok(json!({
+                    "taskId":task_id,
+                    "requested":{"worktree":requested},
+                    "effective":{"worktree":{"path":task.worktree_path,"branch":task.worktree_branch}},
+                    "blocked":[]
+                }))
+            }
+            Some("token_saver") => {
+                let requested = args["token_saver"].clone();
+                let effective = request_ui(
+                    &self.app,
+                    "token_saver.set",
+                    task_id,
+                    Some(requested.clone()),
+                )
+                .await?;
+                Ok(json!({
+                    "taskId":task_id,
+                    "requested":{"tokenSaver":requested},
+                    "effective":{"tokenSaver":effective},
+                    "blocked":[]
+                }))
+            }
+            Some("team") => {
+                let requested = args["team"].clone();
+                let effective = self.configure_team(task_id, &requested).await?;
+                Ok(json!({
+                    "taskId":task_id,
+                    "requested":{"team":requested},
+                    "effective":{"team":effective},
+                    "blocked":[]
+                }))
+            }
+            Some("council") => {
+                let requested = args["council"].clone();
+                let effective = self.configure_council(task_id, &requested).await?;
+                Ok(json!({
+                    "taskId":task_id,
+                    "requested":{"council":requested},
+                    "effective":{"council":effective},
+                    "blocked":[]
+                }))
+            }
+            Some(_) => unreachable!("all owner settings were matched above"),
+        }
+    }
+
+    async fn configure_team(&self, session_id: &str, requested: &Value) -> Result<Value> {
+        let enabled = !requested.is_null()
+            && requested
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+        let (config, architect, profile_id) = if enabled {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            let library = crate::architect::profiles::read(&store)?;
+            let selected_id = requested
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| library.active_profile_id.clone());
+            let setup = if let Some(profile_id) = selected_id.as_deref() {
+                library
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == profile_id)
+                    .map(|profile| profile.setup.clone())
+                    .ok_or_else(|| "invalid_arguments: profile_id is not a saved Team profile.".to_string())?
+            } else {
+                library
+                    .last_setup
+                    .clone()
+                    .ok_or_else(|| "invalid_arguments: enable Team with a saved profile or configure one in PandaCode first.".to_string())?
+            };
+            drop(store);
+            (Some(setup.config), Some(setup.architect), selected_id)
+        } else {
+            (None, None, None)
+        };
+        let snapshot = crate::architect::architect_configure(
+            self.app.clone(),
+            self.app.state::<AppState>(),
+            session_id.to_owned(),
+            config,
+            architect,
+            profile_id,
+        )
+        .await?;
+        serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    }
+
+    async fn configure_council(&self, session_id: &str, requested: &Value) -> Result<Value> {
+        let council = if requested.is_null() {
+            None
+        } else {
+            let current = crate::architect::architect_get(
+                self.app.state::<AppState>(),
+                session_id.to_owned(),
+            )
+            .await?
+            .ok_or_else(|| "task_not_pending: enable Team before configuring Council.".to_string())?;
+            let mut config = current.config.council.unwrap_or_default();
+            if let Some(target) = requested.get("target").and_then(Value::as_f64) {
+                config.target = target;
+            }
+            if let Some(rounds) = requested.get("max_rounds").and_then(Value::as_u64) {
+                config.max_rounds = rounds as usize;
+            }
+            if let Some(reviewers) = requested.get("reviewers").and_then(Value::as_u64) {
+                config.reviewers = reviewers as usize;
+            }
+            Some(config)
+        };
+        let snapshot = crate::architect::architect_set_council(
+            self.app.clone(),
+            self.app.state::<AppState>(),
+            session_id.to_owned(),
+            council,
+        )
+        .await?;
+        serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    }
+
+    async fn cancel_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let task_id = args["task_id"]
+            .as_str()
+            .ok_or("invalid_arguments: task_id is required.")?
+            .to_owned();
+        let key = args["idempotency_key"]
+            .as_str()
+            .ok_or("invalid_arguments: idempotency_key is required.")?
+            .to_owned();
+        let hash = receipts::payload_hash(args)?;
+        {
+            let state = self.app.state::<AppState>();
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            receipts::authorize(&store, client.id(), "cancelTask", None, false)?;
+            let task = receipts::task_for_client(&store, client.id(), &task_id, "cancelTask")?;
+            match receipts::claim(&store, client.id(), "cancel_task", &key, &hash)? {
+                receipts::ReceiptClaim::Replay(result) => return Ok(result),
+                receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different cancel_task payload.".into()),
+                receipts::ReceiptClaim::Pending => {
+                    let stop_requested: bool = store.db.query_row("SELECT stop_requested FROM sessions WHERE id=?1", [&task_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+                    if stop_requested {
+                        let result = json!({"taskId":task_id,"status":"cancelling","replayed":true});
+                        receipts::complete(&store, client.id(), "cancel_task", &key, &result)?;
+                        return Ok(result);
+                    }
+                    return Err("receipt_pending: this cancel_task may already have signalled Stop; it will not signal again.".into());
+                }
+                receipts::ReceiptClaim::New => {}
+            }
+            if !matches!(task.status.as_str(), "running" | "waiting") {
+                receipts::abandon(&store, client.id(), "cancel_task", &key, &hash)?;
+                return Err("task_not_running: cancel_task only stops a running task.".into());
+            }
+        }
+        crate::stop_session_from_local_mcp(
+            self.app.clone(),
+            task_id.clone(),
+            client.id().to_owned(),
+        )
+        .await?;
+        let result = json!({"taskId":task_id,"status":"cancelling"});
+        let state = self.app.state::<AppState>();
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        receipts::complete(&store, client.id(), "cancel_task", &key, &result)?;
+        Ok(result)
+    }
+}
+
+fn apply_token_saver_snapshot(result: &mut Value, saver: Value) {
+    let packs = saver.get("packs").cloned().unwrap_or_else(|| json!([]));
+    let level = saver.get("level").cloned().unwrap_or_else(|| json!("full"));
+    let active_packs = saver
+        .get("activePacks")
+        .cloned()
+        .unwrap_or_else(|| packs.clone());
+    let requested = json!({"packs":packs,"level":level});
+    let effective = json!({"packs":active_packs,"level":level,"source":"webview_token_saver"});
+    if let Some(object) = result.get_mut("requested").and_then(Value::as_object_mut) {
+        object.insert("tokenSaver".into(), requested);
+    }
+    if let Some(object) = result.get_mut("effective").and_then(Value::as_object_mut) {
+        object.insert("tokenSaver".into(), effective);
+    }
+    let unavailable_rtk = saver.get("rtkAvailable") == Some(&Value::Bool(false))
+        && saver
+            .get("packs")
+            .and_then(Value::as_array)
+            .is_some_and(|packs| packs.iter().any(|pack| pack.as_str() == Some("rtk")));
+    if let Some(blocked) = result.get_mut("blocked").and_then(Value::as_array_mut) {
+        blocked.retain(|item| item.get("setting").and_then(Value::as_str) != Some("token_saver"));
+        if unavailable_rtk {
+            blocked.push(json!({
+                "setting":"token_saver",
+                "state":"partially_applied",
+                "reason":"RTK is requested but is not installed; local MCP does not install tools."
+            }));
+        }
+    }
+}
+
+fn set_token_saver_unavailable(result: &mut Value, error: &str) {
+    let unavailable = json!({"state":"unavailable","source":"webview_local_storage"});
+    if let Some(object) = result.get_mut("requested").and_then(Value::as_object_mut) {
+        object.insert("tokenSaver".into(), unavailable.clone());
+    }
+    if let Some(object) = result.get_mut("effective").and_then(Value::as_object_mut) {
+        object.insert("tokenSaver".into(), unavailable);
+    }
+    if let Some(blocked) = result.get_mut("blocked").and_then(Value::as_array_mut) {
+        if let Some(item) = blocked
+            .iter_mut()
+            .find(|item| item.get("setting").and_then(Value::as_str) == Some("token_saver"))
+        {
+            if let Some(object) = item.as_object_mut() {
+                object.insert("reason".into(), json!(error));
+            }
+        }
+    }
+}
+
+fn existing_project_directory(value: &str) -> Result<PathBuf> {
+    if value.len() > 4096 || value.chars().any(char::is_control) {
+        return Err("invalid_arguments: project paths must be under 4096 bytes and contain no control characters.".into());
+    }
+    let supplied = Path::new(value);
+    if !supplied.is_absolute() || value.starts_with("\\\\") || value.starts_with("//") {
+        return Err("invalid_arguments: project paths must be absolute local paths.".into());
+    }
+    let path = supplied.canonicalize().map_err(|_| "project_not_found: the requested project directory does not exist.".to_owned())?;
+    if !path.is_dir() || path.file_name().is_none() {
+        return Err("invalid_arguments: choose an existing directory below a filesystem root.".into());
+    }
+    Ok(path)
+}
+
+fn validate_project_name(name: &str) -> Result<()> {
+    let reserved = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let windows_reserved = matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            reserved.strip_prefix(prefix).is_some_and(|number| {
+                number.len() == 1 && number.as_bytes()[0].is_ascii_digit() && number != "0"
+            })
+        });
+    if name.is_empty()
+        || name.len() > 80
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|character| {
+            character.is_control() || matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        || windows_reserved
+    {
+        return Err("invalid_arguments: name must be a safe single directory name.".into());
+    }
+    Ok(())
+}
+
+fn creation_marker(path: &Path) -> PathBuf {
+    path.join(".pandacode-local-mcp-create")
+}
+
+fn creation_marker_matches(path: &Path, hash: &str) -> bool {
+    std::fs::read_to_string(creation_marker(path)).is_ok_and(|contents| contents == hash)
+}
+
+fn write_creation_marker(path: &Path, hash: &str) -> Result<()> {
+    use std::io::Write;
+    let marker = creation_marker(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .map_err(|error| format!("Could not mark the new project folder for safe retry: {error}"))?;
+    if let Err(error) = file.write_all(hash.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(marker);
+        return Err(format!("Could not mark the new project folder for safe retry: {error}"));
+    }
+    Ok(())
+}
+
+fn registered_project_at(
+    store: &crate::storage::Store,
+    path: &Path,
+) -> Result<Option<crate::storage::Project>> {
+    let wanted = normalized_path(path);
+    Ok(store.projects()?.into_iter().find(|project| {
+        Path::new(&project.path)
+            .canonicalize()
+            .is_ok_and(|registered| normalized_path(&registered) == wanted)
+    }))
+}
+
+fn normalized_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        path.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.into_owned()
+    }
+}
+
+fn project_result(project: &crate::storage::Project, created: bool) -> Value {
+    json!({"projectId":project.id,"name":project.name,"path":project.path,"created":created,"status":"registered"})
+}
+
+fn notify_projects_changed(app: &AppHandle) {
+    crate::skill_manager::projects_changed();
+    let _ = app.emit("local-mcp-projects-changed", ());
+}
+
+#[cfg(test)]
+mod test_support {
+    // Kept empty: the production executor is exercised by the local MCP contract tests.
+}

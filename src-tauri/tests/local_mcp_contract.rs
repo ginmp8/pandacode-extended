@@ -1,0 +1,341 @@
+#[path = "../src/local_mcp.rs"]
+mod local_mcp;
+
+use local_mcp::{
+    decide_receipt, AdmissionError, AdmissionGate, AuthenticatedClient, Protocol, ReceiptDecision,
+    ToolCall, ToolExecutor,
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
+use std::thread;
+use std::time::Duration;
+
+mod storage {
+    pub fn valid_permission_mode(mode: &str) -> bool {
+        matches!(mode, "ask" | "auto" | "review" | "plan" | "full")
+    }
+
+    pub fn now() -> i64 {
+        0
+    }
+}
+
+mod providers {
+    pub fn validate_reasoning_effort(_: &str, _: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ContractExecutor {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ToolExecutor for ContractExecutor {
+    fn call<'a>(
+        &'a mut self,
+        _: &'a AuthenticatedClient,
+        _: &'a str,
+        _: &'a Value,
+    ) -> ToolCall<'a> {
+        let calls = self.calls.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"status":"pending"}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn catalog_only_advertises_project_scoped_operations_with_closed_options() {
+    let client = AuthenticatedClient::from_local_transport(
+        "win:v1:0000000000000000000000000000000000000000000000000000000000000000".into(),
+    )
+    .unwrap();
+    let mut protocol = Protocol::new(client, ContractExecutor::default());
+    let response = protocol
+        .handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .await
+        .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "list_projects",
+            "create_project",
+            "register_project",
+            "list_tasks",
+            "create_task",
+            "submit_turn",
+            "get_task_status",
+            "cancel_task",
+            "configure_task",
+            "get_task_settings"
+        ]
+    );
+    assert!(tools
+        .iter()
+        .all(|tool| tool["inputSchema"]["additionalProperties"] == false));
+    assert!(AuthenticatedClient::from_local_transport("Claude Desktop".into()).is_err());
+    let create = tools
+        .iter()
+        .find(|tool| tool["name"] == "create_task")
+        .unwrap();
+    assert!(!create["inputSchema"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| field == "mode"));
+    assert!(!create["inputSchema"]["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|mode| mode == "full"));
+    assert!(local_mcp::validate_arguments(
+        "register_project",
+        &json!({"path":"C:/outside","idempotency_key":"register-1"})
+    )
+    .is_ok());
+    assert!(local_mcp::validate_arguments(
+        "create_project",
+        &json!({"parent_path":"C:/projects","name":"safe name","idempotency_key":"create-project-1"})
+    )
+    .is_ok());
+    assert!(local_mcp::validate_arguments(
+        "create_task",
+        &json!({
+            "project_id":"project", "provider":"codex", "model":"model", "title":"task",
+            "description":"brief", "idempotency_key":"create-1", "permission_mode":"full"
+        })
+    )
+    .is_err());
+    assert!(local_mcp::validate_arguments(
+        "create_task",
+        &json!({"project_id":"project","provider":"codex","model":"model","title":"task","description":"brief","mode":"full","idempotency_key":"create-2"})
+    )
+    .is_err());
+    assert!(tools.iter().any(|tool| tool["name"] == "configure_task"));
+    assert!(tools.iter().any(|tool| tool["name"] == "get_task_settings"));
+    assert!(local_mcp::validate_arguments(
+        "configure_task",
+        &json!({"task_id":"task-1","provider":"codex","model":"gpt-6","mode":"plan"})
+    )
+    .is_ok());
+    assert!(local_mcp::validate_arguments(
+        "configure_task",
+        &json!({"task_id":"task-1","mode":"full"})
+    )
+    .is_err());
+    assert!(local_mcp::validate_arguments(
+        "configure_task",
+        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp"}})
+    )
+    .is_ok());
+    assert!(local_mcp::validate_arguments(
+        "configure_task",
+        &json!({"task_id":"task-1","worktree":{"action":"new","branch":"feature/mcp"}})
+    )
+    .is_err());
+    assert!(local_mcp::validate_arguments(
+        "configure_task",
+        &json!({"task_id":"task-1","mode":"unavailable"})
+    )
+    .is_err());
+}
+
+#[test]
+fn client_barriers_reject_queued_calls_and_overlapping_updates_do_not_unblock_early() {
+    let gate = AdmissionGate::default();
+    gate.transition(true, || Ok(())).unwrap();
+    let in_flight = gate.admit("host", true).unwrap();
+    let revoke = gate.block_client("host").unwrap();
+    let concurrent_grant_update = gate.block_client("host").unwrap();
+
+    assert!(matches!(
+        gate.admit("host", true),
+        Err(AdmissionError::ClientBlocked)
+    ));
+    drop(in_flight);
+    revoke.wait_for_idle().unwrap();
+    drop(revoke);
+    assert!(matches!(
+        gate.admit("host", true),
+        Err(AdmissionError::ClientBlocked)
+    ));
+
+    concurrent_grant_update.wait_for_idle().unwrap();
+    drop(concurrent_grant_update);
+    let admitted_after_update = gate.admit("host", true).unwrap();
+    drop(admitted_after_update);
+}
+
+#[test]
+fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
+    let gate = Arc::new(AdmissionGate::default());
+    gate.transition(true, || Ok(())).unwrap();
+    let in_flight = gate.admit("host", true).unwrap();
+    let (stop_started_tx, stop_started_rx) = mpsc::channel();
+    let (finish_stop_tx, finish_stop_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
+    let stop_events = events_tx.clone();
+    let disable_gate = Arc::clone(&gate);
+    let disable = thread::spawn(move || {
+        disable_gate
+            .transition(false, || {
+                stop_events.send("stop-started").unwrap();
+                stop_started_tx.send(()).unwrap();
+                finish_stop_rx.recv().unwrap();
+                stop_events.send("stop-finished").unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+
+    gate.wait_for_enabled_for_test(false);
+    assert!(gate.lifecycle_is_locked_for_test());
+    assert!(matches!(
+        gate.admit("host", true),
+        Err(AdmissionError::ServiceDisabled)
+    ));
+    drop(in_flight);
+    stop_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("disable waits for active work before stopping the listener");
+    assert!(gate.lifecycle_is_locked_for_test());
+
+    let (enable_attempt_tx, enable_attempt_rx) = mpsc::channel();
+    let enable_gate = Arc::clone(&gate);
+    let enable_events = events_tx.clone();
+    let enable = thread::spawn(move || {
+        enable_attempt_tx.send(()).unwrap();
+        enable_gate
+            .transition(true, || {
+                enable_events.send("enable-started").unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    enable_attempt_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reenable request started");
+
+    finish_stop_tx.send(()).unwrap();
+    disable.join().unwrap();
+    enable.join().unwrap();
+    assert_eq!(events_rx.recv().unwrap(), "stop-started");
+    assert_eq!(events_rx.recv().unwrap(), "stop-finished");
+    assert_eq!(events_rx.recv().unwrap(), "enable-started");
+    let admitted_after_enable = gate.admit("host", true).unwrap();
+    drop(admitted_after_enable);
+}
+
+#[tokio::test]
+async fn unsupported_project_and_task_options_fail_before_executor_admission() {
+    let client = AuthenticatedClient::from_local_transport(
+        "win:v1:1111111111111111111111111111111111111111111111111111111111111111".into(),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut protocol = Protocol::new(
+        client,
+        ContractExecutor {
+            calls: calls.clone(),
+        },
+    );
+    for (id, name, arguments) in [
+        (
+            1,
+            "register_project",
+            json!({"path":"C:/outside"}),
+        ),
+        (
+            2,
+            "create_task",
+            json!({"project_id":"p","provider":"codex","model":"m","title":"t","description":"d","worktree":true,"idempotency_key":"c1"}),
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let response = protocol.handle(&request.to_string()).await.unwrap();
+        assert_eq!(response["result"]["isError"], true);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn durable_receipt_decision_replays_same_payload_and_conflicts_on_change() {
+    let result = json!({"taskId":"task-1","status":"running"}).to_string();
+    assert_eq!(
+        decide_receipt("same", None).unwrap(),
+        ReceiptDecision::Claim
+    );
+    assert_eq!(
+        decide_receipt("same", Some(("same", "pending", None))).unwrap(),
+        ReceiptDecision::Pending
+    );
+    assert_eq!(
+        decide_receipt("same", Some(("same", "complete", Some(&result)))).unwrap(),
+        ReceiptDecision::Replay(json!({"taskId":"task-1","status":"running"}))
+    );
+    assert_eq!(
+        decide_receipt("changed", Some(("same", "complete", Some(&result)))).unwrap(),
+        ReceiptDecision::Conflict
+    );
+}
+
+#[test]
+fn durable_submit_failure_replays_the_same_terminal_error_for_a_retry() {
+    let failure = json!({"_mcpTerminalError":{"code":"submit_failed","message":"submit_turn could not start the task."}});
+    let encoded = failure.to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            decide_receipt("same", Some(("same", "complete", Some(&encoded)))).unwrap(),
+            ReceiptDecision::Replay(failure.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_protocol_frames_are_rejected_before_tool_calls() {
+    let client = AuthenticatedClient::from_local_transport(
+        "win:v1:2222222222222222222222222222222222222222222222222222222222222222".into(),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut protocol = Protocol::new(
+        client,
+        ContractExecutor {
+            calls: calls.clone(),
+        },
+    );
+    let response = protocol
+        .handle(&"x".repeat(local_mcp::MAX_TOOL_REQUEST_BYTES + 1))
+        .await
+        .unwrap();
+    assert_eq!(response["error"]["code"], -32600);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rejects_non_correlation_ids_before_dispatch_in_native_contract() {
+    let client = AuthenticatedClient::from_local_transport(
+        "win:v1:0000000000000000000000000000000000000000000000000000000000000000".into(),
+    )
+    .unwrap();
+    let executor = ContractExecutor::default();
+    let calls = executor.calls.clone();
+    let mut protocol = Protocol::new(client, executor);
+    let response = protocol
+        .handle(r#"{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#)
+        .await
+        .unwrap();
+    assert_eq!(response["error"]["code"], -32600);
+    assert!(response["id"].is_null());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

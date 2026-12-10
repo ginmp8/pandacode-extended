@@ -161,7 +161,7 @@ pub struct Store {
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
-pub const SCHEMA_VERSION: i64 = 70;
+pub const SCHEMA_VERSION: i64 = 71;
 pub(crate) const COUNCIL_REVIEW_SNAPSHOT_DIRECTORY: &str = "council-review-snapshots";
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
@@ -1093,6 +1093,62 @@ impl Store {
                 crate::bots::discovery::upgrade(&migration)?;
                 migration.execute_batch("PRAGMA user_version=70;")
                     .map_err(|e| e.to_string())?;
+            }
+            if version < 71 {
+                // The live Extended schema is v70; keep all local MCP objects after it.
+                migration.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_clients(
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    granted INTEGER NOT NULL DEFAULT 0 CHECK(granted IN (0,1)),
+                    global_scope INTEGER NOT NULL DEFAULT 0 CHECK(global_scope IN (0,1)),
+                    first_seen INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_client_capabilities(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    capability TEXT NOT NULL CHECK(capability IN ('read','manageProjects','createTasks','configureTasks','submitTurns','cancelTasks','teams','fullAccess')),
+                    PRIMARY KEY(client_id,capability)
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_client_projects(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    PRIMARY KEY(client_id,project_id)
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_tasks(
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS local_mcp_tasks_client ON local_mcp_tasks(client_id,created_at DESC);
+                CREATE TABLE IF NOT EXISTS local_mcp_receipts(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    operation TEXT NOT NULL CHECK(operation IN ('create_project','register_project','create_task','submit_turn','cancel_task')),
+                    receipt_key TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+                    result TEXT CHECK(result IS NULL OR json_valid(result)),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(client_id,operation,receipt_key),
+                    CHECK((state='pending' AND result IS NULL) OR (state='complete' AND result IS NOT NULL))
+                );
+                PRAGMA user_version=71;")
+                    .map_err(|e| e.to_string())?;
+                let has_global_scope: bool = migration
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_mcp_clients') WHERE name='global_scope')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !has_global_scope {
+                    migration
+                        .execute_batch("ALTER TABLE local_mcp_clients ADD COLUMN global_scope INTEGER NOT NULL DEFAULT 0 CHECK(global_scope IN (0,1));")
+                        .map_err(|e| e.to_string())?;
+                }
+                crate::local_mcp::pairing::store::install_schema(&migration)
+                    .map_err(|error| error.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
         }
@@ -2663,6 +2719,34 @@ mod sidebar_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_mcp_pairing_store_roundtrip_after_reopen() {
+        use crate::local_mcp::pairing::store as pairing;
+        let dir = std::env::temp_dir().join(format!("pandacode-pairing-store-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairing.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let mut tx = store.db.transaction().unwrap();
+        let (principal, proof) = pairing::issue(&mut tx, "Fixture client", now()).unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            pairing::authenticate(&store.db, &principal, &proof)
+                .unwrap().unwrap().id(),
+            principal
+        );
+        let mut tx = store.db.transaction().unwrap();
+        assert!(pairing::revoke(&mut tx, &principal).unwrap());
+        tx.commit().unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(pairing::authenticate(&store.db, &principal, &proof)
+            .unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_pr151_work_items_are_archived_with_original_foreign_keys() {

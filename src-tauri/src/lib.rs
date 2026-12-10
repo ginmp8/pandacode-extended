@@ -52,6 +52,7 @@ mod jev_decisions;
 mod local_servers;
 mod local_signing;
 mod message_queue;
+mod local_mcp;
 mod model_health;
 mod model_routing;
 mod moodboards;
@@ -947,6 +948,17 @@ async fn configure_session(
     model: String,
     project_id: Option<String>,
 ) -> Result<Session> {
+    #[cfg(not(test))]
+    {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            project_id.as_deref().unwrap_or(&task.project_id),
+            &task.mode,
+        )?;
+    }
     if project_id.is_none() {
         remote::catalog::check_mirror(&app, &state, &session_id, &provider, &model)?;
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"provider": provider, "model": model})).await?;
@@ -969,6 +981,17 @@ async fn set_reasoning_effort(
     session_id: String,
     reasoning_effort: Option<String>,
 ) -> Result<Session> {
+    #[cfg(not(test))]
+    {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            &task.project_id,
+            &task.mode,
+        )?;
+    }
     remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"effort": reasoning_effort})).await?;
     // Match send/configure's lock order so a send cannot capture the old
     // configuration halfway through a settings change.
@@ -992,6 +1015,17 @@ async fn update_session(
     model: Option<String>,
     mode: Option<String>,
 ) -> Result<()> {
+    #[cfg(not(test))]
+    if model.is_some() || mode.is_some() {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            &task.project_id,
+            mode.as_deref().unwrap_or(&task.mode),
+        )?;
+    }
     // A mirror's permissions are its host's; the local row follows below.
     if let Some(mode) = &mode {
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"mode": mode})).await?;
@@ -1675,6 +1709,8 @@ fn prepare_task_run_in_project(
         return Err("This task is already running in an agent or harness console.".into());
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
+    local_mcp::receipts::authorize_task_start(&store, &session_id, "submitTurn")?;
     let team_maintenance = admission.team.is_none()
         && admission.command.as_ref().is_some_and(PreparedCommand::runs_bare_on_team);
     let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;
@@ -1712,6 +1748,8 @@ fn prepare_task_run_in_project(
     // so a running ordinary task cannot slip between SuperAgent's early busy
     // snapshot and this final project/lease check.
     let running_sessions = agents.keys().cloned().collect::<Vec<_>>();
+    #[cfg(not(test))]
+    local_mcp::receipts::guard_workspace_admission(&store, &session_id, &running_sessions)?;
     superagent::guard_run_admission(&store, &session_id, &running_sessions)?;
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
@@ -3000,12 +3038,64 @@ async fn stop_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<()> {
+    stop_session_inner(app, state, session_id, None).await
+}
+
+pub(crate) async fn stop_session_from_local_mcp(
+    app: tauri::AppHandle,
+    session_id: String,
+    client_id: String,
+) -> Result<()> {
+    stop_session_inner(
+        app.clone(),
+        app.state::<AppState>(),
+        session_id,
+        Some(client_id),
+    )
+    .await
+}
+
+async fn stop_session_inner(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    requester: Option<String>,
+) -> Result<()> {
+    #[cfg(not(test))]
+    if let Some(client_id) = requester.as_deref() {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = local_mcp::receipts::authorize_project_task(
+            &store,
+            client_id,
+            &session_id,
+            "cancelTask",
+            false,
+        )?;
+        if !matches!(task.status.as_str(), "running" | "waiting") {
+            return Err("task_not_running: cancel_task only stops a running task.".into());
+        }
+    }
     if remote::mirror::stop(&app, &state, &session_id).await?.is_some() {
         return Ok(());
     }
     remote::orchestrate::task_stopped(&app, &session_id);
     let is_team = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        #[cfg(not(test))]
+        if let Some(client_id) = requester.as_deref() {
+            let task = local_mcp::receipts::authorize_project_task(
+                &store,
+                client_id,
+                &session_id,
+                "cancelTask",
+                false,
+            )?;
+            if !matches!(task.status.as_str(), "running" | "waiting") {
+                return Err("task_not_running: cancel_task only stops a running task.".into());
+            }
+        }
+        #[cfg(test)]
+        let _ = &requester;
         // Saved before the run hears of it: a quit right after Stop must not leave the
         // task looking interrupted by the restart (which a machine-thread wake resumes).
         store.request_stop(&session_id)?;
@@ -4348,6 +4438,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             api.prevent_exit();
             return;
         }
+        local_mcp::service::stop(app);
         tray::mark_main_exiting();
         let state = app.state::<AppState>();
         if state.shutdown.load(Ordering::SeqCst) == 2 {
@@ -4421,6 +4512,11 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     context
 }
 
+#[cfg(not(test))]
+pub async fn run_local_mcp_stdio() -> std::result::Result<(), String> {
+    local_mcp::service::run_stdio().await
+}
+
 pub fn run() {
     // The npx installer signs the fresh bundle this way, before any window exists.
     if std::env::args().skip(1).any(|arg| arg == "--local-sign") {
@@ -4443,6 +4539,11 @@ pub fn run() {
                 }
             });
             let dir = setup_common(app)?;
+            if feature_controls::get().local_mcp_enabled {
+                if let Err(error) = local_mcp::service::set_enabled(app.handle(), true) {
+                    eprintln!("The local MCP service could not start: {error}");
+                }
+            }
             app.manage(voice::Voice::new(dir.clone()));
             agents_dock::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
             overlay::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
@@ -4566,6 +4667,10 @@ pub fn run() {
                 agent_updates::update_agent,
                 feature_controls::feature_controls_get,
                 feature_controls::feature_controls_set,
+            local_mcp::service::local_mcp_clients_get,
+            local_mcp::service::local_mcp_client_grant,
+            local_mcp::service::local_mcp_client_revoke,
+            local_mcp::service::local_mcp_ui_reply,
                 moodboards::list_moodboards,
                 moodboards::create_moodboard,
                 moodboards::read_moodboard,

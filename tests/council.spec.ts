@@ -4025,22 +4025,54 @@ function installFirstSendTrace() {
   }).observe(document, { subtree: true, childList: true, characterData: true });
 }
 
+async function observeFirstSendToast(page: Page, expected: string): Promise<() => Promise<string>> {
+  let resolveMatch!: (match: { text: string; receivedAt: number }) => void;
+  const match = new Promise<{ text: string; receivedAt: number }>(resolve => { resolveMatch = resolve; });
+  await page.exposeFunction('__recordFirstSendToast', (text: string) => {
+    if (text.includes(expected)) resolveMatch({ text, receivedAt: performance.now() });
+  });
+  await page.addInitScript(expectedToast => {
+    const w = window as any;
+    w.__toasts = [];
+    let signaled = false;
+    const record = (text: string | null) => {
+      w.__toasts.push(text);
+      if (!signaled && text?.includes(expectedToast)) {
+        signaled = true;
+        void w.__recordFirstSendToast(text).catch(() => undefined);
+      }
+    };
+    new MutationObserver(records => { for (const recordItem of records) for (const node of recordItem.addedNodes) if (node instanceof HTMLElement && node.matches('.toast, .toast *')) record(node.textContent); })
+      .observe(document, { subtree: true, childList: true, characterData: true });
+    // A reused toast changes its text in place: read it on any change too.
+    new MutationObserver(() => { const text = document.querySelector('.toast')?.textContent; if (text) record(text); }).observe(document, { subtree: true, childList: true, characterData: true });
+  }, expected);
+  return async () => {
+    // Preserve the original five-second assertion budget after Enter. A
+    // matching toast seen before the wait still counts, as in the old buffer.
+    const deadline = performance.now() + 5000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const observed = await Promise.race([match, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), 5000);
+      })]);
+      return observed && observed.receivedAt <= deadline ? observed.text : '';
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+}
+
 test('a failed first-send enable is shown, and the message still goes', async ({ page }) => {
   page.on('console', message => { if (message.text().startsWith('[council-first-send] ')) console.log(message.text()); });
   await page.addInitScript(installFirstSendTrace);
-  // Every toast shown is recorded, so a toast that auto-hides or is replaced still counts: no timing.
-  await page.addInitScript(() => {
-    (window as any).__toasts = [];
-    new MutationObserver(records => { for (const record of records) for (const node of record.addedNodes) if (node instanceof HTMLElement && node.matches('.toast, .toast *')) (window as any).__toasts.push(node.textContent); })
-      .observe(document, { subtree: true, childList: true, characterData: true });
-    // A reused toast changes its text in place: read it on any change too.
-    new MutationObserver(() => { const text = document.querySelector('.toast')?.textContent; if (text) (window as any).__toasts.push(text); }).observe(document, { subtree: true, childList: true, characterData: true });
-  });
+  const expectedToast = 'Council did not turn on: Council is unavailable.';
+  const waitForToast = await observeFirstSendToast(page, expectedToast);
   await open(page, '/', { architect_set_council: 'Council is unavailable.' });
   await newThreadsOn(page);
   await page.getByRole('textbox', { name: 'Message your coding agent' }).fill('Add a search box');
   await page.getByRole('textbox', { name: 'Message your coding agent' }).press('Enter');
-  await expect.poll(() => page.evaluate(() => (window as any).__toasts.join('\n'))).toContain('Council did not turn on: Council is unavailable.');
+  expect(await waitForToast()).toContain(expectedToast);
   await expect.poll(() => page.evaluate(() => (window as any).__councilStarts ?? [])).toEqual(['Add a search box']);
 });
 

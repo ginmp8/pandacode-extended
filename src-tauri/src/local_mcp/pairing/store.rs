@@ -4,18 +4,40 @@
 use super::{is_lower_hex, AuthenticatedClient, Pairing, ID_PREFIX};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-/// Run exactly once in the caller's versioned migration transaction, after the
-/// clients table exists. A conflicting table is an error, not a valid upgrade.
-pub fn install_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE local_mcp_pairings(
+const PAIRING_SCHEMA: &str = "CREATE TABLE local_mcp_pairings(
             client_id TEXT PRIMARY KEY NOT NULL
                 REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
             verifier BLOB NOT NULL
                 CHECK(typeof(verifier)='blob' AND length(verifier)=32),
             revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
-        );",
-    )
+        );";
+
+/// Run in the caller's versioned migration after the clients table exists.
+/// Replaying the same definition keeps existing pairings and their receipts.
+pub fn install_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let existing = tx.query_row(
+        "SELECT type, sql FROM main.sqlite_schema WHERE name='local_mcp_pairings' COLLATE NOCASE",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+
+    match existing {
+        None => tx.execute_batch(PAIRING_SCHEMA),
+        Some((kind, Some(definition)))
+            if kind == "table"
+                && definition.split_ascii_whitespace().eq(PAIRING_SCHEMA
+                    .trim_end_matches(';')
+                    .split_ascii_whitespace()) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+            Some(
+                "The existing local MCP pairing table is incompatible with this migration.".into(),
+            ),
+        )),
+    }
 }
 
 /// The caller must commit before returning the credential to the paired client.

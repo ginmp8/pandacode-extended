@@ -195,3 +195,55 @@ fn failed_verifier_insert_does_not_leave_a_half_enrolled_client() {
         0
     );
 }
+
+#[test]
+fn migration_replay_keeps_existing_pairings_revocation_and_receipts() {
+    let mut db = Connection::open_in_memory().unwrap();
+    previous_schema(&db);
+    let mut tx = db.transaction().unwrap();
+    install_schema(&tx).unwrap();
+    let (active, active_proof) = issue(&mut tx, "Active", 10).unwrap();
+    let (revoked, revoked_proof) = issue(&mut tx, "Revoked", 10).unwrap();
+    assert!(revoke(&mut tx, &revoked).unwrap());
+    put_receipt(&tx, &active, "active-task");
+    put_receipt(&tx, &revoked, "revoked-task");
+    tx.commit().unwrap();
+
+    let tx = db.transaction().unwrap();
+    install_schema(&tx).expect("migration replay should keep the canonical table");
+    tx.commit().unwrap();
+    assert_eq!(
+        authenticate(&db, &active, &active_proof)
+            .unwrap()
+            .unwrap()
+            .id(),
+        active
+    );
+    assert!(authenticate(&db, &revoked, &revoked_proof)
+        .unwrap()
+        .is_none());
+    assert_eq!(receipt(&db, &active).as_deref(), Some("active-task"));
+    assert_eq!(receipt(&db, &revoked).as_deref(), Some("revoked-task"));
+}
+
+#[test]
+fn matching_columns_without_constraints_are_not_an_installed_pairing_schema() {
+    let mut db = Connection::open_in_memory().unwrap();
+    previous_schema(&db);
+    db.execute_batch(
+        "CREATE TABLE local_mcp_pairings (
+        client_id TEXT PRIMARY KEY NOT NULL, verifier BLOB NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+    );",
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    assert!(install_schema(&tx).is_err());
+    tx.rollback().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM local_mcp_pairings", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

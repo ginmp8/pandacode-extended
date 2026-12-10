@@ -2740,8 +2740,14 @@ mod tests {
         let mut tx = store.db.transaction().unwrap();
         assert!(pairing::revoke(&mut tx, &principal).unwrap());
         tx.commit().unwrap();
+        // Exercise the historical replay path without changing the existing table.
+        store.db.pragma_update(None, "user_version", 70).unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
         assert!(pairing::authenticate(&store.db, &principal, &proof)
             .unwrap().is_none());
         drop(store);

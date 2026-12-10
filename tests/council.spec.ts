@@ -1342,6 +1342,78 @@ test('Council inspector correlates every receipted child wave with its projected
   }
 });
 
+test('Council inspector rejects child waves outside the configured native strategy', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const receipt = {
+      rootCycleId: 'session-1:1000', childSessionId: 'child-task', botId: 'security-child',
+      objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+      childConfigSha256: 'c'.repeat(64), lowestScore: 9.6, leafWorkerIds: ['first-a', 'first-b'],
+    };
+    const second = { ...receipt, leafWorkerIds: ['fresh-a', 'fresh-b'] };
+    const leaf = (workerId: string, round: number) => ({
+      workerId, round, name: workerId, lens: 'Security', reviewerSource: 'automatic',
+      status: 'completed', score: 9.6, provider: 'codex', model: 'native-reviewer', attempt: 1,
+    });
+    const first = receipt.leafWorkerIds.map(id => leaf(id, 1));
+    const fresh = second.leafWorkerIds.map(id => leaf(id, 2));
+    const child = {
+      rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId, botId: receipt.botId,
+      requiredLeafReviewers: 2, status: 'parent_composite_ready_root_pending', verifiedChildReceipt: receipt,
+      authenticatedParentSeat: {
+        rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId,
+        childSessionId: receipt.childSessionId, botId: receipt.botId, parentWorkerId: 'composite-security',
+        objectiveSha256: receipt.objectiveSha256, policySha256: receipt.policySha256,
+        childReceiptSha256: 'd'.repeat(64), lowestScore: receipt.lowestScore,
+      },
+    };
+    const s2 = { ...child, status: 'child_escalation_evidence_ready_root_pending',
+      verifiedEscalationReceipt: second, leafAttempts: [...first, ...fresh] };
+    const s3 = { ...child, status: 'child_challenge_evidence_ready_root_pending',
+      verifiedChallengeReceipt: { rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId,
+        botId: receipt.botId, phaseOneReceiptSha256: 'e'.repeat(64), phaseTwo: second },
+      leafAttempts: [...first, ...fresh] };
+    const cases = [
+      ['parallel valid', 'parallel', { ...child, leafAttempts: first }, true, false, false],
+      ['parallel absent legacy roster', 'parallel', child, true, false, false],
+      ['parallel empty legacy roster', 'parallel', { ...child, leafAttempts: [] }, true, false, false],
+      ['parallel unexpected second wave', 'parallel', { ...child, leafAttempts: [...first, fresh[0]] }, false, true, false],
+      ['parallel unsupported third round', 'parallel', { ...child, leafAttempts: [...first, leaf('extra', 3)] }, false, true, false],
+      ['parallel foreign strategy receipt', 'parallel', s2, false, true, false],
+      ['escalated valid fresh wave', 'escalated', s2, true, false, false],
+      ['escalated clean first wave', 'escalated', { ...child, leafAttempts: first }, true, false, false],
+      ['escalated actual second wave pending', 'escalated', { ...child, leafAttempts: [...first, fresh[0]] }, false, false, true],
+      ['escalated unsupported third round', 'escalated', { ...s2, leafAttempts: [...first, ...fresh, leaf('extra', 3)] }, false, true, false],
+      ['escalated foreign strategy receipt', 'escalated', s3, false, true, true],
+      ['adversarial valid two waves', 'two_phase', s3, true, false, false],
+      ['adversarial unsupported third round', 'two_phase', { ...s3, leafAttempts: [...first, ...fresh, leaf('extra', 3)] }, false, true, false],
+      ['adversarial foreign escalation receipt', 'two_phase', { ...s3, verifiedEscalationReceipt: second }, false, true, false],
+      ['triggered failed first wave valid', 'escalated', { ...s2, verifiedChildReceipt: null, automaticEscalationTriggers: ['below_target'] }, true, false, false],
+    ] as const;
+    return cases.map(([name, strategy, child, expected, expectedConflict, expectedPending]) => {
+      const round = strategy === 'parallel' ? 1 : 2;
+      const html = councilInspectionHtml({ sessionId: 'session-1', mode: 'm4', strategy,
+        forceEscalation: false, cycleStartedAt: 1000, teamRevision: 22,
+        status: { state: 'passed', round, lowest: 9.6, target: 9, stale: false },
+        verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: receipt.rootCycleId,
+          teamRevision: 22, round, lowest: 9.6 }, criteria: [], attempts: [], reservedChildren: [child],
+      } as any);
+      return { name, expected, expectedConflict, expectedPending, verified: html.includes('Verified native pass'),
+        completion: html.includes('council-verified-completion'),
+        conflict: html.includes('Conflicting child receipts in this inspection'),
+        pending: html.includes('Required child phase receipts are pending in this inspection') };
+    });
+  });
+  expect(results).toHaveLength(15);
+  for (const result of results) {
+    expect(result.verified, result.name).toBe(result.expected);
+    expect(result.completion, result.name).toBe(result.expected);
+    expect(result.conflict, result.name).toBe(result.expectedConflict);
+    expect(result.pending, result.name).toBe(result.expectedPending);
+  }
+});
+
 test('Council inspector rejects unreceipted S2 first-wave identities reused across the hierarchy', async ({ page }) => {
   await open(page, '/?council');
   const results = await page.evaluate(async () => {

@@ -100,6 +100,11 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       ? projectedAttempts.filter(attempt => attempt?.round === 1).map(attempt => attempt.workerId) : [];
     const secondWaveIds = Array.isArray(projectedAttempts)
       ? projectedAttempts.filter(attempt => attempt?.round === 2).map(attempt => attempt.workerId) : [];
+    // A projected roster may contain only waves supported by this strategy.
+    // Do not silently ignore additional attempts outside the receipted waves.
+    const unexpectedProjectedWave = Array.isArray(projectedAttempts) && (
+      firstWaveIds.length + secondWaveIds.length !== projectedAttempts.length
+      || (inspection.strategy === 'parallel' && secondWaveIds.length > 0));
     // Native projections omit empty leaf rosters; retain legacy receipt-only
     // displays, but never certify a receipt that contradicts a supplied roster.
     const projectedWaveMatches = (waveIds: string[], receiptIds: string[]): boolean =>
@@ -194,7 +199,12 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     // A triggered S2 first wave has no passing receipt, but its supplied
     // native identities still belong to the same global reviewer namespace.
     const unreceiptedFirstWaveIds = escalationCorrelated && triggeredWithoutPassingFirst ? firstWaveIds : [];
+    const unexpectedStrategyReceipt = (inspection.strategy === 'parallel'
+      && (escalationReceipt != null || challengeReceipt != null))
+      || (inspection.strategy === 'escalated' && challengeReceipt != null)
+      || (inspection.strategy === 'two_phase' && escalationReceipt != null);
     return { child, receipt, ids, correlated, escalationReceipt, freshIds, unreceiptedFirstWaveIds,
+      unexpectedProjectedWave, unexpectedStrategyReceipt, hasSecondWave: secondWaveIds.length > 0,
       escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
       composite, compositeCorrelated };
   });
@@ -225,7 +235,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     }
   }
   const conflictingChildEvidence = duplicateParentSeat || duplicateLeafSeat || childEvidence.some(evidence =>
-    (evidence.receipt != null && !evidence.correlated)
+    evidence.unexpectedProjectedWave || evidence.unexpectedStrategyReceipt
+    || (evidence.receipt != null && !evidence.correlated)
     || (evidence.escalationReceipt != null && !evidence.escalationCorrelated)
     || (evidence.challengeReceipt != null && !evidence.challengeCorrelated)
     || (evidence.composite != null && !evidence.compositeCorrelated));
@@ -241,7 +252,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     if (inspection.strategy === 'two_phase') return evidence.receipt == null || evidence.challengeReceipt == null;
     if (inspection.strategy !== 'escalated') return evidence.receipt == null;
     const child = evidence.child;
-    const needsSecondWave = inspection.forceEscalation === true
+    const needsSecondWave = evidence.hasSecondWave || inspection.forceEscalation === true
       || (child.automaticEscalationTriggers ?? []).length > 0
       || child.status === 'child_escalation_required'
       || child.status === 'child_escalation_reviewing'

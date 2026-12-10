@@ -6,6 +6,8 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
+#[path = "local_mcp/authorization.rs"]
+mod authorization;
 #[path = "local_mcp/pairing.rs"]
 pub mod pairing;
 

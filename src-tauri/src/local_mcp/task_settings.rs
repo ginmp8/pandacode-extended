@@ -359,62 +359,7 @@ fn authorize(
     project_id: &str,
     require_full: bool,
 ) -> Result<()> {
-    let grant = db
-        .query_row(
-            "SELECT granted,global_scope FROM local_mcp_clients WHERE id=?1",
-            [client_id],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?
-        .unwrap_or((false, false));
-    if !grant.0 {
-        return Err(
-            "client_not_granted: this Windows host client needs an owner grant in PandaCode."
-                .into(),
-        );
-    }
-
-    if require_full {
-        return Err("full_access_denied: Full Access tasks are not available through local MCP; choose a native approval mode.".into());
-    }
-    let allowed: bool = if capability == "read" {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_mcp_client_capabilities WHERE client_id=?1 AND capability<>'fullAccess')",
-            [client_id],
-            |row| row.get(0),
-        )
-    } else {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM local_mcp_client_capabilities WHERE client_id=?1 AND capability=?2)",
-            params![client_id, capability],
-            |row| row.get(0),
-        )
-    }
-    .map_err(|error| error.to_string())?;
-    if !allowed {
-        return Err(format!(
-            "capability_required: grant {capability} to this Windows host client."
-        ));
-    }
-
-    let project_allowed: bool = if grant.1 {
-        true
-    } else {
-        db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_mcp_client_projects WHERE client_id=?1 AND project_id=?2)",
-                params![client_id, project_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?
-    };
-    if !project_allowed {
-        return Err(
-            "project_not_granted: this legacy grant is limited to its saved project scope; review and save an app-wide grant to widen access.".into(),
-        );
-    }
-    Ok(())
+    super::authorization::authorize(db, client_id, capability, Some(project_id), require_full)
 }
 
 fn owns_task(db: &Connection, client_id: &str, task_id: &str) -> Result<()> {
@@ -751,6 +696,49 @@ fn has_team_snapshot(db: &Connection, task_id: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_or_legacy_pairings_cannot_use_stored_task_settings_grants() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE local_mcp_clients (
+                id TEXT PRIMARY KEY, display_name TEXT NOT NULL, granted INTEGER NOT NULL,
+                global_scope INTEGER NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL
+             );
+             CREATE TABLE local_mcp_client_capabilities (client_id TEXT, capability TEXT);
+             CREATE TABLE local_mcp_client_projects (client_id TEXT, project_id TEXT);
+             INSERT INTO local_mcp_clients VALUES ('legacy-adapter', 'Legacy', 1, 1, 0, 0);
+             INSERT INTO local_mcp_client_capabilities VALUES ('legacy-adapter', 'configureTasks');",
+        )
+        .unwrap();
+        let migration = db.transaction().unwrap();
+        super::super::pairing::store::install_schema(&migration).unwrap();
+        migration.commit().unwrap();
+
+        assert!(authorize(&db, "legacy-adapter", "configureTasks", "project-a", false)
+            .is_err_and(|error| error.starts_with("client_not_granted:")));
+        let (paired, _) =
+            super::super::pairing::store::issue_pending(&mut db, "Fixture", 1).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1 WHERE id=?1", [&paired]).unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_client_capabilities VALUES (?1, 'configureTasks')",
+            [&paired],
+        ).unwrap();
+        db.execute("INSERT INTO local_mcp_client_projects VALUES (?1, 'project-a')", [&paired])
+            .unwrap();
+
+        assert!(authorize(&db, &paired, "configureTasks", "project-a", false).is_ok());
+        assert!(authorize(&db, &paired, "configureTasks", "project-b", false)
+            .is_err_and(|error| error.starts_with("project_not_granted:")));
+        assert!(authorize(&db, &paired, "configureTasks", "project-a", true)
+            .is_err_and(|error| error.starts_with("full_access_denied:")));
+
+        // A replaced or revoked verifier cannot borrow an otherwise intact grant.
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&paired])
+            .unwrap();
+        assert!(authorize(&db, &paired, "configureTasks", "project-a", false)
+            .is_err_and(|error| error.starts_with("client_not_granted:")));
+    }
 
     #[test]
     fn task_settings_catalog_is_strict_and_exposes_both_tools() {

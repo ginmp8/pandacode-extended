@@ -7,6 +7,7 @@
 use super::AuthenticatedClient;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+#[cfg(any(target_os = "windows", test))]
 use uuid::Uuid;
 
 #[path = "pairing/store.rs"]
@@ -25,6 +26,7 @@ pub struct Pairing {
 impl Pairing {
     /// Issue an independent credential for one client. Deliver the credential
     /// once through the trusted pairing flow; do not log it.
+    #[cfg(any(target_os = "windows", test))]
     pub fn issue() -> (Self, String) {
         let id = format!("{ID_PREFIX}{}", Uuid::new_v4().simple());
         // Two independent v4 UUIDs supply 244 random bits. They are not derived
@@ -53,18 +55,22 @@ impl Pairing {
         })
     }
 
+    #[cfg(any(target_os = "windows", test))]
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    #[cfg(any(target_os = "windows", test))]
     pub fn verifier(&self) -> [u8; 32] {
         self.verifier
     }
 
+    #[cfg(test)]
     pub fn is_revoked(&self) -> bool {
         self.revoked
     }
 
+    #[cfg(test)]
     pub fn revoke(&mut self) {
         self.revoked = true;
     }

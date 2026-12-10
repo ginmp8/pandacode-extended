@@ -42,7 +42,8 @@ pub fn install_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
 /// The caller must commit before returning the credential to the paired client.
 /// This creates a pending client and does not copy any prior grant or receipt.
-pub fn issue(
+#[cfg(any(target_os = "windows", test))]
+fn issue(
     tx: &mut Transaction<'_>,
     display_name: &str,
     now: i64,
@@ -70,6 +71,19 @@ pub fn issue(
     .map_err(|error| error.to_string())?;
     pair.commit().map_err(|error| error.to_string())?;
     Ok((pairing.id().to_owned(), proof))
+}
+
+/// Issue and commit before releasing the newly generated proof to desktop Settings.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn issue_pending(
+    db: &mut Connection,
+    display_name: &str,
+    now: i64,
+) -> Result<(String, String), String> {
+    let mut transaction = db.transaction().map_err(|_| "Could not start MCP enrollment.")?;
+    let pairing = issue(&mut transaction, display_name, now)?;
+    transaction.commit().map_err(|_| "Could not commit MCP enrollment.")?;
+    Ok(pairing)
 }
 
 /// Construct a principal from a current record and proof, not from the requested ID.

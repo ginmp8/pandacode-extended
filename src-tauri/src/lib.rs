@@ -53,6 +53,7 @@ mod local_servers;
 mod local_signing;
 mod message_queue;
 mod local_mcp;
+mod local_mcp_enrollment;
 mod model_health;
 mod model_routing;
 mod moodboards;
@@ -4528,6 +4529,7 @@ pub fn run() {
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(local_mcp_enrollment::init())
         // Updates come only from GitHub Releases, verified against the public key in tauri.conf.json.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())

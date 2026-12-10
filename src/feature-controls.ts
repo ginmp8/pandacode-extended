@@ -1,8 +1,10 @@
-import { call } from './bridge';
+import { call, preview } from './bridge';
 
-type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused';
+type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused' | 'localMcpEnabled';
 type Flags = Record<Flag, boolean>;
 type DirectRoutes = { directRoutes: boolean };
+type PendingPairing = { clientId: string; credential: string };
+const ENROLLMENT = 'plugin:local-mcp-enrollment|issue_pairing';
 
 const CONTROLS: { id: Flag; title: string; detail: string }[] = [
   { id: 'agentUpdateChecks', title: 'Check agent updates automatically', detail: 'Off: check installed agents only when you click Check updates. Installation remains manual.' },
@@ -18,6 +20,8 @@ export function mountFeatureControls(host: HTMLElement): () => void {
   let direct: boolean | null = null;
   let pending = false;
   let error = '';
+  let pairing: PendingPairing | null = null;
+  const desktopWindows = !preview && /Windows/i.test(navigator.userAgent);
 
   const render = (focus = ''): void => {
     if (disposed) return;
@@ -25,6 +29,11 @@ export function mountFeatureControls(host: HTMLElement): () => void {
     const group = document.createElement('div');
     group.className = 'settings-group';
     const items = [...CONTROLS, { id: 'directRoutes' as const, title: 'Use direct LAN / Tailscale routes', detail: 'When Connect is enabled, allow authenticated direct connections. Off uses the relay only.' }];
+    if (desktopWindows) items.push({
+      id: 'localMcpEnabled',
+      title: 'Allow local desktop MCP clients',
+      detail: 'Off by default. This starts a local Windows service; it does not grant clients access to your projects or tasks.',
+    });
     for (const item of items) {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -48,6 +57,63 @@ export function mountFeatureControls(host: HTMLElement): () => void {
         input.disabled = flags === null || pending;
       }
       row.append(summary, input);
+      group.append(row);
+    }
+    if (desktopWindows && flags?.localMcpEnabled) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      if (pairing) {
+        const fields = document.createElement('div');
+        const notice = document.createElement('p');
+        notice.textContent = 'This credential is displayed once. Configure it privately in your MCP client. The client has no permissions yet.';
+        fields.append(notice);
+        for (const [label, value] of [['Client ID', pairing.clientId], ['Pairing credential', pairing.credential]]) {
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.readOnly = true;
+          input.autocomplete = 'off';
+          input.spellcheck = false;
+          input.setAttribute('aria-label', label);
+          input.value = value;
+          fields.append(input);
+        }
+        const done = document.createElement('button');
+        done.type = 'button';
+        done.textContent = 'Hide pairing details';
+        done.addEventListener('click', () => { pairing = null; render(); }, { once: true });
+        row.append(fields, done);
+      } else {
+        const form = document.createElement('form');
+        const name = document.createElement('input');
+        name.type = 'text';
+        name.required = true;
+        name.maxLength = 80;
+        name.placeholder = 'Client name';
+        name.setAttribute('aria-label', 'MCP client name');
+        const issue = document.createElement('button');
+        issue.type = 'submit';
+        issue.textContent = 'Create pairing credential';
+        issue.disabled = pending;
+        form.append(name, issue);
+        form.addEventListener('submit', async event => {
+          event.preventDefault();
+          if (disposed || pending || !flags?.localMcpEnabled) return;
+          pending = true;
+          error = '';
+          const displayName = name.value.trim();
+          render();
+          try {
+            const result = await call<PendingPairing>(ENROLLMENT, { displayName });
+            if (!disposed && flags?.localMcpEnabled) pairing = result;
+          } catch {
+            error = 'Could not create a pairing credential. Enter a client name and check that local MCP is enabled.';
+          } finally {
+            pending = false;
+            render();
+          }
+        });
+        row.append(form);
+      }
       group.append(row);
     }
     if (error) {
@@ -82,6 +148,7 @@ export function mountFeatureControls(host: HTMLElement): () => void {
     pending = true;
     error = '';
     const enabled = input.checked;
+    if (id === 'localMcpEnabled') pairing = null;
     render();
     try {
       if (route) {
@@ -100,5 +167,5 @@ export function mountFeatureControls(host: HTMLElement): () => void {
   host.addEventListener('change', change);
   render();
   void reload();
-  return () => { disposed = true; host.removeEventListener('change', change); host.replaceChildren(); };
+  return () => { disposed = true; pairing = null; host.removeEventListener('change', change); host.replaceChildren(); };
 }

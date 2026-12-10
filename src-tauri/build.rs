@@ -15,7 +15,11 @@ fn main() {
 
     panda_onnx();
     link_compiler_rt();
-    tauri_build::build()
+    let attributes = tauri_build::Attributes::new().plugin(
+        "local-mcp-enrollment",
+        tauri_build::InlinedPlugin::new().commands(&["issue_pairing"]),
+    );
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }
 
 /// `cfg(panda_onnx)`: targets that link Panda Router's ONNX profiler; the same predicate gates `ort` and

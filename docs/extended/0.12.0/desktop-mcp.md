@@ -13,6 +13,10 @@ This branch recovers the Windows desktop candidate on top of Extended developmen
 
 The typed contract covers project listing/registration and creation, task listing, creation, configuration, status, submission and cancellation. Tool-specific authorization and native approval still apply. The old host fingerprint is retained only as transport provenance and test coverage. There is deliberately no automatic enrollment, grant promotion or direct arbitrary shell tool.
 
-There is no owner enrollment surface in this draft. A real MCP client cannot obtain a new credential from it yet. Full Access remains denied, native Token Saver Ultra is not proven, and no package or Rook-to-Windows launch is claimed. See issue #180 and PR #182 for the full acceptance criteria.
+## Pairing in Windows Settings
 
-Before enabling the runtime on a real profile, implement the trusted enrollment surface and verify separate grants, resume/replacement workers, revocation, effective coordinator/worker settings, actual harness start and stable idempotency receipts on the same Windows build.
+In the native main window, open Settings → Feature controls. Turn on **Allow local desktop MCP clients**, enter a distinct client name and choose **Create pairing credential**. Enabling the listener is optional and separate from any grant. The desktop displays the client ID and credential once; configure them privately in the approved client's secret configuration. Do not copy them into task prompts, command history or logs. Hiding the details or leaving Settings clears the display; the desktop never reads the credential back from the database.
+
+The new pairing is pending and has zero capabilities. Enrollment is unavailable in preview/browser and is not a public MCP tool. This draft does not provide complete owner grant management from Settings. Full Access remains denied, native Token Saver Ultra is not proven, and no package or Rook-to-Windows launch is claimed. See issue #180 and PR #182 for the full acceptance criteria.
+
+Before enabling on a real profile, validate the packaged Windows Settings and two-client transport, separate grants, resume/replacement workers, revocation, effective coordinator/worker settings, actual harness start and stable idempotency receipts.

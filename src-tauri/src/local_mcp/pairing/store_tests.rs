@@ -53,6 +53,31 @@ impl Drop for ScratchDb {
 }
 
 #[test]
+fn settings_enrollment_returns_only_a_committed_ungranted_identity() {
+    let mut db = Connection::open_in_memory().unwrap();
+    previous_schema(&db);
+    let tx = db.transaction().unwrap();
+    install_schema(&tx).unwrap();
+    tx.commit().unwrap();
+    assert!(issue_pending(&mut db, " ", 10).is_err());
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM local_mcp_pairings", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+
+    let (id, proof) = issue_pending(&mut db, " Dedicated client ", 10).unwrap();
+    let row: (String, bool, bool, Vec<u8>) = db.query_row(
+        "SELECT c.display_name, c.granted, c.global_scope, p.verifier
+         FROM local_mcp_clients c JOIN local_mcp_pairings p ON p.client_id = c.id WHERE c.id=?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!(row.0, "Dedicated client");
+    assert!(!row.1 && !row.2);
+    assert_eq!(row.3.len(), 32);
+    assert_ne!(row.3.as_slice(), proof.as_bytes());
+    assert_eq!(authenticate(&db, &id, &proof).unwrap().unwrap().id(), id);
+}
+
+#[test]
 fn pairings_and_receipt_namespaces_survive_reopening_sqlite() {
     let file = ScratchDb::new();
     let mut db = Connection::open(&file.0).unwrap();

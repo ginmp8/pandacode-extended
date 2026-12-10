@@ -1249,3 +1249,65 @@ fn incomplete_or_colliding_unified_markers_are_rejected_before_wal() {
     db.execute_batch("CREATE TABLE sa_tickets(id TEXT); CREATE TABLE sa_team_version_notes(id TEXT);").unwrap();
     require_reconciled_superagent_lineage(&db).unwrap();
 }
+
+#[test]
+fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
+    let cases = [
+        (44_i64, "CREATE TABLE sa_worker_write_grants(id TEXT);"),
+        (45, "CREATE VIEW SA_WORKER_WRITE_RECEIPTS AS SELECT 1 AS id;"),
+        (46, "CREATE TABLE sa_effect_grants(id TEXT);"),
+        (47, "ALTER TABLE sa_effect_receipts ADD COLUMN uncertainty_reason TEXT;"),
+        (47, "ALTER TABLE sa_effect_receipts ADD COLUMN readback_state TEXT;"),
+        (47, "ALTER TABLE sa_effect_receipts ADD COLUMN remote_comment_id TEXT;"),
+        (47, "ALTER TABLE sa_effect_receipts ADD COLUMN remote_comment_url TEXT;"),
+        (47, "ALTER TABLE sa_effect_receipts ADD COLUMN remote_author_login TEXT;"),
+        (49, "CREATE TABLE sa_council_finalizations(id TEXT);"),
+    ];
+    for mode in ["DELETE", "WAL"] {
+        for (version, ddl) in cases {
+            let dir = std::env::temp_dir().join(format!("pandacode-early-lineage-{}", id()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("profile.db");
+            {
+                let db = Connection::open(&path).unwrap();
+                db.execute_batch(&format!("PRAGMA journal_mode={mode};
+                    CREATE TABLE sa_tickets(id TEXT PRIMARY KEY);
+                    INSERT INTO sa_tickets VALUES ('keep');")).unwrap();
+                db.execute_batch(crate::superagent::effects::SCHEMA).unwrap();
+                db.execute_batch("INSERT INTO sa_effect_receipts VALUES
+                    ('keep','effect','digest','pending',1,1);").unwrap();
+                db.execute_batch(ddl).unwrap();
+                db.pragma_update(None, "user_version", version).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut entries: Vec<_> = std::fs::read_dir(&dir).unwrap()
+                .map(|entry| entry.unwrap().file_name()).collect();
+            entries.sort();
+            let result = Store::open_with_before_recovery(&path, || panic!("legacy recovery must not start"));
+            assert!(matches!(result, Err(ref error) if error.contains("unified SuperAgent schema")),
+                "expected incompatible profile rejection for {version} {mode}: {ddl}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let mut after: Vec<_> = std::fs::read_dir(&dir).unwrap()
+                .map(|entry| entry.unwrap().file_name()).collect();
+            after.sort();
+            assert_eq!(after, entries);
+            {
+                let db = Connection::open(&path).unwrap();
+                assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), mode.to_ascii_lowercase());
+                assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), version);
+                assert_eq!(db.query_row("SELECT state FROM sa_effect_receipts WHERE ticket_id='keep'", [], |r| r.get::<_, String>(0)).unwrap(), "pending");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    // The ordinary legacy receipt table is shared and must not identify a
+    // divergent lineage simply because an effect receipt exists.
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE sa_tickets(id TEXT PRIMARY KEY);").unwrap();
+    db.execute_batch(crate::superagent::effects::SCHEMA).unwrap();
+    for version in [43_i64, 44, 46, 47, 49] {
+        db.pragma_update(None, "user_version", version).unwrap();
+        require_reconciled_superagent_lineage(&db).unwrap();
+    }
+}

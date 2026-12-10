@@ -3042,6 +3042,7 @@ async fn stop_session(
     stop_session_inner(app, state, session_id, None).await
 }
 
+#[cfg(not(test))]
 pub(crate) async fn stop_session_from_local_mcp(
     app: tauri::AppHandle,
     session_id: String,

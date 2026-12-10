@@ -448,6 +448,62 @@ mod tests {
     }
 
     #[test]
+    fn paired_task_settings_roundtrip_preserves_scope_and_pending_state() {
+        let mut store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) =
+            super::super::pairing::store::issue_pending(&mut store.db, "Fixture", 1).unwrap();
+        let db = &store.db;
+        db.execute_batch(
+            "INSERT INTO projects(id,name,path) VALUES
+                 ('a','Project A','fixture-a'), ('b','Project B','fixture-b');",
+        )
+        .unwrap();
+        let task = store.create_session("a", "codex", "before", "plan").unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1 WHERE id=?1", [&client])
+            .unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_client_capabilities VALUES (?1,'configureTasks')",
+            [&client],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_client_projects VALUES (?1,'a')",
+            [&client],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_tasks VALUES (?1,?2,'a',0)",
+            params![task.id, client],
+        )
+        .unwrap();
+        let changed = execute(
+            db, &client, "configure_task", &json!({"task_id":task.id,"model":"after"}),
+        )
+        .unwrap();
+        assert_eq!(changed["effective"]["model"], "after");
+        let outside_scope = execute(
+            db, &client, "configure_task",
+            &json!({"task_id":task.id,"project_id":"b","model":"do-not-write"}),
+        )
+        .unwrap_err();
+        assert!(outside_scope.starts_with("project_not_granted:"), "{outside_scope}");
+        let current = execute(
+            db, &client, "get_task_settings", &json!({"task_id":task.id}),
+        )
+        .unwrap();
+        assert_eq!(current["effective"]["projectId"], "a");
+        assert_eq!(current["effective"]["model"], "after");
+        assert_eq!(current["taskState"]["stage"], "pending");
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client])
+            .unwrap();
+        let after_revoke = execute(
+            db, &client, "get_task_settings", &json!({"task_id":task.id}),
+        )
+        .unwrap_err();
+        assert!(after_revoke.starts_with("client_not_granted:"), "{after_revoke}");
+    }
+
+    #[test]
     fn task_settings_catalog_is_strict_and_exposes_both_tools() {
         let catalog = tool_catalog();
         assert_eq!(catalog.len(), 2);

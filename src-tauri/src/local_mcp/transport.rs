@@ -266,8 +266,10 @@ fn open_process(pid: u32) -> io::Result<OwnedHandle> {
 fn process_parent_and_created(pid: u32, process: HANDLE) -> io::Result<(u32, u64)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(win_error)? };
     let result = unsafe {
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found = None;
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {

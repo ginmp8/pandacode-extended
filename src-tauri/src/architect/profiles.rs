@@ -340,20 +340,37 @@ pub(crate) fn create_user_task(
     Ok(task)
 }
 #[cfg(not(test))]
+pub(crate) struct LocalMcpTaskRequest<'a> {
+    pub client_id: &'a str,
+    pub project_id: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub mode: Option<&'a str>,
+    pub title: &'a str,
+    pub description: &'a str,
+    pub receipt_key: &'a str,
+    pub payload_hash: &'a str,
+}
+
+#[cfg(not(test))]
 pub(crate) fn create_local_mcp_task(
     store: &Store,
-    client_id: &str,
-    project_id: &str,
-    provider: &str,
-    model: &str,
-    mode: Option<&str>,
-    title: &str,
-    description: &str,
-    receipt_key: &str,
-    payload_hash: &str,
+    request: LocalMcpTaskRequest<'_>,
 ) -> Result<serde_json::Value> {
     use crate::local_mcp::receipts::{self, ReceiptClaim};
     use serde_json::json;
+
+    let LocalMcpTaskRequest {
+        client_id,
+        project_id,
+        provider,
+        model,
+        mode,
+        title,
+        description,
+        receipt_key,
+        payload_hash,
+    } = request;
 
     let transaction = store
         .db

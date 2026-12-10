@@ -243,11 +243,11 @@ pub(crate) fn set_enabled(app: &AppHandle, enabled: bool) -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = app;
-        return if enabled {
+        if enabled {
             Err("App-wide local MCP is currently supported only on Windows.".into())
         } else {
             admissions().transition(false, || Ok(()))
-        };
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -302,9 +302,7 @@ pub(crate) fn stop(app: &AppHandle) {
 pub async fn run_stdio() -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
-        return Err(
-            "The app-wide local MCP stdio adapter is currently supported only on Windows.".into(),
-        );
+        Err("The app-wide local MCP stdio adapter is currently supported only on Windows.".into())
     }
     #[cfg(target_os = "windows")]
     {
@@ -658,9 +656,7 @@ impl DesktopExecutor {
             }
         };
         let result = project_result(&project, false);
-        if let Err(error) = receipts::complete(&store, client.id(), "register_project", key, &result) {
-            return Err(error);
-        }
+        receipts::complete(&store, client.id(), "register_project", key, &result)?;
         drop(store);
         notify_projects_changed(&self.app);
         Ok(result)
@@ -789,17 +785,21 @@ impl DesktopExecutor {
         let hash = receipts::payload_hash(args)?;
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
-        crate::architect::profiles::create_local_mcp_task(
+        use crate::architect::profiles::{create_local_mcp_task, LocalMcpTaskRequest};
+
+        create_local_mcp_task(
             &store,
-            client.id(),
-            project_id,
-            provider,
-            model,
-            mode,
-            title,
-            description,
-            key,
-            &hash,
+            LocalMcpTaskRequest {
+                client_id: client.id(),
+                project_id,
+                provider,
+                model,
+                mode,
+                title,
+                description,
+                receipt_key: key,
+                payload_hash: &hash,
+            },
         )
     }
 

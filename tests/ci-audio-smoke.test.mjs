@@ -41,3 +41,17 @@ test('Extended CI keeps security jobs, native dependency recovery and protected 
   assert.match(ci, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   assert.equal((ci.match(/timeout-minutes: 10\n\s*run: \|/g) || []).length, 2);
 });
+
+test('Linux native tests retain bubblewrap and bounded ALSA dependency recovery', () => {
+  const linux = ci.split('\n  rust:\n')[1]?.split(/\n  [\w-]+:\s*(?:\n|$)/)[0];
+  assert.ok(linux, 'Linux native test job must be present');
+  const install = linux.split('\n      - name: Install Linux native dependencies\n')[1]?.split(/\n      - /)[0];
+  assert.ok(install, 'Linux native dependency step must be present');
+  assert.match(install, /timeout-minutes: 10/);
+  assert.match(install, /sudo sed -i .*azure\.archive\.ubuntu\.com/);
+  assert.match(install, /sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update/);
+  const packages = install.match(/sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y ([^\n]+)/)?.[1].split(/\s+/);
+  assert.ok(packages?.includes('bubblewrap'), 'native scoped Worker tests require bubblewrap');
+  assert.ok(packages?.includes('libasound2-plugins'), 'real audio must exercise ALSA fallback');
+  assert.match(linux, /cargo test --locked --manifest-path src-tauri\/Cargo\.toml --lib/);
+});

@@ -1,22 +1,26 @@
-//! Windows desktop MCP wiring and portable contract modules.
+//! The client transport runs on Windows. Keep owner authorization, database
+//! migration, and task lifecycle safeguards available on every platform.
 
 #[cfg(not(test))]
 #[path = "local_mcp/admission.rs"]
 mod admission;
 #[cfg(not(test))]
-use self::admission::{AdmissionBarrier, AdmissionGate, AdmissionPermit};
+use self::admission::{AdmissionBarrier, AdmissionGate};
+#[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/protocol.rs"]
 mod protocol;
+#[cfg(any(target_os = "windows", test))]
 pub(crate) use self::protocol::AuthenticatedClient;
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "windows"))]
 use self::protocol::{Protocol, ToolCall, ToolExecutor, ToolFailure};
 #[cfg(all(not(test), target_os = "windows"))]
 use self::protocol::{MAX_TOOL_REQUEST_BYTES, MAX_TOOL_RESULT_BYTES};
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "windows"))]
 #[path = "local_mcp/receipt_decision.rs"]
 mod receipt_decision;
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "windows"))]
 use self::receipt_decision::{decide_receipt, ReceiptDecision};
+#[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_contract.rs"]
 mod task_contract;
 
@@ -33,6 +37,7 @@ pub(crate) mod receipts;
 #[cfg(not(test))]
 #[path = "local_mcp/service.rs"]
 pub(crate) mod service;
+#[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_settings.rs"]
 pub(crate) mod task_settings;
 #[cfg(target_os = "windows")]

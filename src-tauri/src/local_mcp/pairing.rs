@@ -4,8 +4,11 @@
 //! Bind grants and receipts to the verified identifier. Look up the current
 //! record again at each admission; a cached identity alone is not authority.
 
+#[cfg(any(target_os = "windows", test))]
 use super::AuthenticatedClient;
+#[cfg(any(target_os = "windows", test))]
 use hmac::{Hmac, Mac};
+#[cfg(any(target_os = "windows", test))]
 use sha2::Sha256;
 #[cfg(any(target_os = "windows", test))]
 use uuid::Uuid;
@@ -14,15 +17,18 @@ use uuid::Uuid;
 pub mod store;
 
 pub(super) const ID_PREFIX: &str = "paired-v1:";
+#[cfg(any(target_os = "windows", test))]
 const PROOF_DOMAIN: &[u8] = b"PandaCode local MCP pairing verifier v1\0";
 
 /// A record produced by trusted desktop code, never by MCP request arguments.
+#[cfg(any(target_os = "windows", test))]
 pub struct Pairing {
     id: String,
     verifier: [u8; 32],
     revoked: bool,
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl Pairing {
     /// Issue an independent credential for one client. Deliver the credential
     /// once through the trusted pairing flow; do not log it.
@@ -88,6 +94,7 @@ impl Pairing {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn proof_mac(id: &str, credential: &str) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(credential.as_bytes())
         .expect("HMAC accepts keys of any size");

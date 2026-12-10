@@ -18,7 +18,9 @@ struct AdmissionState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionError {
+    #[cfg(any(target_os = "windows", test))]
     ServiceDisabled,
+    #[cfg(any(target_os = "windows", test))]
     ClientBlocked,
     LockPoisoned,
 }
@@ -26,7 +28,9 @@ pub(crate) enum AdmissionError {
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            #[cfg(any(target_os = "windows", test))]
             Self::ServiceDisabled => "service_disabled: app-wide local MCP is turned off.",
+            #[cfg(any(target_os = "windows", test))]
             Self::ClientBlocked => {
                 "client_not_granted: this Windows host client needs an owner grant in PandaCode."
             }
@@ -35,11 +39,13 @@ impl std::fmt::Display for AdmissionError {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) struct AdmissionPermit<'a> {
     gate: &'a AdmissionGate,
     client_id: String,
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl Drop for AdmissionPermit<'_> {
     fn drop(&mut self) {
         let Ok(mut state) = self.gate.state.lock() else {
@@ -101,6 +107,7 @@ impl Drop for AdmissionBarrier<'_> {
 }
 
 impl AdmissionGate {
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn admit(
         &self,
         client_id: &str,

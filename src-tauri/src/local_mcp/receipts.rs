@@ -1,13 +1,21 @@
+#[cfg(target_os = "windows")]
 use super::{decide_receipt, ReceiptDecision};
-use crate::storage::{self, Project, Session, Store};
-use rusqlite::{params, OptionalExtension, Transaction};
+#[cfg(target_os = "windows")]
+use crate::storage;
+use crate::storage::{Project, Session, Store};
+use rusqlite::{params, OptionalExtension};
+#[cfg(target_os = "windows")]
+use rusqlite::Transaction;
 use serde::Serialize;
+#[cfg(target_os = "windows")]
 use serde_json::Value;
+#[cfg(target_os = "windows")]
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(target_os = "windows")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReceiptClaim {
     New,
@@ -28,11 +36,13 @@ pub struct Client {
     pub last_seen: i64,
 }
 
+#[cfg(target_os = "windows")]
 pub fn payload_hash(payload: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
     Ok(hex(&Sha256::digest(bytes)))
 }
 
+#[cfg(target_os = "windows")]
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -43,6 +53,7 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
+#[cfg(target_os = "windows")]
 pub(super) fn require_active_pairing(store: &Store, client_id: &str) -> Result<()> {
     super::authorization::require_active_pairing(&store.db, client_id)
 }
@@ -101,6 +112,7 @@ pub fn registered_projects(store: &Store) -> Result<Vec<Project>> {
     store.projects()
 }
 
+#[cfg(target_os = "windows")]
 pub fn projects_for_client(store: &Store, client_id: &str) -> Result<Vec<Project>> {
     let global_scope: bool = store
         .db
@@ -342,6 +354,7 @@ pub fn authorize_task_configuration(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 pub fn task_for_client(
     store: &Store,
     client_id: &str,
@@ -351,6 +364,7 @@ pub fn task_for_client(
     authorize_project_task(store, client_id, task_id, capability, false)
 }
 
+#[cfg(target_os = "windows")]
 pub fn claim(
     store: &Store,
     client_id: &str,
@@ -367,6 +381,7 @@ pub fn claim(
     Ok(claim)
 }
 
+#[cfg(target_os = "windows")]
 pub fn claim_in(
     transaction: &Transaction<'_>,
     client_id: &str,
@@ -393,6 +408,7 @@ pub fn claim_in(
     Ok(ReceiptClaim::New)
 }
 
+#[cfg(target_os = "windows")]
 pub fn complete(
     store: &Store,
     client_id: &str,
@@ -409,6 +425,7 @@ pub fn complete(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 pub fn abandon(
     store: &Store,
     client_id: &str,
@@ -421,6 +438,7 @@ pub fn abandon(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 pub fn complete_in(
     transaction: &Transaction<'_>,
     client_id: &str,

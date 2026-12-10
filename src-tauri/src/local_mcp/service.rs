@@ -1,22 +1,31 @@
-use super::{
-    receipts, AdmissionGate, AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure,
-};
+use super::{receipts, AdmissionGate};
+#[cfg(target_os = "windows")]
+use super::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure};
 use super::grant_scope::{self, OwnerProjectScope};
 use crate::{AppState, Result};
+#[cfg(target_os = "windows")]
 use rusqlite::OptionalExtension;
 use serde::Serialize;
-use serde_json::{json, Value};
+#[cfg(target_os = "windows")]
+use serde_json::json;
+use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "windows")]
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
+#[cfg(target_os = "windows")]
+use tauri::Emitter;
 use tokio::sync::oneshot;
 
+#[cfg(target_os = "windows")]
 static SERVICE_TASK: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
     OnceLock::new();
 static ADMISSIONS: OnceLock<AdmissionGate> = OnceLock::new();
 static UI_REPLIES: OnceLock<Mutex<HashMap<String, oneshot::Sender<Value>>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
 const MAX_PENDING_UI_REQUESTS: usize = 16;
 
 #[cfg(target_os = "windows")]
@@ -36,7 +45,8 @@ fn admissions() -> &'static AdmissionGate {
     ADMISSIONS.get_or_init(AdmissionGate::default)
 }
 
-fn admit(client_id: &str) -> Result<super::AdmissionPermit<'static>> {
+#[cfg(target_os = "windows")]
+fn admit(client_id: &str) -> Result<super::admission::AdmissionPermit<'static>> {
     admissions()
         .admit(client_id, crate::feature_controls::get().local_mcp_enabled)
         .map_err(|error| error.to_string())
@@ -50,6 +60,7 @@ fn block_client_and_wait(client_id: &str) -> Result<super::AdmissionBarrier<'sta
     Ok(barrier)
 }
 
+#[cfg(target_os = "windows")]
 fn service_task() -> &'static Mutex<Option<tauri::async_runtime::JoinHandle<()>>> {
     SERVICE_TASK.get_or_init(|| Mutex::new(None))
 }
@@ -109,6 +120,7 @@ pub async fn local_mcp_ui_reply(request_id: String, response: Value) -> Result<(
         .map_err(|_| "ui_unavailable: the local MCP UI request has expired.".into())
 }
 
+#[cfg(target_os = "windows")]
 async fn request_ui(
     app: &AppHandle,
     operation: &str,
@@ -533,10 +545,12 @@ where
     }
 }
 
+#[cfg(target_os = "windows")]
 struct DesktopExecutor {
     app: AppHandle,
 }
 
+#[cfg(target_os = "windows")]
 impl ToolExecutor for DesktopExecutor {
     fn call<'a>(
         &'a mut self,
@@ -552,6 +566,7 @@ impl ToolExecutor for DesktopExecutor {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn tool_failure(error: String) -> ToolFailure {
     const CODES: &[&str] = &[
         "client_not_granted",
@@ -589,6 +604,7 @@ fn tool_failure(error: String) -> ToolFailure {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl DesktopExecutor {
     async fn call_inner(
         &mut self,
@@ -1209,6 +1225,7 @@ impl DesktopExecutor {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn apply_token_saver_snapshot(result: &mut Value, saver: Value) {
     let packs = saver.get("packs").cloned().unwrap_or_else(|| json!([]));
     let level = saver.get("level").cloned().unwrap_or_else(|| json!("full"));
@@ -1241,6 +1258,7 @@ fn apply_token_saver_snapshot(result: &mut Value, saver: Value) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn set_token_saver_unavailable(result: &mut Value, error: &str) {
     let unavailable = json!({"state":"unavailable","source":"webview_local_storage"});
     if let Some(object) = result.get_mut("requested").and_then(Value::as_object_mut) {
@@ -1261,6 +1279,7 @@ fn set_token_saver_unavailable(result: &mut Value, error: &str) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn existing_project_directory(value: &str) -> Result<PathBuf> {
     if value.len() > 4096 || value.chars().any(char::is_control) {
         return Err("invalid_arguments: project paths must be under 4096 bytes and contain no control characters.".into());
@@ -1276,6 +1295,7 @@ fn existing_project_directory(value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(target_os = "windows")]
 fn validate_project_name(name: &str) -> Result<()> {
     let reserved = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     let windows_reserved = matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -1300,14 +1320,17 @@ fn validate_project_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn creation_marker(path: &Path) -> PathBuf {
     path.join(".pandacode-local-mcp-create")
 }
 
+#[cfg(target_os = "windows")]
 fn creation_marker_matches(path: &Path, hash: &str) -> bool {
     std::fs::read_to_string(creation_marker(path)).is_ok_and(|contents| contents == hash)
 }
 
+#[cfg(target_os = "windows")]
 fn write_creation_marker(path: &Path, hash: &str) -> Result<()> {
     use std::io::Write;
     let marker = creation_marker(path);
@@ -1324,6 +1347,7 @@ fn write_creation_marker(path: &Path, hash: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn registered_project_at(
     store: &crate::storage::Store,
     path: &Path,
@@ -1336,6 +1360,7 @@ fn registered_project_at(
     }))
 }
 
+#[cfg(target_os = "windows")]
 fn normalized_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     #[cfg(windows)]
@@ -1348,16 +1373,13 @@ fn normalized_path(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn project_result(project: &crate::storage::Project, created: bool) -> Value {
     json!({"projectId":project.id,"name":project.name,"path":project.path,"created":created,"status":"registered"})
 }
 
+#[cfg(target_os = "windows")]
 fn notify_projects_changed(app: &AppHandle) {
     crate::skill_manager::projects_changed();
     let _ = app.emit("local-mcp-projects-changed", ());
-}
-
-#[cfg(test)]
-mod test_support {
-    // Kept empty: the production executor is exercised by the local MCP contract tests.
 }

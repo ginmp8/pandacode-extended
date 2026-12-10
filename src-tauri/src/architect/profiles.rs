@@ -339,7 +339,7 @@ pub(crate) fn create_user_task(
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(task)
 }
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "windows"))]
 pub(crate) struct LocalMcpTaskRequest<'a> {
     pub client_id: &'a str,
     pub project_id: &'a str,
@@ -352,7 +352,7 @@ pub(crate) struct LocalMcpTaskRequest<'a> {
     pub payload_hash: &'a str,
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "windows"))]
 pub(crate) fn create_local_mcp_task(
     store: &Store,
     request: LocalMcpTaskRequest<'_>,

@@ -1,7 +1,9 @@
 //! Persistence for the owner-controlled pairing flow. None of these functions
 //! enables the listener or grants a client any MCP capabilities.
 
-use super::{is_lower_hex, AuthenticatedClient, Pairing, ID_PREFIX};
+use super::{is_lower_hex, ID_PREFIX};
+#[cfg(any(target_os = "windows", test))]
+use super::{AuthenticatedClient, Pairing};
 #[cfg(any(target_os = "windows", test))]
 use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -89,6 +91,7 @@ pub(crate) fn issue_pending(
 }
 
 /// Construct a principal from a current record and proof, not from the requested ID.
+#[cfg(any(target_os = "windows", test))]
 pub fn authenticate(
     db: &Connection,
     id: &str,

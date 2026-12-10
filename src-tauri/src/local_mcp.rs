@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
+pub const MAX_TOOL_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_TEXT_CHARS: usize = 8 * 1024;
 const MAX_CURSOR_CHARS: usize = 1_024;
 
@@ -50,6 +51,13 @@ impl<E: ToolExecutor> Protocol<E> {
     }
 
     pub fn handle(&mut self, input: &str) -> Option<Value> {
+        if input.len() > MAX_TOOL_REQUEST_BYTES {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Request exceeds the size limit",
+            ));
+        }
         let request: Value = match serde_json::from_str(input) {
             Ok(request) => request,
             Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
@@ -421,6 +429,20 @@ mod tests {
         );
         let large = protocol.handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_task_status","arguments":{"task_id":"t1"}}}"#).unwrap();
         assert_eq!(large["result"]["structuredContent"]["truncated"], true);
+    }
+
+    #[test]
+    fn request_frame_limit_is_measured_in_bytes_before_dispatch() {
+        let mut protocol = Protocol::new(client("fixture-client"), InertExecutor::default());
+        let ping = r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+        let at_limit = format!("{ping}{}", " ".repeat(MAX_TOOL_REQUEST_BYTES - ping.len()));
+        assert_eq!(protocol.handle(&at_limit).unwrap()["id"], 11);
+        let request = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#;
+        let oversized = format!("{request}{}", " ".repeat(MAX_TOOL_REQUEST_BYTES - request.len() + 1));
+        let response = protocol.handle(&oversized).unwrap();
+        assert_eq!(response["error"]["code"], -32600);
+        assert!(response["id"].is_null());
+        assert!(protocol.executor.calls.is_empty());
     }
 
     #[test]

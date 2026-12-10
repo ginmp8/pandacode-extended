@@ -2,7 +2,9 @@
 //! enables the listener or grants a client any MCP capabilities.
 
 use super::{is_lower_hex, AuthenticatedClient, Pairing, ID_PREFIX};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+#[cfg(any(target_os = "windows", test))]
+use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 const PAIRING_SCHEMA: &str = "CREATE TABLE local_mcp_pairings(
             client_id TEXT PRIMARY KEY NOT NULL

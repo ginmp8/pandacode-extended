@@ -2727,9 +2727,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pairing.sqlite");
         let mut store = Store::open(&path).unwrap();
-        let mut tx = store.db.transaction().unwrap();
-        let (principal, proof) = pairing::issue(&mut tx, "Fixture client", now()).unwrap();
-        tx.commit().unwrap();
+        let (principal, proof) =
+            pairing::issue_pending(&mut store.db, "Fixture client", now()).unwrap();
         drop(store);
         let mut store = Store::open(&path).unwrap();
         assert_eq!(

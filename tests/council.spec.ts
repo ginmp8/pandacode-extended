@@ -27,6 +27,10 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
       }
       if (command === 'architect_set_council' && ${delay} && (!${JSON.stringify(delaySession)} || args.sessionId === ${JSON.stringify(delaySession)})) await new Promise(done => setTimeout(done, ${delay}));
       if (${JSON.stringify(slow)}[command]) await new Promise(done => setTimeout(done, ${JSON.stringify(slow)}[command]));
+      if (command === 'architect_profiles' && window.__firstSendProfileGate) {
+        const pending = window.__firstSendProfileGate(args);
+        if (pending) await pending;
+      }
       if (window.__hold?.[command]) await window.__hold[command];
       if (${JSON.stringify(refuse)}[command]) {
         if (window.__firstSendTrace) window.__firstSendTrace('fixture-refusal', command, args.sessionId);
@@ -3709,16 +3713,64 @@ test('with Classic team setup, a first send starts no automatic team for Council
   expect(await page.evaluate(() => (window as any).__councilStarts ?? [])).toEqual([]);
 });
 
+/** Tag the actual automatic-team caller, not whichever task happens to be visible. */
+function markFirstSendProfileOrigin(source: string): string {
+  const edits: [RegExp, string][] = [
+    [/\basync function autoTeamConfig\(\s*base\s*\)/g, 'async function autoTeamConfig(base, __firstSendTaskId)'],
+    [/\bconfig\s*=\s*await autoTeamConfig\(\s*\)/g, 'config = await autoTeamConfig(undefined, task.id)'],
+    [/base\s*\?\s*Promise\.resolve\(null\)\s*:\s*call\((['"])architect_profiles\1\)/g,
+      'base ? Promise.resolve(null) : call("architect_profiles", { __firstSendOwner: __firstSendTaskId, __firstSendArmed: Boolean(__firstSendTaskId && councilFirstSends.has(__firstSendTaskId)) })'],
+  ];
+  for (const [anchor, replacement] of edits) {
+    if (Array.from(source.matchAll(anchor)).length !== 1) throw new Error('First-send profile origin anchor is missing or ambiguous.');
+    source = source.replace(anchor, replacement);
+  }
+  return source;
+}
+
+function installFirstSendProfileHold(): string {
+  const w = window as any;
+  const activeSession = () => document.querySelector<HTMLElement>('.composer-council-button')?.dataset.sessionId;
+  const owner = activeSession();
+  if (!owner) throw new Error('The new Council task has no active composer identity.');
+  w.__firstSendProfileIngress = [];
+  let released = false;
+  const hold = new Promise<void>(done => { w.__release = () => { released = true; done(); }; });
+  w.__firstSendProfileGate = (args: { __firstSendOwner?: string; __firstSendArmed?: boolean }) => {
+    const active = activeSession();
+    if (args.__firstSendOwner !== owner || args.__firstSendArmed !== true || active !== owner) return undefined;
+    w.__firstSendProfileIngress.push({ owner, active, armed: true, released });
+    w.__firstSendTrace?.('held-profile-ingress', 'architect_profiles', owner);
+    return hold;
+  };
+  return owner;
+}
+
 test('a second Enter while Council turns on for the first send sends nothing more', async ({ page }) => {
+  page.on('console', message => { if (message.text().startsWith('[council-first-send] ')) console.log(message.text()); });
+  await page.addInitScript(installFirstSendTrace);
+  await page.route('**/src/main.ts*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: markFirstSendProfileOrigin(await response.text()) });
+  });
   await open(page);
   await newThreadsOn(page);
   // The team's start waits on a request the test holds, then releases: no timers.
-  await page.evaluate(() => { (window as any).__hold = { architect_profiles: new Promise(done => { (window as any).__release = done; }) }; });
+  const owner = await page.evaluate(installFirstSendProfileHold);
+  const witnessed = [{ owner, active: owner, armed: true, released: false }];
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent' });
   await prompt.fill('Add a search box');
   await prompt.press('Enter');
+  await expect.poll(() => page.evaluate(() => (window as any).__firstSendProfileIngress)).toEqual(witnessed);
   await prompt.press('Enter');
-  await page.evaluate(() => (window as any).__release());
+  const beforeRelease = await page.evaluate(() => {
+    const w = window as any;
+    const snapshot = structuredClone({ ingress: w.__firstSendProfileIngress, starts: w.__councilStarts ?? [],
+      active: document.querySelector<HTMLElement>('.composer-council-button')?.dataset.sessionId });
+    w.__release();
+    return snapshot;
+  });
+  expect(beforeRelease).toEqual({ ingress: witnessed, starts: [], active: owner });
   await expect.poll(() => page.evaluate(() => (window as any).__councilStarts ?? [])).toEqual(['Add a search box']);
   expect(await calls(page)).toHaveLength(1);
 });

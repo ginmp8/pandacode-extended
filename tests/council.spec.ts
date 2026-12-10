@@ -1342,6 +1342,70 @@ test('Council inspector correlates every receipted child wave with its projected
   }
 });
 
+test('Council inspector rejects unreceipted S2 first-wave identities reused across the hierarchy', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const leaf = (workerId: string, round: number) => ({
+      workerId, round, name: workerId, lens: 'Security', reviewerSource: 'automatic',
+      status: 'completed', score: round === 1 ? 6 : 9.6, provider: 'codex', model: 'native-reviewer', attempt: 1,
+    });
+    const triggered = (name: string, first = [name + '-a', name + '-b'], fresh = [name + '-c', name + '-d']) => {
+      const receipt = { rootCycleId: 'session-1:1000', childSessionId: 'child-' + name, botId: name,
+        objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64), childConfigSha256: 'c'.repeat(64),
+        lowestScore: 9.6, leafWorkerIds: fresh };
+      return { rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId, botId: name,
+        requiredLeafReviewers: 2, status: 'child_escalation_evidence_ready_root_pending',
+        automaticEscalationTriggers: ['below_target'],
+        leafAttempts: [...first.map(id => leaf(id, 1)), ...fresh.map(id => leaf(id, 2))],
+        verifiedEscalationReceipt: receipt, authenticatedParentSeat: {
+          rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId,
+          botId: name, parentWorkerId: 'parent-' + name, objectiveSha256: receipt.objectiveSha256,
+          policySha256: receipt.policySha256, childReceiptSha256: 'd'.repeat(64), lowestScore: 9.6,
+        } };
+    };
+    const clean = (name: string) => {
+      const child = triggered(name);
+      const leafAttempts = child.leafAttempts.slice(0, 2).map(attempt => ({ ...attempt, score: 9.6 }));
+      return { ...child, status: 'parent_composite_ready_root_pending', automaticEscalationTriggers: [],
+        leafAttempts, verifiedChildReceipt: { ...child.verifiedEscalationReceipt,
+          leafWorkerIds: leafAttempts.map(attempt => attempt.workerId) }, verifiedEscalationReceipt: undefined };
+    };
+    const cases = [
+      { name: 'distinct triggered and clean', attempts: [], children: [triggered('a'), clean('b')], expected: true },
+      { name: 'distinct triggered siblings', attempts: [leaf('root', 1)], children: [triggered('a'), triggered('b')], expected: true },
+      { name: 'failed first aliases root', attempts: [leaf('root', 1)], children: [triggered('a', ['root', 'a-b']), clean('b')], expected: false },
+      { name: 'failed first aliases own composite', attempts: [], children: [triggered('a', ['parent-a', 'a-b']), clean('b')], expected: false },
+      { name: 'failed first aliases sibling composite', attempts: [], children: [triggered('a', ['parent-b', 'a-b']), clean('b')], expected: false },
+      { name: 'failed first aliases sibling clean receipt', attempts: [], children: [triggered('a', ['b-a', 'a-b']), clean('b')], expected: false },
+      { name: 'failed first aliases sibling fresh receipt', attempts: [], children: [triggered('a', ['b-c', 'a-b']), triggered('b')], expected: false },
+      { name: 'failed first aliases sibling failed first', attempts: [], children: [triggered('a', ['b-a', 'a-b']), triggered('b')], expected: false },
+      { name: 'reversed sibling order', attempts: [], children: [triggered('b'), triggered('a', ['b-a', 'a-b'])], expected: false },
+      { name: 'same-child wave collision', attempts: [], children: [triggered('a', ['a-c', 'a-b']), clean('b')], expected: false },
+      { name: 'legacy absent roster', attempts: [], children: [{ ...triggered('a'), leafAttempts: undefined }, clean('b')], expected: true },
+      { name: 'clean receipt alias already rejected', attempts: [], children: [clean('a'),
+        { ...clean('b'), authenticatedParentSeat: { ...clean('b').authenticatedParentSeat, parentWorkerId: 'a-a' } }], expected: false },
+    ];
+    return cases.map(({ name, attempts, children, expected }) => {
+      const html = councilInspectionHtml({ sessionId: 'session-1', mode: attempts.length ? 'm5' : 'm4',
+        strategy: 'escalated', forceEscalation: false, cycleStartedAt: 1000, teamRevision: 22,
+        status: { state: 'passed', round: 2, lowest: 9.6, target: 9, stale: false },
+        verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000',
+          teamRevision: 22, round: 2, lowest: 9.6 }, criteria: [], attempts, reservedChildren: children,
+      } as any);
+      return { name, expected, verified: html.includes('Verified native pass'),
+        completion: html.includes('council-verified-completion'),
+        conflict: html.includes('Conflicting child receipts in this inspection') };
+    });
+  });
+  expect(results).toHaveLength(12);
+  for (const result of results) {
+    expect(result.verified, result.name).toBe(result.expected);
+    expect(result.completion, result.name).toBe(result.expected);
+    expect(result.conflict, result.name).toBe(!result.expected);
+  }
+});
+
 test('Council blocked child state remains non-passing in shared native inspector', async ({ page }) => {
   const inspection = {
     sessionId: 'session-1', mode: 'm4', cycleStartedAt: 1000, teamRevision: 5,

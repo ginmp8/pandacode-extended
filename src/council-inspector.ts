@@ -191,7 +191,10 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && typeof composite.childReceiptSha256 === 'string'
       && /^[a-f0-9]{64}$/.test(composite.childReceiptSha256)
       && composite.lowestScore === compositeReceipt.lowestScore;
-    return { child, receipt, ids, correlated, escalationReceipt, freshIds,
+    // A triggered S2 first wave has no passing receipt, but its supplied
+    // native identities still belong to the same global reviewer namespace.
+    const unreceiptedFirstWaveIds = escalationCorrelated && triggeredWithoutPassingFirst ? firstWaveIds : [];
+    return { child, receipt, ids, correlated, escalationReceipt, freshIds, unreceiptedFirstWaveIds,
       escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
       composite, compositeCorrelated };
   });
@@ -212,6 +215,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   let duplicateLeafSeat = false;
   for (const evidence of childEvidence) {
     for (const wave of [evidence.correlated ? evidence.ids : [],
+      evidence.unreceiptedFirstWaveIds,
       evidence.escalationCorrelated ? evidence.freshIds : [],
       evidence.challengeCorrelated ? evidence.challengeIds : []]) {
       for (const id of wave) {

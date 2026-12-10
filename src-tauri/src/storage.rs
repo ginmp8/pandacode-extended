@@ -418,9 +418,23 @@ impl Store {
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable,
         };
-        tracked_recovery(&store.db, recovery_version, "team library", |_| crate::architect::profiles::initialize(&store))?;
-        tracked_recovery(&store.db, recovery_version, "archived tasks", |_| store.settle_archived())?;
+        store.finish_startup_recovery(recovery_version)?;
         Ok(store)
+    }
+
+    fn finish_startup_recovery(&self, recovery_version: i64) -> Result<()> {
+        self.in_transaction_immediate(|| {
+            // Recovery committed before these writes; reject any intervening schema change.
+            require_reconciled_superagent_lineage(&self.db)?;
+            let version: i64 = self.db.pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            if version != recovery_version {
+                return Err("The database schema changed during startup recovery; reopen with a compatible build.".into());
+            }
+            tracked_recovery(&self.db, version, "team library", |_| crate::architect::profiles::initialize(self))?;
+            tracked_recovery(&self.db, version, "archived tasks", |_| self.settle_archived())?;
+            Ok(())
+        })
     }
 
     fn migrate(db: &Connection) -> Result<i64> {

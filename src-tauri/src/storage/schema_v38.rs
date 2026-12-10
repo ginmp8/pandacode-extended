@@ -598,6 +598,8 @@ fn repair_v38_objects_in_transaction(
     optional_step: impl FnOnce(&Connection, MissingIndexes) -> Result<()>,
 ) -> Result<()> {
     let Some(repair) = or_skip(Transaction::new_unchecked(db, TransactionBehavior::Immediate), fatal, version)? else { return Ok(()) };
+    // Recheck lineage while holding the writer lock, even for optional repairs.
+    super::require_reconciled_superagent_lineage(&repair)?;
     // Another instance may have migrated or repaired the database while this one waited.
     let Some(version) = or_skip(repair.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)), fatal, version)? else { return Ok(()) };
     if version > SCHEMA_VERSION {

@@ -796,3 +796,77 @@ fn opening_removes_legacy_team_status_only_on_supported_schemas() {
         assert_eq!(objects, if version <= SCHEMA_VERSION { 0 } else { 5 }, "v{version}");
     }
 }
+
+#[test]
+fn same_version_incompatible_lineage_cannot_enter_v38_repair() {
+    for mode in ["DELETE", "WAL"] {
+        for ddl in [
+            "CREATE TABLE sa_team_versions(id TEXT PRIMARY KEY)",
+            "CREATE VIEW SA_COUNCIL_REQUESTS AS SELECT 1 AS id",
+        ] {
+            let (_directory, path, sid) = database_without_trackers(SCHEMA_VERSION);
+            let db = Connection::open(&path).unwrap();
+            register_recovery_utf8(&db).unwrap();
+            let actual: String = db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(actual, mode.to_ascii_lowercase());
+            assert!(v38_counts(&db).1 < V38_TRACKER_OBJECTS);
+            super::super::require_reconciled_superagent_lineage(&db).unwrap();
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch(ddl).unwrap();
+            let catalog = || -> Vec<(String, String, Option<String>)> {
+                let mut stmt = db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").unwrap();
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                rows
+            };
+            let before = catalog();
+            let counts = v38_counts(&db);
+            let result = repair_v38_objects_in_transaction(&db, SCHEMA_VERSION, false, repair_optional_indexes);
+            assert!(matches!(result, Err(ref error) if error.contains("unified SuperAgent schema")));
+            assert_eq!(catalog(), before);
+            assert_eq!(v38_counts(&db), counts);
+            assert_eq!(db.query_row("SELECT status FROM sessions WHERE id=?1", [&sid], |r| r.get::<_, String>(0)).unwrap(), "running");
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+            assert!(db.is_autocommit());
+        }
+    }
+}
+
+#[test]
+fn late_startup_recovery_rechecks_schema_and_rolls_back_failed_settlement() {
+    for mode in ["DELETE", "WAL"] {
+        for drift in ["marker", "version", "settlement"] {
+            let directory = TempDir::new("late-startup-fence");
+            let path = directory.0.join("store.db");
+            let store = Store::open(&path).unwrap();
+            let actual: String = store.db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(actual, mode.to_ascii_lowercase());
+            let project = store.add_project(&directory.0).unwrap();
+            let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+            store.db.execute_batch("DELETE FROM architect_library; UPDATE sessions SET archived=1,task_stage='pending',completed_at=NULL;").unwrap();
+            let other = Connection::open(&path).unwrap();
+            match drift {
+                "marker" => other.execute_batch("CREATE VIEW SA_COUNCIL_REQUESTS AS SELECT 1 AS id").unwrap(),
+                "version" => other.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap(),
+                _ => other.execute_batch("CREATE TRIGGER reject_late_settle BEFORE UPDATE OF archived ON sessions BEGIN SELECT RAISE(ABORT,'injected settlement failure'); END;").unwrap(),
+            }
+            assert!(store.finish_startup_recovery(SCHEMA_VERSION).is_err());
+            assert_eq!(other.query_row("SELECT COUNT(*) FROM architect_library", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            let archived: (i64, String, Option<i64>) = other.query_row("SELECT archived,task_stage,completed_at FROM sessions WHERE id=?1", [&task.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(archived, (1, "pending".into(), None));
+            assert!(store.db.is_autocommit());
+            if drift == "settlement" {
+                other.execute_batch("DROP TRIGGER reject_late_settle").unwrap();
+                store.finish_startup_recovery(SCHEMA_VERSION).unwrap();
+                let completed: (i64, String, Option<i64>) = other.query_row("SELECT archived,task_stage,completed_at FROM sessions WHERE id=?1", [&task.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                assert_eq!(completed.0, 0);
+                assert_eq!(completed.1, "completed");
+                assert!(completed.2.is_some());
+                store.finish_startup_recovery(SCHEMA_VERSION).unwrap();
+                let reopened: (i64, String, Option<i64>) = other.query_row("SELECT archived,task_stage,completed_at FROM sessions WHERE id=?1", [&task.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                assert_eq!(reopened, completed);
+                assert_eq!(other.query_row("SELECT COUNT(*) FROM architect_library", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            }
+        }
+    }
+}

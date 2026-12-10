@@ -226,7 +226,7 @@ fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN
                ('sa_team_versions','sa_team_version_members','sa_council_requests',
                 'sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts',
-                'sa_effect_grants'))
+                'sa_effect_grants','sa_team_roles','sa_check_run_results'))
                OR EXISTS(SELECT 1 FROM pragma_table_info('sa_effect_receipts')
                  WHERE name COLLATE NOCASE IN ('uncertainty_reason','readback_state',
                    'remote_comment_id','remote_comment_url','remote_author_login'))",

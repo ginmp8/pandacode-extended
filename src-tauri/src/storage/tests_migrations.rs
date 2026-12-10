@@ -1254,6 +1254,10 @@ fn incomplete_or_colliding_unified_markers_are_rejected_before_wal() {
 fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
     let cases = [
         (44_i64, "CREATE TABLE sa_worker_write_grants(id TEXT);"),
+        (44, "CREATE TABLE sa_team_roles(id TEXT);"),
+        (45, "CREATE TABLE sa_check_run_results(id TEXT);"),
+        (44, "CREATE VIEW SA_TEAM_ROLES AS SELECT 1 AS id;"),
+        (45, "CREATE VIEW SA_CHECK_RUN_RESULTS AS SELECT 1 AS id;"),
         (45, "CREATE VIEW SA_WORKER_WRITE_RECEIPTS AS SELECT 1 AS id;"),
         (46, "CREATE TABLE sa_effect_grants(id TEXT);"),
         (47, "ALTER TABLE sa_effect_receipts ADD COLUMN uncertainty_reason TEXT;"),

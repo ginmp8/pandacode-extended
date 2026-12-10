@@ -8,6 +8,8 @@ use std::{
 
 #[path = "local_mcp/authorization.rs"]
 mod authorization;
+#[path = "local_mcp/grant_scope.rs"]
+pub(crate) mod grant_scope;
 #[path = "local_mcp/pairing.rs"]
 pub mod pairing;
 
@@ -243,30 +245,6 @@ pub(crate) mod service {
         Ok(())
     }
 
-    #[tauri::command]
-    pub async fn local_mcp_clients_get(
-        _state: State<'_, TestAppState>,
-    ) -> Result<serde_json::Value, String> {
-        Ok(serde_json::json!({"clients":[],"projects":[]}))
-    }
-    #[tauri::command]
-    pub async fn local_mcp_client_grant(
-        _app: tauri::AppHandle,
-        _state: State<'_, TestAppState>,
-        _client_id: String,
-        _capabilities: Vec<String>,
-        _project_ids: Vec<String>,
-    ) -> Result<serde_json::Value, String> {
-        Err("local MCP is unavailable in this test build".into())
-    }
-    #[tauri::command]
-    pub async fn local_mcp_client_revoke(
-        _app: tauri::AppHandle,
-        _state: State<'_, TestAppState>,
-        _client_id: String,
-    ) -> Result<serde_json::Value, String> {
-        Err("local MCP is unavailable in this test build".into())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,6 +1,7 @@
 use super::{
     receipts, AdmissionGate, AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure,
 };
+use super::grant_scope::{self, OwnerProjectScope};
 use crate::{AppState, Result};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -87,8 +88,7 @@ fn snapshot(store: &crate::storage::Store) -> Result<Snapshot> {
     })
 }
 
-#[tauri::command]
-pub async fn local_mcp_clients_get(state: State<'_, AppState>) -> Result<Snapshot> {
+pub(crate) async fn local_mcp_clients_get(state: State<'_, AppState>) -> Result<Snapshot> {
     let store = state.store.lock().map_err(|error| error.to_string())?;
     snapshot(&store)
 }
@@ -165,13 +165,12 @@ async fn request_ui(
     }
 }
 
-#[tauri::command]
-pub async fn local_mcp_client_grant(
+pub(crate) async fn local_mcp_client_grant(
     app: AppHandle,
     state: State<'_, AppState>,
     client_id: String,
     capabilities: Vec<String>,
-    project_ids: Vec<String>,
+    scope: OwnerProjectScope,
 ) -> Result<Snapshot> {
     let _barrier = block_client_and_wait(&client_id)?;
     let live = {
@@ -180,17 +179,16 @@ pub async fn local_mcp_client_grant(
             .into_iter()
             .find(|client| client.client_id == client_id);
         let removes_authority = previous.as_ref().is_some_and(|previous| {
-            previous
-                .capabilities
-                .iter()
-                .any(|capability| !capabilities.contains(capability))
+            previous.state == "granted"
+                && (previous.capabilities.iter().any(|cap| !capabilities.contains(cap))
+                    || scope.removes_projects(previous.project_scope == "all_projects", &previous.project_ids))
         });
         let live = if removes_authority {
             receipts::live_task_ids(&store, &client_id)?
         } else {
             Vec::new()
         };
-        receipts::grant_client(&store, &client_id, &capabilities, &project_ids)?;
+        grant_scope::replace(&store.db, &client_id, &capabilities, &scope)?;
         live
     };
     let mut stop_error = None;
@@ -208,8 +206,7 @@ pub async fn local_mcp_client_grant(
     snapshot(&store)
 }
 
-#[tauri::command]
-pub async fn local_mcp_client_revoke(
+pub(crate) async fn local_mcp_client_revoke(
     app: AppHandle,
     state: State<'_, AppState>,
     client_id: String,

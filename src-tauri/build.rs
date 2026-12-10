@@ -17,7 +17,7 @@ fn main() {
     link_compiler_rt();
     let attributes = tauri_build::Attributes::new().plugin(
         "local-mcp-enrollment",
-        tauri_build::InlinedPlugin::new().commands(&["issue_pairing"]),
+        tauri_build::InlinedPlugin::new().commands(&["issue_pairing", "list_clients", "grant_client", "revoke_client"]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

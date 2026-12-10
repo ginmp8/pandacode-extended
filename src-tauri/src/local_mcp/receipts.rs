@@ -8,16 +8,6 @@ use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, String>;
 
-pub const CAPABILITIES: [&str; 7] = [
-    "read",
-    "manageProjects",
-    "createTasks",
-    "configureTasks",
-    "submitTurns",
-    "cancelTasks",
-    "teams",
-];
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReceiptClaim {
     New,
@@ -84,7 +74,7 @@ pub fn clients(store: &Store) -> Result<Vec<Client>> {
             project_scope: if granted && global_scope {
                 "all_projects"
             } else if granted {
-                "legacy_projects"
+                "selected_projects"
             } else {
                 "none"
             },
@@ -141,59 +131,6 @@ fn client_projects(store: &Store, client_id: &str) -> Result<Vec<String>> {
         .map_err(|error| error.to_string())?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
-}
-
-pub fn grant_client(
-    store: &Store,
-    client_id: &str,
-    capabilities: &[String],
-    _project_ids: &[String],
-) -> Result<()> {
-    require_active_pairing(store, client_id)?;
-    if !_project_ids.is_empty() {
-        return Err("This preview does not support changing project-scoped grants.".into());
-    }
-    let mut unique_capabilities = capabilities.to_vec();
-    unique_capabilities.sort();
-    unique_capabilities.dedup();
-    if unique_capabilities
-        .iter()
-        .any(|capability| !CAPABILITIES.contains(&capability.as_str()))
-    {
-        return Err("The grant contains an unsupported capability.".into());
-    }
-    let transaction = store
-        .db
-        .unchecked_transaction()
-        .map_err(|error| error.to_string())?;
-    transaction
-        .execute(
-            "UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",
-            [client_id],
-        )
-        .map_err(|error| error.to_string())?;
-    transaction
-        .execute(
-            "DELETE FROM local_mcp_client_capabilities WHERE client_id=?1",
-            [client_id],
-        )
-        .map_err(|error| error.to_string())?;
-    transaction
-        .execute(
-            "DELETE FROM local_mcp_client_projects WHERE client_id=?1",
-            [client_id],
-        )
-        .map_err(|error| error.to_string())?;
-    for capability in unique_capabilities {
-        transaction
-            .execute(
-                "INSERT INTO local_mcp_client_capabilities(client_id,capability) VALUES(?1,?2)",
-                params![client_id, capability],
-            )
-            .map_err(|error| error.to_string())?;
-    }
-    transaction.commit().map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 pub fn revoke_client(store: &Store, client_id: &str) -> Result<()> {

@@ -9,6 +9,9 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use uuid::Uuid;
 
+#[path = "pairing/store.rs"]
+pub mod store;
+
 pub(super) const ID_PREFIX: &str = "paired-v1:";
 const PROOF_DOMAIN: &[u8] = b"PandaCode local MCP pairing verifier v1\0";
 

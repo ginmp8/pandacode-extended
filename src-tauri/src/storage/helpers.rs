@@ -128,6 +128,7 @@ pub(super) fn tracked_recovery<T>(
 /// makes the version check and the recovery use the same schema.
 pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, bool)> {
     let recovery = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    super::require_reconciled_superagent_lineage(&recovery)?;
     let version: i64 = recovery.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
     let trackers_usable = version <= SCHEMA_VERSION;
     let model_audit_usable = trackers_usable && super::model_audit::initialize(&recovery);

@@ -215,6 +215,26 @@ pub(crate) use schema_v38::{
 /// Version 48 adds Council terminal receipts.
 /// Version 49 adds Shared Channel Council opt-in markers.
 pub const SCHEMA_VERSION: i64 = 49;
+
+// The v49 number is shared by the current Extended branch and the unified
+// SuperAgent branch, which later reached v70. The latter's Team snapshots and
+// Council requests cannot be recovered by this branch's older lifecycle code.
+fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
+    let unified: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_team_versions')
+   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_team_version_members')
+   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_council_requests')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if unified {
+        return Err("This profile uses the unified SuperAgent schema. Use its matching PandaCode build until the schema reconciliation is available.".into());
+    }
+    Ok(())
+}
+
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
@@ -276,6 +296,7 @@ impl Store {
     if version != SCHEMA_VERSION {
         return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", SCHEMA_VERSION));
     }
+    require_reconciled_superagent_lineage(&db)?;
     Ok(Self { db, path: database_path.into(), model_audit_usable: false, restart_interrupted: 0, trackers_usable: false, team_trackers_disabled: AtomicBool::new(false) })
     }
 
@@ -368,6 +389,8 @@ impl Store {
 
     fn open_with_before_recovery(path: &Path, before_recovery: impl FnOnce()) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        // Reject known incompatible profiles before setting the persistent journal mode.
+        require_reconciled_superagent_lineage(&db)?;
         schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         // Room for every `prepare_cached` statement (about 220 call sites). The WAL keeps
         // SQLite's default 1000-page autocheckpoint, so no single commit under the Store lock
@@ -406,6 +429,8 @@ impl Store {
         with_migration_pragmas(db, true, || {
             let migration = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
+            // Re-check the same schema under the writer lock before migration DDL.
+            require_reconciled_superagent_lineage(&migration)?;
             // Another app instance may have migrated while this one waited.
             let version: i64 = migration
                 .pragma_query_value(None, "user_version", |row| row.get(0))

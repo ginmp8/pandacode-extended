@@ -1,10 +1,15 @@
-#[path = "../src/local_mcp.rs"]
-mod local_mcp;
+#[path = "../src/local_mcp/admission.rs"]
+mod admission;
+#[path = "../src/local_mcp/protocol.rs"]
+mod protocol;
+#[path = "../src/local_mcp/receipt_decision.rs"]
+mod receipt_decision;
+#[path = "../src/local_mcp/task_contract.rs"]
+mod task_contract;
 
-use local_mcp::{
-    decide_receipt, AdmissionError, AdmissionGate, AuthenticatedClient, Protocol, ReceiptDecision,
-    ToolCall, ToolExecutor,
-};
+use admission::{AdmissionError, AdmissionGate};
+use protocol::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor};
+use receipt_decision::{decide_receipt, ReceiptDecision};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -12,22 +17,6 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
-
-mod storage {
-    pub fn valid_permission_mode(mode: &str) -> bool {
-        matches!(mode, "ask" | "auto" | "review" | "plan" | "full")
-    }
-
-    pub fn now() -> i64 {
-        0
-    }
-}
-
-mod providers {
-    pub fn validate_reasoning_effort(_: &str, _: Option<&str>) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct ContractExecutor {
@@ -98,17 +87,17 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         .unwrap()
         .iter()
         .any(|mode| mode == "full"));
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "register_project",
         &json!({"path":"C:/outside","idempotency_key":"register-1"})
     )
     .is_ok());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "create_project",
         &json!({"parent_path":"C:/projects","name":"safe name","idempotency_key":"create-project-1"})
     )
     .is_ok());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "create_task",
         &json!({
             "project_id":"project", "provider":"codex", "model":"model", "title":"task",
@@ -116,34 +105,34 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         })
     )
     .is_err());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "create_task",
         &json!({"project_id":"project","provider":"codex","model":"model","title":"task","description":"brief","mode":"full","idempotency_key":"create-2"})
     )
     .is_err());
     assert!(tools.iter().any(|tool| tool["name"] == "configure_task"));
     assert!(tools.iter().any(|tool| tool["name"] == "get_task_settings"));
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","provider":"codex","model":"gpt-6","mode":"plan"})
     )
     .is_ok());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","mode":"full"})
     )
     .is_err());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp"}})
     )
     .is_ok());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"new","branch":"feature/mcp"}})
     )
     .is_err());
-    assert!(local_mcp::validate_arguments(
+    assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","mode":"unavailable"})
     )
@@ -315,7 +304,7 @@ async fn oversized_protocol_frames_are_rejected_before_tool_calls() {
         },
     );
     let response = protocol
-        .handle(&"x".repeat(local_mcp::MAX_TOOL_REQUEST_BYTES + 1))
+        .handle(&"x".repeat(protocol::MAX_TOOL_REQUEST_BYTES + 1))
         .await
         .unwrap();
     assert_eq!(response["error"]["code"], -32600);

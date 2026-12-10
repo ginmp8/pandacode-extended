@@ -219,12 +219,12 @@ pub const SCHEMA_VERSION: i64 = 49;
 // The v49 number is shared by the current Extended branch and the unified
 // SuperAgent branch, which later reached v70. The latter's Team snapshots and
 // Council requests cannot be recovered by this branch's older lifecycle code.
+// Partial or colliding markers are ambiguous and must fail closed as well.
 fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
     let unified: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_team_versions')
-   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_team_version_members')
-   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sa_council_requests')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN
+               ('sa_team_versions','sa_team_version_members','sa_council_requests'))",
             [],
             |row| row.get(0),
         )

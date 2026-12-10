@@ -1212,12 +1212,40 @@ fn recognized_unified_profiles_do_not_enter_legacy_startup_or_enable_wal() {
 }
 
 #[test]
-fn incomplete_marker_set_is_not_classified_as_unified_lineage() {
+fn incomplete_or_colliding_unified_markers_are_rejected_before_wal() {
+    for ddl in [
+        "CREATE TABLE sa_team_versions(id TEXT);",
+        "CREATE TABLE sa_team_version_members(id TEXT);",
+        "CREATE VIEW sa_council_requests AS SELECT 1 AS id;",
+        "CREATE TABLE SA_TEAM_VERSIONS(id TEXT);
+         CREATE TABLE SA_TEAM_VERSION_MEMBERS(id TEXT);
+         CREATE TABLE SA_COUNCIL_REQUESTS(id TEXT);",
+    ] {
+        let dir = std::env::temp_dir().join(format!("pandacode-mixed-lineage-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA journal_mode=DELETE;
+                CREATE TABLE evidence(id TEXT PRIMARY KEY);
+                INSERT INTO evidence VALUES ('keep');
+                PRAGMA user_version=49;").unwrap();
+            db.execute_batch(ddl).unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let result = Store::open_with_before_recovery(&path, || panic!("legacy recovery must not start"));
+        assert!(matches!(result, Err(ref error) if error.contains("unified SuperAgent schema")));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), "delete");
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 49);
+        assert_eq!(db.query_row("SELECT id FROM evidence", [], |r| r.get::<_, String>(0)).unwrap(), "keep");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE sa_team_versions(id TEXT); CREATE TABLE sa_team_version_members(id TEXT);")
-        .unwrap();
-    require_reconciled_superagent_lineage(&db).unwrap();
-    db.execute_batch("CREATE VIEW sa_council_requests AS SELECT 1 AS id;")
-        .unwrap();
+    db.execute_batch("CREATE TABLE sa_tickets(id TEXT); CREATE TABLE sa_team_version_notes(id TEXT);").unwrap();
     require_reconciled_superagent_lineage(&db).unwrap();
 }

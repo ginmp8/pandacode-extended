@@ -4889,6 +4889,8 @@ fn composed_council_bounds_root_and_child_rounds_without_changing_legacy_modes()
 
 #[test]
 fn composed_root_admission_caps_actual_reviewer_attempts_without_legacy_changes() {
+    let (state, _) = state_fixture();
+    let store = state.store.lock().unwrap();
     let mut mixed = on(9.0, 3, 0);
     mixed.reviewer_bot_ids = vec!["direct-bot".into()];
     mixed.automatic_reviewers = 1;
@@ -4897,30 +4899,32 @@ fn composed_root_admission_caps_actual_reviewer_attempts_without_legacy_changes(
     for i in 0..1024 {
         team.workers.push(seat(&format!("root-attempt-{i}"), 1, None, SINCE + 1));
     }
-    assert!(council::require_root_attempt_capacity(&team).unwrap_err()
+    assert!(council::require_root_attempt_capacity(&store, &team).unwrap_err()
         .contains("1024 admitted root reviewer attempts"));
     team.workers.pop();
-    assert!(council::require_root_attempt_capacity(&team).is_ok());
+    assert!(council::require_root_attempt_capacity(&store, &team).is_ok());
     // Abandoned/replaced attempts still consume a finite admission budget.
     team.workers.push(seat("abandoned-attempt", 1, None, SINCE + 1));
     team.workers.last_mut().unwrap().abandoned = true;
-    assert!(council::require_root_attempt_capacity(&team).is_err());
+    assert!(council::require_root_attempt_capacity(&store, &team).is_err());
     // A preexisting Council cycle must not be counted toward a fresh one.
     team.workers.last_mut().unwrap().created_at = SINCE - 1;
-    assert!(council::require_root_attempt_capacity(&team).is_ok());
+    assert!(council::require_root_attempt_capacity(&store, &team).is_ok());
 
     // This limit is strictly additive: it must not change M1/M2 behavior.
     let mut auto = team.clone();
     auto.config.council = Some(on(9.0, 100, 8));
-    assert!(council::require_root_attempt_capacity(&auto).is_ok());
+    assert!(council::require_root_attempt_capacity(&store, &auto).is_ok());
     auto.config.council.as_mut().unwrap().reviewer_bot_ids =
         (0..8).map(|i| format!("legacy-{i}")).collect();
     auto.config.council.as_mut().unwrap().reviewers = 0;
-    assert!(council::require_root_attempt_capacity(&auto).is_ok());
+    assert!(council::require_root_attempt_capacity(&store, &auto).is_ok());
 }
 
 #[test]
 fn native_s2_and_s3_bound_automatic_and_selected_bot_retry_admissions() {
+    let (state, _) = state_fixture();
+    let store = state.store.lock().unwrap();
     use council::CouncilExecutionStrategy::{Escalated, Parallel, TwoPhase};
     // The new strategies must not inherit the unbounded fresh-seat retry
     // behavior of the original M1/M2 parallel Council.
@@ -4938,24 +4942,26 @@ fn native_s2_and_s3_bound_automatic_and_selected_bot_retry_admissions() {
         for strategy in [Escalated, TwoPhase] {
             team.config.council.as_mut().unwrap().strategy = strategy;
             assert!(team.config.council.as_ref().unwrap().validate().is_ok());
-            assert!(council::require_root_attempt_capacity(&team).is_ok());
+            assert!(council::require_root_attempt_capacity(&store, &team).is_ok());
             team.workers.push(seat("last-admitted", 2, None, SINCE + 2));
-            assert!(council::require_root_attempt_capacity(&team).is_err(),
+            assert!(council::require_root_attempt_capacity(&store, &team).is_err(),
                 "selected={selected}, strategy={strategy:?}: fresh keys cannot refund attempts");
             // A historical cycle does not consume this task's budget.
             team.workers.last_mut().unwrap().created_at = SINCE - 1;
-            assert!(council::require_root_attempt_capacity(&team).is_ok());
+            assert!(council::require_root_attempt_capacity(&store, &team).is_ok());
             team.workers.pop();
         }
         team.workers.push(seat("last-parallel", 1, None, SINCE + 2));
         team.config.council.as_mut().unwrap().strategy = Parallel;
-        assert!(council::require_root_attempt_capacity(&team).is_ok(),
+        assert!(council::require_root_attempt_capacity(&store, &team).is_ok(),
             "original parallel M1/M2 behavior is preserved");
     }
 }
 
 #[test]
 fn composed_runtime_budget_counts_actual_child_and_root_attempts() {
+    let (state, _) = state_fixture();
+    let store = state.store.lock().unwrap();
     let mut config = on(9.0, 3, 0);
     config.nested_bot_reviewers = ["security-child", "architecture-child"]
         .into_iter().map(|bot_id| council::CouncilNestedReviewer {
@@ -4964,19 +4970,65 @@ fn composed_runtime_budget_counts_actual_child_and_root_attempts() {
             child_target: 9.0, child_max_rounds: 2,
         }).collect();
     let mut root = team_with(config, Vec::new());
-    assert!(council::require_composed_attempt_budget(&root, 1023, 1).is_ok());
-    assert!(council::require_composed_attempt_budget(&root, 1023, 2)
+    assert!(council::require_composed_attempt_budget(&store, &root, 1023, 1).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 1023, 2)
         .unwrap_err().contains("1024 admitted root and child reviewer attempts"));
     root.workers.push(seat("admitted-root", 1, None, SINCE + 1));
-    assert!(council::require_composed_attempt_budget(&root, 1022, 1).is_ok());
-    assert!(council::require_composed_attempt_budget(&root, 1023, 1).is_err(),
+    assert!(council::require_composed_attempt_budget(&store, &root, 1022, 1).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 1023, 1).is_err(),
         "one direct root review and issued child leaves must share the budget");
     root.workers[0].abandoned = true;
-    assert!(council::require_composed_attempt_budget(&root, 1023, 1).is_err(),
+    assert!(council::require_composed_attempt_budget(&store, &root, 1023, 1).is_err(),
         "abandoned reviewer attempts cannot refund consumed capacity");
     root.config.council = Some(on(9.0, 100, 8));
-    assert!(council::require_composed_attempt_budget(&root, usize::MAX, 2).is_ok(),
+    assert!(council::require_composed_attempt_budget(&store, &root, usize::MAX, 2).is_ok(),
         "legacy M1 keeps its existing, non-composed budget");
+}
+
+#[test]
+fn native_root_budget_retains_durable_attempts_missing_from_snapshot() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    let project = store.session(&sid).unwrap().project_id;
+    let mut config = on(9.0, 3, 0);
+    config.reviewer_bot_ids = vec!["direct-bot".into()];
+    config.automatic_reviewers = 1;
+    let mut root = team_with(config, Vec::new());
+    root.session_id = sid;
+    for i in 0..1023 {
+        root.workers.push(seat(&format!("snapshot-{i}"), 1, None, SINCE + 1));
+    }
+    let issue = |team: &TeamSnapshot, mut reviewer: Worker| {
+        reviewer.session_id = store.create_session(
+            &project, &reviewer.provider, &reviewer.model, "plan",
+        ).unwrap().id;
+        link_native_root_reviewers(&store, &team.session_id, std::slice::from_ref(&reviewer));
+        let binding = reviewer_security::ReviewerBinding::native(
+            team, &reviewer.id, reviewer.created_at, &reviewer.provider,
+            &reviewer.model, reviewer.council.as_ref().unwrap(),
+        );
+        reviewer_security::record_native_authority(&store, &team.session_id, &binding).unwrap();
+        reviewer
+    };
+    let durable = issue(&root, seat("durable-only", 1, None, SINCE + 1));
+    assert!(council::require_root_attempt_capacity(&store, &root).is_err(),
+        "a lost root snapshot entry must not refund an issued attempt");
+    assert!(council::require_composed_attempt_budget(&store, &root, 0, 1).is_err(),
+        "the same durable attempt must also consume the shared task budget");
+    root.workers.pop();
+    assert!(council::require_root_attempt_capacity(&store, &root).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 0, 1).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 0, 2).is_err());
+
+    // Restoring the same worker must not count its durable grant twice.
+    root.workers.push(durable);
+    let mut historical = root.clone();
+    historical.council_since = SINCE - 1;
+    let _ = issue(&historical, seat("historical", 1, None, SINCE - 1));
+    assert!(council::require_root_attempt_capacity(&store, &root).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 0, 1).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 0, 2).is_err(),
+        "the prior cycle is excluded while matching identities count once");
 }
 
 #[test]
@@ -9062,8 +9114,8 @@ fn paused_started_child_recovery_revokes_partial_transcripts_and_reissues_native
     assert!(error.contains("admitted child reviewer attempts"), "{error}");
     // The separate composed-task ceiling still includes root reviewer attempts.
     let remaining_total = 1024 - root_attempts - child_attempts;
-    assert!(council::require_composed_attempt_budget(&root, child_attempts, remaining_total).is_ok());
-    assert!(council::require_composed_attempt_budget(&root, child_attempts, remaining_total + 1)
+    assert!(council::require_composed_attempt_budget(&store, &root, child_attempts, remaining_total).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, child_attempts, remaining_total + 1)
         .unwrap_err().contains("admitted root and child reviewer attempts"));
 
     // Losing different records from the retired snapshot and its authority
@@ -14260,8 +14312,8 @@ fn child_receipts_require_all_fresh_native_callbacks_and_reject_replay_tampering
     let root_error = child_council::require_composed_root_attempt_capacity(&store, &root, remaining_total + 1)
         .unwrap_err();
     assert!(root_error.contains("admitted root and child reviewer attempts"), "{root_error}");
-    assert!(council::require_composed_attempt_budget(&root, 4, remaining_total).is_ok());
-    assert!(council::require_composed_attempt_budget(&root, 4, remaining_total + 1)
+    assert!(council::require_composed_attempt_budget(&store, &root, 4, remaining_total).is_ok());
+    assert!(council::require_composed_attempt_budget(&store, &root, 4, remaining_total + 1)
         .unwrap_err().contains("1024 admitted root and child reviewer attempts"),
         "four real child leaves must also reduce the composed root dispatch budget");
     assert_ne!(complete_roster[0].parent_worker_id, complete_roster[1].parent_worker_id);

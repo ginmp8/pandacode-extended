@@ -3140,7 +3140,7 @@ fn dispatch_as(
                 if seat.is_some() {
                     // The budget covers actual new admissions, not duplicated keys;
                     // the whole batch is transactional, including earlier seats.
-                    council::require_root_attempt_capacity(&team)?;
+                    council::require_root_attempt_capacity(&store, &team)?;
                     child_council::require_composed_root_attempt_capacity(&store, &team, 1)?;
                 }
                 let reviewer_source = seat.as_ref().map(|seat| council::reviewer_source_for(

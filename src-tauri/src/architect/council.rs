@@ -510,20 +510,48 @@ impl CouncilConfig {
     }
 }
 
+// The durable native grant ledger can outlive a partially recovered root
+// snapshot. Never refund an issued attempt just because its worker disappeared.
+// Use the in-memory snapshot (which includes earlier admissions in the same
+// transaction), the exact current-cycle grant identities, and both count floors.
+fn root_attempts_in_cycle(store: &storage::Store, team: &TeamSnapshot) -> Result<usize> {
+    let mut identities = std::collections::HashSet::new();
+    let mut snapshot_count = 0usize;
+    for worker in team.workers.iter()
+        .filter(|worker| worker.council.is_some() && worker.created_at >= team.council_since)
+    {
+        snapshot_count += 1;
+        identities.insert(worker.id.clone());
+    }
+    let cycle = format!("{}:{}", team.session_id, team.council_since);
+    let mut statement = store.db.prepare(
+        "SELECT worker_id FROM architect_requests
+         WHERE parent_session_id=?1 AND kind='reviewer_authority'
+         AND json_extract(content,'$.councilCycleId')=?2",
+    ).map_err(|error| error.to_string())?;
+    let grants = statement.query_map(
+        params![&team.session_id, cycle], |row| row.get::<_, String>(0),
+    ).map_err(|error| error.to_string())?;
+    let mut recorded_count = 0usize;
+    for grant in grants {
+        identities.insert(grant.map_err(|error| error.to_string())?);
+        recorded_count += 1;
+    }
+    Ok(identities.len().max(snapshot_count).max(recorded_count))
+}
+
 /// Count actually admitted parent Council reviewer attempts, including
 /// replacements, rather than relying only on the configuration-time estimate.
 /// A rejected dispatch cannot create an unbounded stream of fresh seats by
 /// changing assignment keys. Only original parallel M1/M2 budgets are unchanged.
-pub(super) fn require_root_attempt_capacity(team: &TeamSnapshot) -> Result<()> {
+pub(super) fn require_root_attempt_capacity(store: &storage::Store, team: &TeamSnapshot) -> Result<()> {
     let Some(config) = team.config.council.as_ref() else { return Ok(()) };
     if config.strategy == CouncilExecutionStrategy::Parallel
         && config.automatic_reviewers == 0 && config.nested_bot_reviewers.is_empty()
     {
         return Ok(());
     }
-    let actual = team.workers.iter()
-        .filter(|worker| worker.council.is_some() && worker.created_at >= team.council_since)
-        .count();
+    let actual = root_attempts_in_cycle(store, team)?;
     if actual >= MAX_COMPOSED_REVIEW_ATTEMPTS {
         return Err(format!(
             "Composed Council reached {MAX_COMPOSED_REVIEW_ATTEMPTS} admitted root reviewer attempts; no new reviewers may be dispatched."
@@ -535,15 +563,13 @@ pub(super) fn require_root_attempt_capacity(team: &TeamSnapshot) -> Result<()> {
 /// Count real root and child reviewer admissions against one composed-task cap.
 /// Cancelled and replaced native attempts never refund this budget.
 pub(super) fn require_composed_attempt_budget(
-    team: &TeamSnapshot, child_attempts: usize, additional_attempts: usize,
+    store: &storage::Store, team: &TeamSnapshot, child_attempts: usize, additional_attempts: usize,
 ) -> Result<()> {
     let Some(config) = team.config.council.as_ref() else { return Ok(()) };
     if config.automatic_reviewers == 0 && config.nested_bot_reviewers.is_empty() {
         return Ok(());
     }
-    let root_attempts = team.workers.iter()
-        .filter(|worker| worker.council.is_some() && worker.created_at >= team.council_since)
-        .count();
+    let root_attempts = root_attempts_in_cycle(store, team)?;
     if root_attempts.saturating_add(child_attempts).saturating_add(additional_attempts)
         > MAX_COMPOSED_REVIEW_ATTEMPTS
     {

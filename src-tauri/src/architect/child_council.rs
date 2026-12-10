@@ -2975,7 +2975,7 @@ fn require_attempt_capacity(
         ));
     }
     super::council::require_composed_attempt_budget(
-        root, all_attempts, additional_child_attempts.saturating_add(additional_root_attempts),
+        store, root, all_attempts, additional_child_attempts.saturating_add(additional_root_attempts),
     )
 }
 

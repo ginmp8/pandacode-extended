@@ -226,7 +226,15 @@ fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN
                ('sa_team_versions','sa_team_version_members','sa_council_requests',
                 'sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts',
-                'sa_effect_grants','sa_team_roles','sa_check_run_results'))
+                'sa_effect_grants','sa_team_roles','sa_check_run_results',
+                'sa_ticket_team_snapshots','sa_source_repository_identity',
+                'sa_demand_plans','sa_work_items','sa_work_dependencies',
+                'sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts',
+                'sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151',
+                'sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes',
+                'sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests',
+                'sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts',
+                'sa_native_worker_test_receipts','sa_demand_archives'))
                OR EXISTS(SELECT 1 FROM pragma_table_info('sa_effect_receipts')
                  WHERE name COLLATE NOCASE IN ('uncertainty_reason','readback_state',
                    'remote_comment_id','remote_comment_url','remote_author_login'))",

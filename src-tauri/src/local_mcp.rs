@@ -63,6 +63,11 @@ impl<E: ToolExecutor> Protocol<E> {
             Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error")),
         };
         let id = request.get("id").cloned();
+        if id.as_ref().is_some_and(|value| {
+            !value.is_string() && !value.is_i64() && !value.is_u64()
+        }) {
+            return Some(rpc_error(Value::Null, -32600, "Invalid request ID"));
+        }
         if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || request.get("method").and_then(Value::as_str).is_none()
         {
@@ -443,6 +448,22 @@ mod tests {
         assert_eq!(response["error"]["code"], -32600);
         assert!(response["id"].is_null());
         assert!(protocol.executor.calls.is_empty());
+    }
+
+    #[test]
+    fn request_ids_follow_the_mcp_contract() {
+        let mut protocol = Protocol::new(client("fixture-client"), InertExecutor::default());
+        for id in [Value::Null, json!(false), json!({}), json!([]), json!(1.5)] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+            let response = protocol.handle(&request.to_string()).unwrap();
+            assert_eq!(response["error"]["code"], -32600);
+            assert!(response["id"].is_null());
+        }
+        for id in [json!("request-1"), json!(-1), json!(0)] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+            assert_eq!(protocol.handle(&request.to_string()).unwrap()["id"], id);
+        }
+        assert!(protocol.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
     }
 
     #[test]

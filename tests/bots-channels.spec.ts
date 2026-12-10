@@ -3324,6 +3324,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('routes to at most two mentioned bots and lets the user stop and reassign', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
@@ -3341,6 +3342,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('keeps an open Reassign menu through a refresh and names who Stop stops', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     await page.getByRole('textbox', { name: 'Message channel' }).fill('@Writer draft the post.');
@@ -3362,6 +3364,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('a failed post can be continued, and removing a member stops its work', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');

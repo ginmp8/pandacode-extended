@@ -1997,6 +1997,21 @@ fn whatsapp_gets_a_shown_verify_token_and_settings_are_validated() {
 }
 
 #[test]
+fn summaries_do_not_treat_fresh_delegation_as_the_desktop_thread() {
+    let f = fixture();
+    let source = bot(&f);
+    let target = create(&f.store, &input("Partner"), &f.root).unwrap();
+    let (delegated, thread) = shared_channels::bot_message_target(&f.store, &source, &target, "first", true).unwrap();
+    assert_eq!(thread, "delegation:first");
+    let desktop = || summaries(&f.store).unwrap().into_iter().find(|summary| summary.bot.id == target.id).unwrap().desktop_session;
+    assert_eq!(desktop(), None);
+    let (ordinary, thread) = shared_channels::bot_message_target(&f.store, &source, &target, "second", false).unwrap();
+    assert_eq!(thread, DESKTOP);
+    assert_ne!(ordinary, delegated);
+    assert_eq!(desktop().as_deref(), Some(ordinary.as_str()));
+}
+
+#[test]
 fn summaries_name_the_desktop_conversation_once_it_exists() {
     let f = fixture();
     let bot = bot(&f);

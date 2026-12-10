@@ -1262,6 +1262,86 @@ test('triggered S2 inspector correlates the second-wave receipt with the project
   }
 });
 
+test('Council inspector correlates every receipted child wave with its projected native roster', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const receipt = {
+      rootCycleId: 'session-1:1000', childSessionId: 'child-task', botId: 'security-child',
+      objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+      childConfigSha256: 'c'.repeat(64), lowestScore: 9.6, leafWorkerIds: ['first-a', 'first-b'],
+    };
+    const second = { ...receipt, leafWorkerIds: ['fresh-a', 'fresh-b'] };
+    const leaf = (workerId: string, round: number) => ({
+      workerId, round, name: workerId, lens: 'Security', reviewerSource: 'automatic',
+      status: 'completed', score: 9.6, provider: 'codex', model: 'native-reviewer', attempt: 1,
+    });
+    const first = receipt.leafWorkerIds.map(id => leaf(id, 1));
+    const fresh = second.leafWorkerIds.map(id => leaf(id, 2));
+    const child = {
+      rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId, botId: receipt.botId,
+      requiredLeafReviewers: 2, status: 'parent_composite_ready_root_pending', verifiedChildReceipt: receipt,
+      authenticatedParentSeat: {
+        rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId,
+        childSessionId: receipt.childSessionId, botId: receipt.botId, parentWorkerId: 'composite-security',
+        objectiveSha256: receipt.objectiveSha256, policySha256: receipt.policySha256,
+        childReceiptSha256: 'd'.repeat(64), lowestScore: receipt.lowestScore,
+      },
+    };
+    const s2 = { ...child, status: 'child_escalation_evidence_ready_root_pending',
+      verifiedEscalationReceipt: second, leafAttempts: [...first, ...fresh] };
+    const s3 = { ...child, status: 'child_challenge_evidence_ready_root_pending',
+      verifiedChallengeReceipt: { rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId,
+        botId: receipt.botId, phaseOneReceiptSha256: 'e'.repeat(64), phaseTwo: second },
+      leafAttempts: [...first, ...fresh] };
+    const triggered = { ...s2, verifiedChildReceipt: null, automaticEscalationTriggers: ['below_target'] };
+    const cases = [
+      { name: 'S1 actual first wave', strategy: 'parallel', child: { ...child, leafAttempts: first }, expected: true },
+      { name: 'S1 legacy absent roster', strategy: 'parallel', child, expected: true },
+      { name: 'S1 legacy empty roster', strategy: 'parallel', child: { ...child, leafAttempts: [] }, expected: true },
+      { name: 'S1 receipt lists absent first reviewer', strategy: 'parallel',
+        child: { ...child, leafAttempts: [first[0], leaf('foreign', 1)] }, expected: false },
+      { name: 'S1 duplicate first reviewer', strategy: 'parallel',
+        child: { ...child, leafAttempts: [first[0], first[0]] }, expected: false },
+      { name: 'S2 matching two waves', strategy: 'escalated', child: s2, expected: true },
+      { name: 'S2 first receipt contradicts roster', strategy: 'escalated',
+        child: { ...s2, leafAttempts: [leaf('foreign', 1), first[1], ...fresh] }, expected: false },
+      { name: 'S2 second receipt lists absent reviewer', strategy: 'escalated',
+        child: { ...s2, leafAttempts: [...first, fresh[0], leaf('foreign', 2)] }, expected: false },
+      { name: 'S2 duplicate second reviewer', strategy: 'escalated',
+        child: { ...s2, leafAttempts: [...first, fresh[0], fresh[0]] }, expected: false },
+      { name: 'S3 matching waves', strategy: 'two_phase', child: s3, expected: true },
+      { name: 'S3 phase two missing reviewer', strategy: 'two_phase',
+        child: { ...s3, leafAttempts: [...first, fresh[0]] }, expected: false },
+      { name: 'S3 phase two foreign reviewer', strategy: 'two_phase',
+        child: { ...s3, leafAttempts: [...first, fresh[0], leaf('foreign', 2)] }, expected: false },
+      { name: 'S3 phase one foreign reviewer', strategy: 'two_phase',
+        child: { ...s3, leafAttempts: [first[0], leaf('foreign', 1), ...fresh] }, expected: false },
+      { name: 'S2 triggered valid failed first', strategy: 'escalated', child: triggered, expected: true },
+      { name: 'S2 triggered missing second', strategy: 'escalated',
+        child: { ...triggered, leafAttempts: [...first, fresh[0]] }, expected: false },
+    ];
+    return cases.map(({ name, strategy, child, expected }) => {
+      const round = strategy === 'parallel' ? 1 : 2;
+      const html = councilInspectionHtml({ sessionId: 'session-1', mode: 'm4', strategy,
+        forceEscalation: false, cycleStartedAt: 1000, teamRevision: 22,
+        status: { state: 'passed', round, lowest: 9.6, target: 9, stale: false },
+        verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: receipt.rootCycleId,
+          teamRevision: 22, round, lowest: 9.6 }, criteria: [], attempts: [], reservedChildren: [child],
+      } as any);
+      return { name, expected, verified: html.includes('Verified native pass'),
+        completion: html.includes('council-verified-completion'),
+        conflict: html.includes('Conflicting child receipts in this inspection') };
+    });
+  });
+  expect(results).toHaveLength(15);
+  for (const result of results) {
+    expect(result.verified, result.name).toBe(result.expected);
+    expect(result.completion, result.name).toBe(result.expected);
+    expect(result.conflict, result.name).toBe(!result.expected);
+  }
+});
+
 test('Council blocked child state remains non-passing in shared native inspector', async ({ page }) => {
   const inspection = {
     sessionId: 'session-1', mode: 'm4', cycleStartedAt: 1000, teamRevision: 5,

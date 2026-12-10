@@ -95,6 +95,18 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // Correlate displayed receipts once, before showing any root verdict.
   // This is display consistency only; it never grants native approval.
   const childEvidence = childReservations.map(child => {
+    const projectedAttempts = child.leafAttempts;
+    const firstWaveIds = Array.isArray(projectedAttempts)
+      ? projectedAttempts.filter(attempt => attempt?.round === 1).map(attempt => attempt.workerId) : [];
+    const secondWaveIds = Array.isArray(projectedAttempts)
+      ? projectedAttempts.filter(attempt => attempt?.round === 2).map(attempt => attempt.workerId) : [];
+    // Native projections omit empty leaf rosters; retain legacy receipt-only
+    // displays, but never certify a receipt that contradicts a supplied roster.
+    const projectedWaveMatches = (waveIds: string[], receiptIds: string[]): boolean =>
+      projectedAttempts === undefined || (Array.isArray(projectedAttempts) && (
+        projectedAttempts.length === 0 || (waveIds.length === receiptIds.length
+          && new Set(waveIds).size === waveIds.length
+          && waveIds.every(id => receiptIds.includes(id)))));
     const receipt = child.verifiedChildReceipt;
     const ids = receipt?.leafWorkerIds ?? [];
     const correlated = receipt && receipt.rootCycleId === child.rootCycleId
@@ -102,7 +114,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && Number.isFinite(receipt.lowestScore) && receipt.lowestScore >= 0 && receipt.lowestScore <= 10
       && Array.isArray(ids) && ids.length === child.requiredLeafReviewers
       && ids.length >= 2 && ids.length <= 8 && new Set(ids).size === ids.length
-      && ids.every(id => typeof id === 'string' && id.trim().length > 0);
+      && ids.every(id => typeof id === 'string' && id.trim().length > 0)
+      && projectedWaveMatches(firstWaveIds, ids);
     const escalationReceipt = child.verifiedEscalationReceipt;
     const freshIds = escalationReceipt?.leafWorkerIds ?? [];
     // Correlation is display hygiene, not a second native approval gate.
@@ -119,11 +132,6 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
         ['below_target', 'high_severity_finding', 'required_criterion', 'conflicting_verdict', 'required_evidence'].includes(reason));
     // A failed first wave has no passing receipt, but its native attempt
     // roster still identifies reviewers that cannot be reused in round two.
-    const projectedAttempts = child.leafAttempts;
-    const firstWaveIds = Array.isArray(projectedAttempts)
-      ? projectedAttempts.filter(attempt => attempt?.round === 1).map(attempt => attempt.workerId) : [];
-    const secondWaveIds = Array.isArray(projectedAttempts)
-      ? projectedAttempts.filter(attempt => attempt?.round === 2).map(attempt => attempt.workerId) : [];
     const escalationCorrelated = escalationReceipt && (correlated || triggeredWithoutPassingFirst)
       && escalationReceipt.rootCycleId === child.rootCycleId
       && escalationReceipt.childSessionId === child.childSessionId
@@ -138,6 +146,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && freshIds.length >= 2 && freshIds.length <= 8
       && new Set(freshIds).size === freshIds.length
       && freshIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id))
+      && projectedWaveMatches(secondWaveIds, freshIds)
       && (!triggeredWithoutPassingFirst || projectedAttempts === undefined || (
         Array.isArray(projectedAttempts)
         && projectedAttempts.length === 2 * child.requiredLeafReviewers
@@ -168,7 +177,8 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       && challengeIds.length === child.requiredLeafReviewers
       && challengeIds.length >= 2 && challengeIds.length <= 8
       && new Set(challengeIds).size === challengeIds.length
-      && challengeIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id));
+      && challengeIds.every(id => typeof id === 'string' && id.trim().length > 0 && !ids.includes(id))
+      && projectedWaveMatches(secondWaveIds, challengeIds);
     const composite = child.authenticatedParentSeat;
     const compositeReceipt = receipt ?? escalationReceipt;
     const compositeCorrelated = composite != null && compositeReceipt != null

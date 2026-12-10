@@ -272,7 +272,18 @@ test.describe('shared bot channels', () => {
       return held;
     });
     page.once('close', release);
-    await page.addInitScript(() => localStorage.setItem('pandacode.project', 'project-1'));
+    await page.addInitScript(() => {
+      localStorage.setItem('pandacode.project', 'project-1');
+      const w = window as Window & {
+        __previewBootQueueGate?: unknown;
+        __previewBootQueueTrace?: (event: Record<string, unknown>) => void;
+      };
+      w.__previewBootQueueTrace = event => console.info('[channel-stage] ' + JSON.stringify({
+        ...event, at: Math.round(performance.now()), readyState: document.readyState,
+      }));
+      w.__previewBootQueueTrace({ stage: 'boot-fixture-installed',
+        gateInstalled: typeof w.__previewBootQueueGate === 'function' });
+    });
     await showBots(page);
     // The held queue and the independently populated sidebar do not depend on
     // one another. Witness both before allowing the actual navigation.

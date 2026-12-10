@@ -23,6 +23,12 @@ import { createPreviewSkillManager } from './preview-skill-manager';
 import { previewCapabilities } from './preview-capabilities';
 import { recipesCommand } from './preview-recipes';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
+function tracePreviewBoot(stage: string, command?: string, args?: Record<string, unknown>): void {
+  const fixture = window as PreviewChannelFixtures;
+  fixture.__previewBootQueueTrace?.({ stage, command, scoped: Boolean(args?.sessionId),
+    gateInstalled: typeof fixture.__previewBootQueueGate === 'function' });
+}
+tracePreviewBoot('boot-preview-module-start');
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
 const sampleReadme = '<div align="center">\n\n<img src="docs/banner.png" alt="Orbit banner" width="100%" onerror="alert(1)"/>\n\n[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com/ci)\n\n<script>alert(1)</script>\n\n<a href="https://example.com/x" download class="toast">Get</a>\n\n</div>\n\n# Orbit\n\nA tiny search index for the browser preview.\n\n## Usage\n\n- Build the index with `createSearchIndex`.\n- Call `search(query)`.\n\n> Results are case-insensitive.\n';
@@ -1468,10 +1474,14 @@ type PreviewChannelFixtures = Window & {
   __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
   __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
   __previewBootQueueGate?: (args: Record<string, unknown>) => Promise<void>;
+  __previewBootQueueTrace?: (event: Record<string, unknown>) => void;
 };
 
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
   const fixture = window as PreviewChannelFixtures;
+  const bootCommand = command === 'queue_list' || command === 'list_projects'
+    || command === 'list_sessions' || command === 'list_providers';
+  if (bootCommand) tracePreviewBoot('boot-preview-ingress', command, args);
   if (command === 'bot_shared_channel_council_inspect' && fixture.__previewChannelCouncilInspect) {
     const result = fixture.__previewChannelCouncilInspect(structuredClone(args));
     return structuredClone(result instanceof Promise ? await result : result) as T;
@@ -1914,7 +1924,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'queue_list': {
       // Hold only the boot read, never an individual session's queue request.
       if (!args.sessionId && fixture.__previewBootQueueGate) {
+        tracePreviewBoot('boot-gate-enter', command, args);
         await fixture.__previewBootQueueGate(structuredClone(args));
+        tracePreviewBoot('boot-gate-released', command, args);
         fixture.__previewChannelTrace?.({ stage: 'released', command });
       }
       result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
@@ -2529,5 +2541,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'resize_terminal': case 'close_terminal': break;
     default: throw new Error(`Unknown preview command: ${command}`);
   }
-  return structuredClone(result) as T;
+  const clonedResult = structuredClone(result) as T;
+  if (bootCommand) tracePreviewBoot('boot-preview-response', command, args);
+  return clonedResult;
 }

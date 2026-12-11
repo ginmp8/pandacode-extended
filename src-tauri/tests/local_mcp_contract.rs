@@ -60,6 +60,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "list_harnesses",
             "list_models",
             "list_council_reviewers",
+            "get_capability_inventory",
             "list_projects",
             "create_project",
             "register_project",
@@ -68,6 +69,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "list_tasks",
             "create_task",
             "submit_turn",
+            "steer_task",
             "get_task_status",
             "get_task_results",
             "list_task_workers",
@@ -418,4 +420,18 @@ fn worker_tools_require_generation_explicit_scope_and_typed_arguments() {
     assert!(protocol::validate_arguments("add_task_worker",&missing_files).is_err());
     assert!(protocol::validate_arguments("cancel_task_worker",&json!({"task_id":"task","generation":2,
         "worker_id":"worker","reason":"Stop","idempotency_key":"cancel"})).is_ok());
+}
+
+#[test]
+fn steering_requires_an_exact_run_and_idempotency_key() {
+    let request = json!({"task_id":"task","run_id":"run","prompt":"continue","idempotency_key":"one"});
+    assert!(protocol::validate_arguments("steer_task",&request).is_ok());
+    for field in ["run_id","idempotency_key"] {
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(protocol::validate_arguments("steer_task",&missing).is_err());
+    }
+    let mut extra = request;
+    extra["worker_id"] = json!("unrelated");
+    assert!(protocol::validate_arguments("steer_task",&extra).is_err());
 }

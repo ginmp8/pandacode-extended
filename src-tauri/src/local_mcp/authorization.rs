@@ -118,3 +118,65 @@ pub(crate) fn authorize_team_action(db: &Connection, client_id: &str, task_id: &
     if !cancel { validate_full_access_provider(&provider, &mode)?; }
     Ok(())
 }
+
+/// Admission for live steering. The current paired owner, project, native run
+/// and grants must still match; a previous receipt or prompt cannot authorize
+/// an instruction to a replacement run, another task, or a worker session.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn authorize_steer(db: &Connection, client: &str, task: &str, run: &str) -> Result<()> {
+    authorize(db,client,"submitTurn",None,false)?;
+    let owned: Option<(String,String,String)> = db.query_row(
+        "SELECT s.project_id,s.mode,s.provider FROM sessions s
+         JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE s.id=?1 AND t.client_id=?2 AND t.project_id=s.project_id
+           AND s.remote_device IS NULL AND s.cloud IS NULL AND s.archived=0 AND s.draft=0",
+        params![task,client], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+    ).optional().map_err(|e|e.to_string())?;
+    let (project,mode,provider) = owned.ok_or("task_not_owned: steering requires a client-owned local root task.")?;
+    authorize(db,client,"submitTurn",Some(&project),mode=="full")?;
+    validate_full_access_provider(&provider,&mode)?;
+    let team: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)",[task],|row|row.get(0))
+        .map_err(|e|e.to_string())?;
+    if team { authorize(db,client,"teams",Some(&project),mode=="full")?; }
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_mcp_runs r JOIN sessions s ON s.id=r.session_id
+         WHERE r.run_id=?1 AND r.task_id=?2 AND r.session_id=?2 AND r.worker_id IS NULL
+           AND r.dispatched_at IS NOT NULL AND r.outcome IS NULL AND s.status='running' AND s.stop_requested=0)",
+        params![run,task], |row|row.get(0)
+    ).map_err(|e|e.to_string())?;
+    if !active {return Err("task_not_running: the exact native execution is no longer steerable.".into());}
+    Ok(())
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::*;
+    use crate::storage::Store;
+
+    #[test]
+    fn steering_is_bound_to_client_full_grant_and_live_root_run() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_) = super::super::pairing::store::issue_pending(&mut store.db,"Owner",1).unwrap();
+        let (other,_) = super::super::pairing::store::issue_pending(&mut store.db,"Other",2).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        for id in [&client,&other] {
+            store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[id]).unwrap();
+            store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'submitTurns')",[id]).unwrap();
+        }
+        let task=store.create_session("p","codex","model","full").unwrap();
+        store.db.execute("UPDATE sessions SET draft=0,status='running' WHERE id=?1",[&task.id]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,saver_context_bytes,saver_context_present,prepared_at,dispatched_at)
+            VALUES('run',?1,?1,1,'codex','model','full',0,0,1,2)",[&task.id]).unwrap();
+        assert!(authorize_steer(&store.db,&client,&task.id,"run").is_err());
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'fullAccess')",[&client]).unwrap();
+        assert!(authorize_steer(&store.db,&client,&task.id,"run").is_ok());
+        assert!(authorize_steer(&store.db,&client,&task.id,"old-run").is_err());
+        assert!(authorize_steer(&store.db,&other,&task.id,"run").is_err());
+        store.db.execute("UPDATE sessions SET status='waiting' WHERE id=?1",[&task.id]).unwrap();
+        assert!(authorize_steer(&store.db,&client,&task.id,"run").is_err());
+        store.db.execute("UPDATE sessions SET status='running' WHERE id=?1",[&task.id]).unwrap();
+        store.db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&client]).unwrap();
+        assert!(authorize_steer(&store.db,&client,&task.id,"run").is_err());
+    }
+}

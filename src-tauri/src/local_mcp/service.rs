@@ -684,6 +684,7 @@ impl DesktopExecutor {
             "list_tasks" => self.list_tasks(client, args),
             "create_task" => self.create_task(client, args),
             "submit_turn" => self.submit_turn(client, args).await,
+            "steer_task" => self.steer_task(client,args).await,
             "configure_task" | "get_task_settings" => self.task_settings(client, name, args).await,
             "get_task_status" => self.get_task_status(client, args),
             "get_task_results" => {
@@ -1016,6 +1017,45 @@ impl DesktopExecutor {
             }
             _ => Err("receipt_pending: native launch has no durable turn acknowledgement; it will not be automatically repeated.".into()),
         }
+    }
+
+    async fn steer_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let task=args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+        let run=args["run_id"].as_str().ok_or("invalid_arguments: run_id is required.")?;
+        let prompt=args["prompt"].as_str().filter(|p|!p.trim().is_empty())
+            .ok_or("invalid_arguments: a nonempty prompt is required.")?;
+        let key=args["idempotency_key"].as_str().ok_or("invalid_arguments: idempotency_key is required.")?;
+        let hash=receipts::payload_hash(args)?;
+        let state=self.app.state::<AppState>();
+        {
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            let owned=receipts::task_for_client(&store,client.id(),task,"submitTurn")?;
+            receipts::authorize_task_start(&store,task,"submitTurn")?;
+            if owned.remote_device.is_some() || owned.cloud.is_some() {
+                return Err("permission_denied: only local tasks can be steered through local MCP.".into());
+            }
+            match receipts::claim(&store,client.id(),"steer_task",key,&hash)? {
+                receipts::ReceiptClaim::Replay(result) => return Ok(result),
+                receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: steering key already belongs to another payload.".into()),
+                receipts::ReceiptClaim::Pending => return Err("receipt_pending: steering may have been accepted; the same key will never dispatch another instruction.".into()),
+                receipts::ReceiptClaim::New => {}
+            }
+            if let Err(error)=super::authorization::authorize_steer(&store.db,client.id(),task,run) {
+                receipts::abandon(&store,client.id(),"steer_task",key,&hash)?;
+                return Err(error);
+            }
+        }
+        let reply=crate::message_queue::steer_task_from_local_mcp(&state,task,client.id(),run,prompt)
+            .await.map_err(|_| "receipt_pending: native steering was refused or its acceptance is uncertain; inspect the selected run before using another key.".to_owned())?;
+        if reply["steered"] != true || !matches!(reply["mode"].as_str(),Some("live"|"next-turn")) {
+            return Err("receipt_pending: native steering returned no recognized acceptance; it will not be repeated.".into());
+        }
+        let id=reply["id"].as_str().filter(|id|!id.is_empty()&&id.len()<=128)
+            .ok_or("receipt_pending: native steering did not return its bounded instruction ID.")?;
+        let result=json!({"taskId":task,"runId":run,"steerId":id,"mode":reply["mode"],"status":"accepted"});
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        receipts::complete(&store,client.id(),"steer_task",key,&result)?;
+        Ok(result)
     }
 
     fn get_task_status(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {

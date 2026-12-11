@@ -96,6 +96,26 @@ pub(crate) fn upgrade_v73(tx: &Transaction<'_>) -> Result<()> {
         .map_err(|error| error.to_string())
 }
 
+/// Preserve existing receipts while admitting exactly the native steering action.
+pub(crate) fn upgrade_v75(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE local_mcp_receipts_v75(
+        client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+        operation TEXT NOT NULL CHECK(operation IN ('create_project','register_project','create_task','submit_turn','cancel_task','add_task_worker','cancel_task_worker','attach_worktree','steer_task')),
+        receipt_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+        result TEXT CHECK(result IS NULL OR json_valid(result)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(client_id,operation,receipt_key),
+        CHECK((state='pending' AND result IS NULL) OR (state='complete' AND result IS NOT NULL))
+    );
+    INSERT INTO local_mcp_receipts_v75 SELECT client_id,operation,receipt_key,payload_hash,state,result,created_at,updated_at FROM local_mcp_receipts;
+    DROP TABLE local_mcp_receipts;
+    ALTER TABLE local_mcp_receipts_v75 RENAME TO local_mcp_receipts;")
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +145,15 @@ mod tests {
         assert_eq!(claim_in(&tx,"client","attach_worktree","attach","hash").unwrap(),
             ReceiptClaim::Replay(serde_json::json!({"branch":"pandacode/a"})));
         assert_eq!(claim_in(&tx,"client","attach_worktree","attach","different").unwrap(),ReceiptClaim::Conflict);
+        assert!(claim_in(&tx,"client","raw_shell","denied","hash").is_err());
+        upgrade_v75(&tx).unwrap();
+        assert_eq!(claim_in(&tx,"client","attach_worktree","attach","hash").unwrap(),
+            ReceiptClaim::Replay(serde_json::json!({"branch":"pandacode/a"})));
+        assert_eq!(claim_in(&tx,"client","steer_task","steer","hash").unwrap(),ReceiptClaim::New);
+        assert_eq!(claim_in(&tx,"client","steer_task","steer","hash").unwrap(),ReceiptClaim::Pending);
+        complete_in(&tx,"client","steer_task","steer",&serde_json::json!({"steerId":"native"})).unwrap();
+        assert_eq!(claim_in(&tx,"client","steer_task","steer","hash").unwrap(),ReceiptClaim::Replay(serde_json::json!({"steerId":"native"})));
+        assert_eq!(claim_in(&tx,"client","steer_task","steer","different").unwrap(),ReceiptClaim::Conflict);
         assert!(claim_in(&tx,"client","raw_shell","denied","hash").is_err());
         tx.commit().unwrap();
     }

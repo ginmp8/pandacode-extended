@@ -63,6 +63,10 @@ interface TeamSnapshot {
   workerBotIds?: unknown; reviewerBotIds?: unknown; policy?: unknown; roles?: unknown;
 }
 interface Ticket { id: string; orchestrationId: string; objective: string; state: string; revision: number; evidence: string | null }
+interface DemandAdmission {
+  ticketId: string; orchestrationId: string; requestKey: string;
+  launchState: 'dispatched'|'alreadyAdmitted'|'launchFailed'|'launchUnconfirmed';
+}
 interface WorkItemEvidence {
   id:string; key:string; ordinal:number; workerBotId:string; objective:string;
   dependsOn:string[]; state:string; childTicketId:string|null;
@@ -3619,16 +3623,23 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           teamStrategy.executionMode === 'off') return;
       const key = taskKey;
       void work(async () => {
-        const admitted = await call<Ticket>('superagent_start_demand',{
+        const admitted = await call<DemandAdmission>('superagent_start_demand',{
           orchestrationId:selectedConfig.id, objective, requestKey:key,
         });
-        if (!admitted.id || admitted.orchestrationId !== selectedConfig.id)
-          throw new Error('Native Demand admission returned a mismatched Team or missing Ticket.');
+        if (!admitted.ticketId || admitted.orchestrationId !== selectedConfig.id ||
+            admitted.requestKey !== key || !['dispatched','alreadyAdmitted','launchFailed','launchUnconfirmed'].includes(admitted.launchState))
+          throw new Error('Native Demand admission returned a mismatched or invalid receipt.');
         taskKey = crypto.randomUUID(); demandObjective = '';
         demandPreflight = null;
-        inspectedTicket = admitted.id;
+        inspectedTicket = admitted.ticketId;
         workspaceView = 'run';
         await reload();
+        if (admitted.launchState === 'launchFailed')
+          feedback = 'Demand admitted; Coordinator launch failed. Inspect its durable state before retrying.';
+        else if (admitted.launchState === 'launchUnconfirmed')
+          feedback = 'Demand admitted; Coordinator launch could not be confirmed. Inspect its durable state before retrying.';
+        else if (admitted.launchState === 'alreadyAdmitted')
+          feedback = 'Demand already admitted; showing its current state.';
       });
     }
   });

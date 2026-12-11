@@ -4224,6 +4224,13 @@ fn admit_role_with_grant_inner(
             return Err("Descendant node changed or lost native authority during admission.".into());
         }
     }
+    // Read the admission identity in its own transaction. A failed read must
+    // roll back a manual Demand, not conceal a committed Ticket from the UI.
+    if matches!(boundary, AdmissionCommit::DesktopDemand(..)) {
+        let admitted = get_ticket(store, &ticket_id)?;
+        boundary.finish(tx)?;
+        return Ok((admitted, !blocked));
+    }
     boundary.finish(tx)?;
     Ok((get_ticket(store, &ticket_id)?, !blocked))
 }

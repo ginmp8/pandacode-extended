@@ -73,6 +73,7 @@ async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
+  demandAdmission?: 'denied'|'launchFailed';
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -254,10 +255,12 @@ async function mountNativeFixture(page: Page, options: {
       }
       if(command==='superagent_start_demand'){
         if(!cfg.enabled||mode==='off')throw Error('Team is not enabled');
+        if(opts.demandAdmission==='denied')throw Error('Native admission denied before commit');
         mutations.push({command,args});
         ticket={id:'demand-1',orchestrationId:cfg.id,
-          objective:String(args.objective),state:'running',revision:2,evidence:null};
-        return ticket as never;
+          objective:String(args.objective),state:opts.demandAdmission==='launchFailed'?'blocked':'running',revision:2,evidence:null};
+        return {ticketId:ticket.id,orchestrationId:cfg.id,requestKey:args.requestKey,
+          launchState:opts.demandAdmission==='launchFailed'?'launchFailed':'dispatched'} as never;
       }
       if(command==='superagent_retry'){
         if(!ticket||ticket.state!=='blocked')throw Error('Only a blocked native Demand can retry');
@@ -523,6 +526,38 @@ test('an enabled Team admits a Demand through the new screen and opens its nativ
   await expect(host.getByRole('region',{name:'Selected native Demand'}))
     .toContainText('running');
   await expect(host.locator('form[data-sa-form="create"]')).toHaveCount(0);
+});
+
+test('a committed Demand with a failed Coordinator launch opens the durable Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'launchFailed'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  await host.getByRole('textbox',{name:'Task objective'}).fill('Inspect committed failed Demand');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  const selected=host.getByRole('region',{name:'Selected native Demand'});
+  await expect(selected).toContainText('Inspect committed failed Demand');
+  await expect(selected).toContainText('blocked');
+  await expect(host).toContainText('Demand admitted; Coordinator launch failed.');
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls.map(call=>call.command)).toEqual(['superagent_start_demand']);
+});
+
+test('precommit Demand denial retains the objective without a phantom Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'denied'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  const objective=host.getByRole('textbox',{name:'Task objective'});
+  await objective.fill('Keep the denied Demand draft');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  await expect(host).toContainText('Native admission denied before commit');
+  await expect(objective).toHaveValue('Keep the denied Demand draft');
+  await expect(host.getByRole('region',{name:'Selected native Demand'})).toHaveCount(0);
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls).toEqual([]);
 });
 
 test('Demand preflight reads native manual eligibility without granting or starting work',async({page})=>{

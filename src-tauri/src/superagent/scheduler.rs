@@ -734,6 +734,36 @@ fn replayed_demand_scope_confirmed(
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all="camelCase")]
+enum DemandLaunchState {
+    Dispatched,
+    AlreadyAdmitted,
+    LaunchFailed,
+    LaunchUnconfirmed,
+}
+
+/// A durable admission receipt is not a live Ticket projection or a capability.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct DemandAdmission {
+    ticket_id: String,
+    orchestration_id: String,
+    request_key: String,
+    launch_state: DemandLaunchState,
+}
+
+impl DemandAdmission {
+    fn new(ticket: &super::Ticket, launch_state: DemandLaunchState) -> Self {
+        Self {
+            ticket_id: ticket.id.clone(),
+            orchestration_id: ticket.orchestration_id.clone(),
+            request_key: ticket.request_key.clone(),
+            launch_state,
+        }
+    }
+}
+
 /// A single initial operator action starts the configured Team Coordinator.
 /// Its JSON plan is strictly validated and may only schedule read-only native
 /// WorkItems for the Workers in the immutable Team; no model grants effects.
@@ -742,7 +772,7 @@ pub async fn superagent_start_demand(
     window:tauri::WebviewWindow,state:State<'_,AppState>,
     orchestration_id:String,objective:String,request_key:String,
     allowed_paths:Option<Vec<String>>,allowed_test:Option<String>,
-)->Result<super::Ticket> {
+)->Result<DemandAdmission> {
     super::require_main_window(&window)?;
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let app=window.app_handle().clone();
@@ -834,7 +864,7 @@ pub async fn superagent_start_demand(
             return Err("Initial Demand file-write scope was not confirmed.".into());
         }
     }
-    let (ticket,launch,coordinator_id,workers,capabilities)={
+    let (ticket,coordinator_id,workers,capabilities)={
         let fence=super::effects::lock_shared_dispatch(&state.store)?;
         let active=state.agents.lock().map_err(|error|error.to_string())?
             .keys().cloned().collect::<Vec<_>>();
@@ -849,20 +879,27 @@ pub async fn superagent_start_demand(
             &mut store,&orchestration_id,&objective,&request_key,busy,
             &config.worker_bot_id,epoch,&consent,
         )?;
-        let capabilities = if launch {
+        if !launch {
+            return Ok(DemandAdmission::new(&ticket, DemandLaunchState::AlreadyAdmitted));
+        }
+        let capabilities = {
             match consent.capabilities.take() {
                 Some(value)=>value,
                 None=>{
                     let error="Native Demand admission did not prepare its Coordinator context.";
-                    super::fail_launch_for_ticket_locked(&store,&ticket,error,&fence)
-                        .map_err(|settlement|format!("{error} Settlement failed: {settlement}"))?;
-                    return Err(error.into());
+                    let launch_state = if super::fail_launch_for_ticket_locked(
+                        &store,&ticket,error,&fence,
+                    ).is_ok() {
+                        DemandLaunchState::LaunchFailed
+                    } else {
+                        DemandLaunchState::LaunchUnconfirmed
+                    };
+                    return Ok(DemandAdmission::new(&ticket, launch_state));
                 }
             }
-        } else { String::new() };
-        (ticket,launch,config.coordinator_bot_id,config.worker_bot_ids,capabilities)
+        };
+        (ticket,config.coordinator_bot_id,config.worker_bot_ids,capabilities)
     };
-    if !launch {return Ok(ticket)}
     let delivered=bots::gateway::deliver_superagent(&app,bots::gateway::Inbound{
         bot_id:coordinator_id,
         channel_id:super::CHANNEL.into(),
@@ -872,12 +909,20 @@ pub async fn superagent_start_demand(
         text:coordinator_demand_prompt(&ticket.id,&ticket.objective,&workers,&paths,&capabilities),
         trusted:true,image_ids:None,moodboard_ids:None,
     }, &ticket, epoch).await;
-    if let Err(error)=delivered {
-        let _=super::settle_native_delivery_failure(&state,&ticket,&error, |_| Ok(()));
-        return Err(format!("Coordinator launch failed; Demand {} remains inspectable: {error}",ticket.id));
-    }
-    let store=state.store.lock().map_err(|error|error.to_string())?;
-    get_ticket(&store,&ticket.id)
+    let launch_state = match delivered {
+        Ok(_) => DemandLaunchState::Dispatched,
+        Err(bots::gateway::NativeDeliveryError::DuplicateAlreadyClaimed) =>
+            DemandLaunchState::AlreadyAdmitted,
+        Err(error) => {
+            if matches!(super::settle_native_delivery_failure(&state,&ticket,&error, |_| Ok(())), Ok(true)) {
+                DemandLaunchState::LaunchFailed
+            } else {
+                // A stale epoch, lost ownership or failed settlement is not proof of failure.
+                DemandLaunchState::LaunchUnconfirmed
+            }
+        }
+    };
+    Ok(DemandAdmission::new(&ticket, launch_state))
 }
 
 
@@ -1431,6 +1476,45 @@ mod tests {
                 "Scoped positive control", "scope-positive",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).is_err());
             assert_eq!(counts(&store),admitted);
             super::super::stop(&store,&scoped.id).unwrap();
+
+            // A busy Coordinator is denied before admission; no phantom Ticket.
+            let before_busy = counts(&store);
+            let busy = super::super::admit_manual_demand_desktop(
+                &mut store, &cfg.id, "Busy Coordinator", "busy-manual-demand", true,
+                &cfg.worker_bot_id, epoch, &ManualDemandConsent::default(),
+            ).unwrap_err();
+            assert!(busy.contains("Coordinator is busy"));
+            assert_eq!(counts(&store), before_busy);
+
+            // Actual Store reservation and owned pre-launch failure settlement.
+            // No provider or credentials are used. The receipt identifies the
+            // committed Demand even after its assignment has been released.
+            let (retained, launch) = super::super::admit_manual_demand_desktop(
+                &mut store,&cfg.id,"Inspect failure","manual-launch-failure",false,
+                &cfg.worker_bot_id,epoch,&ManualDemandConsent::default(),
+            ).unwrap();
+            assert!(launch);
+            let fence = super::super::effects::lock_dispatch(&store.path).unwrap();
+            super::super::fail_launch_for_ticket_locked(&store,&retained,"fixture launch failed",&fence).unwrap();
+            drop(fence);
+            let durable = get_ticket(&store,&retained.id).unwrap();
+            assert_eq!(durable.state,"blocked");
+            assert!(durable.active_assignment_id.is_none());
+            let receipt = serde_json::to_value(DemandAdmission::new(&retained,DemandLaunchState::LaunchFailed)).unwrap();
+            assert_eq!(receipt,serde_json::json!({
+                "ticketId":retained.id,"orchestrationId":cfg.id,
+                "requestKey":"manual-launch-failure","launchState":"launchFailed",
+            }));
+            let admitted = counts(&store);
+            let (replay, launch) = super::super::admit_manual_demand_desktop(
+                &mut store,&cfg.id,"Inspect failure","manual-launch-failure",false,
+                &cfg.worker_bot_id,epoch,&ManualDemandConsent::default(),
+            ).unwrap();
+            assert!(!launch);
+            assert_eq!(replay.id,retained.id);
+            assert_eq!(counts(&store),admitted);
+            assert_eq!(serde_json::to_value(DemandAdmission::new(&replay,DemandLaunchState::AlreadyAdmitted)).unwrap()["launchState"],"alreadyAdmitted");
+            super::super::stop(&store,&retained.id).unwrap();
             assert_eq!(store.db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
             assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         }).await;

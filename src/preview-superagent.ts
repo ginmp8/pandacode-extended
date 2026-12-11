@@ -341,7 +341,8 @@ export async function invokeSuperagent<T>(
         sessionId:'preview-coordinator-session-'+t.id,attempt:1,state:'running'}]);
       activity.set(t.id,[{id:1,kind:'demand_auto_plan_requested',
         detail:'Preview-only Coordinator plan; no native scheduler or bot session was started.',at:Date.now()}]);
-      value=t;break;
+      value={ticketId:t.id,orchestrationId:c.id,requestKey:args.requestKey,
+        launchState:'dispatched'};break;
     }
     case 'superagent_stop':
     case 'superagent_retry':

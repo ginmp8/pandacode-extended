@@ -73,6 +73,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "list_task_workers",
             "get_task_executions",
             "get_task_workspace",
+            "get_task_tests",
             "get_task_changes",
             "cancel_task",
             "configure_task",
@@ -159,6 +160,12 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         &json!({"project_id":"p","path":"C:/outside"})).is_err());
     assert!(protocol::validate_arguments("list_project_worktrees",
         &json!({"project_id":"p","limit":11})).is_err());
+    assert!(protocol::validate_arguments("get_task_tests",
+        &json!({"task_id":"task-1","worker_id":"worker-1","cursor":"9","limit":10})).is_ok());
+    assert!(protocol::validate_arguments("get_task_tests",
+        &json!({"task_id":"task-1","command":"cargo test"})).is_err());
+    assert!(protocol::validate_arguments("get_task_tests",
+        &json!({"task_id":"task-1","limit":11})).is_err());
     assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"new","branch":"feature/mcp"}})

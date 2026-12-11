@@ -2467,7 +2467,9 @@ async fn launch_operation_admitted(
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
                 return;
             }
-            if matches!(e.kind.as_str(), "session" | "turn_start") {
+            if matches!(e.kind.as_str(), "session" | "turn_start")
+                || (e.kind == "tool" && e.tool.as_ref().is_some_and(local_mcp::test_observation::is_test_event))
+            {
                 if let Ok(db) = store_sink.lock() {
                     if let Err(error) = local_mcp::run_observation::event(&db, &run_id, &e) {
                         eprintln!("Could not record local MCP provider acknowledgement: {error}");

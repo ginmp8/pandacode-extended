@@ -36,3 +36,7 @@ Create a pending task, then call `configure_task` separately with `worktree: {"a
 | configure_task (attach worktree) | configureTasks, client-owned idle pending local task, its project; fullAccess when the task is full |
 
 Native Windows execution and packaged UI validation remain pending.
+
+## Native test command evidence
+
+`get_task_tests` (read grant, owned task and project) pages at most ten native Codex test receipts, optionally filtered by worker ID. The service passively observes the exact native `cargo test` and `npm test` command events in the task's own checkout; it does not execute commands through MCP. At most 64 receipts are retained per run. A passing receipt requires an observed start and completion, an explicit zero process exit, and equal bounded native Git content digests at both observation boundaries. Missing exit codes, missing starts, snapshot errors or changes never produce a passing receipt. Pending receipts settle uncertain on run termination and interrupted on recovery. The service exposes the command category, execution identity, timestamps, digests and exit code only, not command output, provider transcripts or arbitrary paths. This is native provider execution evidence, not independent proof of assertions, ignored-file content or CI success. Other test commands and providers are not yet attested.

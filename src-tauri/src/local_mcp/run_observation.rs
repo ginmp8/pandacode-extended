@@ -25,6 +25,7 @@ pub(crate) fn install_schema(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn recover(db: &Connection) -> Result<()> {
+    super::test_observation::recover(db)?;
     db.execute("UPDATE local_mcp_runs SET outcome='interrupted',finished_at=?1 WHERE outcome IS NULL",
         [storage::now()]).map_err(|e|e.to_string())?;
     Ok(())
@@ -86,11 +87,17 @@ pub(crate) fn event(store: &Store, run_id: &str, event: &AgentEvent) -> Result<(
                 WHERE run_id=?1 AND session_id=?2 AND dispatched_at IS NOT NULL AND outcome IS NULL",
                 params![run_id,event.session_id,storage::now()]).map_err(|e|e.to_string())?;
         }
+        "tool" => {
+            if let Some(tool) = &event.tool {
+                super::test_observation::observe(store,run_id,&event.session_id,tool)?;
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 pub(crate) fn finish(store: &Store, run_id: &str, success: bool, stopped: bool) -> Result<()> {
+    super::test_observation::settle(&store.db,run_id)?;
     let outcome = if stopped {"cancelled"} else if success {"completed"} else {"failed"};
     store.db.execute("UPDATE local_mcp_runs SET finished_at=?2,outcome=?3 WHERE run_id=?1 AND outcome IS NULL",
         params![run_id,storage::now(),outcome]).map_err(|e|e.to_string())?;

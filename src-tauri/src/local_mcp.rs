@@ -21,6 +21,8 @@ mod receipt_decision;
 pub(crate) mod receipt_store;
 #[path = "local_mcp/run_observation.rs"]
 pub(crate) mod run_observation;
+#[path = "local_mcp/test_observation.rs"]
+pub(crate) mod test_observation;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_contract.rs"]
 mod task_contract;

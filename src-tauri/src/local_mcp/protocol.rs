@@ -259,6 +259,7 @@ fn tool_catalog() -> Vec<Value> {
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_executions", "List durable native execution records for an owned task; distinguish prepared configuration, provider handoff, native acknowledgement and provider-reported settings", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_workspace", "Read a bounded current Git status page from the owned task's registered native checkout; no arbitrary filesystem paths", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_tests", "Page bounded native Codex test command receipts for an owned task and optional worker; report structured exits and before/after checkout digests, never raw command output or CI claims", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_changes", "Page immutable native turn-change capture metadata from an owned task or worker; preserve attribution and concurrent flags without raw patches", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":42},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
         ("cancel_task", "Stop a running task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","idempotency_key"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| json!({
@@ -408,6 +409,7 @@ mod tests {
                 "list_task_workers",
                 "get_task_executions",
                 "get_task_workspace",
+                "get_task_tests",
                 "get_task_changes",
                 "cancel_task",
                 "configure_task",

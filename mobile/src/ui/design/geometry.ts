@@ -29,10 +29,17 @@ export function pinPoint(bbox: Bbox, size: PreviewSize, shownWidth: number): Poi
   return { x, y };
 }
 
+/** True when a comment's stored `artboard` is the board the screen was opened on. A route naming `home.html` matches
+ *  only that spelling; a bare stem (`home`, `Home`) matches its `.html` file ignoring case, as the host resolves it. */
+export function onBoard(artboard: string, route: string): boolean {
+  if (artboard === route) return true;
+  return !route.endsWith('.html') && artboard.toLowerCase() === `${route}.html`.toLowerCase();
+}
+
 /** One artboard's comments as the viewer lists them: open first, then oldest first, numbered. */
 export function threadOrder(comments: readonly DesignComment[], artboard: string): (DesignComment & { number: number })[] {
   return comments
-    .filter(c => c.artboard === artboard)
+    .filter(c => onBoard(c.artboard, artboard))
     .sort((a, b) => Number(a.status === 'resolved') - Number(b.status === 'resolved') || a.createdAt - b.createdAt)
     .map((c, i) => ({ ...c, number: i + 1 }));
 }

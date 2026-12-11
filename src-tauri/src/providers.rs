@@ -5080,6 +5080,9 @@ async fn run_inner(
     if config.provider == "opencode" && !disabled.is_empty() {
         enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents);
     }
+    if config.provider == "hermes" {
+        hermes::enforce_mode(&mut command, &config);
+    }
     if config.provider == "kilo" {
         let inline = kilo::configure_environment(&mut command, &config);
         if let Some(connection) = &mut connection {

@@ -2707,64 +2707,76 @@ test.describe('shared bot channels', () => {
     expect(await page.evaluate(() => (window as Window & { __channelInvalidIntentReads?: number }).__channelInvalidIntentReads)).toBe(0);
   });
 
-  test('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page }) => {
-    await preferFilesForChannelEvidence(page);
-    const startedAt = Date.now();
-    const own = {
-      sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
-      status: { state: 'reviewing', round: 1, lowest: null, target: 9, stale: false },
-      verifiedPass: false, criteria: [], attempts: [], reservedChildren: [],
-    };
-    const foreign = {
-      ...own, sessionId: 'other-channel-root', cycleStartedAt: 2000,
-      status: { state: 'passed', round: 1, lowest: 9.9, target: 9, stale: false },
-      verifiedPass: true,
-      verifiedCompletion: { sessionId: 'other-channel-root', cycleId: 'other-channel-root:2000',
-        teamRevision: 7, round: 1, lowest: 9.9 },
-      reportedFindings: [{ schemaVersion: 1, id: 'private:1', cycleId: 'other-channel-root:2000',
-        round: 1, workerId: 'private', reportMessageId: 4, lens: 'Security',
-        severity: 'high', category: 'privacy', title: 'Other Channel secret finding',
-        explanation: 'Another delivery', artifactRevision: 'other-revision',
-        verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false }],
-    };
-    await traceChannelStages(page);
-    await seedCouncilDelivery(page, 'Reviewing', null);
-    // Preinstall the complete response sequence to avoid four serial browser
-    // round trips. Every refresh still uses the real trusted pointer path;
-    // unsolicited, duplicated or misbound native reads cannot consume a slot.
-    function installEvidenceSequence({ own, foreign }: { own: { sessionId: string; cycleStartedAt: number; teamRevision: number }; foreign: { sessionId: string; cycleStartedAt: number; teamRevision: number } }): void {
-      const w = window as Window & {
-        __previewChannelTrace?: (event: Record<string, unknown>) => void;
-        __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
-        __channelCouncilReadState?: { reads: number; refreshClicks: number; invalidReads: number };
+  // Evidence isolation starts at inspection, not cold preview navigation.
+  // Keep setup bounded and visible without spending the existing test budget
+  // before the first evidence request. Every original assertion remains strict.
+  const foreignRootTest = test.extend<{ foreignRootReady: { startedAt: number } }>({
+    foreignRootReady: [async ({ page }, use) => {
+      await preferFilesForChannelEvidence(page);
+      const startedAt = Date.now();
+      const own = {
+        sessionId: 'channel-root', cycleStartedAt: 1000, teamRevision: 7,
+        status: { state: 'reviewing', round: 1, lowest: null, target: 9, stale: false },
+        verifiedPass: false, criteria: [], attempts: [], reservedChildren: [],
       };
-      const state = { reads: 0, refreshClicks: 0, invalidReads: 0 };
-      w.__channelCouncilReadState = state;
-      const responses = [foreign, own, foreign, own];
-      document.addEventListener('click', event => {
-        if (event.isTrusted && event.target instanceof Element && event.target.closest('.council-inspection-refresh'))
-          state.refreshClicks++;
-      }, true);
-      w.__previewChannelCouncilInspect = args => {
-        w.__previewChannelTrace?.({ stage: 'request', command: 'bot_shared_channel_council_inspect',
-          channelId: args.channelId, deliveryId: args.deliveryId, cycleId: args.expectedCycleId,
-          artifactRevision: args.expectedArtifactRevision });
-        if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one'
-          || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact'
-          || state.reads !== state.refreshClicks || state.reads >= responses.length) {
-          state.invalidReads++;
-          throw new Error('Unexpected Channel Council fixture binding or read sequence.');
-        }
-        const response = responses[state.reads++];
-        w.__previewChannelTrace?.({ stage: 'response', command: 'bot_shared_channel_council_inspect',
-          sessionId: response.sessionId, cycleStartedAt: response.cycleStartedAt, teamRevision: response.teamRevision });
-        return response;
+      const foreign = {
+        ...own, sessionId: 'other-channel-root', cycleStartedAt: 2000,
+        status: { state: 'passed', round: 1, lowest: 9.9, target: 9, stale: false },
+        verifiedPass: true,
+        verifiedCompletion: { sessionId: 'other-channel-root', cycleId: 'other-channel-root:2000',
+          teamRevision: 7, round: 1, lowest: 9.9 },
+        reportedFindings: [{ schemaVersion: 1, id: 'private:1', cycleId: 'other-channel-root:2000',
+          round: 1, workerId: 'private', reportMessageId: 4, lens: 'Security',
+          severity: 'high', category: 'privacy', title: 'Other Channel secret finding',
+          explanation: 'Another delivery', artifactRevision: 'other-revision',
+          verifiedEvidenceRefs: [], evidenceVerified: false, locationVerified: false }],
       };
-    }
-    await page.addInitScript(installEvidenceSequence, { own, foreign });
-    await showBots(page);
-    await sidebar(page).getByRole('button', { name: '#launch' }).click();
-    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
+      await traceChannelStages(page);
+      await seedCouncilDelivery(page, 'Reviewing', null);
+      // Preinstall the complete response sequence to avoid four serial browser
+      // round trips. Every refresh still uses the real trusted pointer path;
+      // unsolicited, duplicated or misbound native reads cannot consume a slot.
+      function installEvidenceSequence({ own, foreign }: { own: { sessionId: string; cycleStartedAt: number; teamRevision: number }; foreign: { sessionId: string; cycleStartedAt: number; teamRevision: number } }): void {
+        const w = window as Window & {
+          __previewChannelTrace?: (event: Record<string, unknown>) => void;
+          __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
+          __channelCouncilReadState?: { reads: number; refreshClicks: number; invalidReads: number };
+        };
+        const state = { reads: 0, refreshClicks: 0, invalidReads: 0 };
+        w.__channelCouncilReadState = state;
+        const responses = [foreign, own, foreign, own];
+        document.addEventListener('click', event => {
+          if (event.isTrusted && event.target instanceof Element && event.target.closest('.council-inspection-refresh'))
+            state.refreshClicks++;
+        }, true);
+        w.__previewChannelCouncilInspect = args => {
+          w.__previewChannelTrace?.({ stage: 'request', command: 'bot_shared_channel_council_inspect',
+            channelId: args.channelId, deliveryId: args.deliveryId, cycleId: args.expectedCycleId,
+            artifactRevision: args.expectedArtifactRevision });
+          if (args.channelId !== 'sample-launch' || args.deliveryId !== 'delivery-one'
+            || args.expectedCycleId !== 'cycle-one' || args.expectedArtifactRevision !== 'artifact'
+            || state.reads !== state.refreshClicks || state.reads >= responses.length) {
+            state.invalidReads++;
+            throw new Error('Unexpected Channel Council fixture binding or read sequence.');
+          }
+          const response = responses[state.reads++];
+          w.__previewChannelTrace?.({ stage: 'response', command: 'bot_shared_channel_council_inspect',
+            sessionId: response.sessionId, cycleStartedAt: response.cycleStartedAt, teamRevision: response.teamRevision });
+          return response;
+        };
+      }
+      await page.addInitScript(installEvidenceSequence, { own, foreign });
+      await showBots(page);
+      await sidebar(page).getByRole('button', { name: '#launch' }).click();
+      await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toBeVisible();
+      console.log('[channel-stage] ' + JSON.stringify({ stage: 'foreign-root-setup-ready', elapsed: Date.now() - startedAt }));
+      await use({ startedAt });
+    }, { timeout: 20_000 }],
+  });
+
+  foreignRootTest('Channel native inspection never replaces its bound delivery with a foreign root result', async ({ page, foreignRootReady }) => {
+    const { startedAt } = foreignRootReady;
+    console.log('[channel-stage] ' + JSON.stringify({ stage: 'foreign-root-behavior-start', elapsed: Date.now() - startedAt }));
     // A foreign response on the FIRST native read must never become the bound
     // Channel task or display its private findings/approval.
     // Do not defer opening across a newer Channel or modal intent.

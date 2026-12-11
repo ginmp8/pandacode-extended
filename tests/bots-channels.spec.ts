@@ -3135,6 +3135,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('a pressed Channel row cannot be retargeted by an archive refresh', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await showBots(page);
     await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
     const followupId = await page.evaluate(async path => {
@@ -3312,6 +3313,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('an empty channel explains how to start and an archived channel is preview only', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
     await showBots(page);
     await sidebar(page).getByRole('button', { name: 'Bot actions', exact: true }).click();
     await sidebar(page).getByRole('menu', { name: 'Bot actions', exact: true }).getByRole('menuitem', { name: 'New channel' }).click();

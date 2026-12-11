@@ -1581,6 +1581,24 @@ fn native_host_review_dependencies_snapshot(
         .map_err(|e| e.to_string())?;
     dependencies.extend(root_rows.collect::<rusqlite::Result<Vec<String>>>()
         .map_err(|e| e.to_string())?);
+    // Child admission revalidates the selected coordinator's live profile.
+    // A frozen direct reviewer deliberately does not depend on later edits.
+    // Append only hashes of the nested profile projection, never its prompts.
+    let mut profile_stmt = store.db.prepare(
+        "SELECT json_array(b.id,b.name,b.role,b.instructions,b.goals,b.soul,
+                          b.mode,b.skills,b.mcp,b.backup_models,b.fallback_mode) AS entry
+         FROM architect_teams AS team,
+              json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END,
+                        '$.config.council.nestedBotReviewers') AS choice
+         JOIN bots AS b ON b.id=CASE WHEN choice.type='object' THEN json_extract(choice.value,'$.botId') END
+         WHERE team.session_id=?1 ORDER BY entry",
+    ).map_err(|e| e.to_string())?;
+    let profile_rows = profile_stmt.query_map([session_id], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for profile in profile_rows {
+        let profile = profile.map_err(|e| e.to_string())?;
+        dependencies.push(format!("nested-bot-profile-v1:{}", digest(profile.as_bytes())));
+    }
     Ok(dependencies)
 }
 
@@ -2029,6 +2047,32 @@ mod native_snapshot_tests {
                 assert_ne!(baseline, snapshot(), "{sql}");
                 store.db.execute_batch("ROLLBACK TO nested_harness; RELEASE nested_harness").unwrap();
             }
+            // The same coordinator profile fields pinned by child admission
+            // must also invalidate host-check review-state matches.
+            for (column, value) in [
+                ("name", "Edited"), ("role", "Auditor"),
+                ("instructions", "private-test-marker"), ("goals", "Other goals"),
+                ("soul", "Other persona"), ("mode", "full"),
+                ("skills", "[\"skill-a\"]"), ("mcp", "[\"server-a\"]"),
+                ("backup_models", "[{\"provider\":\"claude\",\"model\":\"other\"}]"),
+                ("fallback_mode", "auto"),
+            ] {
+                for bot in ["snapshot-direct", "snapshot-nested", "snapshot-unrelated"] {
+                    store.db.execute_batch("SAVEPOINT profile_drift").unwrap();
+                    let sql = format!("UPDATE bots SET {column}=?1 WHERE id=?2");
+                    assert_eq!(store.db.execute(&sql, rusqlite::params![value, bot]).unwrap(), 1);
+                    let edited = snapshot();
+                    if bot == "snapshot-nested" {
+                        assert_ne!(baseline, edited, "{bot}: {column}");
+                    } else {
+                        assert_eq!(baseline, edited, "{bot}: {column}");
+                    }
+                    assert!(!edited.iter().any(|entry| entry.contains("private-test-marker")));
+                    store.db.execute_batch("ROLLBACK TO profile_drift; RELEASE profile_drift").unwrap();
+                    assert_eq!(baseline, snapshot());
+                }
+            }
+            assert_eq!(baseline.iter().filter(|entry| entry.starts_with("nested-bot-profile-v1:")).count(), 1);
             store.db.execute("UPDATE bots SET name='Edited',provider='claude' WHERE id='snapshot-direct'", []).unwrap();
             store.db.execute("UPDATE bots SET paused=1 WHERE id='snapshot-unrelated'", []).unwrap();
             store.db.execute("INSERT INTO bot_tasks(session_id,bot_id) VALUES(?1,'snapshot-direct')", [&foreign.id]).unwrap();

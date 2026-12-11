@@ -1461,6 +1461,101 @@ fn load_ticket_team_snapshot(db: &Connection, ticket_id: &str) -> Result<TeamSna
     Ok(snapshot)
 }
 
+// Only the original official writer's local manual admission, not a later
+// attempt or the mutable Team projection, is evidence for a historical link.
+const HISTORICAL_ADMISSION_CANDIDATE: &str = "SELECT a.id,a.bot_id,admission.detail,m.authorization_id,t.worker_bot_id
+ FROM sa_tickets t
+ JOIN sa_assignments a ON a.ticket_id=t.id AND a.attempt=1
+ JOIN sa_audit admission ON admission.ticket_id=t.id AND admission.kind='admitted'
+ JOIN sa_mandates m ON m.ticket_id=t.id
+ WHERE t.id=?1 AND t.actor='local-user' AND t.source='manual'
+   AND m.actor=t.actor AND m.policy_revision=t.policy_revision AND m.project_id=t.project_id
+   AND typeof(t.created_at)='integer' AND t.created_at>0
+   AND a.created_at=t.created_at AND admission.at=t.created_at AND m.created_at=t.created_at
+   AND admission.detail IN ('manual readonly coordinator reserved','manual readonly worker reserved')
+   AND (SELECT count(*) FROM sa_audit WHERE ticket_id=t.id AND kind='admitted')=1
+   AND (SELECT count(*) FROM sa_assignments WHERE ticket_id=t.id AND attempt=1)=1
+   AND typeof(a.id)='text' AND length(a.id)>0
+   AND typeof(a.bot_id)='text' AND typeof(m.authorization_id)='text'
+   AND typeof(t.worker_bot_id)='text'";
+
+fn historical_admission_assignment(db: &Connection, ticket_id: &str) -> Result<Option<String>> {
+    let candidate: Option<(String, String, String, String, String)> = db.query_row(
+        HISTORICAL_ADMISSION_CANDIDATE, [ticket_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((assignment, bot, detail, authorization, worker)) = candidate else {
+        return Ok(None);
+    };
+    // The official writer used a canonical UUID v4, never the private HMAC
+    // seed introduced by the other lineage. Do not infer credential authority
+    // for an unbound ticket that already contains a task-client seed.
+    let Ok(uuid) = uuid::Uuid::parse_str(&authorization) else { return Ok(None); };
+    if uuid.get_version_num() != 4 || uuid.get_variant() != uuid::Variant::RFC4122
+        || uuid.to_string() != authorization
+    {
+        return Ok(None);
+    }
+    let Ok(snapshot) = load_ticket_team_snapshot(db, ticket_id) else {
+        // A missing, corrupt or ambiguous snapshot supplies no authority.
+        return Ok(None);
+    };
+    if snapshot.provenance != TeamSnapshotProvenance::Native
+        || snapshot.snapshot_version != TEAM_SNAPSHOT_VERSION
+    {
+        return Ok(None);
+    }
+    let matches_role = match detail.as_str() {
+        "manual readonly coordinator reserved" => bot == snapshot.coordinator_bot_id,
+        "manual readonly worker reserved" => bot == worker && snapshot.worker_bot_ids.contains(&worker),
+        _ => false,
+    };
+    Ok(matches_role.then_some(assignment))
+}
+
+/// Called only under the Store's existing migration writer transaction, after
+/// the official Team snapshot migration and before the reconciled stamp.
+pub(crate) fn migrate_original_admission_bindings(db: &Connection, official_native_history: bool) -> Result<()> {
+    if db.is_autocommit() {
+        return Err("Original admission migration requires a transaction.".into());
+    }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_tickets') WHERE name='original_admission_assignment_id')",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !exists {
+        db.execute_batch("ALTER TABLE sa_tickets ADD COLUMN original_admission_assignment_id TEXT;")
+            .map_err(|e| e.to_string())?;
+        if official_native_history {
+            let ticket_ids = {
+                let mut stmt = db.prepare("SELECT id FROM sa_tickets WHERE original_admission_assignment_id IS NULL ORDER BY id")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            };
+            for ticket_id in ticket_ids {
+                if let Some(assignment_id) = historical_admission_assignment(db, &ticket_id)? {
+                    db.execute(
+                        "UPDATE sa_tickets SET original_admission_assignment_id=?2
+                         WHERE id=?1 AND original_admission_assignment_id IS NULL",
+                        params![ticket_id, assignment_id],
+                    ).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    // Existing pins and intentional NULLs (including blocked then retried
+    // tickets) are never rewritten. No mandate, grant or dispatch is changed.
+    db.execute_batch("CREATE TRIGGER IF NOT EXISTS sa_original_admission_assignment_immutable
+       BEFORE UPDATE OF original_admission_assignment_id ON sa_tickets
+       WHEN NEW.original_admission_assignment_id IS NOT OLD.original_admission_assignment_id
+       BEGIN
+         SELECT RAISE(ABORT,'SuperAgent original admission assignment is immutable');
+       END;")
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn ticket_team_snapshot(store: &Store, ticket_id: &str) -> Result<TeamSnapshot> {
     load_ticket_team_snapshot(&store.db,ticket_id)
 }
@@ -14300,15 +14395,180 @@ mod tests {
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"waiting_approval");
     }
 
-    fn emulate_official_v70_without_task_client_binding(store: &Store) {
-        // Shaped fixture, not a historical installer. Keep the official
-        // v70 tables and remove the new lineage stamp and binding column.
-        store.db.execute_batch(
-            "DROP TRIGGER IF EXISTS sa_original_admission_assignment_immutable;
-             ALTER TABLE sa_tickets DROP COLUMN original_admission_assignment_id;
-             DROP TABLE pandacode_reconciled_schema;
-             PRAGMA user_version=70;"
+    #[test]
+    fn historical_admission_selector_rejects_seed_and_ambiguous_evidence() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &config.id,
+            "Historical selector fixture", "historical-selector", false).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.clone().unwrap();
+        // This is a focused predicate fixture on the real Store, not a v70
+        // migration fixture. A current private seed cannot be recovered.
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), None);
+        store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+            params![ticket.id, storage::id()]).unwrap();
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment.clone()));
+        for sql in [
+            "UPDATE sa_audit SET detail='blocked: worker occupied' WHERE ticket_id=?1 AND kind='admitted'",
+            "UPDATE sa_audit SET at=at+1 WHERE ticket_id=?1 AND kind='admitted'",
+            "UPDATE sa_assignments SET created_at=created_at+1 WHERE ticket_id=?1",
+            "UPDATE sa_assignments SET attempt=2 WHERE ticket_id=?1",
+            "UPDATE sa_assignments SET bot_id='router' WHERE ticket_id=?1",
+            "UPDATE sa_mandates SET created_at=created_at+1 WHERE ticket_id=?1",
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at) SELECT ticket_id,kind,detail,at FROM sa_audit WHERE ticket_id=?1 AND kind='admitted'",
+        ] {
+            let tx = store.db.unchecked_transaction().unwrap();
+            assert_eq!(tx.execute(sql, [&ticket.id]).unwrap(), 1, "{sql}");
+            assert_eq!(historical_admission_assignment(&tx, &ticket.id).unwrap(), None, "{sql}");
+            tx.rollback().unwrap();
+        }
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment));
+        assert!(task_client_seed(&store, &ticket.id).is_err());
+    }
+
+    #[test]
+    fn historical_admission_selector_uses_frozen_coordinator_and_preserves_existing_pin() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit_role(&mut store, &config.id,
+            "Historical coordinator fixture", "historical-coordinator", false, true).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.clone().unwrap();
+        stop(&store, &ticket.id).unwrap();
+        let disabled = change_enabled(&store, &config.id, config.policy_revision, false).unwrap();
+        add_worker(&store, "future-router");
+        let future = update_configuration(&store, &config.id, disabled.policy_revision, &NewOrchestration {
+            name: "Future Team".into(), coordinator_bot_id: "future-router".into(), worker_bot_id: "worker".into(),
+        }).unwrap();
+        assert_eq!(future.coordinator_bot_id, "future-router");
+        assert_eq!(ticket_team_snapshot(&store, &ticket.id).unwrap().coordinator_bot_id, "router");
+        store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+            params![ticket.id, storage::id()]).unwrap();
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment.clone()));
+        let tx = store.db.unchecked_transaction().unwrap();
+        migrate_original_admission_bindings(&tx, true).unwrap();
+        tx.commit().unwrap();
+        let path = store.path.clone();
+        drop(store);
+        for _ in 0..2 {
+            let reopened = Store::open(&path).unwrap();
+            let pin: String = reopened.db.query_row(
+                "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(pin, assignment);
+            assert!(mandate(&reopened, &ticket.id).unwrap().revoked);
+            assert!(task_client_seed(&reopened, &ticket.id).is_err());
+            assert!(replay_task_client_capability(&reopened, &ticket).unwrap().is_none());
+            assert_eq!(assignments(&reopened, &ticket.id, 10).unwrap().len(), 1);
+            assert_eq!(reopened.db.query_row::<String,_,_>("PRAGMA integrity_check", [], |row| row.get(0)).unwrap(), "ok");
+            assert_eq!(reopened.db.query_row::<i64,_,_>("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn historical_admission_migration_pins_only_verified_native_history() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &config.id,
+            "Native snapshot fixture", "native-snapshot-fixture", false).unwrap();
+        assert!(launched);
+        let snapshot = ticket_team_snapshot(&store, &ticket.id).unwrap();
+        let version = load_team_version_snapshot(&store.db, &config.id, snapshot.team_version).unwrap();
+        let unknown = legacy_unknown_team_snapshot(&config.id, snapshot.team_version+1,
+            "worker", "project", config.policy_revision).unwrap();
+
+        // Exercise the real migration helper and canonical snapshot validator
+        // on the official core and Team DDL, which lack the admission column.
+        // This focused fixture is not a complete historical Store upgrade.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(TEAM_SCHEMA).unwrap();
+        db.execute_batch(write_grants::SCHEMA).unwrap();
+        db.execute_batch("ALTER TABLE sa_worker_write_grants ADD COLUMN project_root TEXT NOT NULL DEFAULT ''; ").unwrap();
+        db.execute("INSERT INTO sa_orchestrations(id,name,coordinator_bot_id,worker_bot_id,project_id,policy_revision,created_at,updated_at)
+            VALUES(?1,'Future Team','future-router','worker','project',?2,100,300)",
+            params![config.id, config.policy_revision+1]).unwrap();
+        insert_team_version(&db, &version).unwrap();
+        insert_team_version(&db, &unknown).unwrap();
+        let direct = "manual readonly worker reserved";
+        let coordinated = "manual readonly coordinator reserved";
+        let cases = [
+            ("coordinator", "router", coordinated, 1, 200, "native", true),
+            ("worker", "worker", direct, 1, 200, "native", true),
+            ("wrong-live-role", "future-router", coordinated, 1, 200, "native", false),
+            ("blocked-retry", "worker", "blocked: worker occupied", 1, 200, "native", false),
+            ("wrong-time", "worker", direct, 1, 201, "native", false),
+            ("later-attempt", "worker", direct, 2, 200, "native", false),
+            ("duplicate-audit", "worker", direct, 1, 200, "native", false),
+            ("seed", "worker", direct, 1, 200, "native", false),
+            ("legacy", "worker", direct, 1, 200, "legacy-backfill", false),
+            ("missing", "worker", direct, 1, 200, "missing", false),
+            ("corrupt", "worker", direct, 1, 200, "corrupt", false),
+        ];
+        for (id, bot, detail, attempt, assigned_at, provenance, _) in cases {
+            db.execute("INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,worker_bot_id,policy_revision,state,created_at,updated_at)
+                VALUES(?1,?2,?1,'Historical fixture','local-user','manual','project','worker',?3,'stopped',200,300)",
+                params![id,config.id,config.policy_revision]).unwrap();
+            let authorization = if id == "seed" { "a".repeat(64) } else { storage::id() };
+            db.execute("INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at,revoked)
+                VALUES(?1,'local-user',?2,?3,'project',500,200,1)",
+                params![id,authorization,config.policy_revision]).unwrap();
+            db.execute("INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+                VALUES(?1,?2,?3,?4,'stopped',?5,?6,300)",
+                params![format!("assignment-{id}"),id,bot,format!("session-{id}"),attempt,assigned_at]).unwrap();
+            db.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'admitted',?2,200)", params![id,detail]).unwrap();
+            if id == "duplicate-audit" {
+                db.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'admitted',?2,200)", params![id,detail]).unwrap();
+            }
+            match provenance {
+                "native" => insert_ticket_team_snapshot(&db, id, &snapshot, "native").unwrap(),
+                "legacy-backfill" => insert_ticket_team_snapshot(&db, id, &unknown, "legacy-backfill").unwrap(),
+                "corrupt" => {
+                    let (json, _) = encoded_snapshot(&snapshot).unwrap();
+                    db.execute("INSERT INTO sa_ticket_team_snapshots(ticket_id,orchestration_id,team_version,policy_revision,snapshot_json,snapshot_sha256,source_kind,created_at)
+                        VALUES(?1,?2,?3,?4,?5,?6,'native',200)",
+                        params![id,config.id,snapshot.team_version,config.policy_revision,json,"0".repeat(64)]).unwrap();
+                }
+                _ => {}
+            }
+        }
+        db.execute(r#"INSERT INTO sa_worker_write_grants(id,ticket_id,assignment_id,session_id,ticket_revision,policy_revision,project_id,actor,tool_name,allowed_paths,expires_at,revoked,created_at,revoked_at,project_root)
+            VALUES('historical-grant','worker','assignment-worker','session-worker',0,?1,'project','local-user','pandacode_superagent_write_file','["safe.txt"]',500,1,200,300,'')"#, [config.policy_revision]).unwrap();
+        let read_grant = || db.query_row(
+            "SELECT id,assignment_id,session_id,revoked,revoked_at,project_root,allowed_paths FROM sa_worker_write_grants",
+            [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)),
         ).unwrap();
+        let grant = read_grant();
+        let read_authorities = || {
+            let mut stmt = db.prepare("SELECT ticket_id,authorization_id,revoked FROM sa_mandates ORDER BY ticket_id").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let authorities = read_authorities();
+        for _ in 0..2 {
+            let tx = db.unchecked_transaction().unwrap();
+            migrate_original_admission_bindings(&tx, true).unwrap();
+            tx.commit().unwrap();
+            for (id, _, _, _, _, _, accepted) in cases {
+                let pin: Option<String> = db.query_row("SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+                    [id], |r| r.get(0)).unwrap();
+                assert_eq!(pin, accepted.then(|| format!("assignment-{id}")), "{id}");
+            }
+            assert_eq!(read_authorities(), authorities);
+            assert_eq!(read_grant(), grant);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_grants",[],|r|r.get(0)).unwrap(), 1);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_grants WHERE revoked=0",[],|r|r.get(0)).unwrap(), 0);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_receipts",[],|r|r.get(0)).unwrap(), 0);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_assignments WHERE state='stopped'",[],|r|r.get(0)).unwrap(), cases.len() as i64);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_audit",[],|r|r.get(0)).unwrap(), cases.len() as i64+1);
+            assert_eq!(db.query_row::<String,_,_>("PRAGMA integrity_check",[],|r|r.get(0)).unwrap(), "ok");
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get(0)).unwrap(), 0);
+        }
+        assert!(db.execute("UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id='coordinator'",[]).is_err());
+        assert!(db.execute("UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id='blocked-retry'",[]).is_err());
     }
 
     #[test]
@@ -14346,7 +14606,6 @@ mod tests {
 
         let first_session = assignment_session(&store, &first.id).unwrap().unwrap();
         assert!(on_run_finished(&store, &first_session, true, "First evidence").unwrap());
-        emulate_official_v70_without_task_client_binding(&store);
         let path = store.path.clone();
         drop(store);
         let mut store = Store::open(&path).unwrap();
@@ -14355,7 +14614,7 @@ mod tests {
             [&first.id], |row| row.get(0),
         ).unwrap();
         assert_eq!(recovered_assignment_id, first_assignment_id,
-            "the schema migration restores a successful original assignment from its admission record");
+            "reopening preserves the original native assignment pin");
         assert!(store.db.execute(
             "UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id=?1",
             [&first.id],
@@ -14488,7 +14747,6 @@ mod tests {
                     (SELECT COUNT(*) FROM bots)",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        emulate_official_v70_without_task_client_binding(&store);
         let path = store.path.clone();
         drop(store);
         let mut store = Store::open(&path).unwrap();

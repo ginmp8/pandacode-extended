@@ -909,59 +909,6 @@ impl Store {
                 migration.execute_batch("PRAGMA user_version=43;")
                     .map_err(|e| e.to_string())?;
             }
-            if version < 44 || official {
-                // Bind task-client replay to the exact assignment created by
-                // original admission. Legacy successful admissions can be
-                // recovered from their immutable admission audit and matching
-                // attempt-1 assignment. Blocked admissions remain unbound,
-                // even if a later retry happens to be attempt 1.
-                let exists: bool = migration.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_tickets') WHERE name='original_admission_assignment_id')",
-                    [],
-                    |row| row.get(0),
-                ).map_err(|e| e.to_string())?;
-                if !exists {
-                    migration.execute_batch(
-                        "ALTER TABLE sa_tickets ADD COLUMN original_admission_assignment_id TEXT;",
-                    ).map_err(|e| e.to_string())?;
-                }
-                migration.execute_batch(
-                    "UPDATE sa_tickets
-                     SET original_admission_assignment_id=(
-                       SELECT assignment.id
-                       FROM sa_assignments assignment
-                       JOIN sa_orchestrations orchestration
-                         ON orchestration.id=sa_tickets.orchestration_id
-                       JOIN sa_audit admission
-                         ON admission.ticket_id=sa_tickets.id
-                        AND admission.kind='admitted'
-                       WHERE assignment.ticket_id=sa_tickets.id
-                         AND assignment.attempt=1
-                         AND ((admission.detail='manual readonly worker reserved'
-                               AND assignment.bot_id=sa_tickets.worker_bot_id)
-                           OR (admission.detail='manual readonly coordinator reserved'
-                               AND assignment.bot_id=orchestration.coordinator_bot_id))
-                       ORDER BY admission.id LIMIT 1
-                     )
-                     WHERE original_admission_assignment_id IS NULL
-                       AND EXISTS(
-                         SELECT 1 FROM sa_audit admission
-                         WHERE admission.ticket_id=sa_tickets.id
-                           AND admission.kind='admitted'
-                           AND admission.detail IN (
-                             'manual readonly worker reserved',
-                             'manual readonly coordinator reserved'
-                           )
-                       );
-                     CREATE TRIGGER IF NOT EXISTS sa_original_admission_assignment_immutable
-                       BEFORE UPDATE OF original_admission_assignment_id ON sa_tickets
-                       WHEN NEW.original_admission_assignment_id IS NOT OLD.original_admission_assignment_id
-                       BEGIN
-                         SELECT RAISE(ABORT,'SuperAgent original admission assignment is immutable');
-                       END;
-                     ",
-                ).map_err(|e| e.to_string())?;
-            }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
                 if version < 45 || official {
@@ -973,6 +920,11 @@ impl Store {
                     .map_err(|e| e.to_string())?;
                 let official_version = if official { version } else { version.min(43) };
                 superagent_schema::upgrade_official(&migration, official_version)?;
+                // Native snapshots must exist and validate before reconstructing
+                // history. An existing column includes intentional immutable NULLs.
+                crate::superagent::migrate_original_admission_bindings(
+                    &migration, official && version >= 48,
+                )?;
                 // The #163 Council schema and historical terminal receipts remain authoritative.
                 migration.execute_batch(crate::bots::shared_channels::COUNCIL_TERMINAL_SCHEMA)
                     .map_err(|e| e.to_string())?;

@@ -23,3 +23,17 @@ for (const [module, name] of [
     assert.equal(web.includes(name), false, 'no web command exposure');
   });
 }
+
+for (const name of ['superagent_archive_demand', 'superagent_restore_demand']) {
+  test(`${name} is reachable only through the guarded main desktop registry`, () => {
+    const main = lib.slice(lib.indexOf('pub(crate) fn main_invoke_handler('))
+      .split('tauri::generate_handler![')[1]?.split('];')[0];
+    const qualified = `superagent::${name},`;
+    const definition = read('src-tauri/src/superagent.rs');
+    assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
+    assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*require_main_window\\(&window\\)\\?;`));
+    assert.equal(main?.split(qualified).length - 1, 1, 'main desktop registration');
+    assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+    assert.equal(web.includes(name), false, 'no web command exposure');
+  });
+}

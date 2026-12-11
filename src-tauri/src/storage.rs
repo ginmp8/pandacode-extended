@@ -301,6 +301,19 @@ fn launch_path_patterns(cwd: &Path, resolved: &Path) -> [String; 6] {
 }
 
 impl Store {
+    /// Builds a Store around an explicitly prepared in-memory test fixture.
+    #[cfg(test)]
+    pub(crate) fn from_test_connection(db: Connection) -> Self {
+        Self {
+            db,
+            path: PathBuf::from(":memory:"),
+            restart_interrupted: 0,
+            trackers_usable: false,
+            team_trackers_disabled: AtomicBool::new(false),
+            model_audit_usable: false,
+        }
+    }
+
     /// Opens the live database for explicit ticket mutations without migration or restart recovery.
     pub(crate) fn open_live_transition(database_path: &Path) -> Result<Self> {
     let db = rusqlite::Connection::open_with_flags(

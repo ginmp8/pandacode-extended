@@ -118,7 +118,7 @@ pub(super) fn tool_json(corpus: &Corpus, rng: &mut Rng, tool_id: &str, status: &
 
 pub(super) fn subagent(corpus: &Corpus, rng: &mut Rng, id: &str, status: &str, at: i64) -> SubagentActivity {
     let tools = (0..rng.range(10, 20))
-        .map(|k| ToolActivity { id: format!("{id}-tool-{k}"), name: TOOL_NAMES[k % TOOL_NAMES.len()].into(), status: "completed".into(), input: corpus.sized(rng, 100, 300), output: corpus.sized(rng, 300, 1200), write_paths: None })
+        .map(|k| ToolActivity { id: format!("{id}-tool-{k}"), name: TOOL_NAMES[k % TOOL_NAMES.len()].into(), status: "completed".into(), input: corpus.sized(rng, 100, 300), output: corpus.sized(rng, 300, 1200), write_paths: None, exit_code: None })
         .collect();
     SubagentActivity { id: id.into(), parent_id: None, name: format!("Explore {id}"), prompt: corpus.sized(rng, 300, 800), status: status.into(), response: corpus.sized(rng, 1024, 3072), tools, started_at: at - 60_000, updated_at: at }
 }

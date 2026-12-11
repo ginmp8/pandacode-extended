@@ -301,11 +301,175 @@ fn restore_brief(store: &Store, session_id: &str, previous: i64, composed: i64) 
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum NativeDeliveryError {
+    DuplicateAlreadyClaimed,
+    Unowned(String),
+    OwnedFailure { witness: Box<crate::superagent::NativeLaunchWitness>, reason: String },
+}
+
+impl std::fmt::Display for NativeDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateAlreadyClaimed => f.write_str("Native assignment was already claimed."),
+            Self::Unowned(reason) | Self::OwnedFailure { reason, .. } => f.write_str(reason),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    pub(crate) static TEST_NATIVE_GATEWAY_CLAIM: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+}
+
+/// Native task delivery has its own exclusive admission. Never pass a
+/// SuperAgent assignment through the ordinary steer/queue or failover route.
+pub(crate) async fn deliver_superagent(
+    app: &tauri::AppHandle,
+    inbound: Inbound,
+    ticket: &crate::superagent::Ticket,
+    epoch: crate::tray::OpenEpoch,
+) -> std::result::Result<String, NativeDeliveryError> {
+    use NativeDeliveryError::{DuplicateAlreadyClaimed, OwnedFailure, Unowned};
+    use rusqlite::OptionalExtension;
+
+    if inbound.channel_id != crate::superagent::CHANNEL || crate::tray::open_epoch() != Some(epoch) {
+        return Err(Unowned("Native launch is outside its original desktop admission.".into()));
+    }
+    let assignment = ticket.active_assignment_id.as_deref()
+        .ok_or_else(|| Unowned("No active native assignment.".into()))?;
+    let state = app.state::<AppState>();
+    let (session_id, witness) = {
+        let _fence = crate::superagent::effects::lock_shared_dispatch(&state.store).map_err(Unowned)?;
+        let agents = state.agents.lock().map_err(|error| Unowned(error.to_string()))?;
+        let store = state.store.lock().map_err(|error| Unowned(error.to_string()))?;
+        if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0
+            || crate::tray::open_epoch() != Some(epoch)
+        {
+            return Err(Unowned("Native launch belongs to a closed desktop admission.".into()));
+        }
+        crate::superagent::guard_gateway_inbound(
+            &store, &inbound.bot_id, &inbound.thread, &inbound.sender_id, inbound.trusted,
+        ).map_err(Unowned)?;
+        let session_id: String = store.db.query_row(
+            "SELECT a.session_id FROM sa_assignments a JOIN bot_threads b ON b.session_id=a.session_id
+             WHERE a.id=?1 AND a.ticket_id=?2 AND a.bot_id=?3
+               AND b.bot_id=a.bot_id AND b.channel_id=?4 AND b.external_id=?5",
+            rusqlite::params![assignment,ticket.id,inbound.bot_id,inbound.channel_id,inbound.thread],
+            |row| row.get(0),
+        ).optional().map_err(|error| Unowned(error.to_string()))?
+            .ok_or_else(|| Unowned("Native launch does not own this thread.".into()))?;
+        if agents.contains_key(&session_id) {
+            return Err(DuplicateAlreadyClaimed);
+        }
+        let witness = crate::superagent::claim_native_launch(
+            &store,ticket,assignment,&session_id,&inbound.bot_id,epoch,
+        ).map_err(Unowned)?;
+        let Some(witness) = witness else {
+            let duplicate: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_audit
+                 WHERE ticket_id=?1 AND kind='native_dispatch_claimed' AND detail=?2)",
+                rusqlite::params![ticket.id,assignment], |row| row.get(0),
+            ).map_err(|error| Unowned(error.to_string()))?;
+            return Err(if duplicate { DuplicateAlreadyClaimed } else {
+                Unowned("Native launch no longer owns an active assignment.".into())
+            });
+        };
+        (session_id,witness)
+    };
+
+    // This rendezvous is scoped to the test's winning future. No Store,
+    // Agents or dispatch fence survives the durable claim block above.
+    #[cfg(all(test, windows))]
+    if let Ok((claimed, release)) = TEST_NATIVE_GATEWAY_CLAIM.try_with(Clone::clone) {
+        claimed.notify_one();
+        release.notified().await;
+    }
+
+    let prepared: Result<(Bot,String,i64)> = (|| {
+        if crate::feature_controls::get().bots_paused {
+            return Err("All bots are paused in Settings > Feature controls.".into());
+        }
+        let text = inbound.text.trim().chars().take(MAX_INBOUND).collect::<String>();
+        if text.is_empty() || !command_allowed_for_channel(&inbound.channel_id,&parse_command(&text,false))
+            || inbound.image_ids.as_ref().is_some_and(|items| !items.is_empty())
+            || inbound.moodboard_ids.as_ref().is_some_and(|items| !items.is_empty())
+        {
+            return Err("A native assignment requires an explicit text-only task, not chat controls.".into());
+        }
+        // The negative fixture must never pass validation; only the separately
+        // scoped inert-process winner may proceed to native registration.
+        #[cfg(all(test, windows))]
+        if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+            assert!(crate::providers::desktop_process_tests::TEST_NATIVE_GATEWAY_PROCESS
+                .try_with(|_| ()).is_ok(), "no-provider gateway fixture crossed its preparation boundary");
+        }
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        if !witness.still_owns(&store,&session_id)? {
+            return Err("Native launch claim is stale.".into());
+        }
+        // The claim does not replace the original policy check: parent,
+        // Team, profile and source authority may have changed since claiming.
+        crate::superagent::guard_gateway_inbound(
+            &store,&inbound.bot_id,&inbound.thread,&inbound.sender_id,inbound.trusted,
+        )?;
+        let bot = super::get(&store,&inbound.bot_id)?;
+        if bot.paused { return Err("This bot is paused.".into()); }
+        // An Assignment has one native bot turn; the bound Council has its
+        // own Architect root and admission. Refuse an ambient team before
+        // materializing any Skills or marking the brief delivered.
+        if crate::architect::load(&store,&session_id)?.is_some()
+            || crate::architect::parent_of(&store,&session_id)?.is_some()
+        {
+            return Err("policy_unsupported: Native assignments cannot launch an ambient Architect team.".into());
+        }
+        #[cfg(all(test, windows))]
+        if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+            // Plan-only fixture: compose must take the scoped brief route,
+            // not the ordinary bot's user Skills/library materialization.
+            assert!(!crate::superagent::native_worker_chat_context(&store, &session_id)?);
+        }
+        let briefed = super::brief_version_of(&store,&session_id)?;
+        let turn = compose(app,&store,&bot,&session_id,&inbound.channel_id,&inbound.sender_name,&text)?;
+        Ok((bot,turn,briefed))
+    })();
+    let (bot,turn,briefed) = match prepared {
+        Ok(prepared) => prepared,
+        Err(reason) => return Err(OwnedFailure { witness: Box::new(witness), reason }),
+    };
+    // This function has no error return after native registration. The
+    // witness is borrowed exclusively for registration, then either consumed
+    // by the failure result or discarded after successful launch.
+    match crate::launch_native_superagent_task(
+        app.clone(),state,session_id.clone(),turn,bot.project_id.clone(),&witness,
+    ).await {
+        Ok(()) => {
+            let _ = app.emit("bots-changed", ());
+            let _ = app.emit("sessions-changed", ());
+            Ok(session_id)
+        }
+        Err(reason) => {
+            if let Ok(store) = app.state::<AppState>().store.lock() {
+                if witness.still_owns(&store,&session_id).unwrap_or(false) {
+                    let _ = restore_brief(&store,&session_id,briefed,bot.memory_version);
+                }
+            }
+            Err(OwnedFailure { witness: Box::new(witness), reason })
+        }
+    }
+}
+
 pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<String> {
     deliver_with_queue(app, inbound, false).await
 }
 
 pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound, force_queue: bool) -> Result<String> {
+    if inbound.channel_id == crate::superagent::CHANNEL {
+        return Err("A SuperAgent assignment requires native launch ownership.".into());
+    }
     if crate::feature_controls::get().bots_paused {
         return Err("All bots and external channels are paused in Settings > Feature controls.".into());
     }
@@ -318,12 +482,6 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     let (bot, session_id, created, kind) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let bot = super::get(&store, &inbound.bot_id)?;
-        if inbound.channel_id == crate::superagent::CHANNEL {
-            crate::superagent::require_open_desktop(app)?;
-            crate::superagent::guard_gateway_inbound(
-                &store, &bot.id, &inbound.thread, &inbound.sender_id, inbound.trusted,
-            )?;
-        }
         if !inbound.trusted && !channels::is_approved(&store, &inbound.channel_id, &inbound.sender_id)? {
             return Err("This sender is not paired with the bot.".into());
         }
@@ -447,17 +605,28 @@ pub(crate) fn turn_ended(session_id: &str) {
 }
 
 /// Consume native callbacks before normal Council, failover and delivery.
-pub(crate) fn settle_native_turn(store: &Store, session_id: &str, successful: bool) -> Result<bool> {
-    if !crate::superagent::native_session_owned(store, session_id)? {
-        return Ok(false);
-    }
-    let text = latest_reply(store, session_id)?;
+pub(crate) fn settle_native_turn(
+    shared: &std::sync::Arc<std::sync::Mutex<Store>>,
+    session_id: &str,
+    successful: bool,
+    epoch: Option<crate::tray::OpenEpoch>,
+) -> Result<bool> {
+    let text = {
+        let store = shared.lock().map_err(|error| error.to_string())?;
+        if !crate::superagent::has_task_assignment_history(&store, session_id)? {
+            return Ok(false);
+        }
+        let Some(epoch) = epoch else { return Ok(false); };
+        if crate::tray::open_epoch() != Some(epoch) { return Ok(false); }
+        latest_reply(&store, session_id)?
+    };
     let text = if text.is_empty() && !successful {
         "I couldn't finish that. Check PandaCode for details.".to_owned()
     } else { text };
-    // A replay or an unauthorized late result still belongs to the native lane.
-    crate::superagent::on_run_finished(store, session_id, successful, &text)?;
-    Ok(true)
+    let Some(epoch) = epoch else { return Ok(false); };
+    crate::superagent::on_run_finished_from_shared_store_if_current(
+        shared, session_id, successful, &text, || crate::tray::open_epoch() == Some(epoch),
+    )
 }
 
 /// Returns false while the turn's work is still underway on a backup model or on hold, so
@@ -466,7 +635,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let state = app.state::<AppState>();
     let found = {
         let Ok(store) = state.store.lock() else { return false };
-        if !matches!(crate::superagent::native_session_owned(&store, session_id), Ok(false)) {
+        if !matches!(crate::superagent::has_task_assignment_history(&store, session_id), Ok(false)) {
             return false;
         }
         match owner_of(&store, session_id) {
@@ -631,7 +800,7 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let state = app.state::<AppState>();
     let route = {
         state.store.lock().map_err(|error| error.to_string()).and_then(|store| {
-            if crate::superagent::native_session_owned(&store, session_id)? {
+            if crate::superagent::has_task_assignment_history(&store, session_id)? {
                 Ok(None)
             } else {
                 owner_of(&store, session_id).map(Some)

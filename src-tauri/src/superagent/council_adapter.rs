@@ -8,6 +8,21 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::os::windows::fs::{symlink_dir, symlink_file};
+
+const SNAPSHOT_DIRECTORY: &str = "council-review-snapshots";
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+const SNAPSHOT_MAX_ENTRIES: usize = 50_000;
+const SNAPSHOT_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const SNAPSHOT_MAX_TOTAL_BYTES: u64 = 1536 * 1024 * 1024;
+const SNAPSHOT_MAX_DURATION: Duration = Duration::from_secs(60);
+
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -498,6 +513,1426 @@ pub(super) fn bind_finished(
     Ok(())
 }
 
+fn ticket_policy_revision(store: &Store, ticket_id: &str) -> Result<i64> {
+    // Preserve the Ticket's immutable admission revision; a mutable Team or
+    // another Ticket's mandate cannot substitute its Council authority.
+    store.db.query_row(
+        "SELECT policy_revision FROM sa_tickets WHERE id=?1",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
+#[derive(Default)]
+struct SnapshotBudget {
+    entries: usize,
+    copied_bytes: u64,
+    read_bytes: u64,
+    started: Option<Instant>,
+}
+
+impl SnapshotBudget {
+    fn check_time(&mut self) -> Result<()> {
+        let started = self.started.get_or_insert_with(Instant::now);
+        if started.elapsed() > SNAPSHOT_MAX_DURATION {
+            return Err("Council workspace snapshot exceeded its time limit.".into());
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self) -> Result<()> {
+        self.check_time()?;
+        self.entries = self.entries.saturating_add(1);
+        if self.entries > SNAPSHOT_MAX_ENTRIES {
+            return Err("Council workspace snapshot exceeded its entry limit.".into());
+        }
+        Ok(())
+    }
+
+    fn copied_bytes(&mut self, count: usize) -> Result<()> {
+        self.read_bytes(count)?;
+        self.copied_bytes = self.copied_bytes.saturating_add(count as u64);
+        if self.copied_bytes > SNAPSHOT_MAX_FILE_BYTES {
+            return Err("Council workspace snapshot exceeded its copy size limit.".into());
+        }
+        Ok(())
+    }
+
+    fn read_bytes(&mut self, count: usize) -> Result<()> {
+        self.check_time()?;
+        self.read_bytes = self.read_bytes.saturating_add(count as u64);
+        if self.read_bytes > SNAPSHOT_MAX_TOTAL_BYTES {
+            return Err("Council workspace snapshot exceeded its total size limit.".into());
+        }
+        Ok(())
+    }
+
+
+}
+
+fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn workspace_relative_path(path: &Path, root: &Path) -> Result<String> {
+    let relative = path.strip_prefix(root).map_err(|_| "Council workspace path escaped its authorized root.")?;
+    let components = relative.components().map(|component| {
+        component.as_os_str().to_str().ok_or_else(|| "Council workspace has a non-UTF-8 path.".to_string())
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(components.join("/"))
+}
+
+fn hash_permissions(hasher: &mut Sha256, metadata: &fs::Metadata, snapshot: bool) {
+    #[cfg(unix)]
+    {
+        let mode = metadata.permissions().mode() & 0o7777;
+        hasher.update((if snapshot { mode & !0o222 } else { mode }).to_be_bytes());
+    }
+    #[cfg(not(unix))]
+    hasher.update([u8::from(snapshot || metadata.permissions().readonly())]);
+}
+
+fn hash_workspace_directory(
+    root: &Path, directory: &Path, hasher: &mut Sha256,
+    visited_directories: &mut std::collections::HashSet<std::path::PathBuf>,
+    budget: &mut SnapshotBudget, snapshot: bool, require_read_only: bool,
+) -> Result<()> {
+    budget.check_time()?;
+    let canonical_directory = fs::canonicalize(directory)
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    workspace_relative_path(&canonical_directory,root)
+        .map_err(|_| "Council workspace contains a directory link outside its authorized root.")?;
+    if !visited_directories.insert(canonical_directory) {
+        return Err("Council workspace contains an aliased or cyclic directory link.".into());
+    }
+    let directory_before = fs::metadata(directory).map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    let modified_before = directory_before.modified().ok();
+    let mut entries = fs::read_dir(directory)
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_str().ok_or("Council workspace has a non-UTF-8 path.")?;
+        let entry_type = entry.file_type().map_err(|_| "Council workspace changed while it was being read.")?;
+        if name == ".git" && entry_type.is_dir() {
+            // Repository object databases and indexes are VCS administration,
+            // not files the Council is asked to review in the checkout.
+            continue;
+        }
+        budget.entry()?;
+        let relative = workspace_relative_path(&path, root)?;
+        if entry_type.is_dir() {
+            let metadata = fs::metadata(&path).map_err(|_| "Council workspace changed while it was being read.")?;
+            if require_read_only && !metadata.permissions().readonly() {
+                return Err("Council workspace snapshot permissions changed.".into());
+            }
+            hasher.update(b"D");
+            hash_field(hasher, relative.as_bytes());
+            hash_permissions(hasher, &metadata, snapshot);
+            hash_workspace_directory(root,&path,hasher,visited_directories,budget,snapshot,require_read_only)?;
+        } else if entry_type.is_file() {
+            let before = fs::symlink_metadata(&path).map_err(|_| "Council workspace changed while it was being read.")?;
+            let modified_before = before.modified().ok();
+            if before.len() > SNAPSHOT_MAX_FILE_BYTES {
+                return Err("Council workspace contains a file above the review snapshot limit.".into());
+            }
+            if require_read_only && !before.permissions().readonly() {
+                return Err("Council workspace snapshot permissions changed.".into());
+            }
+            let mut file = fs::File::open(&path).map_err(|_| "Council workspace is unavailable or unreadable.")?;
+            hasher.update(b"F");
+            hash_field(hasher, relative.as_bytes());
+            hasher.update(before.len().to_be_bytes());
+            hash_permissions(hasher, &before, snapshot);
+            let mut bytes = [0_u8; 64 * 1024];
+            let mut read = 0_u64;
+            loop {
+                let count = file.read(&mut bytes).map_err(|_| "Council workspace is unavailable or unreadable.")?;
+                if count == 0 { break; }
+                budget.read_bytes(count)?;
+                read = read.saturating_add(count as u64);
+                hasher.update(&bytes[..count]);
+            }
+            let after = fs::symlink_metadata(&path).map_err(|_| "Council workspace changed while it was being read.")?;
+            if read != before.len() || after.len() != before.len() || after.modified().ok() != modified_before {
+                return Err("Council workspace changed while it was being read.".into());
+            }
+        } else if entry_type.is_symlink() {
+            let target = fs::canonicalize(&path).map_err(|_| "Council workspace contains an unavailable symbolic link.")?;
+            let target_relative = workspace_relative_path(&target, root)
+                .map_err(|_| "Council workspace contains a symbolic link outside its authorized root.")?;
+            hasher.update(b"L");
+            hash_field(hasher, relative.as_bytes());
+            hash_field(hasher, target_relative.as_bytes());
+        } else {
+            return Err("Council workspace contains an unsupported special file.".into());
+        }
+    }
+    let directory_after = fs::metadata(directory).map_err(|_| "Council workspace changed while it was being read.")?;
+    if directory_after.modified().ok() != modified_before {
+        return Err("Council workspace changed while it was being read.".into());
+    }
+    Ok(())
+}
+
+/// Identity of the actual authorized checkout: canonical root, relative paths,
+/// entry kinds, permissions and file bytes. Git administration directories are
+/// excluded; symlinks may only point back inside the same checkout.
+pub(crate) fn workspace_identity_sha256(root: &Path) -> Result<String> {
+    let root = fs::canonicalize(root).map_err(|_| "Council workspace is unavailable.")?;
+    if !root.is_dir() { return Err("Council workspace is unavailable.".into()); }
+    let root_text = root.to_str().ok_or("Council workspace has a non-UTF-8 root path.")?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"PandaCode SuperAgent Council workspace v1\0");
+    hash_field(&mut hasher, root_text.as_bytes());
+    hash_workspace_directory(
+        &root,&root,&mut hasher,&mut std::collections::HashSet::new(),
+        &mut SnapshotBudget::default(),false,false,
+    )?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Revalidate the frozen review tree without creating directories or reading the
+/// live checkout. A missing or moved snapshot cannot authorize a verdict.
+fn existing_snapshot_root(database: &Path, id: &str) -> Result<std::path::PathBuf> {
+    if id.len() != 36 || !uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id) {
+        return Err("Council review snapshot identity is invalid.".into());
+    }
+    let database_parent = database.parent()
+        .ok_or("Council review snapshot storage is unavailable.")?
+        .canonicalize().map_err(|_| "Council review snapshot storage is unavailable.")?;
+    let base = database_parent.join(SNAPSHOT_DIRECTORY);
+    let path = base.join(id);
+    for directory in [&base, &path] {
+        let metadata = fs::symlink_metadata(directory)
+            .map_err(|_| "Council review snapshot directory is unavailable.")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("Council review snapshot directory is unsafe.".into());
+        }
+        if directory.canonicalize().ok().as_ref() != Some(directory) {
+            return Err("Council review snapshot directory changed identity.".into());
+        }
+    }
+    #[cfg(unix)]
+    if fs::metadata(&base).map_err(|_| "Council review snapshot storage is unavailable.")?
+        .permissions().mode() & 0o777 != 0o700 {
+        return Err("Council review snapshot storage is not private.".into());
+    }
+    Ok(path)
+}
+
+fn workspace_snapshot_sha256(root: &Path) -> Result<String> {
+    let root = root.canonicalize().map_err(|_| "Council review snapshot is unavailable.")?;
+    if !fs::metadata(&root).is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().readonly()) {
+        return Err("Council review snapshot is unavailable or writable.".into());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"PandaCode SuperAgent Council snapshot v1\0");
+    hash_workspace_directory(
+        &root, &root, &mut hasher, &mut std::collections::HashSet::new(),
+        &mut SnapshotBudget::default(), true, true,
+    )?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+
+#[derive(Clone)]
+struct WorkspaceSnapshot {
+    id: String,
+    root: PathBuf,
+    sha256: String,
+}
+
+#[cfg(test)]
+fn snapshot_base(store: &Store) -> Result<PathBuf> {
+    snapshot_base_for_database(&store.path)
+}
+
+fn snapshot_base_for_database(database_path: &Path) -> Result<PathBuf> {
+    let database_parent = database_path.parent()
+        .ok_or("Council review snapshot storage is unavailable.")?
+        .canonicalize().map_err(|_| "Council review snapshot storage is unavailable.")?;
+    let base = database_parent.join(SNAPSHOT_DIRECTORY);
+    let created = match fs::symlink_metadata(&base) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err("Council review snapshot storage is unsafe.".into());
+        }
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&base).map_err(|_| "Council review snapshot storage could not be created.")?;
+            true
+        }
+        Err(_) => return Err("Council review snapshot storage is unavailable.".into()),
+    };
+    #[cfg(unix)]
+    {
+        let mut permissions = fs::metadata(&base).map_err(|_| "Council review snapshot storage is unavailable.")?.permissions();
+        if created {
+            permissions.set_mode(0o700);
+            fs::set_permissions(&base,permissions)
+                .map_err(|_| "Council review snapshot storage permissions could not be restricted.")?;
+        }
+        let mode = fs::metadata(&base).map_err(|_| "Council review snapshot storage is unavailable.")?.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err("Council review snapshot storage permissions could not be restricted.".into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if created {
+            let mut permissions = fs::metadata(&base).map_err(|_| "Council review snapshot storage is unavailable.")?.permissions();
+            make_writable_permissions(&mut permissions);
+            fs::set_permissions(&base,permissions)
+                .map_err(|_| "Council review snapshot storage permissions could not be restricted.")?;
+        }
+        if fs::metadata(&base).is_ok_and(|metadata| metadata.permissions().readonly()) {
+            return Err("Council review snapshot storage permissions could not be restricted.".into());
+        }
+    }
+    let canonical = base.canonicalize().map_err(|_| "Council review snapshot storage is unavailable.")?;
+    if canonical != base { return Err("Council review snapshot storage changed identity.".into()); }
+    Ok(canonical)
+}
+
+fn valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub(crate) fn resolve_workspace_snapshot(store: &Store, id: &str) -> Result<PathBuf> {
+    existing_snapshot_root(&store.path,id)
+}
+
+fn private_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut permissions = fs::metadata(path).map_err(|_| "Council review snapshot directory is unavailable.")?.permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(path,permissions)
+            .map_err(|_| "Council review snapshot directory permissions could not be restricted.")?;
+        if fs::metadata(path).map_err(|_| "Council review snapshot directory is unavailable.")?.permissions().mode() & 0o777 != 0o700 {
+            return Err("Council review snapshot directory permissions could not be restricted.".into());
+        }
+    }
+    #[cfg(not(unix))]
+    if fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly()) {
+        return Err("Council review snapshot directory is unavailable.".into());
+    }
+    Ok(())
+}
+
+// Snapshot cleanup and verified tampering tests must not elevate unrelated
+// Unix mode bits. Windows exposes only a read-only attribute through std::fs.
+fn make_writable_permissions(permissions: &mut fs::Permissions) {
+    #[cfg(unix)]
+    permissions.set_mode(permissions.mode() | 0o200);
+    #[cfg(not(unix))]
+    {
+        #[allow(
+            clippy::permissions_set_readonly_false,
+            reason = "On Windows this clears the file read-only attribute; there are no Unix mode bits"
+        )]
+        permissions.set_readonly(false);
+    }
+}
+
+fn make_read_only(path: &Path) -> Result<()> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|_| "Council review snapshot permissions could not be set.")?.permissions();
+    #[cfg(unix)]
+    permissions.set_mode(permissions.mode() & !0o222);
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    fs::set_permissions(path,permissions)
+        .map_err(|_| "Council review snapshot permissions could not be set.")?;
+    if !fs::metadata(path).map_err(|_| "Council review snapshot permissions could not be checked.")?.permissions().readonly() {
+        return Err("Council review snapshot permissions could not be checked.".into());
+    }
+    Ok(())
+}
+
+fn freeze_snapshot_tree(directory: &Path, budget: &mut SnapshotBudget) -> Result<()> {
+    budget.check_time()?;
+    let entries = fs::read_dir(directory)
+        .map_err(|_| "Council review snapshot could not be frozen.")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| "Council review snapshot could not be frozen.")?;
+    for entry in entries {
+        budget.check_time()?;
+        let path = entry.path();
+        let entry_type = entry.file_type().map_err(|_| "Council review snapshot could not be frozen.")?;
+        if entry_type.is_symlink() { continue; }
+        if entry_type.is_dir() {
+            freeze_snapshot_tree(&path,budget)?;
+        }
+        make_read_only(&path)?;
+    }
+    Ok(())
+}
+
+fn hash_snapshot_permissions(hasher: &mut Sha256, metadata: &fs::Metadata) {
+    #[cfg(unix)]
+    hasher.update((metadata.permissions().mode() & 0o7777 & !0o222).to_be_bytes());
+    #[cfg(not(unix))]
+    {
+        let _=metadata;
+        hasher.update([1_u8]);
+    }
+}
+
+fn create_snapshot_symlink(
+    source: &Path, destination: &Path, source_root: &Path, destination_root: &Path,
+    target_relative: &str,
+) -> Result<()> {
+    let target = fs::read_link(source)
+        .map_err(|_| "Council workspace contains an unavailable symbolic link.")?;
+    let target = if target.is_absolute() {
+        destination_root.join(target_relative)
+    } else {
+        target
+    };
+    let _ = source_root;
+    #[cfg(unix)]
+    {
+        symlink(target,destination)
+            .map_err(|_| "Council workspace symbolic link could not be copied into its review snapshot.".into())
+    }
+    #[cfg(windows)]
+    {
+        if fs::metadata(source).is_ok_and(|metadata| metadata.is_dir()) {
+            symlink_dir(target,destination)
+        } else {
+            symlink_file(target,destination)
+        }.map_err(|_| "Council workspace symbolic link could not be copied into its review snapshot.".into())
+    }
+    #[cfg(not(any(unix,windows)))]
+    {
+        let _ = (source,destination,target);
+        Err("Symbolic links are unsupported on this platform.".into())
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "Keep the recursive snapshot-copy context stable across source and destination trees.")]
+fn copy_workspace_directory(
+    source_root: &Path, source_directory: &Path, destination_root: &Path,
+    destination_directory: &Path, source_hasher: &mut Sha256,
+    snapshot_hasher: &mut Sha256, visited_directories: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut SnapshotBudget,
+) -> Result<()> {
+    budget.check_time()?;
+    let canonical_directory = fs::canonicalize(source_directory)
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    workspace_relative_path(&canonical_directory,source_root)?;
+    if !visited_directories.insert(canonical_directory) {
+        return Err("Council workspace contains an aliased or cyclic directory link.".into());
+    }
+    let directory_before = fs::metadata(source_directory)
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    let modified_before = directory_before.modified().ok();
+    let mut entries = fs::read_dir(source_directory)
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let source = entry.path();
+        let name = entry.file_name();
+        let name_text = name.to_str().ok_or("Council workspace has a non-UTF-8 path.")?;
+        let entry_type = entry.file_type()
+            .map_err(|_| "Council workspace changed while it was being copied.")?;
+        if name_text == ".git" && entry_type.is_dir() { continue; }
+        budget.entry()?;
+        let relative = workspace_relative_path(&source,source_root)?;
+        let destination = destination_directory.join(&name);
+        if entry_type.is_dir() {
+            let metadata = fs::metadata(&source)
+                .map_err(|_| "Council workspace changed while it was being copied.")?;
+            source_hasher.update(b"D");
+            hash_field(source_hasher,relative.as_bytes());
+            hash_permissions(source_hasher,&metadata,false);
+            snapshot_hasher.update(b"D");
+            hash_field(snapshot_hasher,relative.as_bytes());
+            hash_snapshot_permissions(snapshot_hasher,&metadata);
+            fs::create_dir(&destination)
+                .map_err(|_| "Council workspace directory could not be copied into its review snapshot.")?;
+            copy_workspace_directory(
+                source_root,&source,destination_root,&destination,source_hasher,
+                snapshot_hasher,visited_directories,budget,
+            )?;
+            fs::set_permissions(&destination,metadata.permissions())
+                .map_err(|_| "Council workspace permissions could not be copied into its review snapshot.")?;
+        } else if entry_type.is_file() {
+            let before = fs::symlink_metadata(&source)
+                .map_err(|_| "Council workspace changed while it was being copied.")?;
+            if before.len() > SNAPSHOT_MAX_FILE_BYTES {
+                return Err("Council workspace contains a file above the review snapshot limit.".into());
+            }
+            let modified_before = before.modified().ok();
+            source_hasher.update(b"F");
+            hash_field(source_hasher,relative.as_bytes());
+            source_hasher.update(before.len().to_be_bytes());
+            hash_permissions(source_hasher,&before,false);
+            snapshot_hasher.update(b"F");
+            hash_field(snapshot_hasher,relative.as_bytes());
+            snapshot_hasher.update(before.len().to_be_bytes());
+            hash_snapshot_permissions(snapshot_hasher,&before);
+            let mut input = fs::File::open(&source)
+                .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&destination)
+                .map_err(|_| "Council workspace file could not be copied into its review snapshot.")?;
+            let mut bytes = [0_u8; 64 * 1024];
+            let mut copied = 0_u64;
+            loop {
+                let count = input.read(&mut bytes)
+                    .map_err(|_| "Council workspace is unavailable or unreadable.")?;
+                if count == 0 { break; }
+                budget.copied_bytes(count)?;
+                copied = copied.saturating_add(count as u64);
+                source_hasher.update(&bytes[..count]);
+                snapshot_hasher.update(&bytes[..count]);
+                output.write_all(&bytes[..count])
+                    .map_err(|_| "Council workspace file could not be copied into its review snapshot.")?;
+            }
+            output.flush().map_err(|_| "Council workspace file could not be copied into its review snapshot.")?;
+            if copied != before.len() {
+                return Err("Council workspace changed while it was being copied.".into());
+            }
+            let after = fs::symlink_metadata(&source)
+                .map_err(|_| "Council workspace changed while it was being copied.")?;
+            if after.len() != before.len() || after.modified().ok() != modified_before {
+                return Err("Council workspace changed while it was being copied.".into());
+            }
+            fs::set_permissions(&destination,before.permissions())
+                .map_err(|_| "Council workspace permissions could not be copied into its review snapshot.")?;
+        } else if entry_type.is_symlink() {
+            let target = fs::canonicalize(&source)
+                .map_err(|_| "Council workspace contains an unavailable symbolic link.")?;
+            let target_relative = workspace_relative_path(&target,source_root)
+                .map_err(|_| "Council workspace contains a symbolic link outside its authorized root.")?;
+            source_hasher.update(b"L");
+            hash_field(source_hasher,relative.as_bytes());
+            hash_field(source_hasher,target_relative.as_bytes());
+            snapshot_hasher.update(b"L");
+            hash_field(snapshot_hasher,relative.as_bytes());
+            hash_field(snapshot_hasher,target_relative.as_bytes());
+            create_snapshot_symlink(&source,&destination,source_root,destination_root,&target_relative)?;
+        } else {
+            return Err("Council workspace contains an unsupported special file.".into());
+        }
+    }
+    let directory_after = fs::metadata(source_directory)
+        .map_err(|_| "Council workspace changed while it was being copied.")?;
+    if directory_after.modified().ok() != modified_before {
+        return Err("Council workspace changed while it was being copied.".into());
+    }
+    Ok(())
+}
+
+fn make_snapshot_writable_for_cleanup(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "Council review snapshot cleanup failed.")?;
+    if metadata.file_type().is_symlink() { return Ok(()); }
+    if path.canonicalize().ok().as_deref() != Some(path) {
+        return Err("Council snapshot cleanup refused an aliased entry.".into());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).map_err(|_| "Council review snapshot cleanup failed.")? {
+            let entry = entry.map_err(|_| "Council review snapshot cleanup failed.")?;
+            make_snapshot_writable_for_cleanup(&entry.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    make_writable_permissions(&mut permissions);
+    fs::set_permissions(path,permissions).map_err(|_| "Council review snapshot cleanup failed.".into())
+}
+
+fn remove_snapshot_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            && path.canonicalize().ok().as_deref() == Some(path) => (),
+        _ => return Err("Council snapshot cleanup refused an unexpected path.".into()),
+    }
+    make_snapshot_writable_for_cleanup(path)?;
+    fs::remove_dir_all(path).map_err(|_| "Council review snapshot cleanup failed.".into())
+}
+
+fn remove_workspace_snapshot(store: &Store, id: &str) -> Result<()> {
+    remove_workspace_snapshot_for_database(&store.path,id)
+}
+
+fn remove_workspace_snapshot_for_database(database_path: &Path, id: &str) -> Result<()> {
+    let path = existing_snapshot_root(database_path,id)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Council review snapshot cleanup failed.".into()),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err("Council review snapshot identity is invalid.".into());
+        }
+        Ok(_) => {}
+    }
+    remove_snapshot_path(&path)
+}
+
+// A staged tree is not a reviewer grant. Discard it on every early return
+// until the exact request CAS transfers ownership to the durable request.
+// The guard is declared before the dispatch fence so cleanup never traverses
+// this tree while holding the shared Store or the fence.
+struct StagedWorkspaceSnapshot {
+    database_path: PathBuf,
+    snapshot: Option<WorkspaceSnapshot>,
+    committed: bool,
+}
+
+impl Drop for StagedWorkspaceSnapshot {
+    fn drop(&mut self) {
+        if self.committed { return; }
+        let Some(snapshot) = &self.snapshot else { return };
+        if let Err(error) = remove_workspace_snapshot_for_database(&self.database_path,&snapshot.id) {
+            eprintln!("Unbound Council snapshot cleanup failed: {error}");
+        }
+    }
+}
+
+// Prevent concurrent duplicate callbacks from building multiple large private
+// copies for the same bound request. This bookkeeping mutex is never held
+// during I/O, Store acquisition, or dispatch-fence waits.
+type StagingKey = (PathBuf, String);
+fn staging_reservations() -> &'static std::sync::Mutex<std::collections::HashSet<StagingKey>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<StagingKey>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+struct SnapshotStagingReservation(StagingKey);
+impl SnapshotStagingReservation {
+    fn acquire(database_path: &Path, request_id: &str) -> Result<Option<Self>> {
+        let key = (database_path.to_path_buf(), request_id.to_owned());
+        let mut active = staging_reservations().lock().map_err(|error| error.to_string())?;
+        if active.insert(key.clone()) { Ok(Some(Self(key))) } else { Ok(None) }
+    }
+}
+
+impl Drop for SnapshotStagingReservation {
+    fn drop(&mut self) {
+        if let Ok(mut active) = staging_reservations().lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+fn freeze_workspace_snapshot(store: &Store, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {
+    freeze_workspace_snapshot_for_database(&store.path,source_root,expected_identity)
+}
+
+fn freeze_workspace_snapshot_for_database(database_path: &Path, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {
+    let source_root = fs::canonicalize(source_root)
+        .map_err(|_| "Council workspace is unavailable before review snapshot creation.")?;
+    let source_text = source_root.to_str().ok_or("Council workspace has a non-UTF-8 root path.")?;
+    let base = snapshot_base_for_database(database_path)?;
+    let id = storage::id();
+    if !valid_snapshot_id(&id) { return Err("Council review snapshot identity could not be generated.".into()); }
+    let staging = base.join(format!(".tmp-{id}"));
+    let destination = base.join(&id);
+    if destination.exists() { return Err("Council review snapshot identity already exists.".into()); }
+    fs::create_dir(&staging).map_err(|_| "Council review snapshot could not be created.")?;
+    let build = (|| {
+        private_directory(&staging)?;
+        let started = Instant::now();
+        let mut source_hasher = Sha256::new();
+        source_hasher.update(b"PandaCode SuperAgent Council workspace v1\0");
+        hash_field(&mut source_hasher,source_text.as_bytes());
+        let mut snapshot_hasher = Sha256::new();
+        snapshot_hasher.update(b"PandaCode SuperAgent Council snapshot v1\0");
+        let mut budget = SnapshotBudget::default();
+        copy_workspace_directory(
+            &source_root,&source_root,&destination,&staging,&mut source_hasher,
+            &mut snapshot_hasher,&mut std::collections::HashSet::new(),&mut budget,
+        )?;
+        let copied_source_identity = format!("{:x}",source_hasher.finalize());
+        let snapshot_digest = format!("{:x}",snapshot_hasher.finalize());
+        if copied_source_identity != expected_identity
+            || workspace_identity_sha256(&source_root)? != expected_identity
+            || started.elapsed() > SNAPSHOT_MAX_DURATION
+        {
+            return Err("Council workspace changed while its review snapshot was being created.".into());
+        }
+        freeze_snapshot_tree(&staging,&mut budget)?;
+        make_read_only(&staging)?;
+        fs::rename(&staging,&destination)
+            .map_err(|_| "Council review snapshot could not be finalized.")?;
+        let root = existing_snapshot_root(database_path,&id)?;
+        if workspace_snapshot_sha256(&root)? != snapshot_digest
+            || started.elapsed() > SNAPSHOT_MAX_DURATION
+        {
+            return Err("Council review snapshot identity or permissions could not be revalidated.".into());
+        }
+        Ok(WorkspaceSnapshot { id:id.clone(),root,sha256:snapshot_digest })
+    })();
+    match build {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            let _ = remove_snapshot_path(&staging);
+            let _ = remove_snapshot_path(&destination);
+            Err(error)
+        }
+    }
+}
+
+fn assignment_workspace_root(store: &Store, worker_session_id: &str) -> Result<std::path::PathBuf> {
+    let worker = store.session(worker_session_id)?;
+    store.workspace_root(&worker.project_id, Some(worker_session_id))
+}
+
+struct FinishedReviewAdmission {
+    id: String,
+    worker_session_id: String,
+    policy_revision: i64,
+    admitted_ticket_revision: i64,
+    state: String,
+}
+
+pub(super) fn bind_required_finished(
+    store: &Store, ticket_id: &str, assignment_id: &str, worker_session_id: &str,
+) -> Result<()> {
+    let ticket = super::get_ticket(store,ticket_id)?;
+    let request = store.db.query_row(
+        "SELECT id,worker_session_id,policy_revision,admitted_ticket_revision,state
+           FROM sa_council_requests WHERE ticket_id=?1 AND assignment_id=?2",
+        params![ticket_id,assignment_id],
+        |row| Ok(FinishedReviewAdmission {
+            id: row.get(0)?, worker_session_id: row.get(1)?, policy_revision: row.get(2)?,
+            admitted_ticket_revision: row.get(3)?, state: row.get(4)?,
+        }),
+    ).optional().map_err(|error| error.to_string())?
+        .ok_or("Council-required worker assignment has no frozen review request.")?;
+    if !matches!(request.state.as_str(),"admitted")
+        || request.worker_session_id != worker_session_id
+        || request.policy_revision != ticket_policy_revision(store, &ticket.id)?
+        || ticket.state != "waiting_review"
+        || ticket.revision != request.admitted_ticket_revision.saturating_add(1)
+        || ticket.evidence.as_deref().is_none_or(str::is_empty)
+    {
+        return Err("Required Council request no longer matches the successful Ticket result.".into());
+    }
+    let snapshot = super::ticket_team_snapshot(store,ticket_id)?;
+    if !snapshot.policy.council_required || snapshot.policy.policy_revision != request.policy_revision {
+        return Err("Ticket Council policy changed after worker admission.".into());
+    }
+    let grant = super::mandate(store,ticket_id)?;
+    if grant.revoked || grant.policy_revision != request.policy_revision {
+        return Err("Ticket mandate no longer permits required Council review.".into());
+    }
+    let matched: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a
+         JOIN sa_tickets t ON t.id=a.ticket_id
+         WHERE a.id=?1 AND a.ticket_id=?2 AND a.session_id=?3
+           AND a.bot_id=t.worker_bot_id AND a.state='finished'
+           AND a.result=t.evidence
+           AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?2))",
+        params![assignment_id,ticket_id,worker_session_id],|row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !matched || !super::assignment_thread_current(store,worker_session_id,ticket_id)? {
+        return Err("Finished worker assignment or native thread is stale.".into());
+    }
+    let artifact = sha256(ticket.evidence.as_deref().unwrap_or_default().as_bytes());
+    let workspace = workspace_identity_sha256(&assignment_workspace_root(store,worker_session_id)?)?;
+    let changed = store.db.execute(
+        "UPDATE sa_council_requests SET ticket_revision=?2,artifact_sha256=?3,
+           workspace_sha256=?4,bound_at=?5,state='bound',updated_at=?5
+         WHERE id=?1 AND state='admitted' AND assignment_id=?6
+           AND worker_session_id=?7 AND admitted_ticket_revision=?8",
+        params![request.id,ticket.revision,artifact,workspace,storage::now(),assignment_id,
+            worker_session_id,request.admitted_ticket_revision],
+    ).map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err("Required Council artifact binding was replayed or superseded.".into());
+    }
+    Ok(())
+}
+
+fn council_config(snapshot: &super::TeamSnapshot) -> Result<architect::CouncilConfig> {
+    if !snapshot.policy.council_required
+        || !(2..=super::MAX_REVIEWERS_PER_TEAM).contains(&snapshot.reviewer_bot_ids.len())
+    {
+        return Err("Ticket is not pinned to a valid required native Council roster.".into());
+    }
+    Ok(architect::CouncilConfig {
+        reviewer_bot_ids: snapshot.reviewer_bot_ids.clone(),
+        ..Default::default()
+    })
+}
+
+fn frozen_reviewer_policy(snapshot: &super::TeamSnapshot) -> Result<(String, String)> {
+    let reviewers = snapshot.roles.iter().filter(|role| role.role == "reviewer").collect::<Vec<_>>();
+    if reviewers.len() != snapshot.reviewer_bot_ids.len()
+        || reviewers.iter().enumerate().any(|(ordinal, role)| {
+            role.ordinal != ordinal || role.bot_id != snapshot.reviewer_bot_ids[ordinal]
+                || role.effective_config.is_none() || role.effective_config_sha256.is_none()
+        })
+    {
+        return Err("Council reviewer profiles are not fully frozen in the Ticket Team snapshot.".into());
+    }
+    let policy = serde_json::json!({
+        "policyRevision": snapshot.policy.policy_revision,
+        "reviewerBotIds": snapshot.reviewer_bot_ids,
+        "reviewers": reviewers,
+        "required": true,
+    });
+    let encoded = serde_json::to_vec(&policy).map_err(|error| error.to_string())?;
+    let digest = sha256(&encoded);
+    let json = String::from_utf8(encoded).map_err(|error| error.to_string())?;
+    Ok((json, digest))
+}
+
+/// Freeze reviewer identities, Council policy and cycle at worker assignment
+/// admission. Selected bots are preflighted by the same native #126 adapter
+/// that will create their real seats after a successful result.
+pub(super) fn admit_required(
+    store: &Store,
+    db: &rusqlite::Connection,
+    ticket_id: &str,
+    assignment_id: &str,
+    worker_session_id: &str,
+    admitted_ticket_revision: i64,
+    snapshot: &super::TeamSnapshot,
+) -> Result<()> {
+    if !snapshot.policy.council_required { return Ok(()); }
+    let config = council_config(snapshot)?;
+    architect::validate_superagent_council(store, worker_session_id, &config)?;
+    for (ordinal, reviewer_id) in snapshot.reviewer_bot_ids.iter().enumerate() {
+        if !super::snapshot_role_profile_matches(&store.db, snapshot, "reviewer", ordinal, reviewer_id)? {
+            return Err(format!("Council reviewer {reviewer_id} differs from the admitted Team profile."));
+        }
+    }
+    let (reviewer_policy_json, reviewer_policy_sha256) = frozen_reviewer_policy(snapshot)?;
+    let config_bytes = serde_json::to_vec(&config).map_err(|error| error.to_string())?;
+    let council_config_json = String::from_utf8(config_bytes.clone()).map_err(|error| error.to_string())?;
+    let council_config_sha256 = sha256(&config_bytes);
+    let id = storage::id();
+    let cycle_id = storage::id();
+    let cycle_started_at = storage::now();
+    db.execute(
+        "INSERT INTO sa_council_requests(
+           id,ticket_id,assignment_id,worker_session_id,admitted_ticket_revision,
+           ticket_revision,policy_revision,cycle_id,cycle_started_at,generation,
+           reviewer_policy_json,reviewer_policy_sha256,council_config_json,
+           council_config_sha256,state,created_at,updated_at
+         ) VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,1,?9,?10,?11,?12,'admitted',?8,?8)",
+        params![id,ticket_id,assignment_id,worker_session_id,admitted_ticket_revision,
+            snapshot.policy.policy_revision,cycle_id,cycle_started_at,reviewer_policy_json,
+            reviewer_policy_sha256,council_config_json,council_config_sha256],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(super) fn requires_task_review(
+    store: &Store, ticket_id: &str, worker_session_id: &str,
+) -> Result<bool> {
+    let frozen: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_council_targets WHERE ticket_id=?1)",
+        [ticket_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if frozen { return Ok(true); }
+    Ok(architect::load(store, worker_session_id)?
+        .is_some_and(|team| team.config.council.is_some()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequiredRequest {
+    id: String,
+    ticket_id: String,
+    assignment_id: String,
+    worker_session_id: String,
+    admitted_ticket_revision: i64,
+    ticket_revision: i64,
+    policy_revision: i64,
+    cycle_id: String,
+    cycle_started_at: i64,
+    generation: i64,
+    reviewer_policy_json: String,
+    reviewer_policy_sha256: String,
+    council_config_json: String,
+    council_config_sha256: String,
+    artifact_sha256: Option<String>,
+    workspace_sha256: Option<String>,
+    workspace_snapshot_id: Option<String>,
+    workspace_snapshot_sha256: Option<String>,
+    bound_at: Option<i64>,
+    native_session_id: Option<String>,
+    state: String,
+}
+
+fn required_request_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequiredRequest> {
+    Ok(RequiredRequest {
+        id: row.get(0)?, ticket_id: row.get(1)?, assignment_id: row.get(2)?,
+        worker_session_id: row.get(3)?, admitted_ticket_revision: row.get(4)?,
+        ticket_revision: row.get(5)?, policy_revision: row.get(6)?, cycle_id: row.get(7)?,
+        cycle_started_at: row.get(8)?, generation: row.get(9)?,
+        reviewer_policy_json: row.get(10)?, reviewer_policy_sha256: row.get(11)?,
+        council_config_json: row.get(12)?, council_config_sha256: row.get(13)?,
+        artifact_sha256: row.get(14)?, workspace_sha256: row.get(15)?,
+        workspace_snapshot_id: row.get(16)?, workspace_snapshot_sha256: row.get(17)?,
+        bound_at: row.get(18)?, native_session_id: row.get(19)?, state: row.get(20)?,
+    })
+}
+
+const REQUEST_COLUMNS: &str = "id,ticket_id,assignment_id,worker_session_id,
+ admitted_ticket_revision,ticket_revision,policy_revision,cycle_id,cycle_started_at,
+ generation,reviewer_policy_json,reviewer_policy_sha256,council_config_json,
+ council_config_sha256,artifact_sha256,workspace_sha256,workspace_snapshot_id,
+ workspace_snapshot_sha256,bound_at,native_session_id,state";
+
+fn request_for_ticket(store: &Store, ticket_id: &str) -> Result<Option<RequiredRequest>> {
+    let sql = format!("SELECT {REQUEST_COLUMNS} FROM sa_council_requests
+        WHERE ticket_id=?1 ORDER BY
+          (SELECT attempt FROM sa_assignments WHERE id=sa_council_requests.assignment_id) DESC,
+          created_at DESC,id DESC LIMIT 1");
+    store.db.query_row(&sql,[ticket_id],required_request_from_row)
+        .optional().map_err(|error| error.to_string())
+}
+
+fn workspace_binding_current(store: &Store, request: &RequiredRequest) -> bool {
+    let Some(snapshot_id) = request.workspace_snapshot_id.as_deref() else { return false };
+    let Some(expected) = request.workspace_snapshot_sha256.as_deref() else { return false };
+    let Some(native_session_id) = request.native_session_id.as_deref() else { return false };
+    let Ok(native) = store.session(native_session_id) else { return false };
+    let Ok(native_root) = store.workspace_root(&native.project_id,Some(&native.id)) else { return false };
+    let Ok(snapshot_root) = existing_snapshot_root(&store.path,snapshot_id) else { return false };
+    native_root == snapshot_root
+        && workspace_snapshot_sha256(&snapshot_root).is_ok_and(|identity| identity == expected)
+}
+
+fn native_roster_matches(
+    request: &RequiredRequest,
+    team: &architect::TeamSnapshot,
+    ticket_snapshot: &super::TeamSnapshot,
+) -> bool {
+    let Ok(config) = serde_json::from_str::<architect::CouncilConfig>(&request.council_config_json) else { return false };
+    let round = team.council_status.as_ref().map_or(0,|status| status.round);
+    if round == 0 { return false; }
+    let mut seen = std::collections::HashSet::new();
+    let seats = team.workers.iter()
+        .filter(|worker| worker.created_at >= request.cycle_started_at
+            && worker.council.as_ref().is_some_and(|seat| seat.round == round))
+        .collect::<Vec<_>>();
+    if seats.len() != config.reviewer_bot_ids.len() { return false; }
+    for worker in seats {
+        let Some(binding) = worker.reviewer_binding.as_ref() else { return false };
+        let Some(reviewer_id) = binding.reviewer_bot_id.as_deref() else { return false };
+        let Some(ordinal) = config.reviewer_bot_ids.iter().position(|id| id == reviewer_id) else { return false };
+        if !seen.insert(reviewer_id.to_owned()) { return false; }
+        let Some(profile) = ticket_snapshot.roles.iter().find(|role| {
+            role.role == "reviewer" && role.ordinal == ordinal && role.bot_id == reviewer_id
+        }).and_then(|role| role.effective_config.as_ref()) else { return false };
+        let Some(context) = binding.snapshot.bot_context.as_ref() else { return false };
+        let skills = profile["skills"].as_array().map(|values| values.iter()
+            .filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+        if profile["provider"].as_str() != Some(binding.snapshot.provider.as_str())
+            || profile["model"].as_str() != Some(binding.snapshot.model.as_str())
+            || profile["name"].as_str() != Some(context.name.as_str())
+            || profile["role"].as_str() != Some(context.role.as_str())
+            || profile["instructions"].as_str() != Some(context.instructions.as_str())
+            || profile["goals"].as_str() != Some(context.goals.as_str())
+            || profile["soul"].as_str() != Some(context.soul.as_str())
+            || profile["reasoningEffort"].as_str().unwrap_or_default() != context.reasoning_effort.as_str()
+            || skills.as_deref() != Some(context.skill_ids.as_slice())
+        {
+            return false;
+        }
+    }
+    config.reviewer_bot_ids.iter().all(|id| seen.contains(id))
+}
+
+fn current_binding_valid(
+    store: &Store, request: &RequiredRequest, ticket: &super::Ticket,
+    team: &architect::TeamSnapshot,
+) -> Result<bool> {
+    let Some(evidence) = ticket.evidence.as_deref() else { return Ok(false) };
+    let Some(artifact) = request.artifact_sha256.as_deref() else { return Ok(false) };
+    let snapshot = super::ticket_team_snapshot(store,&ticket.id)?;
+    let grant = super::mandate(store,&ticket.id)?;
+    let config: architect::CouncilConfig = match serde_json::from_str(&request.council_config_json) {
+        Ok(config) => config,
+        Err(_) => return Ok(false),
+    };
+    let config_bytes = serde_json::to_vec(&config).map_err(|error| error.to_string())?;
+    let (policy_json,policy_hash) = match frozen_reviewer_policy(&snapshot) {
+        Ok(frozen) => frozen,
+        Err(_) => return Ok(false),
+    };
+    let matched_assignment: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_assignments a WHERE a.id=?1 AND a.ticket_id=?2
+          AND a.session_id=?3 AND a.state='finished' AND a.result=?4
+          AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?2))",
+        params![request.assignment_id,request.ticket_id,request.worker_session_id,evidence],|row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let worker = crate::bots::get(store,&super::ticket_worker(store,&ticket.id)?)?;
+    let coordinator = crate::bots::get(store,&snapshot.coordinator_bot_id)?;
+    Ok(request.state == "dispatched"
+        && ticket.id == request.ticket_id && ticket.state == "waiting_review"
+        && ticket.revision == request.ticket_revision
+        && ticket_policy_revision(store, &ticket.id)? == request.policy_revision
+        && request.cycle_started_at > 0 && request.generation > 0
+        && sha256(evidence.as_bytes()) == artifact
+        && sha256(request.reviewer_policy_json.as_bytes()) == request.reviewer_policy_sha256
+        && policy_json == request.reviewer_policy_json && policy_hash == request.reviewer_policy_sha256
+        && sha256(&config_bytes) == request.council_config_sha256
+        && config.reviewer_bot_ids == snapshot.reviewer_bot_ids
+        && team.config.council.as_ref() == Some(&config)
+        && grant.policy_revision == request.policy_revision && !grant.revoked
+        && grant.expires_at > storage::now()
+        && matched_assignment
+        && super::assignment_thread_current(store,&request.worker_session_id,&request.ticket_id)?
+        && super::coordinator_plan_current(store,&ticket.id,&coordinator.id,&coordinator.project_id)?
+        && worker.project_id == store.session(&request.worker_session_id)?.project_id
+        && native_binding_matches(request,team)
+        && request.bound_at.is_some()
+        && native_roster_matches(request,team,&snapshot))
+}
+
+#[derive(Clone, Copy)]
+struct CouncilCommit(crate::tray::OpenEpoch);
+
+impl CouncilCommit {
+    fn current(self) -> bool {
+        crate::tray::open_epoch() == Some(self.0)
+    }
+
+    fn finish(self, tx: rusqlite::Transaction<'_>) -> Result<bool> {
+        crate::tray::commit_desktop_if_current(|| self.current(), tx)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Finalization {
+    Persisted,
+    InvalidEvidence,
+    StaleEpoch,
+}
+
+
+fn block_request_guarded(
+    store: &Store, request_id: &str, detail: &str, commit: CouncilCommit,
+) -> Result<bool> {
+    if !commit.current() { return Ok(false); }
+    let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let now = storage::now();
+    let request: Option<(String,String,i64)> = tx.query_row(
+        "SELECT ticket_id,state,ticket_revision FROM sa_council_requests WHERE id=?1",
+        [request_id],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    let Some((ticket_id,state,ticket_revision)) = request else { return Ok(true) };
+    if matches!(state.as_str(),"passed" | "human_accepted" | "blocked") { return Ok(true) }
+    tx.execute("UPDATE sa_council_requests SET state='blocked',updated_at=?2 WHERE id=?1",params![request_id,now])
+        .map_err(|error| error.to_string())?;
+    let moved = tx.execute(
+        "UPDATE sa_tickets SET state='blocked',active_assignment_id=NULL,
+           revision=revision+1,updated_at=?3
+         WHERE id=?1 AND state='waiting_review' AND revision=?2",
+        params![ticket_id,ticket_revision,now],
+    ).map_err(|error| error.to_string())?;
+    if moved == 1 {
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",[&ticket_id])
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'council_blocked',?2,?3)",
+            params![ticket_id,detail.chars().take(500).collect::<String>(),now],
+        ).map_err(|error| error.to_string())?;
+    }
+    commit.finish(tx)
+}
+
+fn finalization_exists(store: &Store, request: &RequiredRequest, verdict: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_council_finalizations WHERE request_id=?1
+          AND ticket_id=?2 AND assignment_id=?3 AND worker_session_id=?4
+          AND ticket_revision=?5 AND policy_revision=?6 AND cycle_id=?7
+          AND cycle_started_at=?8 AND generation=?9 AND native_session_id=?10
+          AND artifact_sha256=?11 AND workspace_sha256=?12
+          AND workspace_snapshot_id=?13 AND workspace_snapshot_sha256=?14 AND verdict=?15)",
+        params![request.id,request.ticket_id,request.assignment_id,request.worker_session_id,
+            request.ticket_revision,request.policy_revision,request.cycle_id,request.cycle_started_at,
+            request.generation,request.native_session_id,request.artifact_sha256,
+            request.workspace_sha256,request.workspace_snapshot_id,
+            request.workspace_snapshot_sha256,verdict],|row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
+fn persist_finalization(
+    store: &Store, request: &RequiredRequest, team: &architect::TeamSnapshot,
+    verdict: &str, reason: Option<&str>,
+    fence: &super::effects::DispatchFence,
+    commit: CouncilCommit,
+) -> Result<Finalization> {
+    if !commit.current() { return Ok(Finalization::StaleEpoch); }
+    // The non-reentrant dispatch fence must remain held from native
+    // review validation through exact finalization, not be acquired twice.
+    let _held_fence = fence;
+    // Concurrent duplicate callbacks observe the committed receipt.
+    if finalization_exists(store,request,verdict)? { return Ok(Finalization::Persisted); }
+    if super::subagents::has_unsettled(store,&request.ticket_id)? {
+        // A reviewer cannot pass a WorkItem while required native children
+        // are still executing or waiting on their own Council/evidence gate.
+        return Ok(Finalization::InvalidEvidence);
+    }
+    let ticket = super::get_ticket(store,&request.ticket_id)?;
+    let binding_valid = current_binding_valid(store,request,&ticket,team)?;
+    let verdict_valid = match verdict {
+        "passed" if architect::verified_council_pass(store,team) => true,
+        "human_accepted" if reason.is_some_and(|text| !text.trim().is_empty())
+            && architect::verified_council_accept(store,team) => true,
+        _ => false,
+    };
+    // Validate the immutable review artifact under the same dispatch fence as
+    // finalization. The source checkout may change after the frozen copy.
+    if !workspace_binding_current(store,request) {
+        if !block_request_guarded(store,&request.id,"Required Council review snapshot changed or became unavailable before finalization.",commit)? {
+            return Ok(Finalization::StaleEpoch);
+        }
+        return Ok(Finalization::InvalidEvidence);
+    }
+    if !binding_valid || !verdict_valid { return Ok(Finalization::InvalidEvidence); }
+    let database_path = store.path.clone();
+    let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let now = storage::now();
+    let finalization_id = storage::id();
+    tx.execute(
+        "INSERT INTO sa_council_finalizations(
+           id,request_id,ticket_id,assignment_id,worker_session_id,ticket_revision,
+           policy_revision,cycle_id,cycle_started_at,generation,native_session_id,
+           artifact_sha256,workspace_sha256,workspace_snapshot_id,
+           workspace_snapshot_sha256,verdict,actor,reason,created_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![finalization_id,request.id,request.ticket_id,request.assignment_id,
+            request.worker_session_id,request.ticket_revision,request.policy_revision,
+            request.cycle_id,request.cycle_started_at,request.generation,
+            request.native_session_id,request.artifact_sha256,request.workspace_sha256,
+            request.workspace_snapshot_id,request.workspace_snapshot_sha256,verdict,
+            if verdict == "passed" { "native-council" } else { "local-user" },
+            reason.map(|text| text.trim().chars().take(500).collect::<String>()),now],
+    ).map_err(|error| error.to_string())?;
+    let approval_mode = super::ticket_team_snapshot(store,&request.ticket_id)?
+        .policy.autonomy == "approval";
+    let next_state = if approval_mode { "waiting_approval" } else { "completed" };
+    let changed = tx.execute(
+        "UPDATE sa_tickets SET state=?4,active_assignment_id=NULL,
+           revision=revision+1,updated_at=?3
+         WHERE id=?1 AND state='waiting_review' AND revision=?2 AND evidence IS NOT NULL",
+        params![request.ticket_id,request.ticket_revision,now,next_state],
+    ).map_err(|error| error.to_string())?;
+    if changed != 1 { return Ok(Finalization::InvalidEvidence); }
+    let request_changed = tx.execute(
+        "UPDATE sa_council_requests SET state=?2,updated_at=?3
+         WHERE id=?1 AND state='dispatched' AND ticket_revision=?4
+           AND assignment_id=?5 AND cycle_id=?6 AND artifact_sha256=?7 AND workspace_sha256=?8
+           AND workspace_snapshot_id=?9 AND workspace_snapshot_sha256=?10",
+        params![request.id,verdict,now,request.ticket_revision,request.assignment_id,
+            request.cycle_id,request.artifact_sha256,request.workspace_sha256,
+            request.workspace_snapshot_id,request.workspace_snapshot_sha256],
+    ).map_err(|error| error.to_string())?;
+    if request_changed != 1 { return Ok(Finalization::InvalidEvidence); }
+    if !approval_mode {
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1",[&request.ticket_id])
+            .map_err(|error| error.to_string())?;
+    }
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,?2,?3,?4)",
+        params![request.ticket_id,if verdict == "passed" { "council_passed" } else { "council_human_accepted" },
+            reason.map_or_else(|| "Verified native Council pass".to_string(),|text| text.trim().chars().take(500).collect()),now],
+    ).map_err(|error| error.to_string())?;
+    let snapshot_still_current = request.workspace_snapshot_id.as_deref().is_some_and(|id| {
+        existing_snapshot_root(&database_path,id).is_ok_and(|root| {
+            request.workspace_snapshot_sha256.as_deref().is_some_and(|expected| {
+                workspace_snapshot_sha256(&root).is_ok_and(|actual| actual == expected)
+            })
+        })
+    });
+    if !snapshot_still_current {
+        drop(tx);
+        if !block_request_guarded(store,&request.id,"Required Council review snapshot changed before the final database commit.",commit)? {
+            return Ok(Finalization::StaleEpoch);
+        }
+        return Ok(Finalization::InvalidEvidence);
+    }
+    if !commit.finish(tx)? { return Ok(Finalization::StaleEpoch); }
+    // Snapshot retirement is owned by the dispatch lifecycle.
+    Ok(Finalization::Persisted)
+}
+
+fn prepare_human_accept_guarded(
+    store: &Store, ticket_id: &str, expected_revision: i64, commit: CouncilCommit,
+) -> Result<String> {
+    if !commit.current() { return Err("SuperAgent Council desktop epoch changed.".into()); }
+    if super::subagents::has_unsettled(store,ticket_id)? {
+        return Err("A required native child is not yet completed; Council acceptance cannot bypass descendants.".into());
+    }
+    let ticket = super::get_ticket(store,ticket_id)?;
+    if ticket.state != "waiting_review" || ticket.revision != expected_revision {
+        return Err("Ticket is no longer waiting on this Council review.".into());
+    }
+    let request = request_for_ticket(store,ticket_id)?.ok_or("Required Council request is missing.")?;
+    if request.state != "dispatched" {
+        return Err("Native Council request is not active.".into());
+    }
+    let native_session_id = request.native_session_id.as_deref().ok_or("Native Council session is missing.")?;
+    let team = architect::load(store,native_session_id)?.ok_or("Native Council team is missing.")?;
+    if !workspace_binding_current(store,&request) {
+        if !block_request_guarded(store,&request.id,"Required Council workspace changed or became unavailable before human acceptance.",commit)? {
+            return Err("SuperAgent Council desktop epoch changed.".into());
+        }
+        return Err("The reviewed Council workspace changed; this request is blocked.".into());
+    }
+    if !current_binding_valid(store,&request,&ticket,&team)?
+        || (!architect::superagent_council_human_acceptance_ready(store,&team)
+            && !architect::verified_council_accept(store,&team))
+    {
+        return Err("Only a complete, current, below-target Council round can be accepted with a reason.".into());
+    }
+    Ok(native_session_id.to_owned())
+}
+
+pub(super) fn accept_and_finalize_human_in_epoch(
+    state: &crate::AppState,
+    ticket_id: &str,
+    expected_revision: i64,
+    reason: &str,
+    epoch: crate::tray::OpenEpoch,
+    accept_native: impl FnOnce(&str) -> Result<()>,
+) -> Result<Ticket> {
+    accept_and_finalize_human_guarded(state,ticket_id,expected_revision,reason,
+        CouncilCommit(epoch),accept_native)
+}
+
+fn accept_and_finalize_human_guarded(
+    state: &crate::AppState,
+    ticket_id: &str,
+    expected_revision: i64,
+    reason: &str,
+    commit: CouncilCommit,
+    accept_native: impl FnOnce(&str) -> Result<()>,
+) -> Result<Ticket> {
+    let path = state.store.lock().map_err(|error| error.to_string())?.path.clone();
+    let fence = super::effects::lock_dispatch(&path)?;
+    let native_session_id = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        prepare_human_accept_guarded(&store, ticket_id, expected_revision, commit)?
+    };
+    if !commit.current() { return Err("SuperAgent Council desktop epoch changed.".into()); }
+    accept_native(&native_session_id)?;
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    finalize_human_accept_locked(&store, ticket_id, expected_revision, reason, &fence, commit)
+}
+
+fn finalize_human_accept_locked(
+    store: &Store, ticket_id: &str, expected_revision: i64, reason: &str,
+    fence: &super::effects::DispatchFence,
+    commit: CouncilCommit,
+) -> Result<Ticket> {
+    if !commit.current() { return Err("SuperAgent Council desktop epoch changed.".into()); }
+    let reason = reason.trim();
+    if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
+        return Err("Provide a plain-text human acceptance reason of 1 to 500 characters.".into());
+    }
+    let ticket = super::get_ticket(store,ticket_id)?;
+    if ticket.state != "waiting_review" || ticket.revision != expected_revision {
+        return Err("Ticket changed before Council acceptance.".into());
+    }
+    let request = request_for_ticket(store,ticket_id)?.ok_or("Required Council request is missing.")?;
+    let native_session_id = request.native_session_id.as_deref().ok_or("Native Council session is missing.")?;
+    let team = architect::load(store,native_session_id)?.ok_or("Native Council team is missing.")?;
+    if !architect::verified_council_accept(store,&team) {
+        return Err("Attributed Council acceptance did not match the current native Ticket review.".into());
+    }
+    match persist_finalization(store,&request,&team,"human_accepted",Some(reason),fence,commit)? {
+        Finalization::Persisted => super::get_ticket(store,ticket_id),
+        Finalization::StaleEpoch => Err("SuperAgent Council desktop epoch changed.".into()),
+        Finalization::InvalidEvidence => Err("Attributed Council acceptance did not match the current native Ticket review.".into()),
+    }
+}
+
+fn native_binding_matches(request: &RequiredRequest, team: &architect::TeamSnapshot) -> bool {
+    let Some(binding) = team.superagent_review.as_ref() else { return false };
+    let Some(artifact) = request.artifact_sha256.as_deref() else { return false };
+    binding.ticket_id == request.ticket_id
+        && binding.assignment_id == request.assignment_id
+        && binding.worker_session_id == request.worker_session_id
+        && binding.ticket_revision == request.ticket_revision
+        && binding.policy_revision == request.policy_revision
+        && binding.cycle_id == request.cycle_id
+        && binding.cycle_started_at == request.cycle_started_at
+        && i64::try_from(binding.generation).ok() == Some(request.generation)
+        && binding.artifact_sha256 == artifact
+        && request.workspace_sha256.as_deref() == Some(binding.workspace_sha256.as_str())
+        && request.workspace_snapshot_id.as_deref() == Some(binding.workspace_snapshot_id.as_str())
+        && request.workspace_snapshot_sha256.as_deref() == Some(binding.workspace_snapshot_sha256.as_str())
+        && binding.reviewer_policy_sha256 == request.reviewer_policy_sha256
+        && binding.council_config_sha256 == request.council_config_sha256
+        && team.session_id == request.native_session_id.as_deref().unwrap_or_default()
+        && team.council_since == request.cycle_started_at
+        && i64::try_from(team.generation).ok() == Some(request.generation)
+}
+
+/// The dispatch fence and caller's Store transaction must already be held.
+/// Run before blocking requests. A dispatched row pins the private root; the
+/// launch path holds the same fence until its transient starting row is bound.
+pub(super) fn interrupt_desktop_reviews_locked(
+    store: &Store, tx: &rusqlite::Transaction<'_>, now: i64,
+) -> Result<Vec<String>> {
+    let sql = format!("SELECT {REQUEST_COLUMNS} FROM sa_council_requests
+        WHERE state='dispatched' AND native_session_id IS NOT NULL ORDER BY id");
+    let requests = {
+        let mut stmt = tx.prepare(&sql).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], required_request_from_row).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?
+    };
+    let mut sessions = std::collections::BTreeSet::new();
+    for request in requests {
+        let Some(native_session) = request.native_session_id.as_deref() else { continue };
+        let Some(team) = architect::load(store, native_session)? else { continue };
+        if !native_binding_matches(&request, &team)
+            || sha256(request.council_config_json.as_bytes()) != request.council_config_sha256
+        {
+            continue;
+        }
+        let Ok(config) = serde_json::from_str::<architect::CouncilConfig>(&request.council_config_json) else { continue };
+        sessions.extend(architect::interrupt_superagent_review(store, team, &config.reviewer_bot_ids, now)?);
+    }
+    Ok(sessions.into_iter().collect())
+}
+
+pub(super) fn passed_for_human_accept(store:&Store,ticket_id:&str)->Result<bool> {
+    let ticket=super::get_ticket(store,ticket_id)?;
+    if ticket.state!="waiting_approval" || ticket.evidence.is_none() {
+        return Ok(false);
+    }
+    let snapshot=super::ticket_team_snapshot(store,ticket_id)?;
+    if !snapshot.policy.council_required || snapshot.policy.autonomy!="approval" {
+        return Ok(false);
+    }
+    let digest=sha256(ticket.evidence.as_deref().unwrap_or_default().as_bytes());
+    let found:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_council_finalizations f
+         JOIN sa_council_requests r ON r.id=f.request_id
+         JOIN sa_tickets t ON t.id=f.ticket_id
+         JOIN sa_assignments a ON a.id=f.assignment_id AND a.ticket_id=t.id
+         WHERE t.id=?1 AND t.state='waiting_approval'
+           AND f.ticket_revision=t.revision-1
+           AND f.policy_revision=t.policy_revision
+           AND r.policy_revision=t.policy_revision AND r.ticket_id=t.id
+           AND r.assignment_id=f.assignment_id
+           AND r.worker_session_id=f.worker_session_id
+           AND r.state=f.verdict AND f.verdict IN ('passed','human_accepted')
+           AND f.artifact_sha256=?2 AND r.artifact_sha256=?2
+           AND a.session_id=f.worker_session_id AND a.state='finished'
+           AND a.result=t.evidence
+           AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments
+                          WHERE ticket_id=t.id))",
+        params![ticket_id,digest],|row|row.get(0),
+    ).map_err(|error|error.to_string())?;
+    Ok(found)
+}
+
+struct PendingDesktopReview {
+    id: String,
+    ticket_id: String,
+    assignment_id: String,
+    worker_session_id: String,
+    ticket_revision: i64,
+    policy_revision: i64,
+    reviewer_policy_json: String,
+    reviewer_policy_sha256: String,
+    council_config_json: String,
+    council_config_sha256: String,
+    artifact_sha256: Option<String>,
+    state: String,
+}
+
+/// Revoke the exact finished Worker review before releasing the close drain.
+/// Neither an unbound starting request nor a stale native session ID is authority
+/// to signal a provider. The separate dispatched-review helper handles exact
+/// native generations; this helper owns only the request, Ticket and mandate.
+/// The caller owns the dispatch fence and Store transaction.
+pub(super) fn interrupt_pending_desktop_reviews_locked(
+    tx: &rusqlite::Transaction<'_>, now: i64,
+) -> Result<()> {
+    let sql = "SELECT id,ticket_id,assignment_id,worker_session_id,ticket_revision,policy_revision,
+        reviewer_policy_json,reviewer_policy_sha256,council_config_json,council_config_sha256,artifact_sha256,state FROM sa_council_requests r
+        WHERE r.state IN ('bound','starting','dispatched')
+          AND r.bound_at IS NOT NULL AND r.workspace_sha256 IS NOT NULL
+          AND EXISTS (SELECT 1 FROM sa_tickets t
+            JOIN sa_assignments a ON a.ticket_id=t.id
+            JOIN sa_mandates m ON m.ticket_id=t.id
+            WHERE t.id=r.ticket_id AND t.state='waiting_review'
+              AND t.active_assignment_id IS NULL AND t.revision=r.ticket_revision
+              AND t.policy_revision=r.policy_revision AND m.policy_revision=r.policy_revision
+              AND a.id=r.assignment_id AND a.session_id=r.worker_session_id
+              AND a.bot_id=t.worker_bot_id AND a.state='finished' AND a.result=t.evidence
+              AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=t.id))
+        ORDER BY r.id";
+    let requests = {
+        let mut stmt = tx.prepare(sql).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], |row| Ok(PendingDesktopReview {
+            id: row.get(0)?,
+            ticket_id: row.get(1)?,
+            assignment_id: row.get(2)?,
+            worker_session_id: row.get(3)?,
+            ticket_revision: row.get(4)?,
+            policy_revision: row.get(5)?,
+            reviewer_policy_json: row.get(6)?,
+            reviewer_policy_sha256: row.get(7)?,
+            council_config_json: row.get(8)?,
+            council_config_sha256: row.get(9)?,
+            artifact_sha256: row.get(10)?,
+            state: row.get(11)?,
+        })).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?
+    };
+    for request in requests {
+        let evidence: String = tx.query_row(
+            "SELECT evidence FROM sa_tickets WHERE id=?1",
+            [&request.ticket_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if evidence.is_empty()
+            || request.artifact_sha256.as_deref() != Some(sha256(evidence.as_bytes()).as_str())
+            || request.reviewer_policy_sha256 != sha256(request.reviewer_policy_json.as_bytes())
+            || request.council_config_sha256 != sha256(request.council_config_json.as_bytes())
+        {
+            continue;
+        }
+        let moved = tx.execute(
+            "UPDATE sa_tickets SET state='blocked',revision=revision+1,updated_at=?4
+             WHERE id=?1 AND state='waiting_review' AND active_assignment_id IS NULL
+               AND revision=?2 AND policy_revision=?3",
+            params![request.ticket_id,request.ticket_revision,request.policy_revision,now],
+        ).map_err(|error| error.to_string())?;
+        if moved != 1 { return Err("SuperAgent Council Ticket changed during desktop drain.".into()); }
+        let blocked = tx.execute(
+            "UPDATE sa_council_requests SET state='blocked',updated_at=?8
+             WHERE id=?1 AND ticket_id=?2 AND assignment_id=?3 AND worker_session_id=?4
+               AND ticket_revision=?5 AND policy_revision=?6 AND state=?7",
+            params![request.id,request.ticket_id,request.assignment_id,request.worker_session_id,
+                request.ticket_revision,request.policy_revision,request.state,now],
+        ).map_err(|error| error.to_string())?;
+        if blocked != 1 { return Err("SuperAgent Council request changed during desktop drain.".into()); }
+        let revoked = tx.execute(
+            "UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1 AND policy_revision=?2",
+            params![request.ticket_id,request.policy_revision],
+        ).map_err(|error| error.to_string())?;
+        if revoked != 1 { return Err("SuperAgent Council mandate changed during desktop drain.".into()); }
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'council_blocked','PandaCode workspace closed during required Council review; explicit recovery is required.',?2)",
+            params![request.ticket_id,now],
+        ).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// Only the latest, finished, exactly correlated worker evidence is eligible
 /// for a Council lookup. A different session, coordinator plan, stale attempt
 /// or remapped bot thread cannot borrow Council status from another task.
@@ -715,6 +2150,31 @@ fn inspect_with_caller(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn frozen_review_snapshot_is_independent_of_the_worker_checkout() {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap().join(storage::id());
+        let workspace = root.join("worker");
+        let database = root.join("store.db");
+        fs::create_dir_all(&workspace).unwrap();
+        let original = workspace.join("result.txt");
+        fs::write(&original, "original result").unwrap();
+        let worker_digest = workspace_identity_sha256(&workspace).unwrap();
+        assert!(freeze_workspace_snapshot_for_database(&database, &workspace, &"0".repeat(64)).is_err());
+        let base = root.join(SNAPSHOT_DIRECTORY);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        let snapshot = freeze_workspace_snapshot_for_database(&database, &workspace, &worker_digest).unwrap();
+        assert_eq!(existing_snapshot_root(&database, &snapshot.id).unwrap(), snapshot.root);
+        fs::write(&original, "later change").unwrap();
+        assert_ne!(workspace_identity_sha256(&workspace).unwrap(), worker_digest);
+        assert_eq!(fs::read_to_string(snapshot.root.join("result.txt")).unwrap(), "original result");
+        assert_eq!(workspace_snapshot_sha256(&snapshot.root).unwrap(), snapshot.sha256);
+        remove_workspace_snapshot_for_database(&database, &snapshot.id).unwrap();
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(original).unwrap(), "later change");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use crate::{bots, storage::{self, Store}, superagent::{self, NewOrchestration}};
     use rusqlite::params;
@@ -738,10 +2198,13 @@ mod tests {
 
     fn fixture_with_path() -> (Store, PathBuf) {
         let path = std::env::temp_dir().join(format!("sa-council-{}.sqlite3",storage::id()));
+        let checkout = path.with_extension("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let checkout = checkout.canonicalize().unwrap();
         let store = Store::open(&path).unwrap();
         store.db.execute(
             "INSERT INTO projects(id,name,path)
-             VALUES('project','Disposable','/tmp/disposable-council-bridge')",[],
+             VALUES('project','Disposable',?1)", [checkout.to_string_lossy().as_ref()],
         ).unwrap();
         for (id,name) in [("router","Router"),("worker","Builder")] {
             store.db.execute(
@@ -758,13 +2221,11 @@ mod tests {
             name: format!("Council {key}"),
             coordinator_bot_id:"router".into(),worker_bot_id:"worker".into(),
         }).unwrap();
-        store.db.execute(
-            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1
-             WHERE id=?1", [&cfg.id],
-        ).unwrap();
+        superagent::change_enabled(store, &cfg.id, cfg.policy_revision, true).unwrap();
         let (ticket, launched)=superagent::admit(store,&cfg.id,"Inspect safely",key,false).unwrap();
         assert!(launched);
         let session=superagent::assignment_session(store,&ticket.id).unwrap().unwrap();
+        superagent::read_only_policy(store, &session).expect("fixture must have native admission authority before settlement");
         assert!(superagent::on_run_finished(store,&session,true,"Worker evidence").unwrap());
         (superagent::get_ticket(store,&ticket.id).unwrap(),session)
     }
@@ -865,15 +2326,13 @@ mod tests {
             coordinator_bot_id: "router".into(),
             worker_bot_id: "worker".into(),
         }).unwrap();
-        store.db.execute(
-            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1
-             WHERE id=?1", [&cfg.id],
-        ).unwrap();
+        superagent::change_enabled(store, &cfg.id, cfg.policy_revision, true).unwrap();
         let (ticket, launched) = superagent::admit(
             store, &cfg.id, "Review the exact native task artifact", key, false,
         ).unwrap();
         assert!(launched);
         let session = superagent::assignment_session(store, &ticket.id).unwrap().unwrap();
+        superagent::read_only_policy(store, &session).expect("fixture must have native admission authority before settlement");
         attach_native_council(store, &session);
         assert!(superagent::on_run_finished(store, &session, true, "Exact worker artifact").unwrap());
         (superagent::get_ticket(store, &ticket.id).unwrap(), session)
@@ -913,8 +2372,7 @@ mod tests {
             name:"Pinned native review".into(),coordinator_bot_id:"router".into(),
             worker_bot_id:"worker".into(),
         }).unwrap();
-        store.db.execute("UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
-            [&cfg.id]).unwrap();
+        superagent::change_enabled(&store, &cfg.id, cfg.policy_revision, true).unwrap();
         let (ticket, launched)=superagent::admit(&mut store,&cfg.id,"Review exact evidence","pin",false).unwrap();
         assert!(launched);
         let session=superagent::assignment_session(&store,&ticket.id).unwrap().unwrap();
@@ -1158,10 +2616,7 @@ mod tests {
             coordinator_bot_id: "router".into(),
             worker_bot_id: "worker".into(),
         }).unwrap();
-        store.db.execute(
-            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
-            [&config.id],
-        ).unwrap();
+        superagent::change_enabled(&store, &config.id, config.policy_revision, true).unwrap();
         let (admitted, launched) = superagent::admit(
             &mut store, &config.id, "Read-only Council request", "read-only-request", false,
         ).unwrap();
@@ -1212,10 +2667,7 @@ mod tests {
             coordinator_bot_id: "router".into(),
             worker_bot_id: "worker".into(),
         }).unwrap();
-        store.db.execute(
-            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
-            [&config.id],
-        ).unwrap();
+        superagent::change_enabled(&store, &config.id, config.policy_revision, true).unwrap();
 
         let (first, first_launched) = superagent::admit(
             &mut store, &config.id, "First task", "boundary-first", false,

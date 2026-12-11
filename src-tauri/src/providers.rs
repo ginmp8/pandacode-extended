@@ -282,6 +282,9 @@ pub struct ToolActivity {
     /// An empty list denotes a command whose write targets are not reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_paths: Option<Vec<String>>,
+    /// Structured exit status from the native provider, never inferred from stdout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 // The serializer stops as soon as the preview fills: no multi-megabyte temporary
@@ -1115,7 +1118,7 @@ fn discovered_version(id: &str, path: Option<&Path>, probed: String) -> String {
 /// an unknown flag ends the CLI at launch. Answered once per binary, so an update asks again. A
 /// cloud harness's placeholder program answers no: its machine's CLI is unknown, and a
 /// longer grace covers it there.
-fn claude_lists_hook_events(command: &Command) -> bool {
+fn claude_lists_hook_events(command: &Command, desktop: Option<&DesktopProviderRun>) -> bool {
     let command = command.as_std();
     let program = Path::new(command.get_program());
     let key = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
@@ -1127,7 +1130,10 @@ fn claude_lists_hook_events(command: &Command) -> bool {
             use std::os::windows::process::CommandExt;
             probe.creation_flags(0x08000000);
         }
-        capture(probe, &["--help"], Duration::from_secs(2))
+        match desktop {
+            Some(run) => capture_desktop(probe, &["--help"], Duration::from_secs(2), run),
+            None => capture(probe, &["--help"], Duration::from_secs(2)),
+        }
     })
 }
 
@@ -1168,6 +1174,82 @@ pub(crate) fn run_provider(id: &str, args: &[&str], timeout: Duration) -> Option
     crate::provider_settings::apply_environment(id, &mut command);
     capture(command, args, timeout)
 }
+
+/// A scoped launch-time probe must use the original desktop witness even
+/// on the blocking worker. Never hold the lease while draining or waiting.
+fn capture_desktop(
+    mut command: std::process::Command,
+    args: &[&str],
+    timeout: Duration,
+    run: &DesktopProviderRun,
+) -> Option<String> {
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let (mut child, group) = {
+        let _lease = acquire_desktop_provider_launch_lease().ok()?;
+        if !run.current() {
+            return None;
+        }
+        let child = command.spawn().ok()?;
+        let group = ProcessGroup::register(Some(child.id()));
+        (child, group)
+    };
+    let mut group = Some(group);
+    let mut stop = |child: &mut std::process::Child| {
+        drop(group.take());
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut piped) = child.stdout.take() else {
+        stop(&mut child);
+        return None;
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        let _ = piped.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if !run.current() || std::time::Instant::now() >= deadline {
+            stop(&mut child);
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                stop(&mut child);
+                return None;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The probe owns its group even after the root exits. Release it before
+    // joining the reader; orphaned descendants must not keep stdout open.
+    drop(group.take());
+    if !status.success() {
+        return None;
+    }
+    while !reader.is_finished() {
+        if !run.current() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut bytes = reader.join().ok()?;
+    if !run.current() {
+        return None;
+    }
+    bytes.truncate(2 * 1024 * 1024);
+    Some(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
 
 fn capture(mut command: std::process::Command, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = command
@@ -2608,6 +2690,7 @@ impl Protocol {
             input: String::new(),
             output: String::new(),
             write_paths: None,
+            exit_code: None,
         });
         if let Some(name) = name.filter(|name| !name.is_empty()) {
             tool.name = limited(name, 256);
@@ -2645,6 +2728,19 @@ impl Protocol {
         event.tool = Some(tool);
         step.events.push(event);
     }
+    /// Annotate the exact native tool event with a structured process exit code.
+    /// Model text, a tool's completed label and stdout cannot fabricate this.
+    fn native_exit_code(&mut self, id: &str, exit: Option<i64>, step: &mut Step) {
+        let Some(code) = exit.and_then(|value| i32::try_from(value).ok()) else { return; };
+        let Some(tool) = self.tools.get_mut(id) else { return; };
+        tool.exit_code = Some(code);
+        if let Some(event) = step.events.iter_mut().rev()
+            .find(|event| event.tool.as_ref().is_some_and(|value| value.id == id))
+        {
+            event.tool = Some(tool.clone());
+        }
+    }
+
     fn tool_paths(&mut self, id: &str, paths: Option<Vec<String>>, step: &mut Step) {
         let Some(paths) = paths else { return; };
         let mut bounded = Vec::new();
@@ -2724,6 +2820,7 @@ impl Protocol {
                 };
                 self.tool_update(id, Some("Command"), Some(status), input, output, step);
                 self.tool_paths(id, Some(vec![]), step);
+                if completed { self.native_exit_code(id, item["exitCode"].as_i64(), step); }
             }
             "fileChange" => {
                 let (input, output) = if let Some(changes) = item["changes"].as_array() {
@@ -4010,6 +4107,85 @@ async fn write_json(stdin: &mut ChildStdin, value: &Value) -> Result<(), String>
     .map_err(|e| format!("Could not send to provider: {e}"))
 }
 
+// Native desktop close/exit and exact-run Stop use the same short lease as
+// spawn. Lock order is lease -> tray epoch. Never do UI/Store/Agents work,
+// wait for a process, write a prompt, or await under this lease.
+static DESKTOP_PROVIDER_LAUNCH_LEASE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn with_desktop_provider_launch_lease<T>(visit: impl FnOnce() -> T) -> T {
+    revoke_under_desktop_lease(&DESKTOP_PROVIDER_LAUNCH_LEASE, visit)
+}
+
+/// Admit an actual scoped spawn under the same lease used by Close and Stop.
+/// Poisoned authority fails closed; the caller must release it after launch.
+pub(crate) fn acquire_desktop_provider_launch_lease() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    DESKTOP_PROVIDER_LAUNCH_LEASE.lock().map_err(|_| "Desktop launch lease unavailable.".into())
+}
+
+fn revoke_under_desktop_lease<T>(lease: &Mutex<()>, visit: impl FnOnce() -> T) -> T {
+    // Revocation must still work after a panic; a new spawn may not.
+    let _lease = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    visit()
+}
+
+#[derive(Clone)]
+struct DesktopProviderRun {
+    epoch: crate::tray::OpenEpoch,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    static TEST_DESKTOP_PROVIDER_EPOCH: (Arc<Mutex<Option<crate::tray::OpenEpoch>>>, Arc<std::sync::atomic::AtomicUsize>);
+}
+
+impl DesktopProviderRun {
+    fn current(&self) -> bool {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) { return false; }
+        #[cfg(all(test, windows))]
+        if let Ok(open) = TEST_DESKTOP_PROVIDER_EPOCH.try_with(|(current, _)| *current.lock().unwrap()) {
+            return open == Some(self.epoch);
+        }
+        crate::tray::open_epoch() == Some(self.epoch)
+    }
+
+    async fn cancelled(&self) {
+        while self.current() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+// Pool retries run in this task too. Independently spawned MCP and frontend
+// handlers do not inherit this witness and need their own effect admission.
+tokio::task_local! {
+    static DESKTOP_PROVIDER_RUN: DesktopProviderRun;
+}
+
+fn desktop_provider_run() -> Option<DesktopProviderRun> {
+    DESKTOP_PROVIDER_RUN.try_with(Clone::clone).ok()
+}
+
+fn spawn_provider_child(
+    command: &mut Command, provider: &str, desktop: Option<&DesktopProviderRun>,
+) -> Result<Option<(Child, ProcessGroup)>, String> {
+    let _lease = if let Some(run) = desktop {
+        let lease = acquire_desktop_provider_launch_lease()?;
+        if !run.current() { return Ok(None); }
+        Some(lease)
+    } else { None };
+    let child = command
+        .spawn()
+        .map_err(|e| format!("Could not start {}: {e}", provider))?;
+    #[cfg(all(test, windows))]
+    let _ = TEST_DESKTOP_PROVIDER_EPOCH.try_with(|(_, starts)| starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let group = ProcessGroup::register(child.id());
+    Ok(Some((child, group)))
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod desktop_process_tests;
+
 struct StderrReader(tokio::task::JoinHandle<String>);
 impl Drop for StderrReader {
     fn drop(&mut self) {
@@ -4532,6 +4708,17 @@ pub async fn run_with_tools(
     run_with_tools_reporting(config, sink, input, host, harness, Default::default()).await
 }
 
+pub(crate) async fn run_with_desktop_tools(
+    config: RunConfig, sink: Sink, input: UnboundedReceiver<RunInput>, host: Option<ToolHost>,
+    harness: Arc<std::sync::atomic::AtomicBool>, taken: Arc<std::sync::atomic::AtomicBool>,
+    epoch: crate::tray::OpenEpoch, stopped: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    DESKTOP_PROVIDER_RUN.scope(
+        DesktopProviderRun { epoch, stopped },
+        run_with_tools_reporting(config, sink, input, host, harness, taken),
+    ).await
+}
+
 /// `run_with_tools`, also setting `taken` once the run's loop takes a stop (`stop_taken`).
 pub async fn run_with_tools_reporting(
     config: RunConfig,
@@ -4541,6 +4728,7 @@ pub async fn run_with_tools_reporting(
     harness: Arc<std::sync::atomic::AtomicBool>,
     taken: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    if desktop_provider_run().is_some_and(|run| !run.current()) { return Ok(()); }
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
     if let Err(error) = crate::blocking(move || {
@@ -4552,6 +4740,7 @@ pub async fn run_with_tools_reporting(
         eprintln!("Warning: could not refresh the skill settings project: {error}");
     }
     let identity = Protocol::new(config.clone());
+    if desktop_provider_run().is_some_and(|run| !run.current()) { return Ok(()); }
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     // Reviewer cycles must not rotate or persist Connection/account assignments.
@@ -4689,11 +4878,24 @@ async fn verify_reviewer_codex_external_tools(path: &Path, cwd: &Path) -> Result
         .args(["mcp", "list", "--json", "-c", "mcp_servers={}"])
         .current_dir(cwd)
         .kill_on_drop(true);
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        command.output(),
-    )
-    .await
+    let desktop = desktop_provider_run();
+    let output = if let Some(run) = desktop.as_ref() {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+        let Some((child, group)) = spawn_provider_child(&mut command, "codex", Some(run))? else {
+            return Err("Desktop reviewer launch cancelled.".into());
+        };
+        let result = tokio::select! {
+            biased;
+            () = run.cancelled() => return Err("Desktop reviewer launch cancelled.".into()),
+            result = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()) => result,
+        };
+        drop(group);
+        result
+    } else {
+        tokio::time::timeout(Duration::from_secs(12), command.output()).await
+    }
     .map_err(|_| "read_only_unsupported: timed out while verifying the Codex MCP roster.".to_string())?
     .map_err(|_| "read_only_unsupported: cannot inspect the Codex MCP roster.".to_string())?;
     if !output.status.success() {
@@ -4730,7 +4932,7 @@ fn configure_command_with_skills(
 ) {
     let agents = (config.provider == "opencode")
         .then(|| crate::skill_manager::opencode_agents_at(disabled, &config.cwd));
-    configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default());
+    configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default(), None);
 }
 
 fn configure_command_with_agents(
@@ -4738,6 +4940,7 @@ fn configure_command_with_agents(
     config: &RunConfig,
     disabled: &std::collections::BTreeSet<String>,
     opencode_agents: &crate::skill_manager::OpenCodeAgents,
+    desktop: Option<&DesktopProviderRun>,
 ) {
     let use_model = !config.model.is_empty() && config.model != "default";
     claude_auth::configure_model(command, &config.provider, use_model);
@@ -4811,7 +5014,7 @@ fn configure_command_with_agents(
                 "--replay-user-messages",
             ]);
             // Shows a slow UserPromptSubmit hook as the owed turn starting, not a silent process.
-            if claude_lists_hook_events(command) {
+            if claude_lists_hook_events(command, desktop) {
                 command.arg("--include-hook-events");
             }
             let permission_mode = match config.mode.as_str() {
@@ -4979,11 +5182,17 @@ async fn run_inner(
     })
     .await?;
     config = prepared;
+    if let Some(run) = desktop_provider_run() {
+        if !run.current() { return Ok(()); }
+        if crate::cloud_agents::transport::is_cloud(&config.session_id) {
+            return Err("SuperAgent requires a local desktop provider.".into());
+        }
+    }
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
         crate::blocking_snapshot(|| {
-            configure_command_with_agents(command, &config, &disabled, &opencode_agents)
+            configure_command_with_agents(command, &config, &disabled, &opencode_agents, None)
         })
     })
     .await?
@@ -5013,11 +5222,12 @@ async fn run_inner(
     let mut command = {
         let (config, disabled, agents) =
             (config.clone(), disabled.clone(), opencode_agents.clone());
+        let desktop = desktop_provider_run();
         crate::blocking(move || {
             if defer_antigravity_gemini_dir {
                 acp::configure_antigravity_base(&mut command, &config);
             } else {
-                configure_command_with_agents(&mut command, &config, &disabled, &agents);
+                configure_command_with_agents(&mut command, &config, &disabled, &agents, desktop.as_ref());
             }
             Ok(command)
         })
@@ -5198,6 +5408,8 @@ async fn run_process_with_tools(
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
+    let desktop = desktop_provider_run();
+    if desktop.as_ref().is_some_and(|run| !run.current()) { return Ok(()); }
     enforce_reviewer_policy(&config, host.is_some())?;
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
@@ -5210,7 +5422,7 @@ async fn run_process_with_tools(
     };
     // A warm agent started after the task's last turn: same launch, tools already listed.
     let mut spare = match &host {
-        Some(tools) if !config.reviewer_boundary && warm::supported(&config) => {
+        Some(tools) if desktop.is_none() && !config.reviewer_boundary && warm::supported(&config) => {
             // The key reads the task's switches and saved settings: off the runtime.
             let (keyed, catalog) = (config.clone(), tools.tools.clone());
             let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
@@ -5289,7 +5501,7 @@ async fn run_process_with_tools(
     };
     reached_harness();
     let local = !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let lingers = config.provider == "antigravity" && local;
+    let lingers = config.provider == "antigravity" && local && desktop.is_none();
     let mut pre_spawn_inputs = VecDeque::new();
     if local {
         // Signalled before the wait, so a Stop drops only the wait: the old agent still closes
@@ -5373,11 +5585,10 @@ async fn run_process_with_tools(
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
-        let group = ProcessGroup::register(child.id());
-        (child, group)
+        let Some(owned) = spawn_provider_child(&mut command, &config.provider, desktop.as_ref())? else {
+            return Ok(());
+        };
+        owned
     };
     let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
     let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
@@ -5422,7 +5633,7 @@ async fn run_process_with_tools(
     let mut stray_stdout: usize = 0;
     let mut stray_notes: Vec<String> = Vec::new();
     let mut terminal_limit_error = None;
-    let result=async {
+    let drive=async {
         write_json(&mut stdin,&protocol.initial()).await?;
         if protocol.config.provider == "antigravity" {
             sink(protocol.event("status", "Waiting for Antigravity startup", None));
@@ -5603,9 +5814,25 @@ async fn run_process_with_tools(
                 },
             }
         }
-    }.await;
+    };
+    let result = if let Some(run) = desktop.as_ref() {
+        tokio::select! {
+            biased;
+            () = run.cancelled() => {
+                stopped = true;
+                stop_taken();
+                Ok(())
+            },
+            result = drive => result,
+        }
+    } else {
+        drive.await
+    };
     if let Some(server) = &mcp {
         server.stop();
+    }
+    if desktop.as_ref().is_some_and(|run| !run.current()) {
+        finish_child(&mut child, &mut group, Some(Duration::from_millis(500))).await;
     }
     jobs.abort_all();
     queued.clear();

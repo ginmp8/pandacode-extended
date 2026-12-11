@@ -1450,7 +1450,7 @@ mod tests {
              VALUES('item','root','implement',0,'Scoped change','worker','pending',1,1,1)",
             [],
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         store.db.execute_batch(
             "CREATE TRIGGER reject_scope_audit BEFORE INSERT ON sa_audit
              BEGIN SELECT RAISE(ABORT,'audit write rejected'); END;",
@@ -1505,7 +1505,7 @@ mod tests {
                 params![key,ordinal as i64],
             ).unwrap();
         }
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         let exact=[("first","first"),("second","second")];
         store.db.execute_batch(
             "CREATE TRIGGER reject_second_scope_audit BEFORE INSERT ON sa_audit
@@ -1559,7 +1559,7 @@ mod tests {
                 'ticket','local-user','native-issued',0,99999999999999,3,'project','[]',0);
             INSERT INTO sa_audit VALUES('ticket','admitted','manual readonly coordinator reserved');
         "#).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         let current=||manual_demand_mandate_current(&store,"ticket",3,"project").unwrap();
         assert!(current());
         store.db.execute("UPDATE sa_mandates SET actor='foreign'",[]).unwrap();

@@ -225,7 +225,7 @@ mod tests {
                VALUES('item','root',0,'child','waiting_review',NULL,1);",
         ).unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        Store{db,path:std::path::PathBuf::from(":memory:")}
+        Store::from_test_connection(db)
     }
     #[test]
     fn native_child_completion_cannot_unlock_a_dependency_without_verdict() {

@@ -129,6 +129,19 @@ use tauri::{Emitter, Manager, State};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Copy)]
+struct NativeDesktopRun {
+    epoch: crate::tray::OpenEpoch,
+    /// Council seats are not native bot assignments or gateway threads.
+    assignment: bool,
+}
+
+impl NativeDesktopRun {
+    fn is_current(self) -> bool {
+        crate::tray::open_epoch() == Some(self.epoch)
+    }
+}
+
 struct RunningAgent {
     input: UnboundedSender<RunInput>,
     stopped: Arc<AtomicBool>,
@@ -144,7 +157,7 @@ struct RunningAgent {
     team_maintenance: bool,
     /// Only an explicitly admitted, native full-access, non-reviewer worker may auto-answer.
     team_worker: bool,
-    desktop_superagent_assignment: Option<String>,
+    native_desktop: Option<NativeDesktopRun>,
 }
 impl RunningAgent {
     fn new(input: UnboundedSender<RunInput>, stopped: Arc<AtomicBool>) -> Self {
@@ -154,7 +167,7 @@ impl RunningAgent {
             run_id: uuid::Uuid::new_v4().to_string(),
             team_maintenance: false,
             team_worker: false,
-            desktop_superagent_assignment: None,
+            native_desktop: None,
             approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
@@ -218,7 +231,11 @@ impl RunningAgent {
         input: RunInput,
     ) -> std::result::Result<(), tokio::sync::mpsc::error::SendError<RunInput>> {
         if matches!(input, RunInput::Stop) {
-            self.stopped.store(true, Ordering::SeqCst);
+            if self.native_desktop.is_some() {
+                providers::with_desktop_provider_launch_lease(|| self.stopped.store(true, Ordering::SeqCst));
+            } else {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
             if self.team_worker {
                 worker_approvals::stopped_by_owner(&self.run_id);
             }
@@ -663,6 +680,7 @@ mod task_agent_tests {
             input: "README.md".into(),
             output: "Project details".into(),
             write_paths: None,
+            exit_code: None,
         });
         save_agent_activity(&store, &assistant, &mut tool, None).unwrap();
         let mut boundary = event(&task.id, "message_start", "");
@@ -724,6 +742,7 @@ mod task_agent_tests {
             input: "README.md".into(),
             output: String::new(),
             write_paths: None,
+            exit_code: None,
         });
         save_agent_activity(&store, &assistant, &mut tool, None).unwrap();
         let mut boundary = event(&task.id, "message_start", "");
@@ -2083,7 +2102,8 @@ async fn start_task(
 
 #[derive(Default)]
 struct RunAdmission<'a> {
-    desktop_gate: Option<&'a superagent::desktop_lifecycle::DesktopGate>,
+    observed_desktop: Option<crate::tray::OpenEpoch>,
+    native_claim: Option<&'a superagent::NativeLaunchWitness>,
     expected_project: Option<&'a str>,
     command: Option<PreparedCommand>,
     goal: Option<goal_state::GoalRequest>,
@@ -2108,7 +2128,7 @@ struct PreparedRun {
     last_event: Arc<std::sync::atomic::AtomicI64>,
     team: Option<architect::Admission>,
     team_worker: bool,
-    desktop_superagent: bool,
+    native_desktop: Option<NativeDesktopRun>,
 }
 
 /// Reviewer boundaries and human-approval modes are never elevated by upstream worker automation.
@@ -2182,13 +2202,23 @@ fn prepare_task_run_in_project(
     // snapshot and this final project/lease check.
     let running_sessions = agents.keys().cloned().collect::<Vec<_>>();
     superagent::guard_run_admission(&store, &session_id, &running_sessions)?;
-    let superagent_assignment = superagent::continuation::active_assignment_for_session(&store, &session_id)?;
-    let desktop_superagent = superagent_assignment.is_some();
-    if desktop_superagent && (!admission.desktop_gate.is_some_and(|gate| gate.allows_work())
-        || admission.cloud_attach || session.remote_device.is_some() || session.cloud.is_some())
+    let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;
+    if native_assignment != admission.native_claim.is_some()
+        || !admission.native_claim.map(|claim| claim.still_owns(&store, &session_id)).transpose()?.unwrap_or(true)
     {
-        return Err("SuperAgent assignments require an open local desktop.".into());
+        return Err("Native assignment registration requires its current launch claim.".into());
     }
+    let native_desktop = if native_assignment {
+        if admission.cloud_attach || session.remote_device.is_some() || session.cloud.is_some() {
+            return Err("SuperAgent assignments require a local desktop.".into());
+        }
+        let epoch = admission.observed_desktop
+            .filter(|expected| crate::tray::open_epoch() == Some(*expected))
+            .ok_or("SuperAgent requires the same open local PandaCode workspace.")?;
+        Some(NativeDesktopRun { epoch, assignment: true })
+    } else {
+        None
+    };
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
     }
@@ -2381,17 +2411,40 @@ fn prepare_task_run_in_project(
     agent.team_maintenance = team_maintenance;
     let team_worker = automatic_worker_approvals_allowed(admission.team.as_ref(), &session_id, &config.mode, config.reviewer_boundary);
     agent.team_worker = team_worker;
-    agent.desktop_superagent_assignment = superagent_assignment;
+    agent.native_desktop = native_desktop;
     let run_id = agent.run_id.clone();
     let pending_approvals = agent.approvals.clone();
     let pending_requests = agent.pending_requests.clone();
     let subagents = agent.subagents.clone();
     let assistant = agent.assistant.clone();
     let last_event = agent.last_event.clone();
-    agents.insert(session_id.clone(), agent);
+    let restore_stage = maintenance.then_some(session.task_stage);
+    if let Some(run) = native_desktop {
+        // We already hold Agents. Commit only the in-memory registration
+        // under the original OpenEpoch; do not hold the gate across SQLite.
+        let claim_current = admission.native_claim.is_none_or(|claim| {
+            claim.still_owns(&store,&session_id).unwrap_or(false)
+        });
+        let registered = crate::tray::with_open_epoch(|open| {
+            if !claim_current || open != Some(run.epoch) { return false; }
+            agents.insert(session_id.clone(), agent);
+            true
+        });
+        if !registered {
+            let error = restore("PandaCode workspace closed or native claim changed before SuperAgent registration.".into());
+            if let Err(cleanup) = store.finish_task_operation(
+                &session_id, false, true, restore_stage.as_deref(),
+            ) {
+                eprintln!("SuperAgent registration cleanup failed: {cleanup}");
+            }
+            return Err(error);
+        }
+    } else {
+        agents.insert(session_id.clone(), agent);
+    }
     Ok(PreparedRun {
         config,
-        restore_stage: maintenance.then_some(session.task_stage),
+        restore_stage,
         turn_message_id,
         turn_started,
         context_handoff,
@@ -2403,7 +2456,7 @@ fn prepare_task_run_in_project(
         last_event,
         team: admission.team,
         team_worker,
-        desktop_superagent,
+        native_desktop,
     })
 }
 
@@ -2458,7 +2511,7 @@ fn prepare_cloud_attach(
         team: None,
         // A cloud re-attach does not itself confer a new team-worker authorization.
         team_worker: false,
-        desktop_superagent: false,
+        native_desktop: None,
     };
     agents.insert(session_id, agent);
     Ok(prepared)
@@ -2480,6 +2533,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
             cloud_attach: true,
             kind: None,
             command: None,
+            native_claim: None,
         },
     )
     .await
@@ -2507,6 +2561,7 @@ pub(crate) async fn launch_app_turn(
             cloud_attach: false,
             kind: Some(kind),
             command: None,
+            native_claim: None,
         },
     )
     .await
@@ -2564,6 +2619,7 @@ async fn launch_operation(
             cloud_attach: false,
             kind: None,
             command: None,
+            native_claim: None,
         },
     )
     .await
@@ -2590,6 +2646,7 @@ pub(crate) fn launch_team_task<'a>(
             cloud_attach: false,
             kind: None,
             command: None,
+            native_claim: None,
         },
     ))
 }
@@ -2617,11 +2674,34 @@ pub(crate) fn launch_team_maintenance<'a>(
             cloud_attach: false,
             kind: None,
             command: Some(command),
+            native_claim: None,
         },
     ))
 }
 
-struct OperationAdmission {
+async fn launch_native_superagent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    expected_project: String,
+    claim: &superagent::NativeLaunchWitness,
+) -> Result<()> {
+    launch_operation_admitted(
+        app,state,session_id,Some(text),None,
+        OperationAdmission {
+            expected_project: Some(expected_project),
+            goal: None,
+            team: None,
+            cloud_attach: false,
+            kind: None,
+            command: None,
+            native_claim: Some(claim),
+        },
+    ).await
+}
+
+struct OperationAdmission<'a> {
     expected_project: Option<String>,
     goal: Option<task_controls::GoalLaunch>,
     team: Option<architect::Admission>,
@@ -2629,6 +2709,7 @@ struct OperationAdmission {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// Already resolved by the caller, so it is not looked up again.
     command: Option<PreparedCommand>,
+    native_claim: Option<&'a superagent::NativeLaunchWitness>,
 }
 
 async fn launch_operation_admitted(
@@ -2637,7 +2718,7 @@ async fn launch_operation_admitted(
     session_id: String,
     text: Option<String>,
     image_ids: Option<Vec<String>>,
-    admission: OperationAdmission,
+    admission: OperationAdmission<'_>,
 ) -> Result<()> {
     let OperationAdmission {
         expected_project,
@@ -2646,10 +2727,29 @@ async fn launch_operation_admitted(
         cloud_attach,
         kind,
         command: prepared,
+        native_claim,
     } = admission;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
+    // Reject unowned native direct/maintenance requests before asynchronous
+    // command resolution can remember or materialize any Skills. Recheck the
+    // exact claim under Agents + Store again at final registration.
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if superagent::has_task_assignment_history(&store, &session_id)? != native_claim.is_some() {
+            return Err("policy_unsupported: Native assignment requires its exact launch claim.".into());
+        }
+        if !native_claim.map(|claim| claim.still_owns(&store,&session_id))
+            .transpose()?.unwrap_or(true)
+        {
+            return Err("Native assignment launch claim is stale.".into());
+        }
+    }
+    let observed_desktop = match native_claim {
+        Some(claim) => Some(claim.epoch()),
+        None => crate::tray::open_epoch(),
+    };
     let command = if prepared.is_some() {
         prepared
     } else if goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
@@ -2704,7 +2804,7 @@ async fn launch_operation_admitted(
         last_event,
         team,
         team_worker,
-        desktop_superagent,
+        native_desktop,
     } = prepare_task_run_in_project(
         &state,
         session_id.clone(),
@@ -2713,8 +2813,8 @@ async fn launch_operation_admitted(
         tx,
         stopped.clone(),
         RunAdmission {
-            desktop_gate: app.try_state::<superagent::desktop_lifecycle::DesktopGate>()
-                .map(|gate| gate.inner()),
+            observed_desktop,
+            native_claim,
             expected_project: expected_project.as_deref(),
             command,
             goal: goal_request,
@@ -2723,6 +2823,18 @@ async fn launch_operation_admitted(
             kind,
         },
     )?;
+    // Test-only continuation after the real claim, turn and Agents registration.
+    // Never let a synthetic gateway epoch reach ordinary app/provider setup.
+    #[cfg(all(test, windows))]
+    if crate::tray::TEST_NATIVE_GATEWAY_EPOCH.try_with(|_| ()).is_ok() {
+        let fixture = providers::desktop_process_tests::TEST_NATIVE_GATEWAY_PROCESS
+            .try_with(Clone::clone).expect("synthetic gateway cannot start a real provider");
+        assert!(native_claim.is_some() && attachment_ids.is_empty());
+        let run = native_desktop.expect("native fixture must register its original epoch");
+        assert!(run.assignment);
+        fixture.start(config, rx, run.epoch, stopped);
+        return Ok(());
+    }
     if !cloud_attach && turn_message_id > 0 && (!attachment_ids.is_empty() || attachment_text.contains("(moodboard ID: ")) {
         match app.path().app_data_dir() {
             Ok(app_data_dir) => {
@@ -2854,6 +2966,7 @@ async fn launch_operation_admitted(
         let reported_session = Arc::new(Mutex::new(None::<String>));
         let reported_sink = reported_session.clone();
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
+            if native_desktop.is_some_and(|run| !run.is_current()) { return; }
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
             }
@@ -3134,7 +3247,7 @@ async fn launch_operation_admitted(
         // What the next turn's warm agent needs: this launch and the tools it listed.
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
-        let warm_next = (providers::warms(&config) && !managed_worker && !cloud && !desktop_superagent).then(|| {
+        let warm_next = (providers::warms(&config) && !managed_worker && !cloud && native_desktop.is_none()).then(|| {
             let tools = host.as_ref().map(|host| (host.tools.clone(), host.approval_tools.clone())).unwrap_or_default();
             (config.clone(), tools)
         });
@@ -3143,7 +3256,7 @@ async fn launch_operation_admitted(
         let reached_harness = Arc::new(AtomicBool::new(false));
         let loop_took_stop = Arc::new(AtomicBool::new(false));
         let result = if stopped.load(Ordering::SeqCst)
-            || (desktop_superagent && !superagent::desktop_continuation_open(&app))
+            || native_desktop.is_some_and(|run| !run.is_current())
         {
             stopped.store(true, Ordering::SeqCst);
             Ok(())
@@ -3160,9 +3273,16 @@ async fn launch_operation_admitted(
             }) {
                 eprintln!("Could not save the requested model for this turn.");
             }
-            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
+            if let Some(run) = native_desktop {
+                providers::run_with_desktop_tools(
+                    config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone(),
+                    run.epoch, stopped.clone(),
+                ).await
+            } else {
+                providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
+            }
         };
-        if desktop_superagent {
+        if native_desktop.is_some() {
             providers::end_lingering(&session_id).await;
         }
         flush_coalesced(&app, &coalescer);
@@ -3447,7 +3567,12 @@ async fn launch_operation_admitted(
         // inspect it; otherwise an asynchronous bot finish may race the Team save
         // and strand a genuinely completed Channel Council delivery.
         if !was_stopped {
-            bots::run_finished(&app, &session_id, successful);
+            match native_desktop {
+                Some(run) if run.assignment && run.is_current() =>
+                    bots::run_finished_with_desktop_epoch(&app, &session_id, successful, run.epoch),
+                Some(_) => {},
+                None => bots::run_finished(&app, &session_id, successful),
+            }
         }
         // Start the next turn's agent now, so a follow-up skips the CLI's own startup.
         if let (true, Some((mut next, (tools, approvals)))) = (successful && !was_stopped, warm_next) {
@@ -5702,11 +5827,9 @@ pub fn run() {
                 agents_dock::setup(app.handle(), &dir)?;
                 overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())?;
                 notifications::setup(app.handle());
-                app.manage(superagent::desktop_lifecycle::DesktopGate::default());
-                superagent::start_desktop_continuations(app.handle().clone());
-                superagent::watch_desktop_assignments(app.handle().clone());
                 Ok(())
             })();
+            let desktop_ready = ready.is_ok();
             if let Err(error) = ready {
                 crash_guard::desktop_startup_failed(&error);
             }
@@ -5716,8 +5839,10 @@ pub fn run() {
             }
             if let Some(window) = app.get_webview_window("main") {
                 install_main_window(app.handle(), &window);
-                if window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
-                    superagent::show_desktop_continuations(app.handle());
+                if desktop_ready {
+                    superagent::scheduler::start_native(app.handle().clone());
+                    superagent::auto::start_native(app.handle().clone());
+                    superagent::start_desktop_watchdog(app.handle().clone());
                 }
             }
             Ok(())

@@ -1769,22 +1769,11 @@ fn defer_run_finished(
     let app = app.clone();
     let session_id = session_id.to_owned();
     tauri::async_runtime::spawn(async move {
-        // Use the provider outcome before the ordinary Channel Council denial
-        // and failover rules can reinterpret it.
-        let native = {
-            let state = app.state::<AppState>();
-            let Ok(store) = state.store.lock() else { return };
-            // After the desktop closes, only its close drain may finish a native assignment.
-            // Hold the same store lock through the ownership/claim decision and settlement.
-            if !crate::superagent::desktop_continuation_open(&app)
-                && !matches!(crate::superagent::native_session_owned(&store, &session_id), Ok(false))
-            {
-                return;
-            }
-            gateway::settle_native_turn(&store, &session_id, successful)
-        };
-        match native {
-            Ok(false) => {}
+        // A native callback retains its original desktop admission; a reopened
+        // window or an ordinary callback cannot grant a new one.
+        let state = app.state::<AppState>();
+        match gateway::settle_native_turn(&state.store, &session_id, successful, desktop_epoch) {
+            Ok(false) if desktop_epoch.is_none() => {}
             Ok(true) => {
                 gateway::turn_ended(&session_id);
                 if successful { failover::completed(&session_id); }
@@ -1792,8 +1781,9 @@ fn defer_run_finished(
                 let _ = app.emit("bots-changed", ());
                 return;
             }
-            Err(_) => {
-                eprintln!("Native callback ownership or settlement could not be verified.");
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("Native callback ownership or settlement could not be verified: {error}");
                 return;
             }
         }
@@ -1809,7 +1799,7 @@ fn defer_run_finished(
             .unwrap_or_default();
         let denied = matches!(gate, ChannelCouncilOutcome::Denied(_));
         // Terminal Council denial is not a provider failure requiring failover.
-        let settled = gateway::run_finished(&app, &session_id, successful || denied, desktop_epoch).await;
+        let settled = gateway::run_finished(&app, &session_id, successful || denied).await;
         // Native assignments only settle through their Ticket. A tagged result
         // does not own ordinary shared-channel delivery or an external callback.
         if settled && desktop_epoch.is_none() {

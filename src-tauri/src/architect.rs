@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
 };
@@ -359,6 +359,9 @@ pub struct TeamSnapshot {
     /// The `councilSince` of a cycle whose finish was already reopened once (`reopen_for_council`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub council_reopened: Option<i64>,
+    /// Native S3 review cycle bound to one SuperAgent Ticket and artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superagent_review: Option<SuperAgentCouncilBinding>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1592,6 +1595,100 @@ fn verify_composition_terminal_receipts(
         && composition.limits.max_estimated_cost_micros.is_none_or(|_| {
             council_cost_cap_proven(store, team)
         })
+}
+
+/// A human exception is a distinct native terminal verdict. It still requires
+/// a complete, fresh, fully scored round; it cannot waive failed seats, a
+/// round limit, missing skill receipts or stale checkout evidence.
+pub(crate) fn verified_council_accept(store: &Store, team: &TeamSnapshot) -> bool {
+    if !council_evidence_is_current(store, team)
+        || team.superagent_review.is_none()
+        || team.council_accepted != Some(team.council_since)
+    {
+        return false;
+    }
+    let Some(config) = team.config.council.as_ref() else { return false };
+    let Some(stored) = team.council_status.as_ref() else { return false };
+    let Some(verified) = native_council_status(store, team) else { return false };
+    let required = config.reviewer_bot_ids.len();
+    if !(2..=8).contains(&required)
+        || stored.state != "accepted" || verified.state != "accepted"
+        || stored.stale || verified.stale || stored.round == 0
+        || stored.round != verified.round || stored.lowest != verified.lowest
+        || stored.target != verified.target || stored.round >= config.max_rounds
+        || stored.lowest.is_none_or(|score| score >= config.target)
+        || !superagent_review_round_integrity(store,team,"accepted")
+    {
+        return false;
+    }
+    let seats: Vec<_> = team.workers.iter()
+        .filter(|worker| worker.created_at >= team.council_since
+            && worker.council.as_ref().is_some_and(|seat| seat.round == stored.round))
+        .collect();
+    seats.len() == required && seats.iter().all(|worker| {
+        worker.status == "completed" && !worker.abandoned
+            && worker.council.as_ref().is_some_and(|seat| seat.score.is_some() && seat.started_at >= team.council_since)
+    })
+}
+
+pub(crate) fn superagent_council_human_acceptance_ready(
+    store: &Store, team: &TeamSnapshot,
+) -> bool {
+    team.superagent_review.is_some()
+        && council_evidence_is_current(store,team)
+        && team.council_status.as_ref().is_some_and(|status| status.state == "fixing" && !status.stale)
+        && superagent_review_round_integrity(store,team,"fixing")
+}
+
+fn superagent_review_round_integrity(store: &Store, team: &TeamSnapshot, expected_state: &str) -> bool {
+    let Some(config) = team.config.council.as_ref() else { return false };
+    let Some(stored) = team.council_status.as_ref() else { return false };
+    let Some(verified) = native_council_status(store, team) else { return false };
+    let required = config.reviewer_bot_ids.len();
+    if !(2..=8).contains(&required) || stored.state != expected_state
+        || verified.state != expected_state || stored.stale || verified.stale
+        || stored.round == 0 || stored.round >= config.max_rounds
+        || stored.round != verified.round || stored.lowest != verified.lowest
+        || stored.target != verified.target || stored.lowest.is_none_or(|score| score >= config.target)
+    { return false; }
+    let seats: Vec<_> = team.workers.iter()
+        .filter(|worker| worker.created_at >= team.council_since
+            && worker.council.as_ref().is_some_and(|seat| seat.round == stored.round))
+        .collect();
+    if seats.len() != required { return false; }
+    let mut seen = HashSet::new();
+    seats.iter().all(|worker| {
+        let Some(seat) = worker.council.as_ref() else { return false };
+        let Some(binding) = worker.reviewer_binding.as_ref() else { return false };
+        let Some(bot_id) = binding.reviewer_bot_id.as_deref() else { return false };
+        if !config.reviewer_bot_ids.iter().any(|expected| expected == bot_id)
+            || !seen.insert(bot_id.to_owned())
+            || worker.status != "completed" || worker.abandoned || seat.score.is_none()
+            || seat.started_at < team.council_since
+            || binding.validate(team,worker).is_err()
+            || reviewer_security::validate_issued_authority(store,&team.session_id,binding).is_err()
+        { return false; }
+        match binding.snapshot.skills.as_ref() {
+            Some(skills) => {
+                if skills.verify().is_err() { return false; }
+                skills.pins.iter().all(|pin| {
+                    (!pin.required_for_acceptance || pin.eligible && pin.supplied)
+                        && (!pin.check_required || binding.skill_evidence.get(&pin.id)
+                            .is_some_and(|evidence| evidence.valid_for(pin,&binding.artifact_revision)))
+                })
+            }
+            None => binding.snapshot.bot_context.as_ref().is_none_or(|context| context.skill_ids.is_empty()),
+        }
+    }) && config.reviewer_bot_ids.iter().all(|id| seen.contains(id))
+}
+
+pub(crate) fn accept_superagent_review(
+    app: &tauri::AppHandle, state: &AppState, session_id: &str, epoch: crate::tray::OpenEpoch,
+) -> Result<TeamSnapshot> {
+    let team = council::accept_superagent_in_epoch(state, session_id, epoch)?;
+    emit(app, &team);
+    wake(app.clone());
+    Ok(team)
 }
 
 /// A settled run's save that fails is logged; the watchdog then reaps the worker that still reads
@@ -4831,6 +4928,7 @@ pub(super) fn new_team(session_id: String, config: TeamConfig) -> TeamSnapshot {
         council_status: None,
         council_accepted: None,
         council_reopened: None,
+        superagent_review: None,
     }
 }
 /// Configure a single opt-in Shared Channel delivery in its isolated bot-owned
@@ -4862,6 +4960,86 @@ pub(crate) fn configure_channel_delivery(
     config.validate()?;
     let mut team = new_team(session_id.to_owned(), config);
     save(store, &mut team)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperAgentCouncilBinding {
+    pub ticket_id: String,
+    pub assignment_id: String,
+    pub worker_session_id: String,
+    pub ticket_revision: i64,
+    pub policy_revision: i64,
+    pub cycle_id: String,
+    pub cycle_started_at: i64,
+    pub generation: u64,
+    pub artifact_sha256: String,
+    #[serde(default)]
+    pub workspace_sha256: String,
+    #[serde(default)]
+    pub workspace_snapshot_id: String,
+    #[serde(default)]
+    pub workspace_snapshot_sha256: String,
+    pub reviewer_policy_sha256: String,
+    pub council_config_sha256: String,
+}
+
+pub(crate) fn interrupt_superagent_review(
+    store: &Store, mut team: TeamSnapshot, frozen_reviewers: &[String], now: i64,
+) -> Result<Vec<String>> {
+    let Some(binding) = team.superagent_review.as_ref() else { return Ok(Vec::new()) };
+    if !active(&team.status) || team.generation != binding.generation
+        || team.council_since != binding.cycle_started_at
+    {
+        return Ok(Vec::new());
+    }
+    let mut exact = Vec::new();
+    for (index, worker) in team.workers.iter().enumerate() {
+        let Some(reviewer) = worker.reviewer_binding.as_ref() else { continue };
+        if worker.abandoned || !worker.read_only || !stoppable(&worker.status)
+            || worker.created_at < binding.cycle_started_at
+            || worker.parent_worker.is_some()
+            || worker.session_id == team.session_id || worker.session_id == binding.worker_session_id
+            || !reviewer.reviewer_bot_id.as_ref().is_some_and(|id| frozen_reviewers.contains(id))
+            || reviewer.roster_bot_ids != frozen_reviewers
+            || reviewer.snapshot.tool_policy != reviewer_security::ReviewerToolPolicy::NativeReadOnly
+            || reviewer.validate(&team, worker).is_err()
+            || reviewer_security::validate_issued_authority(store, &team.session_id, reviewer).is_err()
+        {
+            continue;
+        }
+        let exact_owner: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM architect_workers
+               WHERE parent_session_id=?1 AND worker_id=?2 AND session_id=?3)",
+            params![&team.session_id, &worker.id, &worker.session_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if exact_owner { exact.push(index); }
+    }
+    team.generation = team.generation.checked_add(1)
+        .ok_or("SuperAgent Council generation exhausted.")?;
+    team.status = "paused".into();
+    team.pending_turn = None;
+    team.error = Some("Desktop closed: this SuperAgent Council needs a new explicit Ticket attempt.".into());
+    let sessions = exact.into_iter().map(|index| {
+        let worker = &mut team.workers[index];
+        council::note_stopped(worker);
+        worker.status = "stopped".into();
+        worker.updated_at = now;
+        worker.session_id.clone()
+    }).collect();
+    save(store, &mut team)?;
+    Ok(sessions)
+}
+
+/// Validate a SuperAgent roster through the canonical native Council.
+pub(crate) fn validate_superagent_council(
+    store: &Store, worker_session_id: &str, council: &CouncilConfig,
+) -> Result<()> {
+    council.validate()?;
+    if !(2..=8).contains(&council.reviewer_bot_ids.len()) {
+        return Err("Council-required Tickets need two to eight selected native reviewers.".into());
+    }
+    bot_reviewers::validate_roster(store, worker_session_id, council)
 }
 
 /// Check every selected reviewer against the complete originating message's
@@ -7821,6 +7999,17 @@ fn dispatch_as(
 ) -> Result<(Value, Option<TeamSnapshot>)> {
     dispatch_as_inner(state, sid, generation, caller, name, args, stopped, routes, library, false)
 }
+
+#[cfg(test)]
+pub(crate) fn test_app_state(store: Store) -> AppState {
+    AppState {
+        store: Arc::new(std::sync::Mutex::new(store)),
+        agents: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        shutdown: AtomicU8::new(0),
+    }
+}
+
 
 #[cfg(test)]
 fn dispatch_state_runtime_test(

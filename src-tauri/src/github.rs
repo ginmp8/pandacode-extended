@@ -2,15 +2,39 @@
 //! runs the signed-in CLI with a null stdin, bounded output, and a deadline, and
 //! only ever from a project's checkout so the repository is the remote's.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{path::Path, process::Command, time::Duration};
 
 use crate::workspace::{checked, run_process, tool_git_env, Capture, Trust};
 
 pub(crate) const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+const OBSERVE_OUTPUT_LIMIT: usize = 64 * 1024;
 const BODY_LIMIT: usize = 4 * 1024;
 const IMPORT_BODY_LIMIT: usize = 16 * 1024;
 pub const MAX_REFERENCES: usize = 5;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+const OBSERVE_EVENT_KINDS: &[&str] = &[
+    "issues.opened",
+    "issues.edited",
+    "issue_comment.created",
+    "pull_request.opened",
+    "pull_request_review.submitted",
+    "check_run.completed",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObserveEvent {
+    pub repository: String,
+    pub actor: String,
+    pub event_kind: String,
+    pub subject_key: String,
+    pub delivery_id: String,
+    pub sequence: i64,
+}
+
+pub(crate) fn supports_observe_event(event_kind: &str) -> bool {
+    OBSERVE_EVENT_KINDS.contains(&event_kind)
+}
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +160,27 @@ fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Command {
 }
 pub(crate) fn run_gh_as(root: &Path, args: &[&str], timeout: Duration, trust: Trust) -> Result<Capture, String> {
     checked(run_process(gh_trusted_command(root, args, trust), "GitHub CLI", OUTPUT_LIMIT, timeout)?)
+}
+/// SuperAgent-only effect runner. Ordinary Connect and GitHub calls retain
+/// their existing behavior. A revoked runtime cannot keep a CLI process alive.
+pub(crate) fn run_gh_guarded(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    still_current: impl Fn() -> bool,
+) -> Result<Capture, String> {
+    checked(crate::workspace::run_process_guarded(
+        gh_command(root, args), "GitHub CLI", OUTPUT_LIMIT, timeout, still_current,
+    )?)
+}
+
+fn run_gh_limited(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+    timeout: Duration,
+) -> Result<Capture, String> {
+    checked(run_process(gh_command(root, args), "GitHub CLI", limit, timeout)?)
 }
 pub(crate) fn json(capture: &Capture) -> Result<serde_json::Value, String> {
     if capture.truncated {

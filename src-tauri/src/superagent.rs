@@ -2758,17 +2758,7 @@ pub(crate) fn list_headless_tasks(database_path: &std::path::Path) -> Result<Str
 /// This adapter requires the existing schema and opens the database without
 /// create, migration, repair, or recovery behavior.
 fn open_headless_transition_store(database_path: &std::path::Path) -> Result<Store> {
-    let db = rusqlite::Connection::open_with_flags(
-        database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    ).map_err(|e| e.to_string())?;
-    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    db.pragma_update(None, "foreign_keys", "ON").map_err(|e| e.to_string())?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version != storage::SCHEMA_VERSION {
-        return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", storage::SCHEMA_VERSION));
-    }
-    Ok(Store { db, path: database_path.into() })
+    Store::open_live_transition(database_path)
 }
 
 fn headless_ticket_status(ticket: &Ticket) -> Result<String> {
@@ -3260,7 +3250,7 @@ mod ordinary_turn_checks_security_tests {
     fn task_sessions_do_not_inherit_turn_end_process_access_after_stop() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE sa_assignments (session_id TEXT NOT NULL, state TEXT NOT NULL);").unwrap();
-        let store = Store { db, path: std::path::PathBuf::from(":memory:") };
+        let store = Store::from_test_connection(db);
         assert_eq!(ordinary_turn_check_denial(&store, "regular-chat").unwrap(), None);
         store.db.execute("INSERT INTO sa_assignments(session_id,state) VALUES(?1,'running')", ["task-session"]).unwrap();
         assert!(ordinary_turn_check_denial(&store, "task-session").unwrap().is_some());

@@ -2032,6 +2032,16 @@ fn accepted(team: &TeamSnapshot) -> bool {
 /// The user accepts this cycle's scores: the gate lets the lead finish, Council stays on, and the next
 /// cycle reviews as usual. An idle team's lead is woken once to finish.
 pub(super) fn accept(state: &AppState, session_id: &str) -> Result<TeamSnapshot> {
+    accept_inner(state, session_id, None)
+}
+
+pub(super) fn accept_superagent_in_epoch(
+    state: &AppState, session_id: &str, epoch: crate::tray::OpenEpoch,
+) -> Result<TeamSnapshot> {
+    accept_inner(state, session_id, Some(epoch))
+}
+
+fn accept_inner(state: &AppState, session_id: &str, epoch: Option<crate::tray::OpenEpoch>) -> Result<TeamSnapshot> {
     let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     super::refuse_mirror(&store, session_id)?;
@@ -2039,6 +2049,22 @@ pub(super) fn accept(state: &AppState, session_id: &str) -> Result<TeamSnapshot>
     if team.config.council.is_none() {
         return Err("Council is off for this team.".into());
     }
+    let tx = if let Some(epoch) = epoch {
+        if crate::tray::open_epoch() != Some(epoch) || team.superagent_review.is_none() {
+            return Err("SuperAgent Council desktop epoch changed.".into());
+        }
+        super::ensure_no_unresolved_critical_findings(&store, &team)?;
+        if super::verified_council_accept(&store, &team) { return Ok(team); }
+        if !super::superagent_council_human_acceptance_ready(&store, &team) {
+            return Err("Only a complete, current, below-target native Council round can be accepted with a reason.".into());
+        }
+        Some(store.db.unchecked_transaction().map_err(|e| e.to_string())?)
+    } else {
+        if team.superagent_review.is_some() {
+            return Err("Use the bound SuperAgent Council acceptance for this review.".into());
+        }
+        None
+    };
     let refusal = finish_refusal(&team);
     // Nothing waits for scores once they are accepted.
     let since = team.council_since;
@@ -2058,6 +2084,11 @@ pub(super) fn accept(state: &AppState, session_id: &str) -> Result<TeamSnapshot>
         super::lift_turn(&store, &mut team, &ask)?;
     }
     super::save(&store, &mut team)?;
+    if let (Some(epoch), Some(tx)) = (epoch, tx) {
+        if !crate::tray::commit_desktop_if_current(|| crate::tray::open_epoch() == Some(epoch), tx)? {
+            return Err("SuperAgent Council desktop epoch changed.".into());
+        }
+    }
     for sid in stops {
         if let Some(agent) = agents.get(&sid) {
             let _ = agent.send(crate::RunInput::Stop);

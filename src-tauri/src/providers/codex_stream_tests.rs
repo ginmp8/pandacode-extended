@@ -242,6 +242,20 @@ fn tool_item(p: &mut Protocol, method: &str, item: Value) -> ToolActivity {
 }
 
 #[test]
+fn command_exit_codes_come_only_from_structured_completed_events() {
+    let mut p = protocol();
+    let text = tool_item(&mut p, "item/completed", json!({
+        "type":"commandExecution","id":"text","aggregatedOutput":"Exit code: 0"
+    }));
+    assert_eq!(text.exit_code, None);
+    let native = tool_item(&mut p, "item/completed", json!({
+        "type":"commandExecution","id":"native","exitCode":7
+    }));
+    assert_eq!(native.exit_code, Some(7));
+    assert_eq!(native.status, "failed");
+}
+
+#[test]
 fn image_view_items_keep_the_viewed_path() {
     let mut p = protocol();
     let item = json!({"type":"imageView","id":"img1","path":"/tmp/shot.png"});

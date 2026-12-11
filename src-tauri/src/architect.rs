@@ -5345,6 +5345,12 @@ pub(super) fn configure_state(
         return Err("This worker is managed by its architect. Use the team controls.".into());
     }
     let existing = load(&store, session_id)?;
+    if config.is_some() && crate::superagent::has_task_assignment_history(&store, session_id)? {
+        return Err("policy_unsupported: Native assignments cannot configure an ambient Architect team.".into());
+    }
+    if existing.as_ref().is_some_and(|team| team.superagent_review.is_some()) {
+        return Err("The native Council setup for a SuperAgent Ticket is immutable.".into());
+    }
     if config.is_none() {
         check_manual(&store, session_id)?;
     }

@@ -97,7 +97,7 @@ import type { RoutingMode, RoutingStatus } from './model-routing';
 import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
-import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
+import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, morphBotsList, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
 import { createBotPreviewRefresh } from './bot-preview-refresh';
 import { rememberChannelDraft } from './channel-draft';
 import { openSharedChannelCouncilAcceptance, readSharedChannelDetail, sharedChannelCouncilAcceptanceIsCurrent, withoutSharedChannelCouncilEvidence, sharedChannelActionsHtml, replaceSharedChannelActions, replaceSharedChannelComposer, sharedChannelComposerHtml, readSharedChannelCriteria, restoreSharedChannelCouncilInputs, resolveSharedChannelCouncilFocus, bindSharedChannelCouncil, toggleSharedChannelCouncil, renderSharedChannelThread, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
@@ -6917,7 +6917,7 @@ function renderBots(): void {
   if (!showsHtml(list, html)) {
     const menuAnchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
     if (menuAnchor && list.contains(menuAnchor)) botsListPendingRender = true;
-    else { morph(list, html); botsListPendingRender = false; }
+    else { morphBotsList(list, html); botsListPendingRender = false; }
   }
 }
 /** Right-click (or the context-menu key) opens a row's menu; rows drag to reorder. */

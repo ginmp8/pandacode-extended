@@ -3150,6 +3150,47 @@ test.describe('shared bot channels', () => {
     await expect(page.getByRole('dialog', { name: 'Channel settings' })).toBeVisible();
   });
 
+  test('a bot-only group change preserves the Channel row and its navigation identity', async ({ page }) => {
+    await preferFilesForChannelEvidence(page);
+    await showBots(page);
+    await page.locator('html[data-preview-boot-complete="true"]').waitFor({ state: 'attached' });
+    const launch = sidebar(page).getByRole('group', { name: 'Channels', exact: true }).getByRole('button', { name: '#launch' });
+    await expect(launch).toBeVisible();
+    await expect(sidebar(page).getByRole('group', { name: 'Pinned', exact: true })).toHaveCount(0);
+    const result = await page.evaluate(async path => {
+      const { setBotPinned } = await import(path);
+      const panel = document.querySelector('#sidebar-bots-panel');
+      const botId = panel?.querySelector<HTMLElement>('[data-bot-group="bots"]')?.dataset.botRow;
+      const search = panel?.querySelector<HTMLInputElement>('[data-bots-search]');
+      const channel = () => panel?.querySelector<HTMLElement>('.bots-group-channels [data-channel="sample-launch"]');
+      const original = channel(), group = original?.closest('.bots-group-channels');
+      if (!botId || !search || !original || !group) throw new Error('Expected a loaded bot roster and Channel.');
+      // Control only the saved pin state, then use the real sidebar input render
+      // path with the unchanged query. Do not replace any Channel DOM in the fixture.
+      const update = (pinned: boolean) => {
+        setBotPinned(botId, pinned);
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+        const current = channel();
+        return { pinned: Boolean(panel?.querySelector('[data-bot-group="pinned"][data-bot-row="' + CSS.escape(botId) + '"]')),
+          sameRow: current === original && original.isConnected,
+          sameGroup: current?.closest('.bots-group-channels') === group && group.isConnected };
+      };
+      const inserted = update(true), removed = update(false);
+      const clicks: string[] = [];
+      (window as Window & { __botGroupChannelClicks?: string[] }).__botGroupChannelClicks = clicks;
+      document.addEventListener('click', event => {
+        const row = event.target instanceof Element ? event.target.closest<HTMLElement>('.channel-row[data-channel]') : null;
+        if (row?.dataset.channel) clicks.push(row.dataset.channel);
+      }, true);
+      return { inserted, removed };
+    }, '/src/sidebar-bots.ts');
+    expect(result).toEqual({ inserted: { pinned: true, sameRow: true, sameGroup: true },
+      removed: { pinned: false, sameRow: true, sameGroup: true } });
+    await launch.click();
+    await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveAttribute('data-channel-id', 'sample-launch');
+    expect(await page.evaluate(() => (window as Window & { __botGroupChannelClicks?: string[] }).__botGroupChannelClicks)).toEqual(['sample-launch']);
+  });
+
   test('a pressed Channel row cannot be retargeted by an archive refresh', async ({ page }) => {
     await preferFilesForChannelEvidence(page);
     await showBots(page);

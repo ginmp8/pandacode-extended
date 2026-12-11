@@ -1,6 +1,6 @@
 import './sidebar-bots.css';
 import type { Bot } from './bots';
-import { escape, icon } from './dom';
+import { escape, icon, morph } from './dom';
 import { resetLabel } from './usage-limit';
 import { botAvatarHtml } from './bot-avatars';
 import { channelFaceCluster, type SharedChannelSummary } from './bot-shared-channels';
@@ -158,8 +158,8 @@ function rowHtml(bot: Bot, context: BotsListContext, pinned: boolean, group: 'ne
     </div>`;
 }
 
-function groupHtml(label: string, rows: string, showLabel: boolean, name = label): string {
-  return `<div class="bots-group" role="group" aria-label="${escape(name)}">${showLabel ? `<h3 class="bots-group-label" aria-hidden="true">${escape(label)}</h3>` : ''}<div role="list">${rows}</div></div>`;
+function groupHtml(section: 'needs-you' | 'pinned' | 'bots', label: string, rows: string, showLabel: boolean, name = label): string {
+  return `<div class="bots-group" data-bots-section="${section}" role="group" aria-label="${escape(name)}">${showLabel ? `<h3 class="bots-group-label" aria-hidden="true">${escape(label)}</h3>` : ''}<div role="list">${rows}</div></div>`;
 }
 
 /** Saved order first (bots never dragged come before, newest first), otherwise most recent first. */
@@ -188,16 +188,41 @@ export function botsListHtml(context: BotsListContext, query: string): string {
   const labelled = Boolean(waiting.length || pinned.length);
   // The open bot stays in view even after it is paused.
   const hiddenOpen = context.hiddenOpen || hidden.some(bot => bot.projectId === context.selectedProject);
-  const botGroups = (waiting.length ? groupHtml('Needs you', rows(waiting, 'needs-you'), true) : '')
-    + (pinned.length ? groupHtml('Pinned', rows(pinned, 'pinned'), true) : '')
-    + (rest.length ? groupHtml('Bots', rows(rest, 'bots'), labelled, 'Other bots') : '')
-    + (hidden.length ? `<div class="bots-group bots-hidden" role="group" aria-label="Hidden"><button type="button" class="bots-group-label bots-group-toggle" data-action="toggle-hidden-bots" aria-expanded="${hiddenOpen}">${icon('chevron')}<span>Hidden (${hidden.length})</span></button>${hiddenOpen ? `<div role="list">${rows(hidden, 'hidden')}</div>` : ''}</div>` : '');
+  const botGroups = (waiting.length ? groupHtml('needs-you', 'Needs you', rows(waiting, 'needs-you'), true) : '')
+    + (pinned.length ? groupHtml('pinned', 'Pinned', rows(pinned, 'pinned'), true) : '')
+    + (rest.length ? groupHtml('bots', 'Bots', rows(rest, 'bots'), labelled, 'Other bots') : '')
+    + (hidden.length ? `<div class="bots-group bots-hidden" data-bots-section="hidden" role="group" aria-label="Hidden"><button type="button" class="bots-group-label bots-group-toggle" data-action="toggle-hidden-bots" aria-expanded="${hiddenOpen}">${icon('chevron')}<span>Hidden (${hidden.length})</span></button>${hiddenOpen ? `<div role="list">${rows(hidden, 'hidden')}</div>` : ''}</div>` : '');
   const activeChannels = matchingChannels.filter(channel => !channel.archived);
   const deletedChannels = matchingChannels.filter(channel => channel.archived);
   const channelRows = (items: SharedChannelSummary[]) => items.map(channel => `<button type="button" class="channel-row${context.selectedChannel === channel.id ? ' selected' : ''}"${context.selectedChannel === channel.id ? ' aria-current="page"' : ''} data-action="open-shared-channel" data-id="${escape(channel.id)}" data-channel="${escape(channel.id)}" aria-label="#${escape(channel.name)}">${channelFaceCluster(channel.memberIds, context.bots)}<span>#${escape(channel.name)}</span></button>`).join('');
-  const channelGroups = (activeChannels.length ? `<div class="bots-group bots-group-channels" role="group" aria-label="Channels"><h3 class="bots-group-label">Channels</h3><div role="list">${channelRows(activeChannels)}</div></div>` : '')
-    + (deletedChannels.length ? `<div class="bots-group bots-hidden" role="group" aria-label="Deleted channels"><h3 class="bots-group-label">Deleted channels</h3><div role="list">${channelRows(deletedChannels)}</div></div>` : '');
+  const channelGroups = (activeChannels.length ? `<div class="bots-group bots-group-channels" data-bots-section="channels" role="group" aria-label="Channels"><h3 class="bots-group-label">Channels</h3><div role="list">${channelRows(activeChannels)}</div></div>` : '')
+    + (deletedChannels.length ? `<div class="bots-group bots-hidden" data-bots-section="deleted-channels" role="group" aria-label="Deleted channels"><h3 class="bots-group-label">Deleted channels</h3><div role="list">${channelRows(deletedChannels)}</div></div>` : '');
   const empty = !bots.length && !channels.length ? `<div class="bots-panel-start"><p>No bots yet</p><button type="button" class="secondary-button" data-action="new-bot-menu">${icon('plus')}<span>New bot or channel</span></button></div>` : '';
   const noMatch = Boolean((context.bots.length || channels.length) && !bots.length && !matchingChannels.length) ? '<p class="bots-panel-empty">No bots or channels match.</p>' : '';
   return `${empty}${botGroups}${channelGroups}${noMatch}`;
+}
+
+/** Keep unrelated Channel groups mounted when optional bot groups appear or disappear.
+ * Within each group, retain morph's row-identity replacement on archive/reorder. */
+export function morphBotsList(list: Element, html: string): void {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const before = [...list.children], after = [...template.content.children];
+  const key = (element: Element) => element.getAttribute('data-bots-section');
+  const current = new Map(before.map(element => [key(element), element]));
+  const wanted = new Set(after.map(key));
+  // The skeleton, empty and search-empty states are not persistent groups.
+  if (current.has(null) || wanted.has(null) || current.size !== before.length || wanted.size !== after.length) {
+    morph(list, html);
+    return;
+  }
+  for (const element of before) if (!wanted.has(key(element))) element.remove();
+  let anchor = list.firstElementChild;
+  for (const next of after) {
+    const existing = current.get(key(next));
+    if (!existing) { list.insertBefore(next, anchor); continue; }
+    if (existing !== anchor) list.insertBefore(existing, anchor);
+    if (existing.outerHTML !== next.outerHTML) morph(existing, next.innerHTML, 3);
+    anchor = existing.nextElementSibling;
+  }
 }

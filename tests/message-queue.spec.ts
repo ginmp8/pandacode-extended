@@ -26,7 +26,20 @@ async function prepareQueuePage(page: Page): Promise<void> {
         return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
       }
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
+    const queueListMarker = /(case\s+['"]queue_list['"]:\s*)(result\s*=\s*previewQueue\(\)\.filter\([^;]+;)(\s*break;)/;
+    expect(body).toMatch(queueListMarker);
+    const traced = body.replace(queueListMarker, (_match, start, read, end) => start + `
+      try {
+        ${read}
+        window.__queueListEvidence = [...(window.__queueListEvidence ?? []).slice(-7), {
+          outcome: 'ok', fixtureCount: result.filter(entry => entry.sessionId === 'session-1').length
+        }];
+      } catch (error) {
+        window.__queueListEvidence = [...(window.__queueListEvidence ?? []).slice(-7), { outcome: 'error' }];
+        throw error;
+      }
+    ` + end);
+    await route.fulfill({ response, body: traced + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
   await withPreviewBootDiagnostics(page, async () => {
@@ -87,8 +100,33 @@ test('delivers the next message when a run finishes and holds after a failure or
   await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
   await expect(panel(page)).toContainText('Paused after the run failed');
   expect((await calls(page, 'send_message')).length).toBe(2);
-  await page.reload();
-  await expect(panel(page)).toContainText('Paused after restart');
+  const restartSnapshot = () => page.evaluate(() => {
+    let persisted: number | 'unreadable' = 'unreadable';
+    try {
+      const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+      if (Array.isArray(entries)) persisted = entries.filter(entry => entry?.sessionId === 'session-1').length;
+    } catch { /* Do not log stored values or message text. */ }
+    const selected = document.querySelector('.task-item[aria-current="page"]')?.getAttribute('data-id');
+    const remembered = localStorage.getItem('pandacode.openThread');
+    const safeId = (id: string | null | undefined) => id === 'session-1' ? 'session-1' : id ? 'other' : null;
+    return {
+      persistedFixtureCount: persisted,
+      queueList: ((window as any).__queueListEvidence ?? []).slice(-8),
+      selected: safeId(selected),
+      remembered: safeId(remembered),
+      restartHoldVisible: Boolean(document.querySelector('#composer .queue-panel')?.textContent?.includes('Paused after restart')),
+    };
+  }).catch(() => null);
+  const before = await restartSnapshot();
+  await withPreviewBootDiagnostics(page, async () => {
+    try {
+      await page.reload();
+      await expect(panel(page)).toContainText('Paused after restart');
+    } catch (error) {
+      console.error('Queue restart evidence:', JSON.stringify({ before, after: await restartSnapshot() }));
+      throw error;
+    }
+  });
   await expect(rows(page).locator('.queue-text')).toHaveText(['Then this']);
   await panel(page).getByRole('button', { name: 'Resume' }).click();
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Then this']);

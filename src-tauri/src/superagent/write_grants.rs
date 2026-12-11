@@ -739,20 +739,40 @@ mod tests {
                  VALUES('reviewer-extra','Future reviewer',?1,?2,'default','plan',?3,?3)",
                 params![project,provider,storage::now()],
             ).unwrap();
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('reviewer-second','Second future reviewer',?1,?2,'default','plan',?3,?3)",
+                params![project,provider,storage::now()],
+            ).unwrap();
             let current=super::super::configuration(&store,&fixture.config_a).unwrap();
             let requested=super::super::NewOrchestration{
                 name:"Write fixture A v2".into(),coordinator_bot_id:"router-a".into(),
                 worker_bot_id:"worker-a".into(),
             };
-            // Editing an enabled Team with Tickets appends a future-only version.
+            let workers=vec!["worker-a".into(),"worker-extra".into()];
+            let reviewers=vec!["reviewer-extra".into(),"reviewer-second".into()];
+            // Two distinct reviewers satisfy the roster size, but enabling
+            // mandatory Council while the Team is active is still forbidden.
+            let denied=super::super::update_configuration_roles(
+                &store,&current.id,current.policy_revision,&requested,
+                workers.clone(),reviewers.clone(),
+            ).unwrap_err();
+            assert_eq!(denied,"Disable the Team before changing its Council approval policy.");
+            assert_eq!(authority_rows(&store,&worker_ticket.id),old_authority);
+            assert_eq!(super::super::configuration(&store,&current.id).unwrap().team_version,
+                current.team_version);
+
+            // A future-only Worker edit is allowed without changing the
+            // active Team's Council policy or any existing grant.
             let updated=super::super::update_configuration_roles(
                 &store,&current.id,current.policy_revision,&requested,
-                vec!["worker-a".into(),"worker-extra".into()],vec!["reviewer-extra".into()],
+                workers.clone(),vec![],
             ).unwrap();
             assert!(updated.enabled);
             assert_eq!(updated.name,"Write fixture A v2");
             assert_eq!(updated.worker_bot_ids,vec!["worker-a","worker-extra"]);
-            assert_eq!(updated.reviewer_bot_ids,vec!["reviewer-extra"]);
+            assert!(updated.reviewer_bot_ids.is_empty());
+            assert!(!updated.council_required);
             assert_eq!(updated.team_version,current.team_version+1);
             assert_eq!(updated.policy_revision,current.policy_revision+1);
 
@@ -766,15 +786,16 @@ mod tests {
             assert_eq!(serde_json::to_value(active.summary).unwrap(),serde_json::to_value(&grant_before).unwrap());
 
             // A Ticket admitted after the edit binds the new immutable version.
-            let (future,launched)=super::super::admit(
-                &mut store,&fixture.config_a,"Future ticket","snapshot-grant-future",true,
+            let (future,launched)=super::super::admit_role_with_selected(
+                &mut store,&fixture.config_a,"Future ticket","snapshot-grant-future",
+                true,false,false,Some("worker-a"),
             ).unwrap();
             assert!(!launched);
             let future_snapshot=super::super::ticket_team_snapshot(&store,&future.id).unwrap();
             assert_eq!(future_snapshot.team_version,updated.team_version);
             assert_eq!(future_snapshot.policy.policy_revision,updated.policy_revision);
             assert_eq!(future_snapshot.worker_bot_ids,vec!["worker-a","worker-extra"]);
-            assert_eq!(future_snapshot.reviewer_bot_ids,vec!["reviewer-extra"]);
+            assert!(future_snapshot.reviewer_bot_ids.is_empty());
 
             // Disabling remains a native revocation: the immutable snapshot
             // survives and the live grant is revoked with its mandate.
@@ -785,6 +806,29 @@ mod tests {
             assert_eq!(super::super::ticket_team_snapshot(&store,&worker_ticket.id).unwrap(),old_snapshot);
             assert!(summary_for_ticket(&store,&worker_ticket.id).unwrap().revoked);
             assert!(matches!(current_grant(&store,&session_id,Some(&grant_before.id)),Err(_)|Ok(None)));
+
+            // Changing the Council policy is now permitted. The next blocked
+            // Ticket can freeze the new roster without launching any provider.
+            let required=super::super::update_configuration_roles(
+                &store,&disabled.id,disabled.policy_revision,&requested,workers,reviewers,
+            ).unwrap();
+            assert!(!required.enabled);
+            assert!(required.council_required);
+            assert_eq!(required.reviewer_bot_ids,vec!["reviewer-extra","reviewer-second"]);
+            let enabled=super::super::change_enabled(
+                &store,&required.id,required.policy_revision,true,
+            ).unwrap();
+            let (later,launched)=super::super::admit_role_with_selected(
+                &mut store,&enabled.id,"Future Council ticket","snapshot-grant-council",
+                true,false,false,Some("worker-a"),
+            ).unwrap();
+            assert!(!launched);
+            let later_snapshot=super::super::ticket_team_snapshot(&store,&later.id).unwrap();
+            assert_eq!(later_snapshot.team_version,enabled.team_version);
+            assert!(later_snapshot.policy.council_required);
+            assert_eq!(later_snapshot.reviewer_bot_ids,vec!["reviewer-extra","reviewer-second"]);
+            assert_eq!(super::super::ticket_team_snapshot(&store,&worker_ticket.id).unwrap(),old_snapshot);
+            assert!(summary_for_ticket(&store,&worker_ticket.id).unwrap().revoked);
         }
     }
 
@@ -964,7 +1008,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn changed_project_root_revokes_the_original_grant_scope() {
+    async fn changed_project_root_denies_the_original_grant_scope() {
         let fixture = Fixture::new();
         let context = fixture.issue(&fixture.config_a,"write-root-drift",&allowed_paths());
         {
@@ -973,8 +1017,17 @@ mod tests {
             store.db.execute("UPDATE projects SET path=?1 WHERE id='project-a'",[moved_root]).unwrap();
         }
         let error = call(&context.host,TOOL_NAME,&context.grant.id,"src/allowed.txt","must not retarget").await.unwrap_err();
-        assert!(error.contains("write_grant_stale"),"{error}");
+        // The frozen native assignment profile is checked before the
+        // narrower grant root, so the earlier mandate denial is authoritative.
+        assert_eq!(error,"policy_unsupported: assigned bot is paused or moved outside its mandate.");
+        assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
         assert_eq!(fs::read_to_string(fixture.root_c.join("src/allowed.txt")).unwrap(),"root-c before");
+        let store=fixture.store();
+        let receipts:i64=store.db.query_row(
+            "SELECT COUNT(*) FROM sa_worker_write_receipts WHERE ticket_id=?1",
+            [&context.ticket.id],|row|row.get(0),
+        ).unwrap();
+        assert_eq!(receipts,0,"root drift must deny before reserving any write effect");
     }
 
     #[cfg(windows)]

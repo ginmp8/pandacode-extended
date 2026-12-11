@@ -589,9 +589,17 @@ fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
 /// session is interrupted, failed, paused, stopped, or archived. This applies to root-only
 /// M1/M2/M3 as well as hierarchical Councils.
 pub(crate) fn root_session_allows_council_proof(store: &Store, team: &TeamSnapshot) -> bool {
+    // Stop is persisted before the provider is signalled. A still-running
+    // session must not authorize a new pass in that cancellation window.
     store.session(&team.session_id).is_ok_and(|session|
         !session.archived && !matches!(session.status.as_str(),
             "interrupted" | "error" | "paused" | "stopped"))
+        && store.db.query_row(
+            "SELECT archived=0 AND stop_requested=0
+             AND status NOT IN ('interrupted','error','paused','stopped')
+             FROM sessions WHERE id=?1",
+            [&team.session_id], |row| row.get::<_, bool>(0),
+        ).unwrap_or(false)
 }
 
 /// Recompute the existing Council verdict from all current native receipts.
@@ -606,9 +614,7 @@ fn authenticated_hierarchical_status(
     // cannot authorize a passed projection until the task is recovered.
     // Completed Councils retain historical proof, but a paused or stopped
     // team and revoked native sessions (including pause/stop) revoke approval authority.
-    let root_session = store.session(&team.session_id).ok()?;
-    if root_session.archived || matches!(root_session.status.as_str(),
-        "interrupted" | "error" | "paused" | "stopped")
+    if !root_session_allows_council_proof(store, team)
         || !(active(&team.status) || team.status == "completed")
     {
         return None;

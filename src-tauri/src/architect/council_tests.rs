@@ -12552,6 +12552,13 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
         assert_eq!(insert(), 0, "a paused admission window cannot mint authority");
         store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1",
             rusqlite::params![sid, session.status]).unwrap();
+        // Stop is persisted before the provider observes cancellation.
+        store.db.execute("UPDATE sessions SET stop_requested=1 WHERE id=?1", [&sid]).unwrap();
+        assert_eq!(insert(), 0, "pending Stop revokes stale admission preflight");
+        assert!(council_requests::admit_native_task(
+            &store, &sid, &project, "racing-task", &"a".repeat(64),
+        ).unwrap_err().contains("live root session"));
+        store.db.execute("UPDATE sessions SET stop_requested=0 WHERE id=?1", [&sid]).unwrap();
         let mut accepted = team;
         accepted.council_accepted = Some(accepted.council_since);
         save(&store, &mut accepted).unwrap();
@@ -12820,19 +12827,20 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
     // A session can lose native proof authority without changing the team
     // snapshot or scope fields. The shared CAS must reject a new receipt
     // in every state denied by root_session_allows_council_proof.
-    for (status, archived, allowed) in [
-        ("paused", false, false), ("stopped", false, false),
-        ("error", false, false), ("interrupted", false, false),
-        ("running", true, false), ("completed", true, false),
-        ("completed", false, true),
+    for (status, archived, stop_requested, allowed) in [
+        ("paused", false, false, false), ("stopped", false, false, false),
+        ("error", false, false, false), ("interrupted", false, false, false),
+        ("running", true, false, false), ("completed", true, false, false),
+        ("running", false, true, false), ("waiting", false, true, false),
+        ("completed", false, true, false), ("completed", false, false, true),
     ] {
         store.db.execute_batch("SAVEPOINT council_receipt_lifecycle").unwrap();
         assert_eq!(store.db.execute(
-            "UPDATE sessions SET status=?2,archived=?3 WHERE id=?1",
-            rusqlite::params![sid, status, archived],
+            "UPDATE sessions SET status=?2,archived=?3,stop_requested=?4 WHERE id=?1",
+            rusqlite::params![sid, status, archived, stop_requested],
         ).unwrap(), 1);
         assert_eq!(persist(), if allowed { 1 } else { 0 },
-            "receipt persistence must honor current root authority: {status}, archived={archived}");
+            "receipt persistence must honor current root authority: {status}, archived={archived}, stop={stop_requested}");
         let actual: String = store.db.query_row(
             "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
             rusqlite::params![sid, key], |row| row.get(0),
@@ -13003,6 +13011,24 @@ fn native_task_terminal_requires_real_completed_reviewer_callbacks() {
     assert_eq!(council_requests::record_native_terminal(
         &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
     ).unwrap(), receipt, "a repeated settlement cannot mint another receipt");
+    assert_eq!(council_requests::read_native_terminal(
+        &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
+    ).unwrap(), receipt);
+    // A persisted Stop can race with the final status write. Even a stored
+    // terminal receipt must not be reusable while cancellation is pending.
+    store.db.execute_batch("SAVEPOINT pending_native_stop").unwrap();
+    store.db.execute("UPDATE sessions SET stop_requested=1 WHERE id=?1", [&sid]).unwrap();
+    let stopped = council_requests::inspect_native_task(
+        &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
+    ).unwrap();
+    assert!(!stopped.native.verified_pass);
+    assert!(council_requests::read_native_terminal(
+        &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
+    ).is_err());
+    assert!(council_requests::record_native_terminal(
+        &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
+    ).is_err());
+    store.db.execute_batch("ROLLBACK TO pending_native_stop; RELEASE pending_native_stop").unwrap();
     assert_eq!(council_requests::read_native_terminal(
         &store, &sid, &project, "native-approved-task", &artifact, &request.request_id,
     ).unwrap(), receipt);

@@ -1015,7 +1015,7 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
          AND EXISTS (
              SELECT 1 FROM sessions WHERE id=?1 AND project_id=?7
                AND remote_device IS NULL AND remote_session IS NULL AND cloud IS NULL
-               AND archived=0 AND task_stage<>'completed'
+               AND archived=0 AND stop_requested=0 AND task_stage<>'completed'
                AND status NOT IN ('interrupted','error','completed','stopped','paused')
          )
          AND NOT EXISTS (SELECT 1 FROM machine_threads WHERE session_id=?1)
@@ -1113,8 +1113,8 @@ fn admit_native_task_in_snapshot(
     // archived or completed. Do not mint new task authority from stale state.
     // Identical requests above remain idempotently readable after settlement.
     let session = store.session(session_id)?;
-    if session.archived || session.task_stage == "completed"
-        || matches!(session.status.as_str(), "interrupted" | "error" | "completed" | "stopped" | "paused")
+    if !super::root_session_allows_council_proof(store, &team)
+        || session.task_stage == "completed" || session.status == "completed"
     {
         return Err("council_task_denied: new requests require a live root session.".into());
     }
@@ -1394,7 +1394,7 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
                 ) ELSE 1 END) = 1
          AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND project_id=?7 AND remote_device IS NULL
                      AND remote_session IS NULL AND cloud IS NULL
-                     AND archived=0 AND status NOT IN ('interrupted','error','paused','stopped'))
+                     AND archived=0 AND stop_requested=0 AND status NOT IN ('interrupted','error','paused','stopped'))
          AND NOT EXISTS (SELECT 1 FROM machine_threads WHERE session_id=?2)
          AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=?2)
          AND NOT EXISTS (SELECT 1 FROM architect_requests WHERE kind='council_child' AND worker_id=?2)

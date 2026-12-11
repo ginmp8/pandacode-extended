@@ -40,6 +40,9 @@ pub(crate) mod service;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_settings.rs"]
 pub(crate) mod task_settings;
+#[cfg(any(target_os = "windows", test))]
+#[path = "local_mcp/task_observation.rs"]
+mod task_observation;
 #[cfg(target_os = "windows")]
 #[path = "local_mcp/transport.rs"]
 pub(crate) mod transport;

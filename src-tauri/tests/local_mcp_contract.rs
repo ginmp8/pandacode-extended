@@ -64,6 +64,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "create_task",
             "submit_turn",
             "get_task_status",
+            "get_task_results",
             "cancel_task",
             "configure_task",
             "get_task_settings"
@@ -110,6 +111,12 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         &json!({"project_id":"project","provider":"codex","model":"model","title":"task","description":"brief","mode":"full","idempotency_key":"create-2"})
     )
     .is_ok());
+    assert!(protocol::validate_arguments(
+        "get_task_results", &json!({"task_id":"task-1","cursor":"10","limit":4})
+    ).is_ok());
+    assert!(protocol::validate_arguments(
+        "get_task_results", &json!({"task_id":"task-1","limit":5})
+    ).is_err());
     assert!(tools.iter().any(|tool| tool["name"] == "configure_task"));
     assert!(tools.iter().any(|tool| tool["name"] == "get_task_settings"));
     assert!(protocol::validate_arguments(

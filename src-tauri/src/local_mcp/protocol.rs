@@ -171,7 +171,7 @@ fn bounded_redacted(mut value: Value) -> Value {
     value
 }
 
-fn redacted_text(text: &str, max_chars: usize) -> String {
+pub(super) fn redacted_text(text: &str, max_chars: usize) -> String {
     let mut text = clipped(text, max_chars);
     for marker in [
         "secret",
@@ -195,6 +195,7 @@ fn redacted_text(text: &str, max_chars: usize) -> String {
             if let Some((separator_index, separator_char)) = separator {
                 if matches!(separator_char, '=' | ':') {
                     let value_start = start + separator_index + separator_char.len_utf8();
+                    let value_start = value_start + text[value_start..].len() - text[value_start..].trim_start().len();
                     let value_end = text[value_start..]
                         .find(char::is_whitespace)
                         .map_or(text.len(), |length| value_start + length);
@@ -254,13 +255,14 @@ fn tool_catalog() -> Vec<Value> {
         ("list_tasks", "List tasks in a project", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":1024},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["project_id"],"additionalProperties":false})),
         ("create_task", "Create a pending task in a registered project; submit_turn is the separate native start operation", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"provider":{"type":"string","minLength":1,"maxLength":40},"model":{"type":"string","minLength":1,"maxLength":200},"mode":{"type":"string","enum":["ask","auto","review","plan","full"]},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["project_id","provider","model","title","description","idempotency_key"],"additionalProperties":false})),
         ("submit_turn", "Submit one turn for an existing pending task", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
-        ("get_task_status", "Read a task's canonical status", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_status", "Read a task's canonical status and native approval/input state", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_results", "Read bounded saved assistant results from a task created by this client, ordered by durable message ID; use nextCursor to continue, no tool or user transcript", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("cancel_task", "Stop a running task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","idempotency_key"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| json!({
         "name":name,
         "description":description,
         "inputSchema":input_schema,
-        "outputSchema":{"type":"object","properties":{"status":{"type":"string","enum":["queued","running","approval_required","waiting_for_input","cancelling","completed","failed","cancelled","interrupted"]},"items":{"type":"array"},"nextCursor":{"type":"string","maxLength":1024}},"additionalProperties":true}
+        "outputSchema":{"type":"object","properties":{"status":{"type":"string"},"items":{"type":"array"},"nextCursor":{"type":["string","null"],"maxLength":1024}},"additionalProperties":true}
     }))
         .collect();
     tools.extend(task_contract::tool_catalog());
@@ -394,6 +396,7 @@ mod tests {
                 "create_task",
                 "submit_turn",
                 "get_task_status",
+                "get_task_results",
                 "cancel_task",
                 "configure_task",
                 "get_task_settings"

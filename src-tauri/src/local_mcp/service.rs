@@ -633,6 +633,11 @@ impl DesktopExecutor {
             "submit_turn" => self.submit_turn(client, args).await,
             "configure_task" | "get_task_settings" => self.task_settings(client, name, args).await,
             "get_task_status" => self.get_task_status(client, args),
+            "get_task_results" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                super::task_observation::results(&store.db, client.id(), args)
+            }
             "cancel_task" => self.cancel_task(client, args).await,
             _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),
         }
@@ -800,7 +805,7 @@ impl DesktopExecutor {
         let store = state.store.lock().map_err(|error| error.to_string())?;
         use crate::architect::profiles::{create_local_mcp_task, LocalMcpTaskRequest};
 
-        create_local_mcp_task(
+        let result = create_local_mcp_task(
             &store,
             LocalMcpTaskRequest {
                 client_id: client.id(),
@@ -813,7 +818,10 @@ impl DesktopExecutor {
                 receipt_key: key,
                 payload_hash: &hash,
             },
-        )
+        )?;
+        drop(store);
+        let _ = self.app.emit("sessions-changed", json!({}));
+        Ok(result)
     }
 
     async fn submit_turn(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
@@ -934,13 +942,66 @@ impl DesktopExecutor {
             .as_str()
             .ok_or("invalid_arguments: task_id is required.")?;
         let state = self.app.state::<AppState>();
+        // Match native lock order (agent registry before Store). Release the
+        // Store before inspecting approval locks used by the live harness.
+        let agents = state.agents.lock().map_err(|error| error.to_string())?;
         let store = state.store.lock().map_err(|error| error.to_string())?;
         receipts::authorize(&store, client.id(), "read", None, false)?;
         let task = store.session(task_id)?;
         receipts::authorize(&store, client.id(), "read", Some(&task.project_id), false)?;
-        Ok(
-            json!({"taskId":task.id,"projectId":task.project_id,"title":task.title,"status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at}),
-        )
+        let owned: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_mcp_tasks WHERE session_id=?1 AND client_id=?2)",
+            rusqlite::params![task_id, client.id()],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        let stop_requested: bool = store.db.query_row(
+            "SELECT stop_requested FROM sessions WHERE id=?1", [task_id], |row| row.get(0)
+        ).map_err(|error| error.to_string())?;
+        let mut execution_ids = vec![task.id.clone()];
+        if owned {
+            let mut statement = store.db.prepare(
+                "WITH RECURSIVE descendants(id) AS (
+                   SELECT ?1 UNION SELECT w.session_id FROM architect_workers w JOIN descendants d ON w.parent_session_id=d.id
+                 ) SELECT id FROM descendants WHERE id<>?1"
+            ).map_err(|error| error.to_string())?;
+            let workers = statement.query_map([task_id], |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?
+                .collect::<std::result::Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+            execution_ids.extend(workers);
+        }
+        drop(store);
+        let mut pending = Vec::new();
+        let mut live = false;
+        for id in execution_ids {
+            if let Some(agent) = agents.get(&id) {
+                live = true;
+                if owned && agent.waiting_for_input() {
+                    pending.push(json!({"sessionId":id,"state":"waiting_for_input"}));
+                } else if owned && agent.has_pending_approvals() {
+                    pending.push(json!({"sessionId":id,"state":"approval_required"}));
+                }
+            }
+        }
+        let execution_state = if stop_requested && (live || matches!(task.status.as_str(), "running" | "waiting")) {
+            "cancelling"
+        } else if pending.iter().any(|item| item["state"] == "waiting_for_input") {
+            "waiting_for_input"
+        } else if !pending.is_empty() {
+            "approval_required"
+        } else if live {
+            "running"
+        } else if task.task_stage == "completed" {
+            "completed"
+        } else if task.task_stage == "pending" && task.status == "idle" {
+            "pending"
+        } else if task.task_stage == "review" && task.status == "idle" {
+            "turn_completed"
+        } else {
+            task.status.as_str()
+        };
+        Ok(json!({"taskId":task.id,"projectId":task.project_id,"title":task.title,
+            "status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at,
+            "executionState":execution_state,"pendingDecisions":pending,"resultsAvailableToClient":owned}))
     }
 
     async fn task_settings(

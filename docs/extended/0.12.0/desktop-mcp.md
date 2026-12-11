@@ -11,7 +11,7 @@ This branch recovers the Windows desktop candidate on top of Extended developmen
 
 ## Current scope
 
-The typed contract covers project listing/registration and creation, task listing, creation, configuration, status, submission and cancellation. Tool-specific authorization and native approval still apply. The old host fingerprint is retained only as transport provenance and test coverage. There is deliberately no automatic enrollment, grant promotion or direct arbitrary shell tool.
+The typed contract covers project listing/registration and creation, task listing, creation, configuration, status, submission and cancellation. The `get_task_results` operation reads ordered, bounded assistant previews only for the requesting client's own tasks. It reports truncation and a durable message-ID cursor; it does not expose user prompts or tool logs. Status reports native pending decisions without approving them. Project and task creation notify the main window to refresh its lists. Tool-specific authorization and native approval still apply. The old host fingerprint is retained only as transport provenance and test coverage. There is deliberately no automatic enrollment, grant promotion or direct arbitrary shell tool.
 
 ## Pairing in Windows Settings
 

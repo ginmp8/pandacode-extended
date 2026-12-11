@@ -246,7 +246,8 @@ fn tool_catalog() -> Vec<Value> {
         ("list_harnesses", "Discover local installed harness types without exposing executable paths", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("list_models", "Discover a harness's advertised model IDs and reasoning efforts; no inference", json!({"type":"object","properties":{"provider":{"type":"string","enum":task_contract::PROVIDERS},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["provider"],"additionalProperties":false})),
         ("list_council_reviewers", "Discover native Council reviewer eligibility for a task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":16}},"required":["task_id"],"additionalProperties":false})),
-        ("list_projects", "List all registered projects available to this client", json!({"type":"object","properties":{},"additionalProperties":false})),
+        ("get_capability_inventory", "Read the versioned public action permission matrix and explicit unsupported workflow operations; pairing is required, but an owner grant is not", json!({"type":"object","properties":{},"additionalProperties":false})),
+        ("list_projects", "Page registered projects available to this client using the durable project ID cursor", json!({"type":"object","properties":{"cursor":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false})),
         ("create_project", "Create and register a new project folder under an existing local directory", json!({"type":"object","properties":{"parent_path":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":80},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["parent_path","name","idempotency_key"],"additionalProperties":false})),
         ("register_project", "Register an existing local project folder without moving it", json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["path","idempotency_key"],"additionalProperties":false})),
         ("list_project_branches", "Page native local branches in an authorized registered project; the native catalog is capped at 200 branches", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":200},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["project_id"],"additionalProperties":false})),
@@ -271,6 +272,47 @@ fn tool_catalog() -> Vec<Value> {
         .collect();
     tools.extend(task_contract::tool_catalog());
     tools
+}
+
+/// Describes the required authority, not the current client's grants or runtime proof.
+/// Keep this exhaustive against the public tool catalog in the contract test.
+pub(super) fn capability_inventory() -> Value {
+    let actions = tool_catalog().into_iter().map(|tool| {
+        let name = tool["name"].as_str().expect("catalog tool name");
+        let (grants, scope, conditional) = match name {
+            "get_capability_inventory" => (vec![], "public_paired", ""),
+            "list_harnesses" | "list_models" | "list_projects" => (vec!["read"], "granted_projects", ""),
+            "create_project" | "register_project" => (vec!["manageProjects"], "all_projects", ""),
+            "list_project_branches" | "list_project_worktrees" | "list_tasks" |
+            "get_task_status" => (vec!["read"], "granted_project", ""),
+            "get_task_settings" => (vec!["read"], "granted_project", "teams to inspect Team/Council settings"),
+            "list_council_reviewers" => (vec!["read", "configureTasks", "teams"], "owned_task", "fullAccess when configuring a full-mode task"),
+            "create_task" => (vec!["createTasks"], "granted_project", "fullAccess for full mode"),
+            "configure_task" => (vec!["configureTasks"], "owned_task", "teams for Team/Council; fullAccess for full mode"),
+            "submit_turn" => (vec!["submitTurns"], "owned_task", "teams for Team; fullAccess for full mode; settled local task only"),
+            "cancel_task" => (vec!["cancelTasks"], "owned_task", "running or waiting task"),
+            "add_task_worker" => (vec!["submitTurns", "teams"], "owned_task", "fullAccess for full mode; active Team generation"),
+            "cancel_task_worker" => (vec!["cancelTasks", "teams"], "owned_task", "active Team generation"),
+            "get_task_results" | "list_task_workers" | "get_task_executions" |
+            "get_task_workspace" | "get_task_tests" | "get_task_changes" =>
+                (vec!["read"], "owned_task", ""),
+            _ => (vec![], "unclassified", ""),
+        };
+        json!({"tool":name,"state":"implemented","requiredGrants":grants,
+            "scope":scope,"conditional":conditional})
+    }).collect::<Vec<_>>();
+    json!({"inventoryVersion":1,"transport":"windows_desktop_stdio",
+        "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
+        "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
+        "actions":actions,
+        "unsupported":[
+            {"operation":"steer_running_turn","state":"not_exposed","nextAction":"Use native desktop steering; submit_turn only accepts settled tasks."},
+            {"operation":"commit_task","state":"not_exposed","nextAction":"Use the native checkout commit workflow."},
+            {"operation":"push_task","state":"not_exposed","nextAction":"Use the native authorized branch publication workflow."},
+            {"operation":"create_draft_pr","state":"not_exposed","nextAction":"Use a separately authorized draft pull request workflow."},
+            {"operation":"document_or_folder_attachments","state":"not_exposed","nextAction":"Only bounded inline images are supported by submit_turn."},
+            {"operation":"external_rook_connection","state":"external_setup_required","nextAction":"Verify the authorized external client path to the running Windows desktop."}
+        ]})
 }
 
 fn tool_schema(name: &str) -> Option<Value> {
@@ -417,6 +459,7 @@ mod tests {
                 "list_harnesses",
                 "list_models",
                 "list_council_reviewers",
+                "get_capability_inventory",
                 "list_projects",
                 "create_project",
                 "register_project",
@@ -442,6 +485,26 @@ mod tests {
         assert!(tools
             .iter()
             .all(|tool| tool["inputSchema"]["additionalProperties"] == false));
+    }
+
+    #[test]
+    fn capability_inventory_covers_every_public_tool_and_keeps_publication_explicit() {
+        let inventory = capability_inventory();
+        let actions = inventory["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), tool_catalog().len());
+        for tool in tool_catalog() {
+            let action = actions.iter().find(|action| action["tool"] == tool["name"]).unwrap();
+            assert_ne!(action["scope"], "unclassified");
+            if action["tool"] != "get_capability_inventory" {
+                assert!(!action["requiredGrants"].as_array().unwrap().is_empty());
+            }
+        }
+        assert!(inventory["unsupported"].as_array().unwrap().iter().any(|item|
+            item["operation"] == "push_task" && item["state"] == "not_exposed"));
+        assert!(validate_arguments("get_capability_inventory", &json!({})).is_ok());
+        assert!(validate_arguments("get_capability_inventory", &json!({"client_id":"other"})).is_err());
+        assert!(validate_arguments("list_projects", &json!({"cursor":"project","limit":20})).is_ok());
+        assert!(validate_arguments("list_projects", &json!({"limit":21})).is_err());
     }
 
     #[tokio::test]

@@ -3,8 +3,6 @@ use super::{receipts, AdmissionGate};
 use super::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure};
 use super::grant_scope::{self, OwnerProjectScope};
 use crate::{AppState, Result};
-#[cfg(target_os = "windows")]
-use rusqlite::OptionalExtension;
 use serde::Serialize;
 #[cfg(target_os = "windows")]
 use serde_json::json;
@@ -626,6 +624,7 @@ impl DesktopExecutor {
             receipts::require_active_pairing(&store, client.id())?;
         }
         match name {
+            "get_capability_inventory" => Ok(super::protocol::capability_inventory()),
             "list_harnesses" | "list_models" | "list_council_reviewers" => {
                 {
                     let state = self.app.state::<AppState>();
@@ -670,8 +669,9 @@ impl DesktopExecutor {
                 let state = self.app.state::<AppState>();
                 let store = state.store.lock().map_err(|error| error.to_string())?;
                 receipts::authorize(&store, client.id(), "read", None, false)?;
-                let projects = receipts::projects_for_client(&store, client.id())?.into_iter().map(|project| json!({"projectId":project.id,"name":project.name})).collect::<Vec<_>>();
-                Ok(json!({"projects":projects}))
+                let projects = receipts::projects_for_client(&store, client.id())?
+                    .into_iter().map(|project| (project.id, project.name)).collect();
+                super::task_observation::projects_page(projects, args)
             }
             "create_project" => self.create_project(client, args),
             "register_project" => self.register_project(client, args),
@@ -840,21 +840,23 @@ impl DesktopExecutor {
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .unwrap_or(50)
-            .min(100) as u32;
+            .unwrap_or(20)
+            .min(20) as u32;
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
         receipts::authorize(&store, client.id(), "read", Some(project_id), false)?;
         let mut statement = store.db.prepare("SELECT id,title,status,task_stage,updated_at FROM sessions WHERE project_id=?1 AND archived=0 AND draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY updated_at DESC,id DESC LIMIT ?2 OFFSET ?3")
             .map_err(|error| error.to_string())?;
         let rows = statement.query_map(rusqlite::params![project_id, limit as i64 + 1, offset as i64], |row| {
-            Ok(json!({"taskId":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"status":row.get::<_,String>(2)?,"stage":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?}))
+            let title: String = row.get(1)?;
+            let preview = super::protocol::redacted_text(&title, 256);
+            Ok(json!({"taskId":row.get::<_,String>(0)?,"title":preview,"titlePreview":preview!=title,"status":row.get::<_,String>(2)?,"stage":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?}))
         }).map_err(|error| error.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|error| error.to_string())?;
         let mut items = rows;
         let has_more = items.len() > limit as usize;
         items.truncate(limit as usize);
         let next_cursor = has_more.then(|| (offset + limit).to_string());
-        Ok(json!({"items":items,"nextCursor":next_cursor}))
+        Ok(json!({"items":items,"nextCursor":next_cursor,"pageLimit":limit}))
     }
 
     fn create_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {

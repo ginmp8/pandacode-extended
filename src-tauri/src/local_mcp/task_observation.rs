@@ -19,6 +19,26 @@ pub(super) fn owned_project(db: &Connection, client_id: &str, task_id: &str) -> 
     Ok(project)
 }
 
+/// Apply a stable, bounded project page after native client-scope filtering.
+/// IDs, unlike display names or offsets, remain stable when another project is added.
+pub(super) fn projects_page(mut projects: Vec<(String, String)>, args: &Value) -> Result<Value, String> {
+    let after = args["cursor"].as_str().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+    if !(1..=20).contains(&limit) || after.len()>128 || after.contains('\0') {
+        return Err("invalid_arguments: invalid project page.".into());
+    }
+    projects.sort_by(|a,b|a.0.cmp(&b.0));
+    let rows = projects.into_iter().filter(|(id,_)| id.as_str()>after)
+        .take(limit+1).collect::<Vec<_>>();
+    let has_more = rows.len()>limit;
+    let next = if has_more { rows.get(limit-1).map(|row|row.0.clone()) } else { None };
+    let projects = rows.into_iter().take(limit).map(|(id,name)| {
+        let preview = super::protocol::redacted_text(&name,256);
+        json!({"projectId":id,"name":preview,"namePreview":preview!=name})
+    }).collect::<Vec<_>>();
+    Ok(json!({"projects":projects,"hasMore":has_more,"nextCursor":next}))
+}
+
 /// List persisted associations, not arbitrary Git worktrees or raw paths.
 pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> Result<Value, String> {
     let project = args["project_id"].as_str().ok_or("invalid_arguments: project_id required.")?;
@@ -237,6 +257,24 @@ pub(super) fn workspace_page(status: crate::workspace::GitStatus, task_id: &str,
 mod tests {
     use super::*;
     use crate::storage::Store;
+
+    #[test]
+    fn project_pages_are_bounded_and_stable_after_insertions() {
+        let mut projects = vec![("c".to_string(),"last".to_string()),("a".to_string(),"first".to_string()),
+            ("b".to_string(),"x".repeat(10000))];
+        let first = projects_page(projects.clone(),&json!({"limit":2})).unwrap();
+        assert_eq!(first["projects"][0]["projectId"],"a");
+        assert_eq!(first["projects"][1]["projectId"],"b");
+        assert_eq!(first["projects"][1]["namePreview"],true);
+        assert_eq!(first["nextCursor"],"b");
+        projects.push(("aa".into(),"inserted before cursor".into()));
+        projects.push(("d".into(),"new after cursor".into()));
+        let next = projects_page(projects,&json!({"limit":2,"cursor":first["nextCursor"]})).unwrap();
+        assert_eq!(next["projects"][0]["projectId"],"c");
+        assert_eq!(next["projects"][1]["projectId"],"d");
+        assert_eq!(next["nextCursor"],Value::Null);
+        assert!(projects_page(vec![],&json!({"limit":21})).is_err());
+    }
 
     #[test]
     fn worktree_associations_are_owned_scoped_and_paged() {

@@ -586,7 +586,8 @@ test(`Council inspector rejects cross-task and malformed finding claims without 
   await expect(view).toContainText('Own earlier-cycle finding');
   await expect(view.getByRole('alert')).toHaveCount(0);
 
-  const foreignChild = { ...clean, reservedChildren: [{ botId: 'Private child bot',
+  // This case isolates child ownership, so use a mode that actually permits children.
+  const foreignChild = { ...clean, mode: 'm4', reservedChildren: [{ botId: 'Private child bot',
     rootCycleId: 'another-task:1000', childSessionId: 'foreign-child',
     requiredLeafReviewers: 2, status: 'reviewing' }, { botId: 'Own child bot',
     rootCycleId: 'session-1:1000', childSessionId: 'own-child',

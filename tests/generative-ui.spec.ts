@@ -529,3 +529,36 @@ test('markdownHtml PURIFY strips dangerous SVG and embed tags while keeping KaTe
   expect(result.found).toEqual([]);
   expect(result.text).toContain('Safe text');
 });
+
+test('rich HTML and SVG links share a normalized navigation contract', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { richMarkdown } = await import('/src/rich-markdown.ts');
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+      + '<a class="relative" href="/local"><text>Relative</text></a>'
+      + '<a class="phone" xlink:href="tel:123"><text>Phone</text></a>'
+      + '<a class="allowed" href="https://example.com/docs" xlink:href="tel:999"><text>Docs</text></a>'
+      + '</svg>';
+    const host = document.createElement('div');
+    const fence = String.fromCharCode(96).repeat(3);
+    await richMarkdown(host, [fence + 'html', svg, fence, '', fence + 'svg', svg, fence].join('\n'), {
+      image: async () => { throw new Error('Unexpected image request'); },
+    });
+    return ['html', 'svg'].map(kind => {
+      const block = host.querySelector('.rich-' + kind);
+      const root = block?.shadowRoot ?? block;
+      return ['relative', 'phone', 'allowed'].map(name => {
+        const link = root?.querySelector('.' + name);
+        return {
+          present: Boolean(link),
+          href: link?.getAttribute('href') ?? null,
+          xlink: link?.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? link?.getAttribute('xlink:href') ?? null,
+          target: link?.getAttribute('target') ?? null,
+          rel: link?.getAttribute('rel') ?? null,
+        };
+      });
+    });
+  });
+  const blocked = { present: true, href: null, xlink: null, target: null, rel: null };
+  const allowed = { present: true, href: 'https://example.com/docs', xlink: null, target: '_blank', rel: 'noopener noreferrer' };
+  expect(result).toEqual([[blocked, blocked, allowed], [blocked, blocked, allowed]]);
+});

@@ -142,9 +142,43 @@ export function createPreviewArchitect(host: PreviewHost) {
       if (typeof description !== 'string' || description !== description.trim()
         || new TextEncoder().encode(description).length > 1024 || /\p{Cc}/u.test(description))
         throw new Error('Council criterion descriptions must be trimmed plain text of at most 1024 UTF-8 bytes.');
+      const required = item.required !== false, evidenceRequired = item.evidenceRequired === true;
+      if (evidenceRequired && !required)
+        throw new Error('Council required evidence cannot be assigned to an optional criterion.');
+      const nativeEvidence = item.nativeEvidence;
+      if (nativeEvidence != null) {
+        // Preserve the native check configuration across preview save/reload;
+        // this validates the declaration only, never executes or verifies it.
+        if (!evidenceRequired || typeof nativeEvidence !== 'object' || Array.isArray(nativeEvidence)
+          || Object.keys(nativeEvidence).some(key => !['kind', 'skillId', 'path', 'expectedSha256', 'expectedText'].includes(key)))
+          throw new Error('Invalid native criterion evidence declaration.');
+        const { kind, skillId, path, expectedSha256, expectedText } = nativeEvidence as unknown as Record<string, unknown>;
+        const matches = (expected: string) => item.lens.trim().toLowerCase() === expected.trim().toLowerCase();
+        const validPath = typeof path === 'string' && !!path && new TextEncoder().encode(path).length <= 240
+          && !path.startsWith('/') && !/[\\:\p{Cc}]/u.test(path)
+          && path.split('/').every(part => !!part && part !== '.' && part !== '..');
+        let valid = false;
+        if (kind === 'pinned_input_integrity') {
+          valid = typeof skillId === 'string' && checks.includes(skillId) && path == null
+            && expectedSha256 == null && expectedText == null && matches(`Pinned input integrity: ${skillId}`);
+        } else if (validPath && (skillId === undefined || skillId === '')) {
+          if (kind === 'reviewed_file_sha256')
+            valid = typeof expectedSha256 === 'string' && /^[a-f0-9]{64}$/.test(expectedSha256)
+              && expectedText == null && matches(`File SHA-256: ${path}`);
+          else if (kind === 'reviewed_file_text_contains')
+            valid = typeof expectedText === 'string' && !!expectedText && new TextEncoder().encode(expectedText).length <= 256
+              && !/\p{Cc}/u.test(expectedText.replace(/[\n\t]/g, '')) && expectedSha256 == null && matches(`File contains: ${path}`);
+          else if (kind === 'reviewed_file_json_valid')
+            valid = expectedSha256 == null && expectedText == null && matches(`File valid JSON: ${path}`);
+          else if (kind === 'reviewed_file_toml_valid')
+            valid = typeof path === 'string' && path.endsWith('.toml') && expectedSha256 == null
+              && expectedText == null && matches(`File valid TOML: ${path}`);
+        }
+        if (!valid) throw new Error('Invalid native criterion evidence declaration.');
+      }
       criterionIds.add(item.id); lenses.add(item.lens.trim().toLowerCase());
       return { id: item.id, lens: item.lens, ...(description ? { description } : {}), target: item.target,
-        required: item.required !== false, evidenceRequired: item.evidenceRequired === true };
+        required, evidenceRequired, ...(nativeEvidence != null ? { nativeEvidence: structuredClone(nativeEvidence) } : {}) };
     });
     const required = criteria.filter(item => item.required).length;
     if (criteriaSource !== 'architect' && (!required || required > (selectedCount ? selectedCount + extras : Math.max(2, reviewers))))

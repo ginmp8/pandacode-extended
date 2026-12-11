@@ -571,3 +571,44 @@ test('preview preserves inactive nested escalation preferences and denies unsupp
     assert.throws(() => api.setCouncil('parent', { ...base, strategy, nestedBotReviewers: [{ ...child, childMaxRounds: 1 }] }), /at least two/);
   }
 });
+
+test('preview retains native criterion declarations and rejects unsupported or weakened evidence atomically', t => {
+  const { api, host } = fixture(t);
+  api.configure('parent', config());
+  const base = { target: 9, maxRounds: 3, reviewers: 2, criteriaSource: 'user' };
+  const criterion = { id: 'manifest', target: 9.8, required: true, evidenceRequired: true };
+  const cases = [
+    ['File SHA-256: package.json', { kind: 'reviewed_file_sha256', path: 'package.json', expectedSha256: 'a'.repeat(64) }],
+    ['File contains: policy.txt', { kind: 'reviewed_file_text_contains', path: 'policy.txt', expectedText: 'feature: enabled\n' }],
+    ['File valid JSON: package.json', { kind: 'reviewed_file_json_valid', path: 'package.json', skillId: '' }],
+    ['File valid TOML: Cargo.toml', { kind: 'reviewed_file_toml_valid', path: 'Cargo.toml' }],
+  ];
+  for (const [lens, nativeEvidence] of cases) {
+    const expected = { ...criterion, lens, nativeEvidence };
+    const configured = api.setCouncil('parent', { ...base, criteria: [expected] });
+    assert.deepEqual(configured.config.council.criteria, [expected]);
+    assert.equal(configured.councilStatus.state, 'waiting');
+    assert.deepEqual(createPreviewArchitect(host).get('parent').config.council.criteria, [expected]);
+  }
+  const pinned = { ...criterion, lens: 'Pinned input integrity: audit',
+    nativeEvidence: { kind: 'pinned_input_integrity', skillId: 'audit' } };
+  const selected = { ...base, reviewers: 0, reviewerBotIds: ['alpha', 'beta'], requiredCheckSkillIds: ['audit'] };
+  assert.deepEqual(api.setCouncil('parent', { ...selected, criteria: [pinned] }).config.council.criteria, [pinned]);
+  const previous = api.get('parent').config.council;
+  assert.deepEqual(createPreviewArchitect(host).get('parent').config.council, previous);
+  const [lens, nativeEvidence] = cases[0];
+  for (const invalid of [
+    { ...criterion, lens, nativeEvidence, required: false },
+    { ...criterion, lens, nativeEvidence, evidenceRequired: false },
+    { ...criterion, lens: 'Security', nativeEvidence },
+    { ...criterion, lens, nativeEvidence: { ...nativeEvidence, expectedSha256: 'invalid' } },
+    { ...criterion, lens: 'File valid JSON: ../package.json', nativeEvidence: { kind: 'reviewed_file_json_valid', path: '../package.json' } },
+    { ...criterion, lens: 'Security', nativeEvidence: { kind: 'run_command' } },
+    { ...criterion, lens, nativeEvidence: { ...nativeEvidence, command: 'cargo test' } },
+    pinned,
+  ]) {
+    assert.throws(() => api.setCouncil('parent', { ...base, criteria: [invalid] }), /criterion|evidence/i);
+    assert.deepEqual(api.get('parent').config.council, previous);
+    assert.deepEqual(createPreviewArchitect(host).get('parent').config.council, previous);
+  }
+});

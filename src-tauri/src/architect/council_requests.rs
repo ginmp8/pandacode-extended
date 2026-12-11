@@ -1444,8 +1444,9 @@ fn native_receipt_team_snapshot(store: &Store, session_id: &str) -> Result<Strin
 /// coordinator resume context, never its opaque provider token. Pin the bounded
 /// latest reviewer report and turn boundaries as well: changing report text
 /// without changing its score or team revision must invalidate a host check.
-/// Ordinary bot
-/// ownership and forbidden leaf coordinator state are authority boundaries.
+/// Coordinator history and unexpected native request counts are also admission
+/// boundaries. Pin presence/count only, not the contents of unrelated history.
+/// Ordinary bot ownership and forbidden leaf coordinator state are authority boundaries.
 /// Pin foreign execution markers and incoming/outgoing machine ownership at
 /// every reviewer level, without hashing remote session IDs or cloud payloads.
 fn native_host_review_dependencies_snapshot(
@@ -1468,7 +1469,9 @@ fn native_host_review_dependencies_snapshot(
                         EXISTS(SELECT 1 FROM machine_threads WHERE session_id=s.id OR parent_session_id=s.id),
                         EXISTS(SELECT 1 FROM bot_threads WHERE session_id=s.id),
                         EXISTS(SELECT 1 FROM bot_tasks WHERE session_id=s.id),
-                        EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=s.id)),
+                        EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE session_id=s.id),
+                        EXISTS(SELECT 1 FROM messages WHERE session_id=s.id),
+                        (SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=s.id)),
              json_array(owner.parent_session_id,owner.worker_id),
              (SELECT json_group_array(entry) FROM (
                  SELECT json_array(w.worker_id,w.session_id,l.id,l.project_id,l.worktree_path,l.worktree_branch,
@@ -2265,6 +2268,10 @@ mod native_snapshot_tests {
                 ("UPDATE sessions SET resume_id='unexpected-context' WHERE id=?1", leaf.id.as_str()),
                 ("INSERT INTO messages(session_id,role,content,created_at)
                   VALUES(?1,'assistant','Foreign prior report',1)", leaf.id.as_str()),
+                ("INSERT INTO messages(session_id,role,content,created_at)
+                  VALUES(?1,'handoff','Unrelated coordinator history',1)", child.id.as_str()),
+                ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                  VALUES(?1,'foreign-coordinator-request','task','{}',?1)", child.id.as_str()),
                 ("DELETE FROM architect_workers WHERE session_id=?1", leaf.id.as_str()),
                 ("UPDATE architect_requests SET content='changed' WHERE parent_session_id=?1 AND key='leaf-authority'", child.id.as_str()),
                 ("INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
@@ -2304,6 +2311,14 @@ mod native_snapshot_tests {
             ).unwrap();
             store.db.execute(
                 "INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&foreign.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'handoff','Unrelated history',1)",
+                [&foreign.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,'unrelated-request','task','{}',?1)", [&foreign.id],
             ).unwrap();
             assert_eq!(matches(&observation), ReviewState::MatchesCurrentReviewState);
             store.db.execute_batch("SAVEPOINT composite_drift").unwrap();

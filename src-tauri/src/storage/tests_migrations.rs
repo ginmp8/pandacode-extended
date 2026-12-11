@@ -1339,3 +1339,66 @@ fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
         require_reconciled_superagent_lineage(&db).unwrap();
     }
 }
+
+#[test]
+fn an_official_v70_shaped_profile_reopens_without_discarding_superagent_history() {
+    let dir = std::env::temp_dir().join(format!("pandacode-v70-reconciliation-{}", id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("profile.db");
+    let project_id;
+    let task_id;
+    {
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&dir).unwrap();
+        let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        project_id = project.id;
+        task_id = task.id;
+        store.db.execute(
+            "INSERT INTO sa_orchestrations(id,name,coordinator_bot_id,worker_bot_id,
+               project_id,enabled,policy_revision,created_at,updated_at)
+             VALUES('reconciliation-team','Preserved Team','coordinator','worker',?1,0,1,1,1)",
+            [&project_id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,
+               project_id,worker_bot_id,policy_revision,state,revision,created_at,updated_at)
+             VALUES('reconciliation-ticket','reconciliation-team','reconciliation-request',
+               'Preserve native history','local-user','manual',?1,'worker',1,'completed',1,1,1)",
+            [&project_id],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES('reconciliation-ticket','fixture','historical receipt',1)",
+            [],
+        ).unwrap();
+        // Exercise the official schema lineage rather than the already-stamped
+        // reconciled profile. This is a shaped fixture, not an old executable.
+        store.db.execute_batch(
+            "DROP TABLE IF EXISTS pandacode_reconciled_schema; PRAGMA user_version=70;"
+        ).unwrap();
+    }
+    for _ in 0..2 {
+        let store = Store::open(&path).expect("known v70 profile must reopen");
+        assert_eq!(
+            store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(store.session(&task_id).unwrap().project_id, project_id);
+        assert_eq!(
+            store.db.query_row(
+                "SELECT detail FROM sa_audit WHERE ticket_id='reconciliation-ticket' AND kind='fixture'",
+                [], |r| r.get::<_, String>(0)
+            ).unwrap(),
+            "historical receipt"
+        );
+        assert_eq!(
+            store.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(),
+            "ok"
+        );
+        let violations: i64 = store.db.query_row(
+            "SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(violations, 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

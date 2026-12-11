@@ -188,6 +188,7 @@ mod helpers;
 mod messages;
 pub(crate) mod model_audit;
 mod schema_v38;
+mod superagent_schema;
 mod sessions;
 mod sql;
 mod subagents;
@@ -214,14 +215,15 @@ pub(crate) use schema_v38::{
 /// Version 47 adds inert native reviewed-plan and reservation storage.
 /// Version 48 adds Council terminal receipts.
 /// Version 49 adds Shared Channel Council opt-in markers.
-pub const SCHEMA_VERSION: i64 = 49;
+/// Version 71 reconciles official SuperAgent v70 with upstream storage and #163 Council.
+pub const SCHEMA_VERSION: i64 = 71;
 
 // The legacy and unified SuperAgent histories reused migration versions.
 // Earlier write/effect grants and extended receipt fields are incompatible too,
 // even before the unified Team snapshots and Council request tables exist.
 // Partial or colliding markers are ambiguous and must fail closed as well.
-fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
-    let unified: bool = db
+fn contains_unified_superagent_markers(db: &Connection) -> Result<bool> {
+    db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN
                ('sa_team_versions','sa_team_version_members','sa_council_requests',
@@ -241,9 +243,12 @@ fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
             [],
             |row| row.get(0),
         )
-        .map_err(|error| error.to_string())?;
-    if unified {
-        return Err("This profile uses the unified SuperAgent schema. Use its matching PandaCode build until the schema reconciliation is available.".into());
+        .map_err(|error| error.to_string())
+}
+
+fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
+    if superagent_schema::classify(db)? == superagent_schema::Lineage::Official {
+        return Err(superagent_schema::INCOMPATIBLE.into());
     }
     Ok(())
 }
@@ -402,8 +407,8 @@ impl Store {
 
     fn open_with_before_recovery(path: &Path, before_recovery: impl FnOnce()) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
-        // Reject known incompatible profiles before setting the persistent journal mode.
-        require_reconciled_superagent_lineage(&db)?;
+        // Known official profiles may migrate; ambiguous profiles still fail before WAL.
+        superagent_schema::classify(&db)?;
         schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         // Room for every `prepare_cached` statement (about 220 call sites). The WAL keeps
         // SQLite's default 1000-page autocheckpoint, so no single commit under the Store lock
@@ -422,7 +427,14 @@ impl Store {
         };
         repair_v38_objects(&mut db, opened_version)?;
         before_recovery();
+        // Native recovery and effect dispatch use the same cross-process fence.
+        let _recovery_fence = if path == Path::new(":memory:") || crate::headless::active() {
+            None
+        } else {
+            Some(crate::superagent::effects::lock_dispatch(path)?)
+        };
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
+        drop(_recovery_fence);
         let store = Self {
             db,
             path: path.to_path_buf(),
@@ -456,8 +468,8 @@ impl Store {
         with_migration_pragmas(db, true, || {
             let migration = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            // Re-check the same schema under the writer lock before migration DDL.
-            require_reconciled_superagent_lineage(&migration)?;
+            // Re-check lineage under the same writer lock as migration DDL.
+            let official = superagent_schema::classify(&migration)? == superagent_schema::Lineage::Official;
             // Another app instance may have migrated while this one waited.
             let version: i64 = migration
                 .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -809,7 +821,7 @@ impl Store {
             }
             // A second opener can observe v45 after acquiring the migration lock.
             // Never replay this one-time backfill on the already-reconciled schema.
-            if version < 45 {
+            if version < 45 || official {
                 // Extended v38-v44 used these version numbers for SuperAgent,
                 // not schedule provenance. Stock v37 and v38 databases already have
                 // trustworthy per-schedule marks when the column exists; preserve those values.
@@ -884,7 +896,7 @@ impl Store {
                 migration.execute_batch("PRAGMA user_version=43;")
                     .map_err(|e| e.to_string())?;
             }
-            if version < 44 {
+            if version < 44 || official {
                 // Bind task-client replay to the exact assignment created by
                 // original admission. Legacy successful admissions can be
                 // recovered from their immutable admission audit and matching
@@ -934,26 +946,27 @@ impl Store {
                        BEGIN
                          SELECT RAISE(ABORT,'SuperAgent original admission assignment is immutable');
                        END;
-                     PRAGMA user_version=44;",
+                     ",
                 ).map_err(|e| e.to_string())?;
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
-                if version < 45 {
+                if version < 45 || official {
                     upgrade_v38(&migration)?;
-                    migration.execute_batch("PRAGMA user_version=45;").map_err(|e| e.to_string())?;
                 }
-                if version < 46 {
-                    migration.execute_batch(crate::superagent::continuation::SCHEMA).map_err(|e| e.to_string())?;
-                    migration.execute_batch("PRAGMA user_version=46;").map_err(|e| e.to_string())?;
-                }
-                migration.execute_batch(crate::superagent::plan_reservation::SCHEMA).map_err(|e| e.to_string())?;
+                migration.execute_batch(superagent_schema::LEGACY_CONTINUATION_SCHEMA)
+                    .map_err(|e| e.to_string())?;
+                migration.execute_batch(superagent_schema::LEGACY_PLAN_RESERVATION_SCHEMA)
+                    .map_err(|e| e.to_string())?;
+                let official_version = if official { version } else { version.min(43) };
+                superagent_schema::upgrade_official(&migration, official_version)?;
+                // The #163 Council schema and historical terminal receipts remain authoritative.
                 migration.execute_batch(crate::bots::shared_channels::COUNCIL_TERMINAL_SCHEMA)
                     .map_err(|e| e.to_string())?;
-                migration.execute_batch("PRAGMA user_version=48;").map_err(|e| e.to_string())?;
                 crate::bots::upgrade_council_required(&migration)?;
                 crate::bots::backfill_council_required_from_terminal_receipts(&migration)?;
-                migration.execute_batch("PRAGMA user_version=49;").map_err(|e| e.to_string())?;
+                superagent_schema::stamp(&migration)?;
+                migration.execute_batch("PRAGMA user_version=71;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

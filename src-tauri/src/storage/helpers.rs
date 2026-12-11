@@ -142,6 +142,13 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
         reconcile_team_meta(&recovery)?;
         settle_restarting_sessions(&recovery, TOOL_NOTICE).map_err(|e| e.to_string())?;
     }
+    if !crate::headless::active() {
+        tracked("SuperAgent test recovery", &|db| {
+            crate::superagent::scheduler::test_runner::recover_interrupted(db)?;
+            crate::superagent::scheduler::test_runner::recover_interrupted_native_tests(db)?;
+            Ok(())
+        })?;
+    }
     tracked("legacy prompt cutoff", &|db| Store::record_legacy_prompt_cutoff(db, trackers_usable))?;
     tracked("unfinished tools", &|db| {
         settle_unfinished_tools(db, None, TOOL_NOTICE, trackers_usable)
@@ -165,6 +172,7 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     if !crate::headless::active() {
         tracked("SuperAgent recovery", &|db| {
             db.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
+            db.execute_batch(crate::superagent::write_grants::RECOVER).map_err(|e| e.to_string())?;
             db.execute_batch(crate::superagent::effects::RECOVER).map_err(|e| e.to_string())?;
             Ok(())
         })?;

@@ -201,6 +201,7 @@ pub(super) fn replay_matches(db:&rusqlite::Connection,team:&str,key:&str,
 
 /// Parameters already confirmed by the local-user consent. Keep the complete
 /// native test grant together so callers cannot accidentally permute scope.
+#[derive(Clone, Copy)]
 pub(in crate::superagent) struct TestGrant<'a> {
     pub team_version:i64,
     pub policy_revision:i64,
@@ -212,12 +213,18 @@ pub(in crate::superagent) struct TestGrant<'a> {
 
 /// Called only from trusted main-window admission AFTER the one-time dialog.
 pub(in crate::superagent) fn issue(store:&Store,id:&str,grant:TestGrant<'_>)->Result<()> {
+    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    stage_issue(&tx,id,grant)?;
+    tx.commit().map_err(|e|e.to_string())
+}
+
+// The caller owns the transaction; do not commit a partial Demand here.
+pub(super) fn stage_issue(tx:&rusqlite::Connection,id:&str,grant:TestGrant<'_>)->Result<()> {
     let TestGrant{
         team_version,policy_revision:policy,project_id:project,
         checkout_root:checkout,command,manifest_sha256:hash,
     }=grant;
     let now=storage::now();
-    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     let n=tx.execute(
         "INSERT INTO sa_demand_test_grants
          (ticket_id,team_version,policy_revision,project_id,checkout_root,
@@ -245,7 +252,7 @@ pub(in crate::superagent) fn issue(store:&Store,id:&str,grant:TestGrant<'_>)->Re
          VALUES(?1,'demand_test_authorized',?2,?3)",
         params![id,format!("Exact approved test command: {command}"),now],
     ).map_err(|e|e.to_string())?;
-    tx.commit().map_err(|e|e.to_string())
+    Ok(())
 }
 
 /// A finished native Worker turn is not executed test evidence. Full Access

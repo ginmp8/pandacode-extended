@@ -284,6 +284,67 @@ fn manual_demand_mandate_current(
 }
 
 
+// Only the native main-window command constructs a new confirmed scope. The
+// shared reservation consumes it under the original desktop epoch, together
+// with the Ticket, assignment, mandate, scopes and planning intent.
+type ManualFileConsent<'a> = (i64, i64, &'a str, &'a str, &'a [String]);
+
+#[derive(Default)]
+pub(super) struct ManualDemandConsent<'a> {
+    files: Option<ManualFileConsent<'a>>,
+    test: Option<test_runner::TestGrant<'a>>,
+    pub(super) replay_only: bool,
+    capabilities: std::cell::Cell<Option<String>>,
+}
+
+impl ManualDemandConsent<'_> {
+    pub(super) fn replay_matches(&self, db:&rusqlite::Connection,
+        team:&str, objective:&str, request_key:&str) -> Result<bool> {
+        let files = replayed_demand_scope_confirmed(db,team,objective,request_key,self.files)?;
+        let tests = test_runner::replay_matches(db,team,request_key,self.test.map(|grant|
+            (grant.team_version,grant.policy_revision,grant.project_id,
+             grant.checkout_root,grant.command,grant.manifest_sha256)))?;
+        Ok(files && tests)
+    }
+
+    pub(super) fn stage(&self, store:&Store, tx:&rusqlite::Transaction<'_>,
+        ticket_id:&str) -> Result<()> {
+        if self.replay_only {
+            return Err("The previously admitted Demand disappeared; fresh consent is required.".into());
+        }
+        if let Some((version,policy,project,checkout,paths)) = self.files {
+            if !crate::workspace::scoped_writes_supported() {
+                return Err("policy_unsupported: initial Demand writes are not supported on this platform.".into());
+            }
+            let snapshot = ticket_team_snapshot(store,ticket_id)?;
+            let mut eligible = false;
+            for worker_id in &snapshot.worker_bot_ids {
+                let worker = bots::get(store,worker_id)?;
+                if worker.provider=="codex" && !worker.paused && worker.project_id==project {
+                    eligible = true;
+                }
+            }
+            if !eligible {
+                return Err("No eligible native Codex Worker can use this confirmed file scope.".into());
+            }
+            stage_initial_demand_write_scope(store,tx,ticket_id,paths,version,policy,project,Some(checkout))?;
+        }
+        if let Some(grant) = self.test {
+            let current = std::fs::canonicalize(store.workspace_root(grant.project_id,None)?)
+                .map_err(|_|"The authorized test checkout changed.")?;
+            if current.to_string_lossy()!=grant.checkout_root ||
+                test_runner::manifest_hash(&current,grant.command)?!=grant.manifest_sha256 {
+                return Err("Initial test scope changed before Coordinator dispatch.".into());
+            }
+            test_runner::stage_issue(tx,ticket_id,grant)?;
+        }
+        // Prepare the sanitized prompt before commit. A failed capability read
+        // rolls back every row; an idempotent replay never repeats discovery.
+        self.capabilities.set(Some(coordinator_worker_capabilities(store,ticket_id)?));
+        Ok(())
+    }
+}
+
 /// Bind an explicit local confirmation to the already issued read-only
 /// Coordinator Ticket. No model callback or imported Team can call this path.
 /// Failure is fail-closed: the caller must not deliver the Coordinator turn.
@@ -291,6 +352,18 @@ pub(in crate::superagent) fn issue_initial_demand_write_scope(
     store:&Store,ticket_id:&str,allowed_paths:&[String],
     expected_team_version:i64,expected_policy_revision:i64,
     expected_project_id:&str,
+)->Result<()> {
+    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    stage_initial_demand_write_scope(store,&tx,ticket_id,allowed_paths,
+        expected_team_version,expected_policy_revision,expected_project_id,None)?;
+    tx.commit().map_err(|e|e.to_string())
+}
+
+#[expect(clippy::too_many_arguments, reason = "Keep the original scope, checkout and native admission transaction explicit.")]
+fn stage_initial_demand_write_scope(
+    store:&Store,tx:&rusqlite::Connection,ticket_id:&str,allowed_paths:&[String],
+    expected_team_version:i64,expected_policy_revision:i64,
+    expected_project_id:&str,expected_checkout:Option<&str>,
 )->Result<()> {
     let snapshot=ticket_team_snapshot(store,ticket_id)?;
     if snapshot.team_version!=expected_team_version ||
@@ -301,9 +374,11 @@ pub(in crate::superagent) fn issue_initial_demand_write_scope(
     let root=store.workspace_root(expected_project_id,None)?;
     super::write_grants::validate_paths_in_root(&root,allowed_paths)?;
     let root_text=root.to_string_lossy().to_string();
+    if expected_checkout.is_some_and(|checkout| checkout != root_text.as_str()) {
+        return Err("The authorized Demand file checkout changed.".into());
+    }
     let encoded=serde_json::to_string(allowed_paths).map_err(|e|e.to_string())?;
     let now=storage::now();
-    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     let inserted=tx.execute(
         "INSERT INTO sa_demand_write_scopes(ticket_id,team_version,policy_revision,
             project_id,checkout_root,allowed_paths,authorized_at)
@@ -328,7 +403,7 @@ pub(in crate::superagent) fn issue_initial_demand_write_scope(
         params![ticket_id,format!("{} exact local-user-approved files; future WorkItems remain separate grants",
             allowed_paths.len()),now],
     ).map_err(|e|e.to_string())?;
-    tx.commit().map_err(|e|e.to_string())
+    Ok(())
 }
 
 /// Inherit confirmed scope only as an immutable, item-specific permission
@@ -699,7 +774,8 @@ pub async fn superagent_start_demand(
         if !codex_worker {
             return Err("policy_unsupported: no eligible native Codex Worker can use this exact file scope.".into());
         }
-        Some((config.team_version,config.policy_revision,config.project_id.clone()))
+        Some((config.team_version,config.policy_revision,config.project_id.clone(),
+            checkout.to_string_lossy().into_owned()))
     };
     // A native test process is explicitly selected before Coordinator dispatch,
     // separately from the immutable exact-file grant for Workers.
@@ -717,31 +793,30 @@ pub async fn superagent_start_demand(
     // Full Access is a native Worker permission. Tests may run using the
     // selected bot's ordinary tools; a separate test-command grant is not
     // required to authorize the Team or start a Demand.
+    let mut consent = ManualDemandConsent {
+        files: initial.as_ref().map(|(v,r,p,checkout)|
+            (*v,*r,p.as_str(),checkout.as_str(),paths.as_slice())),
+        test: test_initial.as_ref().map(|(v,p,project,root,hash)| test_runner::TestGrant {
+            team_version:*v,policy_revision:*p,project_id:project,checkout_root:root,
+            command:test.as_deref().unwrap_or(""),manifest_sha256:hash,
+        }),
+        ..ManualDemandConsent::default()
+    };
     let prior_consent={
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        let checkout=initial.as_ref().map(|(_,_,project)|
-            store.workspace_root(project,None).map(|root|root.to_string_lossy().into_owned())
-        ).transpose()?;
-        let files=replayed_demand_scope_confirmed(
-            &store.db,&orchestration_id,&objective,&request_key,
-            initial.as_ref().map(|(v,r,p)|(
-                *v,*r,p.as_str(),checkout.as_deref().unwrap_or(""),paths.as_slice(),
-            )),
-        )?;
-        let tests=test_runner::replay_matches(&store.db,&orchestration_id,
-            &request_key,test_initial.as_ref().map(|(v,p,project,root,hash)|
-                (*v,*p,project.as_str(),root.as_str(),
-                 test.as_deref().unwrap_or(""),hash.as_str())))?;
-        files && tests
+        consent.replay_matches(&store.db,&orchestration_id,&objective,&request_key)?
     };
+    consent.replay_only=prior_consent;
     if (initial.is_some() || test_initial.is_some()) && !prior_consent {
         use tauri_plugin_dialog::{DialogExt,MessageDialogButtons};
         let names=paths.iter().map(|path|format!("  - {path}")).collect::<Vec<_>>().join("\n");
         let tests=test.as_deref().unwrap_or("No native test process");
+        let file_checkout=initial.as_ref().map(|(_,_,_,root)|root.as_str()).unwrap_or("No file grant");
+        let test_checkout=test_initial.as_ref().map(|(_,_,_,root,_)|root.as_str()).unwrap_or("No test grant");
         let dialog=window.dialog()
             .message(format!(
                 "Authorize ONE Demand for exactly the following scoped effects?\n\n\
-                 Team: {orchestration_id}\nFiles:\n{names}\n\nNative test: {tests}\n\n\
+                 Team: {orchestration_id}\nFile checkout: {file_checkout}\nFiles:\n{names}\n\nNative test checkout: {test_checkout}\nNative test: {tests}\n\n\
                  The test command executes declared project code, with a 120-second \
                  deadline and offline package mode. No arbitrary argv, general shell, \
                  MCP, GitHub effects, additional files or Council approvals are granted. \
@@ -768,73 +843,23 @@ pub async fn superagent_start_demand(
             return Err("SuperAgent desktop admission changed before reservation.".into());
         }
         let config=configuration(&store,&orchestration_id)?;
-        if let Some((team_version,policy_revision,project_id))=&initial {
-            if config.team_version!=*team_version ||
-                config.policy_revision!=*policy_revision || config.project_id!=*project_id {
-                return Err("Team changed while the initial Demand confirmation was open.".into());
-            }
-            let checkout=store.workspace_root(&config.project_id,None)?;
-            super::write_grants::validate_paths_in_root(&checkout,&paths)?;
-        }
         let busy=super::active_manual_conflict(&store,&active,
             &config.coordinator_bot_id,&config.project_id)?;
-        let (ticket,launch)=super::admit_desktop(
-            &mut store,&orchestration_id,&objective,&request_key,busy,true,
-            Some(&config.worker_bot_id),epoch,
+        let (ticket,launch)=super::admit_manual_demand_desktop(
+            &mut store,&orchestration_id,&objective,&request_key,busy,
+            &config.worker_bot_id,epoch,&consent,
         )?;
-        if let Some((team_version,policy_revision,project_id))=&initial {
-            if launch {
-                if let Err(error)=issue_initial_demand_write_scope(
-                    &store,&ticket.id,&paths,*team_version,*policy_revision,project_id
-                ) {
-                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence);
-                    return Err(format!(
-                        "Initial file consent was not recorded; Coordinator dispatch denied for {}: {error}",
-                        ticket.id,
-                    ));
-                }
-            } else {
-                let saved:Option<String>=store.db.query_row(
-                    "SELECT allowed_paths FROM sa_demand_write_scopes WHERE ticket_id=?1",
-                    [&ticket.id],|r|r.get(0),
-                ).optional().map_err(|e|e.to_string())?;
-                let exact=serde_json::to_string(&paths).map_err(|e|e.to_string())?;
-                if saved.as_deref()!=Some(exact.as_str()) {
-                    return Err("Demand request-key replay cannot change the initial write scope.".into());
+        let capabilities = if launch {
+            match consent.capabilities.take() {
+                Some(value)=>value,
+                None=>{
+                    let error="Native Demand admission did not prepare its Coordinator context.";
+                    super::fail_launch_for_ticket_locked(&store,&ticket,error,&fence)
+                        .map_err(|settlement|format!("{error} Settlement failed: {settlement}"))?;
+                    return Err(error.into());
                 }
             }
-        }
-        if let Some((version,policy,project,checkout,hash))=&test_initial {
-            if launch {
-                let current=std::fs::canonicalize(store.workspace_root(project,None)?)
-                    .map_err(|_|"The authorized test checkout changed.")?;
-                if current.to_string_lossy()!=checkout.as_str() ||
-                    test_runner::manifest_hash(&current,test.as_deref().unwrap_or(""))?!=*hash {
-                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,"Test checkout or manifest changed.",&fence);
-                    return Err("Initial test scope changed before Coordinator dispatch.".into());
-                }
-                if let Err(error)=test_runner::issue(&store,&ticket.id,
-                    test_runner::TestGrant{
-                        team_version:*version,policy_revision:*policy,
-                        project_id:project,checkout_root:checkout,
-                        command:test.as_deref().unwrap_or(""),
-                        manifest_sha256:hash,
-                    },
-                ) {
-                    let _=super::fail_launch_for_ticket_locked(&store,&ticket,&error,&fence);
-                    return Err(format!("Initial test authorization failed for {}: {error}",ticket.id));
-                }
-            }
-        }
-        if launch {
-            store.db.execute(
-                "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-                 VALUES(?1,'demand_auto_plan_requested',
-                   'Local user authorized bounded read-only Team planning',?2)",
-                params![ticket.id,storage::now()],
-            ).map_err(|error|error.to_string())?;
-        }
-        let capabilities=coordinator_worker_capabilities(&store,&ticket.id)?;
+        } else { String::new() };
         (ticket,launch,config.coordinator_bot_id,config.worker_bot_ids,capabilities)
     };
     if !launch {return Ok(ticket)}
@@ -1216,6 +1241,201 @@ mod tests {
             worker_bot_id:"worker".into(),depends_on:deps.iter().map(|s|s.to_string()).collect(),
             requires_write:false,write_paths:Vec::new()}
     }
+    // Real native Store admission, immutable Team strategy and Coordinator
+    // completion/capture; no provider credentials or live user profile.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn manual_demand_native_admission_captures_one_plan_and_rejects_replays() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "pandacode-manual-demand-{}", storage::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let checkout = scratch.0.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut store = Store::open(&scratch.0.join("fixture.sqlite3")).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+            [checkout.to_string_lossy().into_owned()],
+        ).unwrap();
+        for (id,name) in [("router","Router"),("worker","Builder")] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?2,'project','codex','default','plan',?3,?3)",
+                params![id,name,storage::now()],
+            ).unwrap();
+        }
+        let cfg = super::super::create_configuration(&store, super::super::NewOrchestration {
+            name:"Native Demand fixture".into(), coordinator_bot_id:"router".into(),
+            worker_bot_id:"worker".into(),
+        }).unwrap();
+        let cfg = super::super::change_enabled(&store,&cfg.id,cfg.policy_revision,true).unwrap();
+        let strategy = super::super::load_team_version_snapshot(&store.db,&cfg.id,cfg.team_version).unwrap();
+        let counts = |store:&Store| store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM sa_tickets), (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM sa_assignments), (SELECT COUNT(*) FROM sa_mandates),
+                    (SELECT COUNT(*) FROM sa_audit), (SELECT COUNT(*) FROM bot_threads)",
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
+                        r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)),
+        ).unwrap();
+        let epoch=crate::tray::OpenEpoch::test_value(41);
+        crate::tray::TEST_NATIVE_GATEWAY_EPOCH.scope(epoch,async {
+            let before=counts(&store);
+            store.db.execute_batch(
+                "CREATE TRIGGER reject_manual_demand_marker BEFORE INSERT ON sa_audit
+                 WHEN NEW.kind='demand_auto_plan_requested'
+                 BEGIN SELECT RAISE(ABORT,'fixture marker failure'); END;",
+            ).unwrap();
+            assert!(super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Inspect project", "atomic-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).is_err());
+            assert_eq!(counts(&store),before,"marker failure must roll back the actual native admission");
+            store.db.execute_batch("DROP TRIGGER reject_manual_demand_marker;").unwrap();
+            assert!(super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Inspect project", "atomic-manual-demand",false,&cfg.worker_bot_id,
+                crate::tray::OpenEpoch::test_value(40),&ManualDemandConsent::default()).is_err());
+            assert_eq!(counts(&store),before,"stale epoch must roll back the entire native admission");
+            // Both optional grants and the marker must roll back with the original reservation.
+            std::fs::write(checkout.join("file.txt"),"fixture").unwrap();
+            std::fs::write(checkout.join("package.json"),r#"{"scripts":{"test":"node fixture.js"}}"#).unwrap();
+            let file_root=store.workspace_root(&cfg.project_id,None).unwrap();
+            let canonical=std::fs::canonicalize(&file_root).unwrap();
+            let file_root_text=file_root.to_string_lossy();
+            let canonical_text=canonical.to_string_lossy();
+            let hash=test_runner::manifest_hash(&canonical,"npm test").unwrap();
+            let paths=vec!["file.txt".to_owned()];
+            let grant_counts=|store:&Store|store.db.query_row(
+                "SELECT (SELECT COUNT(*) FROM sa_demand_write_scopes),
+                        (SELECT COUNT(*) FROM sa_demand_test_grants)",[],
+                |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap();
+            let before_grants=grant_counts(&store);
+            macro_rules! make_consent { ($file_path:expr,$manifest:expr) => {
+                ManualDemandConsent {
+                    files:Some((cfg.team_version,cfg.policy_revision,cfg.project_id.as_str(),$file_path,paths.as_slice())),
+                    test:Some(test_runner::TestGrant { team_version:cfg.team_version,
+                        policy_revision:cfg.policy_revision,project_id:cfg.project_id.as_str(),
+                        checkout_root:canonical_text.as_ref(),command:"npm test",manifest_sha256:$manifest }),
+                    ..ManualDemandConsent::default()
+                }
+            }; }
+            // Use concrete local values so the borrowed consent never crosses an await.
+            for (file_path,manifest) in [("wrong-checkout",hash.as_str()),
+                (file_root_text.as_ref(),"changed-manifest")] {
+                let consent=make_consent!(file_path,manifest);
+                let error=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                    "Inspect project", "scope-drift",false,&cfg.worker_bot_id,epoch,&consent).err().expect("scope drift must reject admission");
+                assert!(error.contains("checkout changed") || error.contains("scope changed"),"unexpected rejection: {error}");
+                assert_eq!(counts(&store),before);
+                assert_eq!(grant_counts(&store),before_grants);
+            }
+            for kind in ["demand_initial_write_scope_confirmed","demand_test_authorized","demand_auto_plan_requested"] {
+                store.db.execute_batch(&format!("CREATE TRIGGER reject_scope_audit BEFORE INSERT ON sa_audit
+                    WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'scope audit fault'); END;")).unwrap();
+                let consent=make_consent!(file_root_text.as_ref(),hash.as_str());
+                let error=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                    "Inspect project", "scope-audit-fault",false,&cfg.worker_bot_id,epoch,&consent).err().expect("scope audit fault must reject admission");
+                assert!(error.contains("scope audit fault"),"unexpected rejection: {error}");
+                assert_eq!(counts(&store),before);
+                assert_eq!(grant_counts(&store),before_grants);
+                store.db.execute_batch("DROP TRIGGER reject_scope_audit;").unwrap();
+            }
+            let (ticket,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Inspect project", "atomic-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).unwrap();
+            assert!(launch);
+            assert_eq!(ticket.orchestration_id,cfg.id);
+            let snapshot=ticket_team_snapshot(&store,&ticket.id).unwrap();
+            assert_eq!(snapshot.team_version,strategy.team_version);
+            assert_eq!(snapshot.policy.policy_revision,strategy.policy.policy_revision);
+            assert_eq!(serde_json::to_value(&snapshot.policy.strategy).unwrap(),
+                       serde_json::to_value(&strategy.policy.strategy).unwrap());
+            assert_eq!(snapshot.coordinator_bot_id,"router");
+            assert_eq!(snapshot.worker_bot_ids,vec!["worker".to_owned()]);
+            let session=super::super::assignment_session(&store,&ticket.id).unwrap().unwrap();
+            let admitted=counts(&store);
+            assert_eq!(admitted.0,before.0+1);
+            assert_eq!(admitted.2,before.2+1);
+            let (same,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Inspect project", "atomic-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).unwrap();
+            assert_eq!(same.id,ticket.id);
+            assert!(!launch);
+            assert_eq!(counts(&store),admitted);
+            assert!(super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Different objective", "atomic-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).is_err());
+            let marker_count:i64=store.db.query_row(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='demand_auto_plan_requested'",
+                [&ticket.id], |r|r.get(0)).unwrap();
+            assert_eq!(marker_count,1);
+            assert!(inspect(&store,&ticket.id).unwrap().is_none());
+            let output=serde_json::json!({"workItems":[item("inspect",&[])]}).to_string();
+            assert!(super::super::on_run_finished(&store,&session,true,&output).unwrap());
+            let settled=get_ticket(&store,&ticket.id).unwrap();
+            assert_eq!(settled.state,"queued");
+            assert_eq!(capture_coordinator_plans(&store).unwrap(),1);
+            assert_eq!(capture_coordinator_plans(&store).unwrap(),0);
+            let plan=inspect(&store,&ticket.id).unwrap().unwrap();
+            assert_eq!(plan.ticket_id,ticket.id);
+            assert_eq!(plan.ticket_revision,settled.revision);
+            assert_eq!(plan.team_version,snapshot.team_version);
+            assert_eq!(plan.policy_revision,snapshot.policy.policy_revision);
+            assert_eq!(plan.items.len(),1);
+            assert_eq!(plan.items[0].worker_bot_id,"worker");
+            assert_eq!(plan.items[0].state,"pending");
+            assert!(plan.items[0].child_ticket_id.is_none());
+            assert!(!plan.items[0].write_authorized);
+            super::super::stop(&store,&ticket.id).unwrap();
+            let (same,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Inspect project", "atomic-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).unwrap();
+            assert_eq!(same.id,ticket.id);
+            assert_eq!(same.state,"stopped");
+            assert!(!launch);
+            let (cancelled,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Cancelled before capture", "cancelled-manual-demand",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).unwrap();
+            assert!(launch);
+            let session=super::super::assignment_session(&store,&cancelled.id).unwrap().unwrap();
+            super::super::stop(&store,&cancelled.id).unwrap();
+            assert!(!super::super::on_run_finished(&store,&session,true,&output).unwrap());
+            assert_eq!(capture_coordinator_plans(&store).unwrap(),0);
+            assert!(inspect(&store,&cancelled.id).unwrap().is_none());
+            let (ordinary,launch)=super::super::admit_desktop(&mut store,&cfg.id,
+                "Ordinary coordinated task", "ordinary-coordinated",false,true,
+                Some(&cfg.worker_bot_id),epoch).unwrap();
+            assert!(launch);
+            assert!(super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Ordinary coordinated task", "ordinary-coordinated",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).is_err());
+            super::super::stop(&store,&ordinary.id).unwrap();
+            let consent=make_consent!(file_root_text.as_ref(),hash.as_str());
+            let (scoped,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Scoped positive control", "scope-positive",false,&cfg.worker_bot_id,epoch,&consent).unwrap();
+            assert!(launch);
+            assert!(consent.capabilities.take().is_some());
+            assert_eq!(grant_counts(&store),(before_grants.0+1,before_grants.1+1));
+            let recorded:(String,String)=store.db.query_row(
+                "SELECT checkout_root,allowed_paths FROM sa_demand_write_scopes WHERE ticket_id=?1",
+                [&scoped.id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(recorded.0,file_root_text.to_string());
+            assert_eq!(recorded.1,serde_json::to_string(&paths).unwrap());
+            let recorded:(String,String,String)=store.db.query_row(
+                "SELECT checkout_root,command,manifest_sha256 FROM sa_demand_test_grants WHERE ticket_id=?1",
+                [&scoped.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(recorded,(canonical_text.to_string(),"npm test".to_owned(),hash.clone()));
+            let admitted=counts(&store);
+            let (same,launch)=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Scoped positive control", "scope-positive",false,&cfg.worker_bot_id,epoch,&consent).unwrap();
+            assert_eq!(same.id,scoped.id);
+            assert!(!launch);
+            assert!(consent.capabilities.take().is_none());
+            assert!(super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
+                "Scoped positive control", "scope-positive",false,&cfg.worker_bot_id,epoch,&ManualDemandConsent::default()).is_err());
+            assert_eq!(counts(&store),admitted);
+            super::super::stop(&store,&scoped.id).unwrap();
+            assert_eq!(store.db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+            assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }).await;
+    }
+
     #[test]
     fn replayed_demand_scope_requires_exact_original_native_consent() {
         let db=rusqlite::Connection::open_in_memory().unwrap();

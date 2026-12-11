@@ -3716,17 +3716,18 @@ fn admit_role_with_selected(
 /// The only production paths to a durable admission are the original
 /// desktop epoch or deliberately blocked headless staging.
 #[derive(Clone, Copy)]
-enum AdmissionCommit {
+enum AdmissionCommit<'a> {
     Desktop(crate::tray::OpenEpoch),
+    DesktopDemand(crate::tray::OpenEpoch, &'a scheduler::ManualDemandConsent<'a>),
     HeadlessStaging,
     #[cfg(test)]
     Fixture(bool),
 }
 
-impl AdmissionCommit {
+impl AdmissionCommit<'_> {
     fn finish(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
         let committed = match self {
-            Self::Desktop(epoch) => crate::tray::commit_desktop_if_current(
+            Self::Desktop(epoch) | Self::DesktopDemand(epoch, _) => crate::tray::commit_desktop_if_current(
                 || crate::tray::open_epoch() == Some(epoch), tx,
             )?,
             Self::HeadlessStaging => {
@@ -3755,6 +3756,20 @@ fn admit_desktop(
     )
 }
 
+/// Manual scheduler admission shares the ordinary native reservation, but its
+/// durable planning intent must be committed with the original Ticket.
+#[expect(clippy::too_many_arguments, reason = "Keep native epoch and exact confirmed Demand scope explicit.")]
+fn admit_manual_demand_desktop(
+    store: &mut Store, config_id: &str, objective: &str,
+    request_key: &str, busy: bool, selected_worker: &str,
+    epoch: crate::tray::OpenEpoch, consent: &scheduler::ManualDemandConsent<'_>,
+) -> Result<(Ticket, bool)> {
+    admit_role_with_grant_inner(
+        store,config_id,objective,request_key,busy,true,false,
+        Some(selected_worker),None,None,None,None,AdmissionCommit::DesktopDemand(epoch,consent),
+    )
+}
+
 /// Exact, authenticated GitHub event identity. The payload is not authority;
 /// only the current native source grant can authorize its admission.
 struct AutoIntakeLink<'a> {
@@ -3780,7 +3795,7 @@ struct SubagentAdmissionLink<'a> {
 fn admit_role_with_subagent(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str,
-    link: &SubagentAdmissionLink<'_>, boundary: AdmissionCommit,
+    link: &SubagentAdmissionLink<'_>, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(
         store,config_id,objective,request_key,false,false,false,
@@ -3793,7 +3808,7 @@ fn admit_role_with_subagent(
 fn admit_role_with_auto_intake(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str,
-    link: &AutoIntakeLink<'_>, boundary: AdmissionCommit,
+    link: &AutoIntakeLink<'_>, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(store,config_id,objective,request_key,
         false,true,false,Some(selected_worker),None,Some(link),None,None,boundary)
@@ -3822,7 +3837,7 @@ fn admit_role_with_grant(
 fn admit_role_with_work_item(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str, authorized_paths: Option<&[String]>,
-    root_ticket_id: &str, item_id: &str, boundary: AdmissionCommit,
+    root_ticket_id: &str, item_id: &str, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     let link = WorkItemAdmissionLink { root_ticket_id, item_id };
     admit_role_with_grant_inner(
@@ -3839,10 +3854,17 @@ fn admit_role_with_grant_inner(
     auto_link: Option<&AutoIntakeLink<'_>>,
     work_item_link: Option<&WorkItemAdmissionLink<'_>>,
     subagent_link: Option<&SubagentAdmissionLink<'_>>,
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     if matches!(boundary, AdmissionCommit::HeadlessStaging) && !headless_staging {
         return Err("Detached admission may only stage a blocked Ticket.".into());
+    }
+    if matches!(boundary, AdmissionCommit::DesktopDemand(..))
+        && (!coordinate || headless_staging || selected_worker.is_none()
+            || authorized_paths.is_some() || auto_link.is_some()
+            || work_item_link.is_some() || subagent_link.is_some())
+    {
+        return Err("Manual Demand admission requires the exact desktop Coordinator and Team.".into());
     }
     if let Some(link) = subagent_link {
         if auto_link.is_some() || work_item_link.is_some() || coordinate
@@ -3967,6 +3989,20 @@ fn admit_role_with_grant_inner(
             ).map_err(|e|e.to_string())?;
             if !linked {
                 return Err("Existing descendant Ticket lacks its atomic node association; manual recovery required.".into());
+            }
+        }
+        if let AdmissionCommit::DesktopDemand(_,consent) = boundary {
+            if !consent.replay_matches(&store.db,config_id,objective,request_key)? {
+                return Err("Demand replay lacks matching original native consent.".into());
+            }
+            let requested: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_audit
+                   WHERE ticket_id=?1 AND kind='demand_auto_plan_requested'
+                     AND detail='Local user authorized bounded read-only Team planning')",
+                [&ticket.id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !requested {
+                return Err("Request key does not identify an originally admitted manual Demand.".into());
             }
         }
         return Ok((ticket, false));
@@ -4116,6 +4152,15 @@ fn admit_role_with_grant_inner(
              else if coordinate { "manual readonly coordinator reserved" }
              else { "manual readonly worker reserved" },now],
     ).map_err(|e| e.to_string())?;
+    if let AdmissionCommit::DesktopDemand(_,consent) = boundary {
+        consent.stage(store,&tx,&ticket_id)?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'demand_auto_plan_requested',
+               'Local user authorized bounded read-only Team planning',?2)",
+            params![ticket_id,now],
+        ).map_err(|e| e.to_string())?;
+    }
     if let Some(link)=auto_link {
         // Atomic association: a revoked/mutated grant, failed receipt or
         // injected SQLite fault rolls back the Ticket, session and Assignment.
@@ -6379,7 +6424,7 @@ fn prepare_coordinated_worker_with_write_grant(
     busy: bool,
     expected_revision: i64,
     allowed_paths: &[String],
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, String, String, String)> {
     if !crate::workspace::scoped_writes_supported() {
         return Err("policy_unsupported: this platform cannot securely pin checkout ancestors during atomic replacement; scoped worker writes are disabled.".into());
@@ -6396,7 +6441,7 @@ fn prepare_coordinated_worker_inner(
     busy: bool,
     expected_revision: Option<i64>,
     allowed_paths: Option<&[String]>,
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, String, String, String)> {
     ensure_active_assignment_session_delete_guard(&store.db)?;
 

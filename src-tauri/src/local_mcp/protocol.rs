@@ -260,6 +260,7 @@ fn tool_catalog() -> Vec<Value> {
         ("get_task_results", "Read redacted saved assistant results from an owned task or its worker; follow nextCursor across messages and within long messages, no tool or user transcript; oversized messages are explicitly withheld", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":40},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_executions", "List durable native execution records for an owned task; distinguish prepared configuration, provider handoff, native acknowledgement and provider-reported settings", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_events", "Page ordered redacted native lifecycle progress for an owned task and its workers; no raw transcript, bounded per-run history and explicit omissions", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_workspace", "Read a bounded current Git status page from the owned task's registered native checkout; no arbitrary filesystem paths", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_tests", "Page bounded native Codex test command receipts for an owned task and optional worker; report structured exits and before/after checkout digests, never raw command output or CI claims", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_changes", "Page immutable native turn-change capture metadata from an owned task or worker; preserve attribution and concurrent flags without raw patches", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":42},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
@@ -305,14 +306,14 @@ pub(super) fn capability_inventory() -> Value {
             "add_task_worker" => (vec!["submitTurns", "teams"], "owned_task", "fullAccess for full mode; active Team generation"),
             "cancel_task_worker" => (vec!["cancelTasks", "teams"], "owned_task", "active Team generation"),
             "get_task_results" | "list_task_workers" | "get_task_executions" |
-            "get_task_workspace" | "get_task_tests" | "get_task_changes" =>
+            "get_task_workspace" | "get_task_tests" | "get_task_changes" | "get_task_events" =>
                 (vec!["read"], "owned_task", ""),
             _ => (vec![], "unclassified", ""),
         };
         json!({"tool":name,"state":"implemented","requiredGrants":grants,
             "scope":scope,"conditional":conditional})
     }).collect::<Vec<_>>();
-    json!({"inventoryVersion":2,"transport":"windows_desktop_stdio",
+    json!({"inventoryVersion":3,"transport":"windows_desktop_stdio",
         "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
         "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
         "actions":actions,
@@ -483,6 +484,7 @@ mod tests {
                 "get_task_results",
                 "list_task_workers",
                 "get_task_executions",
+                "get_task_events",
                 "get_task_workspace",
                 "get_task_tests",
                 "get_task_changes",

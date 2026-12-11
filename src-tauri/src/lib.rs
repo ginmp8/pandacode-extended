@@ -2467,7 +2467,7 @@ async fn launch_operation_admitted(
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
                 return;
             }
-            if matches!(e.kind.as_str(), "session" | "turn_start")
+            if local_mcp::run_observation::observes_progress(&e)
                 || (e.kind == "tool" && e.tool.as_ref().is_some_and(local_mcp::test_observation::is_test_event))
             {
                 if let Ok(db) = store_sink.lock() {
@@ -2690,9 +2690,9 @@ async fn launch_operation_admitted(
         });
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
-        let record_handoff = || {
+        let record_handoff = |config: &RunConfig| {
             if let Ok(db) = store.lock() {
-                if let Err(error) = local_mcp::run_observation::dispatched(&db, &registered_run_id) {
+                if let Err(error) = local_mcp::run_observation::dispatched(&db, &registered_run_id,config) {
                     eprintln!("Could not record local MCP provider handoff: {error}");
                 }
             }
@@ -2708,12 +2708,12 @@ async fn launch_operation_admitted(
                     .into(),
             )
         } else if let Some(run) = native_desktop {
-            record_handoff();
+            record_handoff(&config);
             providers::run_with_desktop_tools(
                 config, sink, rx, host, reached_harness.clone(), run.epoch, stopped.clone(),
             ).await
         } else {
-            record_handoff();
+            record_handoff(&config);
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };
         flush_coalesced(&app, &coalescer);

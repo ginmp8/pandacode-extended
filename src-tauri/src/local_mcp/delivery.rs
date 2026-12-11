@@ -35,7 +35,7 @@ fn head(root: &Path) -> Result<String> {
 fn digest(value: &[u8]) -> String {format!("{:x}",Sha256::digest(value))}
 
 fn staged(root: &Path, head: &str) -> Result<Vec<u8>> {
-    bytes(root,&["diff","--cached","--raw","-z","--no-abbrev","--no-renames","--no-ext-diff","--no-textconv",head,"--"],READ_LIMIT)
+    bytes(root,&["diff","--cached","--raw","-z","--no-abbrev","--no-renames","--no-ext-diff","--no-textconv","--ignore-submodules=none",head,"--"],READ_LIMIT)
 }
 
 fn no_git_operation(root: &Path) -> Result<()> {
@@ -86,7 +86,7 @@ fn repository_name(value: &str) -> bool {
 
 fn origin_matches(url: &str, repository: &str) -> bool {
     ["https://github.com/","git@github.com:","ssh://git@github.com/"].iter().any(|prefix| {
-        url.strip_prefix(prefix).is_some_and(|tail|tail==repository || tail.strip_suffix(".git")==Some(repository))
+        url.strip_prefix(*prefix).is_some_and(|tail|tail==repository || tail.strip_suffix(".git")==Some(repository))
     })
 }
 
@@ -116,12 +116,12 @@ fn selected_paths(args: &Value, snapshot: &Snapshot) -> Result<Vec<String>> {
 }
 
 pub(super) fn validate(root: &Path, operation: &str,args: &Value,snapshot: &Snapshot) -> Result<()> {
-    if args["branch"].as_str()!=Some(&snapshot.branch) || args["expected_head"].as_str()!=Some(&snapshot.head) {
+    if args["branch"].as_str()!=Some(snapshot.branch.as_str()) || args["expected_head"].as_str()!=Some(snapshot.head.as_str()) {
         return Err("workspace_changed: expected branch or HEAD does not match.".into());
     }
     no_git_operation(root)?;
     match operation {
-        "stage_task_files" => {selected_paths(args,snapshot)?;}
+        "stage_task_files" => {drop(selected_paths(args,snapshot)?);}
         "commit_task" => {
             if snapshot.staged.is_empty() || args["staged_sha256"].as_str()!=Some(digest(&snapshot.staged).as_str()) {
                 return Err("workspace_changed: inspect and explicitly confirm the exact staged digest before committing.".into());
@@ -203,7 +203,7 @@ pub(super) fn execute(root: &Path, operation: &str,args: &Value,before: &Snapsho
             workspace::git_commit(root,args["message"].as_str().unwrap_or_default().to_owned())?;
             let after=snapshot(root,&before.branch)?;
             let parents=line(root,&["rev-list","--parents","-n","1",&after.head])?;
-            let committed=bytes(root,&["diff-tree","-r","--raw","-z","--no-abbrev","--no-renames","--no-commit-id","--no-ext-diff","--no-textconv",&before.head,&after.head,"--"],READ_LIMIT)?;
+            let committed=bytes(root,&["diff-tree","-r","--raw","-z","--no-abbrev","--no-renames","--no-commit-id","--no-ext-diff","--no-textconv","--ignore-submodules=none",&before.head,&after.head,"--"],READ_LIMIT)?;
             if parents!=format!("{} {}",after.head,before.head) || committed!=before.staged {
                 return Err("Commit does not match the confirmed staged content and parent.".into());
             }
@@ -252,6 +252,7 @@ mod tests {
         let main=fixture.0.join("main");
         let remote=fixture.0.join("remote.git");
         fs::create_dir_all(&main).unwrap();
+        let main=main.canonicalize().unwrap();
         let git=|root: &Path,args: &[&str]| {bytes(root,args,8192).unwrap();};
         git(&main,&["init","-b","main"]);
         git(&main,&["config","user.name","MCP fixture"]);

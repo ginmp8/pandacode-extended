@@ -702,6 +702,11 @@ impl DesktopExecutor {
                 let store = state.store.lock().map_err(|error| error.to_string())?;
                 super::run_observation::page(&store.db,client.id(),args)
             }
+            "get_task_events" => {
+                let state=self.app.state::<AppState>();
+                let store=state.store.lock().map_err(|e|e.to_string())?;
+                super::run_observation::event_page(&store.db,client.id(),args)
+            }
             "get_task_tests" => {
                 let state=self.app.state::<AppState>();
                 let store=state.store.lock().map_err(|e|e.to_string())?;

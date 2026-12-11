@@ -3,6 +3,7 @@
 //! are distinct facts; none proves a model/effort unless the provider reports it.
 use crate::{providers::{AgentEvent, RunConfig}, storage::{self, Store}};
 use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest,Sha256};
 type Result<T> = std::result::Result<T, String>;
 
 pub(crate) fn install_schema(db: &Connection) -> Result<()> {
@@ -24,8 +25,74 @@ pub(crate) fn install_schema(db: &Connection) -> Result<()> {
     CREATE INDEX IF NOT EXISTS local_mcp_runs_task ON local_mcp_runs(task_id,id);").map_err(|e| e.to_string())
 }
 
+/// Only native lifecycle metadata, never prompts, tool arguments, output, or
+/// credentials. Old runs are not retrospectively presented as observed events.
+pub(crate) fn install_progress_schema(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_run_handoff(
+        run_id TEXT PRIMARY KEY REFERENCES local_mcp_runs(run_id) ON DELETE CASCADE,
+        expected_saver_sha256 TEXT,
+        handoff_provider TEXT, handoff_model TEXT, handoff_effort TEXT, handoff_mode TEXT,
+        handoff_saver_present INTEGER CHECK(handoff_saver_present IN (0,1)),
+        handoff_recorded_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS local_mcp_run_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES local_mcp_runs(run_id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS local_mcp_events_run ON local_mcp_run_events(run_id,id);
+    CREATE TABLE IF NOT EXISTS local_mcp_run_event_omissions(
+        run_id TEXT PRIMARY KEY REFERENCES local_mcp_runs(run_id) ON DELETE CASCADE,
+        omitted INTEGER NOT NULL CHECK(omitted>=0)
+    );").map_err(|e|e.to_string())
+}
+
+const PROGRESS_LIMIT: i64=128;
+fn progress(db: &Connection,run_id: &str,session: Option<&str>,kind: &str,terminal: bool) -> Result<()> {
+    let inserted=db.execute("INSERT INTO local_mcp_run_events(run_id,kind,recorded_at)
+        SELECT run_id,?3,?4 FROM local_mcp_runs WHERE run_id=?1 AND outcome IS NULL
+        AND (?2 IS NULL OR session_id=?2)
+        AND (?5 OR (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=?1)<?6)",
+        params![run_id,session,kind,storage::now(),terminal,PROGRESS_LIMIT]).map_err(|e|e.to_string())?;
+    if inserted==0 && !terminal {
+        db.execute("INSERT INTO local_mcp_run_event_omissions(run_id,omitted)
+            SELECT run_id,1 FROM local_mcp_runs WHERE run_id=?1 AND outcome IS NULL AND (?2 IS NULL OR session_id=?2)
+            ON CONFLICT(run_id) DO UPDATE SET omitted=omitted+1",params![run_id,session]).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
+
+fn progress_kind(event: &AgentEvent) -> Option<&'static str> {
+    match event.kind.as_str() {
+        "session"=>Some("native_session"),
+        "turn_start"=>Some("native_turn_started"),
+        "turn_complete"=>Some("native_turn_completed"),
+        "approval"=>Some("approval_required"),
+        "approval_cancelled"=>Some("approval_cancelled"),
+        "input_request"=>Some("input_required"),
+        "input_cancelled"=>Some("input_cancelled"),
+        "error"=>Some("native_error"),
+        "tool" if event.tool.as_ref().is_some_and(|tool|matches!(tool.status.as_str(),"completed"|"failed"|"error"))=>Some("tool_finished"),
+        _=>None,
+    }
+}
+
+pub(crate) fn observes_progress(event: &AgentEvent) -> bool {progress_kind(event).is_some()}
+
+fn sha256(text: &str) -> String {format!("{:x}",Sha256::digest(text.as_bytes()))}
+
+/// Check the exact captured first-party guidance in the actual RunConfig passed
+/// to the provider entry point. This proves payload presence, not compliance or
+/// acknowledgement by the external harness.
+fn guidance_present(prompt: &str,expected: &str,len: usize) -> bool {
+    len>0 && prompt.match_indices("\n\nResponse style (PandaCode token saver").any(|(start,_)|
+        prompt.get(start..start.saturating_add(len)).is_some_and(|block|sha256(block)==expected))
+}
+
 pub(crate) fn recover(db: &Connection) -> Result<()> {
     super::test_observation::recover(db)?;
+    db.execute("INSERT INTO local_mcp_run_events(run_id,kind,recorded_at) SELECT run_id,'recovered_interrupted',?1 FROM local_mcp_runs WHERE outcome IS NULL",[storage::now()]).map_err(|e|e.to_string())?;
     db.execute("UPDATE local_mcp_runs SET outcome='interrupted',finished_at=?1 WHERE outcome IS NULL",
         [storage::now()]).map_err(|e|e.to_string())?;
     Ok(())
@@ -54,13 +121,29 @@ pub(crate) fn prepare(store: &Store, config: &RunConfig, run_id: &str, turn_id: 
         params![run_id,task_id,config.session_id,worker_id,turn_id,config.provider,config.model,
             config.reasoning_effort,config.mode,expected.as_ref().map_or(0,|c|c.len()) as i64,present,storage::now()]
     ).map_err(|e|e.to_string())?;
-    Ok(())
+    store.db.execute("INSERT INTO local_mcp_run_handoff(run_id,expected_saver_sha256) VALUES(?1,?2)",
+        params![run_id,expected.as_deref().filter(|context|!context.is_empty()).map(sha256)]).map_err(|e|e.to_string())?;
+    progress(&store.db,run_id,Some(&config.session_id),"prepared",false)
 }
 
-pub(crate) fn dispatched(store: &Store, run_id: &str) -> Result<()> {
-    store.db.execute("UPDATE local_mcp_runs SET dispatched_at=COALESCE(dispatched_at,?2)
-        WHERE run_id=?1 AND outcome IS NULL",params![run_id,storage::now()]).map_err(|e|e.to_string())?;
-    Ok(())
+pub(crate) fn dispatched(store: &Store, run_id: &str, config: &RunConfig) -> Result<()> {
+    let expected: Option<(Option<String>,i64)>=store.db.query_row(
+        "SELECT h.expected_saver_sha256,r.saver_context_bytes FROM local_mcp_runs r
+         LEFT JOIN local_mcp_run_handoff h USING(run_id)
+         WHERE r.run_id=?1 AND r.session_id=?2 AND r.outcome IS NULL AND r.dispatched_at IS NULL",
+        params![run_id,config.session_id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|e|e.to_string())?;
+    let Some((expected,len))=expected else {return Ok(());};
+    let present=expected.as_deref().map(|hash|guidance_present(&config.prompt,hash,len.max(0) as usize));
+    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO local_mcp_run_handoff(run_id,handoff_provider,handoff_model,handoff_effort,handoff_mode,handoff_saver_present,handoff_recorded_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(run_id) DO UPDATE SET
+        handoff_provider=excluded.handoff_provider,handoff_model=excluded.handoff_model,handoff_effort=excluded.handoff_effort,
+        handoff_mode=excluded.handoff_mode,handoff_saver_present=excluded.handoff_saver_present,handoff_recorded_at=excluded.handoff_recorded_at",
+        params![run_id,config.provider,config.model,config.reasoning_effort,config.mode,present,storage::now()]).map_err(|e|e.to_string())?;
+    tx.execute("UPDATE local_mcp_runs SET dispatched_at=?2 WHERE run_id=?1 AND outcome IS NULL AND dispatched_at IS NULL",
+        params![run_id,storage::now()]).map_err(|e|e.to_string())?;
+    progress(&tx,run_id,Some(&config.session_id),"provider_handoff",false)?;
+    tx.commit().map_err(|e|e.to_string())
 }
 
 // Only bounded identifiers from the structured native protocol; never store
@@ -94,11 +177,16 @@ pub(crate) fn event(store: &Store, run_id: &str, event: &AgentEvent) -> Result<(
         }
         _ => {}
     }
+    if let Some(kind)=progress_kind(event) {
+        let live: bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs WHERE run_id=?1 AND session_id=?2 AND dispatched_at IS NOT NULL AND outcome IS NULL)",params![run_id,event.session_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if live {progress(&store.db,run_id,Some(&event.session_id),kind,false)?;}
+    }
     Ok(())
 }
 pub(crate) fn finish(store: &Store, run_id: &str, success: bool, stopped: bool) -> Result<()> {
     super::test_observation::settle(&store.db,run_id)?;
     let outcome = if stopped {"cancelled"} else if success {"completed"} else {"failed"};
+    progress(&store.db,run_id,None,outcome,true)?;
     store.db.execute("UPDATE local_mcp_runs SET finished_at=?2,outcome=?3 WHERE run_id=?1 AND outcome IS NULL",
         params![run_id,storage::now(),outcome]).map_err(|e|e.to_string())?;
     Ok(())
@@ -117,10 +205,15 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     if !(1..=10).contains(&limit) {return Err("invalid_arguments: invalid execution page limit.".into());}
     let mut stmt = db.prepare("SELECT id,run_id,session_id,worker_id,turn_id,provider,model,reasoning_effort,mode,
         saver_context_bytes,saver_context_present,prepared_at,dispatched_at,native_session_at,native_turn_at,
-        reported_model,reported_effort,reported_sandbox,reported_approval,finished_at,outcome
-        FROM local_mcp_runs WHERE task_id=?1 AND id>?2 ORDER BY id LIMIT ?3").map_err(|e|e.to_string())?;
+        reported_model,reported_effort,reported_sandbox,reported_approval,finished_at,outcome,
+        handoff_provider,handoff_model,handoff_effort,handoff_mode,handoff_saver_present,handoff_recorded_at
+        FROM local_mcp_runs LEFT JOIN local_mcp_run_handoff USING(run_id) WHERE task_id=?1 AND id>?2 ORDER BY id LIMIT ?3").map_err(|e|e.to_string())?;
     let rows = stmt.query_map(params![task_id,after,limit as i64+1], |r| {
         let id = r.get::<_,i64>(0)?;
+        let handoff_at=r.get::<_,Option<i64>>(26)?;
+        let handoff=if handoff_at.is_some() {json!({"provider":r.get::<_,Option<String>>(21)?,"model":r.get::<_,Option<String>>(22)?,
+            "reasoningEffort":r.get::<_,Option<String>>(23)?,"mode":r.get::<_,Option<String>>(24)?,
+            "saverGuidancePresent":r.get::<_,Option<bool>>(25)?,"recordedAt":handoff_at})} else {Value::Null};
         Ok((id,json!({"runId":r.get::<_,String>(1)?,"sessionId":r.get::<_,String>(2)?,
             "workerId":r.get::<_,Option<String>>(3)?,"turnId":r.get::<_,i64>(4)?.to_string(),
             "nativeLaunchConfiguration":{"provider":r.get::<_,String>(5)?,"model":r.get::<_,String>(6)?,
@@ -128,6 +221,7 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
             "saverContextBytes":r.get::<_,i64>(9)?,"saverGuidancePresentAtPreparation":r.get::<_,bool>(10)?,
             "preparedAt":r.get::<_,i64>(11)?,"providerHandoffAt":r.get::<_,Option<i64>>(12)?,
             "nativeSessionAt":r.get::<_,Option<i64>>(13)?,"nativeTurnAt":r.get::<_,Option<i64>>(14)?,
+            "providerHandoffConfiguration":handoff,
             "lastReportedThreadSettings":{"model":r.get::<_,Option<String>>(15)?,
                 "reasoningEffort":r.get::<_,Option<String>>(16)?,"sandbox":r.get::<_,Option<String>>(17)?,
                 "approvalPolicy":r.get::<_,Option<String>>(18)?},
@@ -138,6 +232,35 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<Value>>();
     Ok(json!({"taskId":task_id,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),"afterCursor":last,
         "evidenceScope":"Native launch configuration and separately reported thread settings; missing values are not inferred."}))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::{json,Value};
+    let task=args["task_id"].as_str().ok_or("invalid_arguments: task_id required.")?;
+    super::task_observation::owned_project(db,client,task)?;
+    let after=match args["cursor"].as_str() {
+        Some(value)=>value.parse::<i64>().ok().filter(|v|*v>=0).ok_or("invalid_cursor: invalid event cursor.")?,
+        None=>0,
+    };
+    let limit=args["limit"].as_u64().unwrap_or(25);
+    if !(1..=50).contains(&limit){return Err("invalid_arguments: invalid event page limit.".into());}
+    let mut stmt=db.prepare("SELECT e.id,e.run_id,e.kind,e.recorded_at,r.worker_id,r.session_id
+        FROM local_mcp_run_events e JOIN local_mcp_runs r USING(run_id)
+        WHERE r.task_id=?1 AND e.id>?2 ORDER BY e.id LIMIT ?3").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![task,after,limit as i64+1],|row|{
+        let id=row.get::<_,i64>(0)?;
+        Ok((id,json!({"eventId":id.to_string(),"runId":row.get::<_,String>(1)?,"kind":row.get::<_,String>(2)?,
+            "recordedAt":row.get::<_,i64>(3)?,"workerId":row.get::<_,Option<String>>(4)?,"sessionId":row.get::<_,String>(5)?})))
+    }).map_err(|e|e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let omitted: i64=db.query_row("SELECT COALESCE(SUM(o.omitted),0) FROM local_mcp_run_event_omissions o
+        JOIN local_mcp_runs r USING(run_id) WHERE r.task_id=?1",[task],|row|row.get(0)).map_err(|e|e.to_string())?;
+    let has_more=rows.len()>limit as usize;
+    let last=rows.iter().take(limit as usize).next_back().map_or(after,|row|row.0).to_string();
+    let items=rows.into_iter().take(limit as usize).map(|row|row.1).collect::<Vec<Value>>();
+    Ok(json!({"taskId":task,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),
+        "afterCursor":last,"omittedProgressEvents":omitted,"historyFromSchema":77,
+        "evidenceScope":"Ordered native metadata only; pre-upgrade history is not reconstructed. Terminal outcomes are retained beyond the per-run progress cap."}))
 }
 
 #[cfg(test)]
@@ -168,7 +291,7 @@ mod tests {
         assert!(before["items"][0]["lastReportedThreadSettings"]["model"].is_null());
         assert!(!before.to_string().contains("private-prompt"));
         assert!(page(&store.db,&other,&args).is_err());
-        dispatched(&store,"run").unwrap();
+        dispatched(&store,"run",&config).unwrap();
         let ack = AgentEvent {session_id:task.id.clone(),kind:"session".into(),text:"private-thread-id".into(),
             request_id:None,tool:None,data:Some(json!({"nativeSettings":{"model":"ack-model","reasoningEffort":"high","sandbox":"dangerFullAccess","approvalPolicy":"never"}}))};
         event(&store,"run",&ack).unwrap();
@@ -177,9 +300,32 @@ mod tests {
         assert_eq!(after["items"][0]["lastReportedThreadSettings"]["reasoningEffort"],"high");
         assert_eq!(after["items"][0]["nativeLaunchConfiguration"]["reasoningEffort"],"max");
         assert!(!after.to_string().contains("private-thread-id"));
+        assert_eq!(after["items"][0]["providerHandoffConfiguration"]["model"],"fixture-model");
+        assert!(after["items"][0]["providerHandoffConfiguration"]["saverGuidancePresent"].is_null());
+        let first=event_page(&store.db,&client,&json!({"task_id":task.id,"limit":2})).unwrap();
+        assert_eq!(first["items"][0]["kind"],"prepared");
+        assert_eq!(first["items"][1]["kind"],"provider_handoff");
+        assert!(first["hasMore"].as_bool().unwrap());
+        let next=event_page(&store.db,&client,&json!({"task_id":task.id,"cursor":first["nextCursor"]})).unwrap();
+        assert_eq!(next["items"][0]["kind"],"native_session");
+        assert!(!next.to_string().contains("private-thread-id"));
+        assert!(event_page(&store.db,&other,&args).is_err());
+        for _ in 0..PROGRESS_LIMIT {progress(&store.db,"run",Some(&task.id),"tool_finished",false).unwrap();}
+        assert!(event_page(&store.db,&client,&args).unwrap()["omittedProgressEvents"].as_i64().unwrap()>0);
         recover(&store.db).unwrap();
         assert_eq!(page(&store.db,&client,&args).unwrap()["items"][0]["outcome"],"interrupted");
         finish(&store,"run",true,false).unwrap();
         assert_eq!(page(&store.db,&client,&args).unwrap()["items"][0]["outcome"],"interrupted");
+        let terminal: i64=store.db.query_row("SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id='run' AND kind='recovered_interrupted'",[],|row|row.get(0)).unwrap();
+        assert_eq!(terminal,1);
+    }
+
+    #[test]
+    fn guidance_hash_verifies_the_exact_provider_handoff_block() {
+        let guidance="\n\nResponse style (PandaCode token saver, Ultra)\nFixture guidance.";
+        let hash=sha256(guidance);
+        assert!(guidance_present(&format!("task{guidance}\nextra"),&hash,guidance.len()));
+        assert!(!guidance_present("task without guidance",&hash,guidance.len()));
+        assert!(!guidance_present(&guidance.replace("Ultra","Light"),&hash,guidance.len()));
     }
 }

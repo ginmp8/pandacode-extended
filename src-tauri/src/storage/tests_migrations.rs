@@ -3,6 +3,64 @@
 use super::tests_sessions::empty_session;
 use super::*;
 
+// These migration tests seed domain rows through the current Store API, then
+// reconstruct the legacy lineage before reopening. Lowering user_version alone
+// would leave a v71 profile and should be rejected, not migrated.
+fn restore_legacy_fixture_lineage(db: &Connection) {
+    let effects: i64 = db.query_row("SELECT count(*) FROM sa_effect_receipts", [], |row| row.get(0)).unwrap();
+    assert_eq!(effects, 0, "fixture must not discard effect history");
+    db.execute_batch("
+        PRAGMA foreign_keys=OFF;
+        DROP TABLE pandacode_reconciled_schema;
+        DROP TRIGGER IF EXISTS sa_worker_write_revoke_mandate;
+        DROP TRIGGER IF EXISTS sa_worker_write_revoke_assignment;
+        DROP TABLE IF EXISTS sa_council_finalizations;
+        DROP TABLE IF EXISTS sa_council_requests;
+        DROP TABLE IF EXISTS sa_ticket_team_snapshots;
+        DROP TABLE IF EXISTS sa_team_version_members;
+        DROP TABLE IF EXISTS sa_team_versions;
+        DROP TABLE IF EXISTS sa_worker_write_receipts;
+        DROP TABLE IF EXISTS sa_worker_write_grants;
+        DROP TABLE IF EXISTS sa_effect_grants;
+        DROP TABLE IF EXISTS sa_effect_receipts;
+        CREATE TABLE sa_effect_receipts (
+          ticket_id TEXT NOT NULL REFERENCES sa_tickets(id) ON DELETE RESTRICT,
+          effect_key TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('pending','uncertain','applied')),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(ticket_id,effect_key)
+        );
+        CREATE INDEX sa_effect_unresolved ON sa_effect_receipts(ticket_id,state)
+          WHERE state!='applied';
+        DROP TABLE IF EXISTS sa_team_roles;
+        DROP TABLE IF EXISTS sa_check_run_results;
+        DROP TABLE IF EXISTS sa_source_repository_identity;
+        DROP TABLE IF EXISTS sa_work_item_evidence_receipts;
+        DROP TABLE IF EXISTS sa_legacy_work_items_151;
+        DROP TABLE IF EXISTS sa_work_item_write_scopes;
+        DROP TABLE IF EXISTS sa_work_dependencies;
+        DROP TABLE IF EXISTS sa_work_items;
+        DROP TABLE IF EXISTS sa_demand_plans;
+        DROP TABLE IF EXISTS sa_demand_write_scopes;
+        DROP TABLE IF EXISTS sa_auto_native_scopes;
+        DROP TABLE IF EXISTS sa_auto_intake;
+        DROP TABLE IF EXISTS sa_auto_source_grants;
+        DROP TABLE IF EXISTS sa_subagent_nodes;
+        DROP TABLE IF EXISTS sa_subagent_policies;
+        DROP TABLE IF EXISTS sa_headless_retry_requests;
+        DROP TABLE IF EXISTS sa_demand_test_attempts;
+        DROP TABLE IF EXISTS sa_demand_test_runs;
+        DROP TABLE IF EXISTS sa_demand_test_grants;
+        DROP TABLE IF EXISTS sa_native_worker_test_receipts;
+        DROP TABLE IF EXISTS sa_demand_archives;
+        PRAGMA foreign_keys=ON;
+    ").unwrap();
+    assert!(!contains_unified_superagent_markers(db).unwrap());
+}
+
+
 #[test]
 fn starting_a_task_claims_running_and_message_atomically() {
     let (store, task) = empty_session();
@@ -144,6 +202,7 @@ fn board_migration_backfills_history_recovers_runs_and_archives_after_reopen() {
     let (empty, answered, running, failed);
     {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&directory).unwrap();
         let create = || {
             store
@@ -213,6 +272,7 @@ fn reasoning_and_context_migrate_from_v6_and_persist_without_activity_side_effec
     let sid;
     {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&directory).unwrap();
         sid = store
             .create_session(&project.id, "claude", "sonnet", "ask")
@@ -377,6 +437,7 @@ fn duration_migration_and_restart_preserve_known_time_without_inventing_interrup
     let task;
     {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&directory).unwrap();
         task = store
             .create_session(&project.id, "claude", "sonnet", "ask")
@@ -460,6 +521,7 @@ fn prompt_activity_backfills_version_18_and_survives_reopen() {
     let sid;
     {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         sid = store.create_session(&project.id, "codex", "", "full").unwrap().id;
         for (role, content, time) in [("user", "Earlier prompt", 100), ("assistant", "Reply", 200), ("user", "Newest prompt", 300), ("coordination", "Worker status", 400), ("user", " ", 500)] {
@@ -491,6 +553,7 @@ fn version_17_database_migrates_to_the_current_schema_and_keeps_threads() {
     let path = dir.join("previous.db");
     let (project_id, task_id) = {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let task = store
             .create_session(&project.id, "claude", "sonnet", "full")
@@ -804,6 +867,7 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
     let session_id;
     {
         let store = Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         let project = store.add_project(&dir).unwrap();
         let session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
         store.message(&session.id, "user", "Keep this task").unwrap();
@@ -892,6 +956,7 @@ fn upgrade_v45_adds_empty_continuation_queue_without_reclassifying_schedules() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store.db");
     let store = Store::open(&path).unwrap();
+    restore_legacy_fixture_lineage(&store.db);
     let project = store.add_project(&dir).unwrap();
     let session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
     store.db.execute(
@@ -921,6 +986,7 @@ fn upgrade_v46_adds_inert_plan_storage_preserving_continuation_reservations() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("store.db");
     let store = Store::open(&path).unwrap();
+    restore_legacy_fixture_lineage(&store.db);
     let project = store.add_project(&dir).unwrap();
     let pending_session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
     let claimed_coordinator = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
@@ -1000,6 +1066,7 @@ fn v47_adds_empty_terminal_receipt_storage_without_reopening_history() {
     let path=dir.join("store.db");
     {
         let store=Store::open(&path).unwrap();
+        restore_legacy_fixture_lineage(&store.db);
         store.db.execute_batch(
             "DROP TABLE extended_channel_council_terminal_receipts; PRAGMA user_version=47;"
         ).unwrap();
@@ -1080,6 +1147,7 @@ fn reconciliation_upgrades_both_v38_and_v44_layouts_without_replaying_provenance
         let path = dir.join("store.sqlite3");
         {
             let store = Store::open(&path).unwrap();
+            restore_legacy_fixture_lineage(&store.db);
             let project = store.add_project(&dir).unwrap();
             let session = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
             store.message(&session.id, "user", "Keep this conversation").unwrap();
@@ -1252,6 +1320,21 @@ fn incomplete_or_colliding_unified_markers_are_rejected_before_wal() {
 
 #[test]
 fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
+    // These fixtures exercise the era before effect grants existed. Do not
+    // seed them with the current effects schema, which already has that table.
+    const LEGACY_RECEIPTS: &str = "
+        CREATE TABLE sa_effect_receipts (
+          ticket_id TEXT NOT NULL REFERENCES sa_tickets(id) ON DELETE RESTRICT,
+          effect_key TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('pending','uncertain','applied')),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(ticket_id,effect_key)
+        );
+        CREATE INDEX sa_effect_unresolved ON sa_effect_receipts(ticket_id,state)
+          WHERE state!='applied';";
+
     let cases = [
         (44_i64, "CREATE TABLE sa_worker_write_grants(id TEXT);"),
         (44, "CREATE TABLE sa_team_roles(id TEXT);"),
@@ -1301,7 +1384,7 @@ fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
                 db.execute_batch(&format!("PRAGMA journal_mode={mode};
                     CREATE TABLE sa_tickets(id TEXT PRIMARY KEY);
                     INSERT INTO sa_tickets VALUES ('keep');")).unwrap();
-                db.execute_batch(crate::superagent::effects::SCHEMA).unwrap();
+                db.execute_batch(LEGACY_RECEIPTS).unwrap();
                 db.execute_batch("INSERT INTO sa_effect_receipts VALUES
                     ('keep','effect','digest','pending',1,1);").unwrap();
                 db.execute_batch(ddl).unwrap();
@@ -1333,7 +1416,7 @@ fn pre_team_grant_and_receipt_markers_are_rejected_before_startup_writes() {
     // divergent lineage simply because an effect receipt exists.
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE sa_tickets(id TEXT PRIMARY KEY);").unwrap();
-    db.execute_batch(crate::superagent::effects::SCHEMA).unwrap();
+    db.execute_batch(LEGACY_RECEIPTS).unwrap();
     for version in [43_i64, 44, 46, 47, 49] {
         db.pragma_update(None, "user_version", version).unwrap();
         require_reconciled_superagent_lineage(&db).unwrap();

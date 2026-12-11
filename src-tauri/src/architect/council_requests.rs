@@ -1519,6 +1519,9 @@ fn native_host_review_dependencies_snapshot(
     // Include coordinator ownership, which invalidates a direct leaf even
     // before a descendant runs. Child leaf context presence is pinned above
     // without exposing transcript contents or provider resume tokens.
+    // Root proof revocation also invalidates a previously matching review
+    // snapshot even when only the session lifecycle changed. Omit the marker
+    // while authority is live to preserve existing valid v4 observations.
     // A receipt from an earlier projection may conservatively appear stale.
     // This private projection is hashed; no grant contents or resume tokens
     // are exposed to the inspector.
@@ -1578,6 +1581,12 @@ fn native_host_review_dependencies_snapshot(
                             '$.config.council.nestedBotReviewers') AS choice
              WHERE team.session_id=?1
          ) AS selected LEFT JOIN bots AS b ON b.id=selected.bot_id
+         UNION ALL
+         SELECT json_array('root-proof-revoked-v1') AS entry
+         WHERE NOT EXISTS (
+             SELECT 1 FROM sessions WHERE id=?1 AND archived=0 AND stop_requested=0
+               AND status NOT IN ('interrupted','error','paused','stopped')
+         )
          ORDER BY entry",
     ).map_err(|e| e.to_string())?;
     let root_rows = root_stmt.query_map(params![session_id, cycle_id, -super::council::SCORE_TAIL_CHARS], |row| row.get::<_, String>(0))
@@ -1994,6 +2003,53 @@ mod native_snapshot_tests {
         }
         store.db.execute_batch("ROLLBACK TO report_fixture; RELEASE report_fixture").unwrap();
         assert_eq!(empty, snapshot());
+    }
+
+    #[test]
+    fn native_host_review_snapshot_tracks_root_proof_revocation() {
+        let directory = std::env::temp_dir().join(format!("council-host-root-revocation-{}", storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        {
+            let store = Store::open(&directory.join("state.sqlite")).unwrap();
+            let project = store.add_project(&directory).unwrap();
+            let root = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let foreign = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+            let cycle = format!("{}:42", root.id);
+            let snapshot = || native_host_review_dependencies_snapshot(&store, &root.id, &cycle).unwrap();
+            let marker = r#"["root-proof-revoked-v1"]"#;
+            for config in [
+                serde_json::json!({"reviewerBotIds":["direct"]}),
+                serde_json::json!({"reviewerBotIds":["direct"],"nestedBotReviewers":[{"botId":"nested"}]}),
+            ] {
+                let team = serde_json::json!({"config":{"council":config}});
+                store.db.execute("INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    rusqlite::params![root.id, team.to_string()]).unwrap();
+                let baseline = snapshot();
+                assert!(!baseline.iter().any(|entry| entry.as_str() == marker));
+                for (status, archived, stop, revoked) in [
+                    ("running", false, true, true), ("waiting", false, true, true),
+                    ("completed", false, true, true), ("paused", false, false, true),
+                    ("stopped", false, false, true), ("error", false, false, true),
+                    ("interrupted", false, false, true), ("running", true, false, true),
+                    ("completed", true, false, true), ("waiting", false, false, false),
+                    ("completed", false, false, false),
+                ] {
+                    store.db.execute_batch("SAVEPOINT root_proof_lifecycle").unwrap();
+                    store.db.execute("UPDATE sessions SET status=?2,archived=?3,stop_requested=?4 WHERE id=?1",
+                        rusqlite::params![root.id, status, archived, stop]).unwrap();
+                    let mut actual = snapshot();
+                    assert_eq!(actual.iter().filter(|entry| entry.as_str() == marker).count(),
+                        if revoked { 1 } else { 0 }, "{status}, archived={archived}, stop={stop}");
+                    actual.retain(|entry| entry.as_str() != marker);
+                    assert_eq!(baseline, actual, "no other dependency should change");
+                    store.db.execute_batch("ROLLBACK TO root_proof_lifecycle; RELEASE root_proof_lifecycle").unwrap();
+                    assert_eq!(baseline, snapshot());
+                }
+                store.db.execute("UPDATE sessions SET status='paused',stop_requested=1 WHERE id=?1", [&foreign.id]).unwrap();
+                assert_eq!(baseline, snapshot(), "unrelated root revocation is not a dependency");
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

@@ -12,11 +12,18 @@ pub(crate) struct TurnClaim {
     pub receipt_key: String,
     pub payload_hash: String,
     pub previous_turn_id: i64,
-    pub saver_context_bytes: usize,
+    /// First-party guidance captured before native turn admission, not prompt text.
+    pub saver_context: String,
 }
 
 tokio::task_local! {
     pub(crate) static MCP_TURN_CLAIM: TurnClaim;
+}
+
+pub(crate) fn saver_context_for(task_id: &str) -> Option<String> {
+    MCP_TURN_CLAIM.try_with(|claim| {
+        (claim.task_id == task_id).then(|| claim.saver_context.clone())
+    }).ok().flatten()
 }
 
 pub(crate) fn latest_turn(db: &Connection, task_id: &str) -> Result<i64, String> {
@@ -66,7 +73,7 @@ pub(crate) fn record_current(db: &Connection, task_id: &str, message_id: i64) ->
     MCP_TURN_CLAIM.try_with(|claim| {
         if claim.task_id != task_id { return Err("MCP turn claim task mismatch.".into()); }
         let result = json!({"taskId":task_id,"turnId":message_id.to_string(),"status":"accepted",
-            "saverContextSuppliedBytes":claim.saver_context_bytes}).to_string();
+            "saverContextSuppliedBytes":claim.saver_context.len()}).to_string();
         let changed = db.execute(
             "UPDATE local_mcp_receipts SET state='complete',result=?4,updated_at=?5
              WHERE client_id=?1 AND operation='submit_turn' AND receipt_key=?2 AND payload_hash=?3 AND state='pending'",
@@ -97,10 +104,13 @@ mod tests {
                  VALUES(?1,'submit_turn',?2,'hash','pending',NULL,0,0)", params![client,key]).unwrap();
         }
         let claim = TurnClaim { client_id:client.clone(),task_id:task.id.clone(),project_id:"p".into(),
-            receipt_key:"first".into(),payload_hash:"hash".into(),previous_turn_id:0,saver_context_bytes:12 };
+            receipt_key:"first".into(),payload_hash:"hash".into(),previous_turn_id:0,saver_context:"saver bytes!".into() };
         let turn = MCP_TURN_CLAIM.scope(claim.clone(), async {
+            assert_eq!(saver_context_for(&task.id).as_deref(), Some("saver bytes!"));
+            assert!(saver_context_for("unrelated").is_none());
             store.begin_task_turn(&task.id, "request\naugmented saver context")
         }).await.unwrap();
+        assert!(saver_context_for(&task.id).is_none());
         let result: String = store.db.query_row("SELECT result FROM local_mcp_receipts WHERE client_id=?1 AND receipt_key='first'",
             [&client], |row| row.get(0)).unwrap();
         let result: serde_json::Value = serde_json::from_str(&result).unwrap();

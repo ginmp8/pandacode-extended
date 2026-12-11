@@ -922,6 +922,7 @@ fn fixture() -> (Store, TeamSnapshot) {
         updated_at: storage::now(),
         generation: 1,
         objective: "Build it".into(),
+        mcp_saver_context: None,
         reviewed_revision: 0,
         dispatch_revision: 0,
         pending_turn: None,
@@ -2464,6 +2465,30 @@ fn a_resumed_conversation_gets_the_team_rules_once_and_only_new_messages() {
     // A conversation the harness starts afresh has never seen them.
     store.db.execute("UPDATE sessions SET resume_id=NULL WHERE id=?1", [&sid]).unwrap();
     assert!(prompt(&store, &sid, "Go on", Some(&admission)).unwrap().contains("PandaCode architect mode. Coordinate"));
+}
+
+#[test]
+fn mcp_saver_guidance_reaches_each_workers_native_run_config() {
+    let (state, sid) = state_fixture();
+    let guidance = "\n\nResponse style (PandaCode token saver): Telegraphic.";
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.mcp_saver_context = Some(guidance.into());
+        save(&store, &mut team).unwrap();
+        assert_eq!(load(&store, &sid).unwrap().unwrap().mcp_saver_context.as_deref(), Some(guidance));
+        assert!(event_payload(&team).mcp_saver_context.is_none());
+    }
+    let (first, _) = running_worker(&state, &sid, "parser", "src/parser");
+    let (second, _) = running_worker(&state, &sid, "renderer", "src/renderer");
+    for run in [&first, &second] {
+        assert!(run.config.prompt.contains(guidance));
+        assert_ne!(run.config.session_id, sid);
+    }
+    assert_ne!(first.config.session_id, second.config.session_id);
+    let (other, other_sid) = state_fixture();
+    let (other_run, _) = running_worker(&other, &other_sid, "other", "src");
+    assert!(!other_run.config.prompt.contains(guidance));
 }
 
 #[test]

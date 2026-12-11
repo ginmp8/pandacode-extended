@@ -280,6 +280,9 @@ pub struct TeamSnapshot {
     pub generation: u64,
     #[serde(default)]
     pub objective: String,
+    /// Frozen first-party Token Saver guidance for this MCP-origin objective.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_saver_context: Option<String>,
     #[serde(default)]
     pub reviewed_revision: u64,
     #[serde(default)]
@@ -787,6 +790,7 @@ fn event_payload(team: &TeamSnapshot) -> TeamSnapshot {
     let mut lean = team.clone();
     lean.config.catalog = Vec::new();
     lean.objective = String::new();
+    lean.mcp_saver_context = None;
     lean.pending_turn = None;
     if let Some(setup) = &mut lean.pending_setup {
         setup.config.catalog = Vec::new();
@@ -947,7 +951,14 @@ pub(crate) fn prompt(
     let full = briefing::needs_full(previous.as_ref(), fingerprint, resumed);
     let seen = previous.as_ref().map_or(0, |b| b.message_id);
     let (coordination, seen) = coordination::context(store, &team, &actor, seen, full)?;
-    let head = if full { rules } else { reminder };
+    let mut head = if full { rules } else { reminder };
+    // Workers start their own harness conversations; the lead having received
+    // guidance does not imply that a new, resumed, or replacement worker has.
+    if sid != team.session_id {
+        if let Some(context) = &team.mcp_saver_context {
+            head.push_str(context);
+        }
+    }
     let original = if full { original.to_string() } else { objective_excerpt(&team, sid, original) };
     let text = [head, coordination, original]
         .into_iter()
@@ -1084,6 +1095,7 @@ pub(super) fn new_team(session_id: String, config: TeamConfig) -> TeamSnapshot {
         updated_at: storage::now(),
         generation: 0,
         objective: String::new(),
+        mcp_saver_context: None,
         reviewed_revision: 0,
         dispatch_revision: 0,
         pending_turn: None,
@@ -1814,6 +1826,13 @@ pub(crate) fn start_state(
     team.round = 1;
     team.generation += 1;
     team.objective = text.to_owned();
+    #[cfg(any(target_os = "windows", test))]
+    let mcp_saver_context = crate::local_mcp::turn_claim::saver_context_for(session_id);
+    #[cfg(not(any(target_os = "windows", test)))]
+    let mcp_saver_context = None;
+    // Reset on a new native UI objective; resume/replacement retains this
+    // objective's captured guidance without consulting the webview again.
+    team.mcp_saver_context = mcp_saver_context;
     // "Keep going" after a stop continues an unfinished Council cycle and its rounds.
     refresh_council(&store, &mut team);
     if council::new_cycle(&team) {

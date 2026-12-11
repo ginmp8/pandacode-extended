@@ -903,7 +903,7 @@ impl DesktopExecutor {
             (task.project_id, super::turn_claim::latest_turn(&store.db, &task_id)?)
         };
         let saver_context = match request_ui(&self.app, "token_saver.context", &task_id, None).await {
-            Ok(value) => value.as_str().map(str::to_owned).ok_or_else(||
+            Ok(value) => value.as_str().filter(|context| context.len() <= 16 * 1024 && context.starts_with("\n\nResponse style (PandaCode token saver")).map(str::to_owned).ok_or_else(||
                 "ui_unavailable: Token Saver returned an invalid context block.".to_string()),
             Err(error) => Err(error),
         };
@@ -919,7 +919,7 @@ impl DesktopExecutor {
         let claim = super::turn_claim::TurnClaim {
             client_id:client.id().to_owned(), task_id:task_id.clone(), project_id,
             receipt_key:key.clone(),payload_hash:hash.clone(),previous_turn_id,
-            saver_context_bytes:saver_context.len(),
+            saver_context:saver_context.clone(),
         };
         let prompt = format!("{prompt}{saver_context}");
         let launch = super::turn_claim::MCP_TURN_CLAIM.scope(claim, crate::send_prompt(
@@ -1135,12 +1135,14 @@ impl DesktopExecutor {
                     Some(requested.clone()),
                 )
                 .await?;
-                Ok(json!({
+                let mut result = json!({
                     "taskId":task_id,
                     "requested":{"tokenSaver":requested},
-                    "effective":{"tokenSaver":effective},
+                    "effective":{},
                     "blocked":[]
-                }))
+                });
+                apply_token_saver_snapshot(&mut result, effective);
+                Ok(result)
             }
             Some("team") => {
                 let requested = args["team"].clone();

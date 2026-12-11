@@ -398,7 +398,8 @@ pub(crate) fn create_local_mcp_task(
     }
     let task = store.create_session(project_id, provider, model, selected_mode)?;
     store.update_task_details(&task.id, title, description)?;
-    apply_default(store, &task.id)?;
+    // Local MCP tasks are configured explicitly; ambient UI defaults must not
+    // silently change the requested coordinator or enable a Team.
     let task = store.session(&task.id)?;
     crate::local_mcp::authorization::validate_full_access_provider(&task.provider, &task.mode)?;
     transaction.execute(

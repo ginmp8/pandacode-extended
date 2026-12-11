@@ -57,6 +57,9 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
     assert_eq!(
         names,
         [
+            "list_harnesses",
+            "list_models",
+            "list_council_reviewers",
             "list_projects",
             "create_project",
             "register_project",
@@ -334,4 +337,28 @@ async fn rejects_non_correlation_ids_before_dispatch_in_native_contract() {
     assert_eq!(response["error"]["code"], -32600);
     assert!(response["id"].is_null());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn explicit_mcp_team_contract_bounds_and_disambiguates_configuration() {
+    let args = json!({"task_id":"task","team":{"setup":{
+        "coordinator":{"provider":"codex","model":"fixture-model","reasoning_effort":"max"},
+        "workers":[{"id":"worker","name":"Worker","provider":"codex","model":"fixture-model","reasoning_effort":"max"}],
+        "max_parallel":4,"max_assignments":8
+    }}});
+    assert!(protocol::validate_arguments("configure_task", &args).is_ok());
+    let mut bad = args.clone();
+    bad["team"]["profile_id"] = json!("saved");
+    assert!(protocol::validate_arguments("configure_task", &bad).is_err());
+    let mut bad = args.clone();
+    bad["team"]["setup"]["max_assignments"] = json!(2);
+    assert!(protocol::validate_arguments("configure_task", &bad).is_err());
+    let mut bad = args.clone();
+    let worker = bad["team"]["setup"]["workers"][0].clone();
+    bad["team"]["setup"]["workers"].as_array_mut().unwrap().push(worker);
+    assert!(protocol::validate_arguments("configure_task", &bad).is_err());
+    assert!(protocol::validate_arguments("list_models", &json!({"provider":"codex","limit":10})).is_ok());
+    assert!(protocol::validate_arguments("list_models", &json!({"provider":"unknown"})).is_err());
+    assert!(protocol::validate_arguments("configure_task", &json!({"task_id":"task","council":{"reviewer_bot_ids":["one"]}})).is_err());
+    assert!(protocol::validate_arguments("configure_task", &json!({"task_id":"task","council":{"reviewer_bot_ids":["one","two"]}})).is_ok());
 }

@@ -236,17 +236,18 @@ pub fn authorize_project_task(
 }
 
 pub fn authorize_task_start(store: &Store, session_id: &str, capability: &str) -> Result<()> {
-    let origin: Option<(String, String, String, String)> = store.db.query_row(
+    let origin: Option<(String, String, String, String, bool)> = store.db.query_row(
         "WITH RECURSIVE lineage(session_id) AS (
             SELECT ?1 UNION
             SELECT workers.parent_session_id FROM architect_workers workers JOIN lineage ON workers.session_id=lineage.session_id
          )
-         SELECT tasks.client_id,root.project_id,root.mode,root.provider
+         SELECT tasks.client_id,root.project_id,root.mode,root.provider,
+                EXISTS(SELECT 1 FROM architect_teams WHERE session_id=root.id)
          FROM lineage JOIN local_mcp_tasks tasks ON tasks.session_id=lineage.session_id
          JOIN sessions root ON root.id=tasks.session_id LIMIT 1",
-        [session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional().map_err(|error| error.to_string())?;
-    let Some((client_id, project_id, mode, provider)) = origin else {
+    let Some((client_id, project_id, mode, provider, has_team)) = origin else {
         return Ok(());
     };
     if !crate::feature_controls::get().local_mcp_enabled {
@@ -263,6 +264,7 @@ pub fn authorize_task_start(store: &Store, session_id: &str, capability: &str) -
         Some(&project_id),
         mode == "full",
     )?;
+    if has_team { authorize(store, &client_id, "teams", Some(&project_id), mode == "full")?; }
     super::authorization::validate_full_access_provider(&provider, &mode)?;
     // Architect admission subsequently synchronizes the worker's mode to the
     // parent under the same Store lock, including replacement and retry.

@@ -619,6 +619,46 @@ impl DesktopExecutor {
             receipts::require_active_pairing(&store, client.id())?;
         }
         match name {
+            "list_harnesses" | "list_models" | "list_council_reviewers" => {
+                {
+                    let state = self.app.state::<AppState>();
+                    let store = state.store.lock().map_err(|error| error.to_string())?;
+                    receipts::authorize(&store, client.id(), "read", None, false)?;
+                    if name == "list_council_reviewers" {
+                        let task = receipts::task_for_client(&store, client.id(), args["task_id"].as_str().unwrap(), "configureTasks")?;
+                        receipts::authorize(&store, client.id(), "teams", Some(&task.project_id), false)?;
+                        receipts::authorize(&store, client.id(), "read", Some(&task.project_id), false)?;
+                    }
+                }
+                if name == "list_harnesses" {
+                    let items = crate::providers::discover().into_iter().map(|provider|
+                        json!({"id":provider.id,"name":provider.name,"installed":provider.installed})
+                    ).collect::<Vec<_>>();
+                    return Ok(json!({"items":items}));
+                }
+                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+                let items: Vec<Value> = if name == "list_models" {
+                    crate::providers::list_models(args["provider"].as_str().unwrap()).await?
+                        .into_iter().map(|model| json!({"id":model.id,"name":model.name,
+                            "reasoningEfforts":model.reasoning_efforts.into_iter().map(|effort| json!({"id":effort.id,"name":effort.name})).collect::<Vec<_>>(),
+                            "defaultReasoningEffort":model.default_reasoning_effort,
+                            "contextWindow":model.context_window})).collect()
+                } else {
+                    crate::architect::architect_council_reviewer_options(
+                        self.app.state::<AppState>(), args["task_id"].as_str().unwrap().to_owned()
+                    ).await?.into_iter().map(|item| {
+                        let mut safe = json!({});
+                        for key in ["id","name","role","provider","model","paused","available","reason"] {
+                            if let Some(value) = item.get(key) { safe[key] = value.clone(); }
+                        }
+                        safe
+                    }).collect()
+                };
+                let total = items.len();
+                let page = items.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+                Ok(json!({"items":page,"nextOffset":(offset+page.len()<total).then_some(offset+page.len())}))
+            }
             "list_projects" => {
                 let state = self.app.state::<AppState>();
                 let store = state.store.lock().map_err(|error| error.to_string())?;
@@ -1139,7 +1179,7 @@ impl DesktopExecutor {
             }
             Some("team") => {
                 let requested = args["team"].clone();
-                let effective = self.configure_team(task_id, &requested).await?;
+                let effective = self.configure_team(client, task_id, &requested).await?;
                 Ok(json!({
                     "taskId":task_id,
                     "requested":{"team":requested},
@@ -1149,7 +1189,7 @@ impl DesktopExecutor {
             }
             Some("council") => {
                 let requested = args["council"].clone();
-                let effective = self.configure_council(task_id, &requested).await?;
+                let effective = self.configure_council(client, task_id, &requested).await?;
                 Ok(json!({
                     "taskId":task_id,
                     "requested":{"council":requested},
@@ -1161,13 +1201,33 @@ impl DesktopExecutor {
         }
     }
 
-    async fn configure_team(&self, session_id: &str, requested: &Value) -> Result<Value> {
+    async fn configure_team(&self, client: &AuthenticatedClient, session_id: &str, requested: &Value) -> Result<Value> {
         let enabled = !requested.is_null()
             && requested
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-        let (config, architect, profile_id) = if enabled {
+        let (config, architect) = if let Some(explicit) = requested.get("setup") {
+            let setup = explicit_team_setup(explicit)?;
+            // Discovery is native and may perform I/O. Validate exact IDs before
+            // mutating the task; native admission rechecks ownership afterward.
+            let mut catalogs = std::collections::HashMap::new();
+            for (provider, model, effort) in std::iter::once((
+                setup.architect.provider.as_str(), setup.architect.model.as_str(), setup.architect.reasoning_effort.as_deref()
+            )).chain(setup.config.workers.iter().map(|worker| (
+                worker.provider.as_str(), worker.model.as_str(), worker.reasoning_effort.as_deref()
+            ))) {
+                if !catalogs.contains_key(provider) {
+                    catalogs.insert(provider, crate::providers::list_models(provider).await?);
+                }
+                let advertised = catalogs[provider].iter().find(|item| item.id == model)
+                    .ok_or_else(|| format!("invalid_arguments: model {model} is not advertised by {provider}."))?;
+                if effort.is_some_and(|id| !advertised.reasoning_efforts.iter().any(|item| item.id == id)) {
+                    return Err(format!("invalid_arguments: reasoning effort is not advertised for {provider}/{model}."));
+                }
+            }
+            (Some(setup.config), Some(setup.architect))
+        } else if enabled {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|error| error.to_string())?;
             let library = crate::architect::profiles::read(&store)?;
@@ -1190,23 +1250,23 @@ impl DesktopExecutor {
                     .ok_or_else(|| "invalid_arguments: enable Team with a saved profile or configure one in PandaCode first.".to_string())?
             };
             drop(store);
-            (Some(setup.config), Some(setup.architect), selected_id)
+            (Some(setup.config), Some(setup.architect))
         } else {
-            (None, None, None)
+            (None, None)
         };
-        let snapshot = crate::architect::architect_configure(
+        let snapshot = crate::architect::architect_configure_mcp(
             self.app.clone(),
             self.app.state::<AppState>(),
             session_id.to_owned(),
             config,
             architect,
-            profile_id,
+            client.id(),
         )
         .await?;
         serde_json::to_value(snapshot).map_err(|error| error.to_string())
     }
 
-    async fn configure_council(&self, session_id: &str, requested: &Value) -> Result<Value> {
+    async fn configure_council(&self, client: &AuthenticatedClient, session_id: &str, requested: &Value) -> Result<Value> {
         let council = if requested.is_null() {
             None
         } else {
@@ -1226,13 +1286,17 @@ impl DesktopExecutor {
             if let Some(reviewers) = requested.get("reviewers").and_then(Value::as_u64) {
                 config.reviewers = reviewers as usize;
             }
+            if let Some(ids) = requested.get("reviewer_bot_ids").and_then(Value::as_array) {
+                config.reviewer_bot_ids = ids.iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+            }
             Some(config)
         };
-        let snapshot = crate::architect::architect_set_council(
+        let snapshot = crate::architect::architect_set_council_mcp(
             self.app.clone(),
             self.app.state::<AppState>(),
             session_id.to_owned(),
             council,
+            client.id(),
         )
         .await?;
         serde_json::to_value(snapshot).map_err(|error| error.to_string())
@@ -1443,4 +1507,33 @@ fn project_result(project: &crate::storage::Project, created: bool) -> Value {
 fn notify_projects_changed(app: &AppHandle) {
     crate::skill_manager::projects_changed();
     let _ = app.emit("local-mcp-projects-changed", ());
+}
+
+fn explicit_team_setup(value: &Value) -> Result<crate::architect::profiles::TeamSetup> {
+    use crate::architect::{profiles::{ModelSelection, TeamSetup}, TeamConfig, WorkerProfile};
+    let coordinator = &value["coordinator"];
+    let workers = value["workers"].as_array().ok_or("invalid_arguments: workers are required.")?
+        .iter().map(|worker| WorkerProfile {
+            id: worker["id"].as_str().unwrap_or_default().to_owned(),
+            name: worker["name"].as_str().unwrap_or_default().to_owned(),
+            provider: worker["provider"].as_str().unwrap_or_default().to_owned(),
+            model: worker["model"].as_str().unwrap_or_default().to_owned(),
+            reasoning_effort: worker["reasoning_effort"].as_str().map(str::to_owned),
+        }).collect();
+    let setup = TeamSetup {
+        architect: ModelSelection {
+            provider: coordinator["provider"].as_str().unwrap_or_default().to_owned(),
+            model: coordinator["model"].as_str().unwrap_or_default().to_owned(),
+            reasoning_effort: coordinator["reasoning_effort"].as_str().map(str::to_owned),
+        },
+        config: TeamConfig {
+            auto:false, roster_only:false, name:None, workers, catalog:Vec::new(),
+            max_parallel:value["max_parallel"].as_u64().unwrap_or(0) as usize,
+            max_assignments:value["max_assignments"].as_u64().unwrap_or(0) as usize,
+            max_rounds:0, workspace:"shared".into(), summary_limit:0,
+            lead_guidance:None, council:None,
+        },
+    };
+    setup.validate()?;
+    Ok(setup)
 }

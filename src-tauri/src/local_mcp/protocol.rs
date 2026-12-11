@@ -249,6 +249,9 @@ fn redact(value: &mut Value) {
 
 fn tool_catalog() -> Vec<Value> {
     let mut tools: Vec<Value> = [
+        ("list_harnesses", "Discover local installed harness types without exposing executable paths", json!({"type":"object","properties":{},"additionalProperties":false})),
+        ("list_models", "Discover a harness's advertised model IDs and reasoning efforts; no inference", json!({"type":"object","properties":{"provider":{"type":"string","enum":task_contract::PROVIDERS},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["provider"],"additionalProperties":false})),
+        ("list_council_reviewers", "Discover native Council reviewer eligibility for a task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":16}},"required":["task_id"],"additionalProperties":false})),
         ("list_projects", "List all registered projects available to this client", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("create_project", "Create and register a new project folder under an existing local directory", json!({"type":"object","properties":{"parent_path":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":80},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["parent_path","name","idempotency_key"],"additionalProperties":false})),
         ("register_project", "Register an existing local project folder without moving it", json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["path","idempotency_key"],"additionalProperties":false})),
@@ -389,6 +392,9 @@ mod tests {
         assert_eq!(
             names,
             [
+                "list_harnesses",
+                "list_models",
+                "list_council_reviewers",
                 "list_projects",
                 "create_project",
                 "register_project",

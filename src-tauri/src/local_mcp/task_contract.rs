@@ -61,7 +61,13 @@ fn configure_schema() -> Value {
                     {"type":"null"},
                     {"type":"object","properties":{
                         "enabled":{"type":"boolean"},
-                        "profile_id":{"type":"string","minLength":1,"maxLength":128}
+                        "profile_id":{"type":"string","minLength":1,"maxLength":128},
+                        "setup":{"type":"object","properties":{
+                            "coordinator":{"type":"object","properties":{"provider":{"type":"string","enum":PROVIDERS},"model":{"type":"string","minLength":1,"maxLength":200},"reasoning_effort":{"type":["string","null"],"minLength":1,"maxLength":64}},"required":["provider","model"],"additionalProperties":false},
+                            "workers":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":80},"name":{"type":"string","minLength":1,"maxLength":80},"provider":{"type":"string","enum":PROVIDERS},"model":{"type":"string","minLength":1,"maxLength":200},"reasoning_effort":{"type":["string","null"],"minLength":1,"maxLength":64}},"required":["id","name","provider","model"],"additionalProperties":false}},
+                            "max_parallel":{"type":"integer","minimum":1,"maximum":8},
+                            "max_assignments":{"type":"integer","minimum":1,"maximum":64}
+                        },"required":["coordinator","workers","max_parallel","max_assignments"],"additionalProperties":false}
                     },"additionalProperties":false}
                 ]
             },
@@ -71,7 +77,8 @@ fn configure_schema() -> Value {
                     {"type":"object","properties":{
                         "target":{"type":"number","minimum":1,"maximum":10},
                         "max_rounds":{"type":"integer","minimum":1,"maximum":100},
-                        "reviewers":{"type":"integer","minimum":0,"maximum":8}
+                        "reviewers":{"type":"integer","minimum":0,"maximum":8},
+                        "reviewer_bot_ids":{"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}
                     },"additionalProperties":false}
                 ]
             }
@@ -144,6 +151,27 @@ pub(crate) fn validate_arguments(name: &str, args: &Value) -> Result<()> {
         let object = args.as_object().expect("object schema was validated");
         if object.keys().all(|key| key == "task_id") {
             return Err("At least one task setting must be provided.".into());
+        }
+        if let Some(team) = object.get("team").and_then(Value::as_object) {
+            if team.contains_key("setup") && team.contains_key("profile_id")
+                || team.get("enabled").and_then(Value::as_bool) == Some(false) && team.len() > 1 {
+                return Err("Choose one enabled team setup or saved profile.".into());
+            }
+            if let Some(setup) = team.get("setup") {
+                if setup["max_parallel"].as_u64() > setup["max_assignments"].as_u64() {
+                    return Err("max_parallel cannot exceed max_assignments.".into());
+                }
+                let mut ids = std::collections::HashSet::new();
+                if setup["workers"].as_array().unwrap().iter().any(|worker|
+                    !ids.insert(worker["id"].as_str().unwrap())) {
+                    return Err("Worker profile IDs must be unique.".into());
+                }
+            }
+        }
+        if let Some(ids) = object.get("council").and_then(|v| v.get("reviewer_bot_ids")).and_then(Value::as_array) {
+            if ids.len() == 1 {
+                return Err("Select zero or at least two reviewer bots.".into());
+            }
         }
         if let Some(value) = object.get("token_saver") {
             if value.as_object().is_some_and(Map::is_empty) {

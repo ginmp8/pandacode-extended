@@ -1401,6 +1401,16 @@ pub async fn architect_set_council(
     wake(app);
     Ok(Some(team))
 }
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) async fn architect_set_council_mcp(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
+    council: Option<CouncilConfig>, client_id: &str,
+) -> Result<Option<TeamSnapshot>> {
+    let team = council::set_inner(&state, &session_id, council, Some(client_id))?;
+    emit(&app, &team);
+    wake(app);
+    Ok(Some(team))
+}
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
 pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<TeamSnapshot> {
@@ -1468,12 +1478,62 @@ pub(super) fn configure_state(
     architect: Option<profiles::ModelSelection>,
     profile_id: Option<&str>,
 ) -> Result<Option<TeamSnapshot>> {
+    configure_state_inner(state, session_id, config, architect, profile_id, None)
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) async fn architect_configure_mcp(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
+    config: Option<TeamConfig>, architect: Option<profiles::ModelSelection>, client_id: &str,
+) -> Result<Option<TeamSnapshot>> {
+    let changed = configure_state_inner(&state, &session_id, config, architect, None, Some(client_id))?;
+    if let Some(team) = &changed { emit(&app, team); wake(app.clone()); }
+    else { let _ = app.emit("architect-event", json!({"sessionId":session_id,"removed":true})); }
+    let _ = app.emit("sessions-changed", json!({}));
+    Ok(changed)
+}
+
+#[cfg(not(test))]
+fn authorize_mcp_setup(store: &Store, session_id: &str, client_id: &str) -> Result<()> {
+    let task = crate::local_mcp::receipts::authorize_project_task(store, client_id, session_id, "configureTasks", false)?;
+    crate::local_mcp::receipts::authorize(store, client_id, "teams", Some(&task.project_id), false)?;
+    let (draft, history): (bool, bool) = store.db.query_row(
+        "SELECT draft,EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?))
+    ).map_err(|e| e.to_string())?;
+    if task.archived || task.task_stage != "pending" || task.status != "idle" || draft || history || task.resume_id.is_some() {
+        return Err("task_not_pending: MCP Team configuration requires a fresh pending task.".into());
+    }
+    Ok(())
+}
+
+fn configure_state_inner(
+    state: &AppState,
+    session_id: &str,
+    mut config: Option<TeamConfig>,
+    architect: Option<profiles::ModelSelection>,
+    profile_id: Option<&str>,
+    mcp_client: Option<&str>,
+) -> Result<Option<TeamSnapshot>> {
+    if mcp_client.is_some() {
+        if let Some(config) = &mut config {
+            config.max_parallel = if config.max_parallel == 0 { 4 } else { config.max_parallel.min(8) };
+            config.max_assignments = if config.max_assignments == 0 { 64 } else { config.max_assignments.min(64) };
+            config.max_parallel = config.max_parallel.min(config.max_assignments);
+            if config.workers.len() > 8 { return Err("invalid_arguments: MCP teams allow at most eight worker profiles.".into()); }
+        }
+    }
     if let Some(c) = &config {
         c.validate()?;
     }
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
+    #[cfg(not(test))]
+    if let Some(client_id) = mcp_client { authorize_mcp_setup(&store, session_id, client_id)?; }
+    if mcp_client.is_some() && agents.contains_key(session_id) {
+        return Err("task_not_pending: the task already has an active agent.".into());
+    }
     if parent_of(&store, session_id)?.is_some() {
         return Err("This worker is managed by its architect. Use the team controls.".into());
     }
@@ -1531,7 +1591,7 @@ pub(super) fn configure_state(
             crate::context_recovery::queue(&store, session_id)?;
             store.db.execute("UPDATE sessions SET resume_id=NULL,goal_state=NULL,context_used_tokens=NULL,context_window=NULL WHERE id=?1",[session_id]).map_err(|e|e.to_string())?;
         }
-        profiles::remember(&store, None, None)?;
+        if mcp_client.is_none() { profiles::remember(&store, None, None)?; }
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok(None);
     };
@@ -1543,6 +1603,15 @@ pub(super) fn configure_state(
         config: config.clone(),
     };
     setup.validate()?;
+    if mcp_client.is_some() {
+        crate::local_mcp::authorization::validate_full_access_provider(&selection.provider, &session.mode)?;
+        for worker in &config.workers {
+            crate::local_mcp::authorization::validate_full_access_provider(&worker.provider, &session.mode)?;
+        }
+        if config.council.as_ref().is_some_and(|council| council.review_permissions.is_some() || council.post_acceptance_issue.is_some()) {
+            return Err("permission_denied: MCP Team profiles cannot grant privileged Council actions.".into());
+        }
+    }
     // The alternate team-setup path must enforce the same roster rules as architect_set_council.
     let incoming = with_council(config.clone(), &team.config);
     bot_reviewers::allow_roster_change(&team, &incoming.council)?;
@@ -1587,7 +1656,7 @@ pub(super) fn configure_state(
         }
     }
     save(&store, &mut team)?;
-    profiles::remember(&store, Some(setup), profile_id)?;
+    if mcp_client.is_none() { profiles::remember(&store, Some(setup), profile_id)?; }
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(Some(team))
 }
@@ -2253,6 +2322,26 @@ fn queue_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
     team.workers.iter().find(|w| w.id != worker.id && holds(&w.status) && conflicts(worker, w))
         .map(|w| format!("Waiting for {} to finish editing shared files", w.name))
 }
+// The native scheduler and assignment admission enforce bounded MCP teams,
+// including older tasks created before explicit per-task setup was supported.
+fn mcp_team_limits(store: &Store, team: &TeamSnapshot) -> Result<Option<(usize, usize)>> {
+    let owned: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_mcp_tasks WHERE session_id=?1)",
+        [&team.session_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    Ok(owned.then(|| {
+        let total = if team.config.max_assignments == 0 { 64 } else { team.config.max_assignments.min(64) };
+        let parallel = if team.config.max_parallel == 0 { 4 } else { team.config.max_parallel.min(8) };
+        (parallel.min(total), total)
+    }))
+}
+fn check_mcp_assignment_budget(store: &Store, team: &TeamSnapshot) -> Result<()> {
+    if let Some((_, limit)) = mcp_team_limits(store, team)? {
+        let used: usize = team.workers.iter().map(|worker| worker.keys.len().max(1)).sum();
+        if used >= limit { return Err("assignment_limit: the MCP task's assignment budget is exhausted.".into()); }
+    }
+    Ok(())
+}
 /// Whether `owner` (a direct worker's ID; `None` for the architect, who sees every worker)
 /// manages this worker.
 fn owned(worker: &Worker, owner: Option<&str>) -> bool {
@@ -2517,6 +2606,7 @@ fn dispatch_as(
                     ids.push(id);
                     continue;
                 }
+                check_mcp_assignment_budget(&store, &team)?;
                 // Old requests canonicalized omitted scopes to the whole checkout.
                 // Preserve their retries, while requiring an explicit scope for new work.
                 if !has_files {
@@ -2760,6 +2850,7 @@ fn dispatch_as(
             if let Some(id) = request_duplicate(&store, sid, &request_key(&follow.key), "followup", &request)? {
                 json!({"workerId":id,"duplicate":true})
             } else {
+                check_mcp_assignment_budget(&store, &team)?;
                 let worker = team
                     .workers
                     .iter_mut()
@@ -3192,7 +3283,8 @@ fn team_action<'a>(
         .iter()
         .filter(|w| active(&w.status) || agents.contains_key(&w.session_id))
         .count();
-    if team.config.max_parallel == 0 || running < team.config.max_parallel {
+    let parallel = mcp_team_limits(store, &team)?.map_or(team.config.max_parallel, |limits| limits.0);
+    if parallel == 0 || running < parallel {
         if let Some(index) = (0..team.workers.len()).find(|i| {
             (eligible(&team, *i) || resumable(&team, *i))
                 && !teams.iter().any(|other| {

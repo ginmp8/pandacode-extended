@@ -123,15 +123,6 @@ fn validate_host_command(command: &Command) -> Result<(), String> {
     }
 }
 
-/// Reject detached SuperAgent operations before enabling serve or opening app data.
-fn validate_host_command(command: &Command) -> Result<(), String> {
-    match command {
-        Command::Serve | Command::SignIn { .. } | Command::SignOut |
-        Command::FullAccess { .. } | Command::ExportBots { .. } | Command::SyncBots { .. } => Ok(()),
-        _ => Err("SuperAgent is desktop-only. Open PandaCode to manage or run Demands.".into()),
-    }
-}
-
 /// `pandacode serve …`: true when the argument was handled; the process then serves until
 /// it is stopped (or exits after a settings command). Everything else is the desktop app.
 pub fn handle() -> bool {

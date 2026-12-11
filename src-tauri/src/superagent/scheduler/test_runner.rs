@@ -1999,6 +1999,7 @@ mod tests {
     fn changed_untracked_test_inputs_invalidate_an_unchanged_git_status() {
         let root=std::env::temp_dir().join(format!("native-test-inputs-{}",storage::id()));
         std::fs::create_dir_all(&root).unwrap();
+        let root=std::fs::canonicalize(root).unwrap();
         let init=Command::new("git").args(["init","-q"])
             .current_dir(&root).status().unwrap();
         assert!(init.success());

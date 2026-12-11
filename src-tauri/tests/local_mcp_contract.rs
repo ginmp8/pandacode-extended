@@ -70,6 +70,8 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "get_task_results",
             "list_task_workers",
             "get_task_executions",
+            "get_task_workspace",
+            "get_task_changes",
             "cancel_task",
             "configure_task",
             "get_task_settings",

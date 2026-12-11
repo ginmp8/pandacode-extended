@@ -691,6 +691,12 @@ impl DesktopExecutor {
                 let store = state.store.lock().map_err(|error| error.to_string())?;
                 super::run_observation::page(&store.db,client.id(),args)
             }
+            "get_task_changes" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|e|e.to_string())?;
+                super::task_observation::changes(&store.db,client.id(),args)
+            }
+            "get_task_workspace" => self.task_workspace(client,args).await,
             "add_task_worker" | "cancel_task_worker" => self.worker_action(client,name,args),
             "cancel_task" => self.cancel_task(client, args).await,
             _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),
@@ -1278,6 +1284,31 @@ impl DesktopExecutor {
         )
         .await?;
         serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    }
+
+    async fn task_workspace(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let task_id=args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+        let offset=args["offset"].as_u64().unwrap_or(0) as usize;
+        let limit=args["limit"].as_u64().unwrap_or(8) as usize;
+        if !(1..=8).contains(&limit) || offset>100000 { return Err("invalid_arguments: invalid workspace page.".into()); }
+        let state=self.app.state::<AppState>();
+        let (root,attached,expected) = {
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            let project=super::task_observation::owned_project(&store.db,client.id(),task_id)?;
+            let task=store.session(task_id)?;
+            (store.workspace_root(&project,Some(task_id))?,task.worktree_path.is_some(),task.worktree_branch)
+        };
+        let checkout=root.clone();
+        let status=tauri::async_runtime::spawn_blocking(move ||crate::workspace::git_status(&checkout))
+            .await.map_err(|e|e.to_string())?.map_err(|_|"workspace_unavailable: Git status inspection failed.".to_string())?;
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        let project=super::task_observation::owned_project(&store.db,client.id(),task_id)?;
+        let current=store.session(task_id)?;
+        if store.workspace_root(&project,Some(task_id))?!=root ||
+            current.worktree_path.is_some()!=attached || current.worktree_branch!=expected {
+            return Err("workspace_changed: task checkout changed during inspection.".into());
+        }
+        Ok(super::task_observation::workspace_page(status,task_id,attached,expected.as_deref(),offset,limit))
     }
 
     fn worker_action(&self, client: &AuthenticatedClient, name: &str, args: &Value) -> Result<Value> {

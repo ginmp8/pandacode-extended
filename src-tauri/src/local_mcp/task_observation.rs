@@ -99,10 +99,131 @@ pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<
         "nextCursor":has_more.then(|| last.clone()),"afterCursor":last}))
 }
 
+fn observed_string(value: &Value, key: &str, max: usize) -> Value {
+    value[key].as_str().map(|s| super::protocol::redacted_text(s, usize::MAX).chars().take(max).collect::<String>())
+        .map(Value::String).unwrap_or(Value::Null)
+}
+
+/// Immutable, native turn-change capture metadata. No raw patches or command
+/// output are disclosed, and attribution/concurrent-capture flags are retained.
+pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(db, client_id, task_id)?;
+    let worker_id = args["worker_id"].as_str();
+    let session = match worker_id {
+        Some(worker) => db.query_row(
+            "SELECT w.session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id
+             WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND s.project_id=?3",
+            params![task_id,worker,project], |r| r.get::<_,String>(0)
+        ).optional().map_err(|e|e.to_string())?.ok_or("task_not_owned: worker does not belong to this task.")?,
+        None => task_id.to_owned(),
+    };
+    let (after,index) = match args["cursor"].as_str() {
+        None => (0i64,-1i64),
+        Some(cursor) => {
+            let (a,b) = cursor.split_once(':').ok_or("invalid_cursor: expected capture ID and file index.")?;
+            let a = a.parse::<i64>().ok().filter(|n|*n>0).ok_or("invalid_cursor: invalid capture ID.")?;
+            let b = b.parse::<i64>().ok().filter(|n|*n>=-1).ok_or("invalid_cursor: invalid file index.")?;
+            (a,b)
+        }
+    };
+    let limit = args["limit"].as_u64().unwrap_or(8);
+    if !(1..=8).contains(&limit) { return Err("invalid_arguments: change limit must be between one and eight.".into()); }
+    let mut stmt = db.prepare("SELECT c.message_id,c.id,c.created_at,
+        json_extract(c.summary,'$.additions'),json_extract(c.summary,'$.deletions'),
+        COALESCE(json_extract(c.summary,'$.truncated'),0),COALESCE(json_extract(c.summary,'$.concurrent'),0),
+        COALESCE(json_extract(c.summary,'$.attributed'),0),json_extract(c.summary,'$.error') IS NOT NULL,
+        COALESCE(CAST(f.key AS INTEGER),-1),f.value
+        FROM turn_changes c LEFT JOIN json_each(c.summary,'$.files') f
+        WHERE c.session_id=?1 AND (c.message_id>?2 OR (c.message_id=?2 AND COALESCE(CAST(f.key AS INTEGER),-1)>?3))
+        ORDER BY c.message_id,COALESCE(CAST(f.key AS INTEGER),-1) LIMIT ?4").map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![session,after,index,limit as i64+1], |r| {
+        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
+            r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,
+            r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?,
+            r.get::<_,i64>(9)?,r.get::<_,Option<String>>(10)?))
+    }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let has_more = rows.len()>limit as usize;
+    let mut last = (after,index);
+    let mut items = Vec::new();
+    for (message,capture,created,adds,deletes,truncated,concurrent,attributed,error,idx,file) in rows.into_iter().take(limit as usize) {
+        let file = file.map(|value| serde_json::from_str::<Value>(&value)).transpose().map_err(|e|e.to_string())?;
+        let projected = file.map(|f| json!({
+            "path":observed_string(&f,"path",500),"oldPath":observed_string(&f,"oldPath",500),
+            "status":observed_string(&f,"status",32),"additions":f["additions"].as_u64(),
+            "deletions":f["deletions"].as_u64(),"binary":f["binary"].as_bool(),
+            "truncated":f["truncated"].as_bool(),
+            "pathPreview":f["path"].as_str().is_some_and(|s|s.chars().count()>500)
+        }));
+        items.push(json!({"captureId":capture,"messageId":message.to_string(),"createdAt":created,
+            "captureAdditions":adds,"captureDeletions":deletes,"captureTruncated":truncated,
+            "concurrent":concurrent,"attributed":attributed,"captureError":error,
+            "fileIndex":idx,"file":projected}));
+        last = (message,idx);
+    }
+    Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,
+        "source":"native_turn_change_capture","hasMore":has_more,
+        "nextCursor":has_more.then(||format!("{}:{}",last.0,last.1))}))
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(super) fn workspace_page(status: crate::workspace::GitStatus, task_id: &str, attached: bool,
+    expected: Option<&str>, offset: usize, limit: usize) -> Value {
+    let mut files = status.files;
+    files.sort_by(|a,b|a.path.cmp(&b.path));
+    let total = files.len();
+    let items = files.into_iter().skip(offset).take(limit).map(|file| {
+        let safe = super::protocol::redacted_text(&file.path, usize::MAX);
+        json!({"path":safe.chars().take(500).collect::<String>(),"index":file.index,
+            "working":file.working,"pathPreview":safe.chars().count()>500})
+    }).collect::<Vec<_>>();
+    let branch = super::protocol::redacted_text(&status.branch,usize::MAX);
+    let next = offset.saturating_add(items.len());
+    json!({"taskId":task_id,"attachedWorktree":attached,"isRepository":status.is_repo,
+        "expectedBranch":expected.map(|b|super::protocol::redacted_text(b,512)),
+        "observedBranch":branch.chars().take(512).collect::<String>(),
+        "branchMatches":expected.map(|b|b==status.branch),"dirty":total>0,
+        "totalChangedFiles":total,"items":items,"hasMore":next<total,
+        "nextOffset":(next<total).then_some(next),
+        "source":"native_git_status","attribution":"checkout_snapshot_not_task_attribution"})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::Store;
+
+    #[test]
+    fn changes_are_owned_and_file_pages_preserve_capture_attribution() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
+        let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        for client in [&first,&second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+        }
+        let task=store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,first]).unwrap();
+        let message: i64=db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',1) RETURNING id",
+            [&task.id],|r|r.get(0)).unwrap();
+        let summary=json!({"files":[{"path":"a.rs","status":"modified","patch":"private-patch"},
+            {"path":"b.rs","status":"added"}],"additions":5,"deletions":1,
+            "truncated":false,"concurrent":true,"attributed":false});
+        db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at) VALUES('capture',?1,?2,?3,1)",
+            params![task.id,message,summary.to_string()]).unwrap();
+        let args=json!({"task_id":task.id,"limit":1});
+        assert!(changes(db,&second,&args).is_err());
+        let first_page=changes(db,&first,&args).unwrap();
+        assert_eq!(first_page["items"][0]["file"]["path"],"a.rs");
+        assert_eq!(first_page["items"][0]["attributed"],false);
+        assert_eq!(first_page["items"][0]["concurrent"],true);
+        assert!(!first_page.to_string().contains("private-patch"));
+        let next=changes(db,&first,&json!({"task_id":task.id,"limit":1,"cursor":first_page["nextCursor"]})).unwrap();
+        assert_eq!(next["items"][0]["file"]["path"],"b.rs");
+        assert_eq!(next["hasMore"],false);
+    }
 
     #[test]
     fn results_are_owned_paged_redacted_and_bounded() {

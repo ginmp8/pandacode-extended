@@ -32,6 +32,39 @@ test.describe('bot collaboration', () => {
     expect(result.concurrent).toEqual(result.channels);
   });
 
+  test('preview bot capability visibility follows saved per-bot preferences', async ({ page }) => {
+    await page.goto('/tests/fixtures/bot-manifests.html?bots=sample');
+    const result = await page.evaluate(async () => {
+      const { invokeBots, previewCapabilityVisibility } = await import('/src/preview-bots.ts');
+      let projects = 0;
+      const host = {
+        addProject: (name: string) => ({ id: 'project-' + ++projects, name, path: '/preview/' + name }),
+        emit: () => {},
+        invoke: async <T,>(command: string, args: Record<string, any>): Promise<T> => {
+          if (command === 'create_session') return { id: args.projectId } as T;
+          if (command === 'get_messages') return { messages: [] } as T;
+          return undefined as T;
+        },
+      };
+      const [selected, other] = await invokeBots<{ id: string }[]>('bots_list', {}, host);
+      const original = previewCapabilityVisibility(selected.id);
+      await invokeBots('bot_capability_preferences_set',
+        { botId: selected.id, visibility: 'owner_only', summary: 'Preview fixture' }, host);
+      const profile = await invokeBots<{ visibility: string; summary: { value: string } }>(
+        'bot_capability_profile', { botId: selected.id }, host);
+      const privateVisibility = previewCapabilityVisibility(selected.id);
+      const unaffected = previewCapabilityVisibility(other.id);
+      await invokeBots('bot_capability_preferences_set',
+        { botId: selected.id, visibility: 'local_bots', summary: '' }, host);
+      return { original, privateVisibility, unaffected, profile: profile.visibility,
+        summary: profile.summary.value, restored: previewCapabilityVisibility(selected.id) };
+    });
+    expect(result).toEqual({
+      original: 'local_bots', privateVisibility: 'owner_only', unaffected: 'local_bots',
+      profile: 'owner_only', summary: 'Preview fixture', restored: 'local_bots',
+    });
+  });
+
   test('channel Council stays in a footer popover and fits desktop and narrow layouts', async ({ page }) => {
     await page.setViewportSize({ width: 1060, height: 780 });
     await page.goto('/tests/fixtures/bot-manifests.html');

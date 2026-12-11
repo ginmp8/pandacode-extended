@@ -68,9 +68,12 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "submit_turn",
             "get_task_status",
             "get_task_results",
+            "list_task_workers",
             "cancel_task",
             "configure_task",
-            "get_task_settings"
+            "get_task_settings",
+            "add_task_worker",
+            "cancel_task_worker"
         ]
     );
     assert!(tools
@@ -361,4 +364,22 @@ fn explicit_mcp_team_contract_bounds_and_disambiguates_configuration() {
     assert!(protocol::validate_arguments("list_models", &json!({"provider":"unknown"})).is_err());
     assert!(protocol::validate_arguments("configure_task", &json!({"task_id":"task","council":{"reviewer_bot_ids":["one"]}})).is_err());
     assert!(protocol::validate_arguments("configure_task", &json!({"task_id":"task","council":{"reviewer_bot_ids":["one","two"]}})).is_ok());
+}
+
+#[test]
+fn worker_tools_require_generation_explicit_scope_and_typed_arguments() {
+    let add = json!({"task_id":"task","generation":2,"assignment_key":"worker-one","profile_id":"fast",
+        "name":"Worker","prompt":"Implement and test.\nReport results.","files":["src"],"idempotency_key":"add"});
+    assert!(protocol::validate_arguments("add_task_worker",&add).is_ok());
+    let mut missing = add.clone();
+    missing.as_object_mut().unwrap().remove("generation");
+    assert!(protocol::validate_arguments("add_task_worker",&missing).is_err());
+    let mut extra = add.clone();
+    extra["mode"] = json!("full");
+    assert!(protocol::validate_arguments("add_task_worker",&extra).is_err());
+    let mut missing_files = add.clone();
+    missing_files.as_object_mut().unwrap().remove("files");
+    assert!(protocol::validate_arguments("add_task_worker",&missing_files).is_err());
+    assert!(protocol::validate_arguments("cancel_task_worker",&json!({"task_id":"task","generation":2,
+        "worker_id":"worker","reason":"Stop","idempotency_key":"cancel"})).is_ok());
 }

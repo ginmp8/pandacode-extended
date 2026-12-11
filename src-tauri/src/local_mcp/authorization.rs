@@ -100,3 +100,21 @@ pub(crate) fn validate_full_access_provider(provider: &str, mode: &str) -> Resul
     }
     Ok(())
 }
+
+/// External worker writes share native Team admission and never inherit a lead's
+/// authority solely because the client supplied a worker or task ID.
+pub(crate) fn authorize_team_action(db: &Connection, client_id: &str, task_id: &str, cancel: bool) -> Result<()> {
+    let capability = if cancel { "cancelTask" } else { "submitTurn" };
+    authorize(db, client_id, capability, None, false)?;
+    let owned: Option<(String, String, String)> = db.query_row(
+        "SELECT s.project_id,s.mode,s.provider FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE s.id=?1 AND t.client_id=?2", params![task_id,client_id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).optional().map_err(|error| error.to_string())?;
+    let (project, mode, provider) = owned.ok_or("task_not_owned: worker operations require a task owned by this client.")?;
+    let full = !cancel && mode == "full";
+    authorize(db, client_id, capability, Some(&project), full)?;
+    authorize(db, client_id, "teams", Some(&project), full)?;
+    if !cancel { validate_full_access_provider(&provider, &mode)?; }
+    Ok(())
+}

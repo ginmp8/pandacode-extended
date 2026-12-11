@@ -163,3 +163,30 @@ mod tests {
         assert!(results(db, &first, &args).is_err());
     }
 }
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(&store.db, client_id, task_id)?;
+    let team = crate::architect::load(store,task_id)?.ok_or("task_not_pending: task has no configured Team.")?;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    if !(1..=10).contains(&limit) || offset>10000 {
+        return Err("invalid_arguments: invalid worker page.".into());
+    }
+    let mut items = Vec::new();
+    for worker in team.workers.iter().skip(offset).take(limit) {
+        let session = store.session(&worker.session_id)?;
+        if session.project_id != project { return Err("project_not_granted: worker project differs from its task.".into()); }
+        items.push(json!({"workerId":worker.id,"profileId":worker.profile_id,
+            "status":worker.status,"attempt":worker.attempt,"parentWorker":worker.parent_worker,
+            "abandoned":worker.abandoned,"readOnly":worker.read_only,
+            "configuration":{"provider":session.provider,"model":session.model,
+                "reasoningEffort":session.reasoning_effort,"mode":session.mode,"source":"native_saved_settings"},
+            "launchEvidence":false}));
+    }
+    let next = offset + items.len();
+    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,
+        "teamStatus":team.status,"items":items,"hasMore":next<team.workers.len(),
+        "nextOffset":(next<team.workers.len()).then_some(next)}))
+}

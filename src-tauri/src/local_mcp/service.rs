@@ -681,6 +681,12 @@ impl DesktopExecutor {
                 let store = state.store.lock().map_err(|error| error.to_string())?;
                 super::task_observation::results(&store.db, client.id(), args)
             }
+            "list_task_workers" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                super::task_observation::workers(&store,client.id(),args)
+            }
+            "add_task_worker" | "cancel_task_worker" => self.worker_action(client,name,args),
             "cancel_task" => self.cancel_task(client, args).await,
             _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),
         }
@@ -1267,6 +1273,28 @@ impl DesktopExecutor {
         )
         .await?;
         serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    }
+
+    fn worker_action(&self, client: &AuthenticatedClient, name: &str, args: &Value) -> Result<Value> {
+        let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+        let generation = args["generation"].as_u64().ok_or("invalid_arguments: generation is required.")?;
+        let key = args["idempotency_key"].as_str().ok_or("invalid_arguments: idempotency_key is required.")?;
+        let hash = receipts::payload_hash(args)?;
+        let cancel = name == "cancel_task_worker";
+        let native = if cancel {
+            json!({"workerId":args["worker_id"],"reason":args["reason"]})
+        } else {
+            if args["profile_id"].as_str() == Some("auto") {
+                return Err("invalid_arguments: choose an explicit configured worker profile.".into());
+            }
+            json!({"assignments":[{
+                "key":args["assignment_key"],"profileId":args["profile_id"],"name":args["name"],
+                "prompt":args["prompt"],"files":args["files"],
+                "dependsOn":args["depends_on"].as_array().cloned().unwrap_or_default(),
+                "readOnly":args["read_only"].as_bool().unwrap_or(false)
+            }]})
+        };
+        crate::architect::mcp_worker_action(&self.app,task_id,generation,client.id(),key,&hash,cancel,native)
     }
 
     async fn cancel_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {

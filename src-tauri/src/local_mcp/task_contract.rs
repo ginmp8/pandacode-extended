@@ -97,6 +97,29 @@ fn get_schema() -> Value {
     })
 }
 
+fn worker_action_schema(cancel: bool) -> Value {
+    let mut properties = json!({
+        "task_id":{"type":"string","minLength":1,"maxLength":128},
+        "generation":{"type":"integer","minimum":0,"maximum":9007199254740991u64},
+        "idempotency_key":{"type":"string","minLength":1,"maxLength":128}
+    });
+    let mut required = vec!["task_id","generation","idempotency_key"];
+    if cancel {
+        properties["worker_id"] = json!({"type":"string","minLength":1,"maxLength":128});
+        properties["reason"] = json!({"type":"string","minLength":1,"maxLength":1024});
+        required.extend(["worker_id","reason"]);
+    } else {
+        for (key,max) in [("assignment_key",80),("profile_id",80),("name",80),("prompt",8192)] {
+            properties[key] = json!({"type":"string","minLength":1,"maxLength":max});
+        }
+        properties["files"] = json!({"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512}});
+        properties["depends_on"] = json!({"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}});
+        properties["read_only"] = json!({"type":"boolean"});
+        required.extend(["assignment_key","profile_id","name","prompt","files"]);
+    }
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
 pub(crate) fn tool_catalog() -> Vec<Value> {
     vec![
         json!({
@@ -132,6 +155,8 @@ pub(crate) fn tool_catalog() -> Vec<Value> {
                 "additionalProperties":false
             }
         }),
+        json!({"name":"add_task_worker","description":"Queue an additional native worker on an owned active Team generation using an explicit configured worker profile and file scopes. Retries replay its committed assignment receipt.","inputSchema":worker_action_schema(false),"outputSchema":{"type":"object","additionalProperties":true}}),
+        json!({"name":"cancel_task_worker","description":"Cancel one queued or running worker in an owned active Team generation using its native ID; protects Council seats and does not cancel unrelated workers.","inputSchema":worker_action_schema(true),"outputSchema":{"type":"object","additionalProperties":true}}),
     ]
 }
 
@@ -139,6 +164,8 @@ fn schema_for(name: &str) -> Option<Value> {
     match name {
         "configure_task" => Some(configure_schema()),
         "get_task_settings" => Some(get_schema()),
+        "add_task_worker" => Some(worker_action_schema(false)),
+        "cancel_task_worker" => Some(worker_action_schema(true)),
         _ => None,
     }
 }
@@ -273,7 +300,7 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<()> {
         }
         Value::String(text) => {
             let length = text.chars().count() as u64;
-            if text.chars().any(char::is_control)
+            if text.chars().any(|ch| ch.is_control() && !(path == "arguments.prompt" && matches!(ch, '\n' | '\r' | '\t')))
                 || schema
                     .get("minLength")
                     .and_then(Value::as_u64)

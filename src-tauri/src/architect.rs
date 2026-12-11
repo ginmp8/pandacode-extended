@@ -2312,13 +2312,16 @@ fn settle_children(
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
     reason: &str,
 ) {
+    settle_children_with(team, parent, reason, |sid| {
+        if let Some(agent) = agents.get(sid) { let _ = agent.send(RunInput::Stop); }
+    });
+}
+fn settle_children_with(team: &mut TeamSnapshot, parent: &str, reason: &str, mut stop: impl FnMut(&str)) {
     let now = storage::now();
     for child in team.workers.iter_mut().filter(|w| child_of(w, parent)) {
         council::note_stopped(child);
         if stoppable(&child.status) {
-            if let Some(agent) = agents.get(&child.session_id) {
-                let _ = agent.send(RunInput::Stop);
-            }
+            stop(&child.session_id);
             child.status = "stopped".into();
         } else if child.status == "completed" || child.abandoned {
             continue;
@@ -2499,6 +2502,7 @@ fn dispatch(
         routes,
         library.as_ref(),
         true,
+        None,
     )?;
     if let Some(team) = changed {
         emit(app, &team);
@@ -2527,8 +2531,29 @@ fn dispatch_state_routed(
     stopped: &AtomicBool,
     routes: &routing::AutoRoutes,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
-    dispatch_as(state, sid, generation, None, name, args, stopped, routes, None, false)
+    dispatch_as(state, sid, generation, None, name, args, stopped, routes, None, false, None)
 }
+struct McpWorkerRequest<'a> {
+    client_id: &'a str,
+    receipt_key: &'a str,
+    payload_hash: &'a str,
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mcp_worker_action(app: &tauri::AppHandle, task_id: &str, generation: u64,
+    client_id: &str, receipt_key: &str, payload_hash: &str, cancel: bool, args: Value) -> Result<Value> {
+    let name = if cancel { "pandacode_cancel_worker" } else { "pandacode_dispatch_workers" };
+    let request = McpWorkerRequest { client_id, receipt_key, payload_hash };
+    let (result, changed) = dispatch_as(&app.state::<AppState>(), task_id, generation, None, name,
+        args, &AtomicBool::new(false), &routing::AutoRoutes::default(), None, true, Some(&request))?;
+    if let Some(team) = changed {
+        emit(app, &team);
+        wake(app.clone());
+    }
+    Ok(result)
+}
+
 /// `routes` holds Panda Router's picks for this dispatch's `profileId: "auto"` assignments,
 /// computed before the team state was locked. `caller` is a direct worker's ID and run attempt
 /// when it manages its own sub-workers; `None` is the architect.
@@ -2544,10 +2569,31 @@ fn dispatch_as(
     routes: &routing::AutoRoutes,
     library: Option<&crate::skills::Library>,
     check_reviewer_executables: bool,
+    mcp: Option<&McpWorkerRequest<'_>>,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
     crate::agent_tools::drop_nulls(&mut args);
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    // Receipt replay precedes generation/state checks, but never current authority checks.
+    // The new receipt, worker reservation and Team snapshot commit together.
+    use crate::local_mcp::receipt_store::{self, ReceiptClaim};
+    let mcp_operation = match (mcp.is_some(), name) {
+        (true, "pandacode_dispatch_workers") => Some("add_task_worker"),
+        (true, "pandacode_cancel_worker") => Some("cancel_task_worker"),
+        (true, _) => return Err("unsupported_tool: invalid external worker operation.".into()),
+        (false, _) => None,
+    };
+    let mcp_transaction = if let (Some(request), Some(operation)) = (mcp, mcp_operation) {
+        crate::local_mcp::authorization::authorize_team_action(&store.db, request.client_id, sid, operation=="cancel_task_worker")?;
+        let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        match receipt_store::claim_in(&tx,request.client_id,operation,request.receipt_key,request.payload_hash)? {
+            ReceiptClaim::Replay(result) => return Ok((result,None)),
+            ReceiptClaim::Conflict => return Err("idempotency_conflict: worker receipt key has a different payload.".into()),
+            ReceiptClaim::Pending => return Err("receipt_pending: the worker operation has an unresolved receipt.".into()),
+            ReceiptClaim::New => {}
+        }
+        Some(tx)
+    } else { None };
     let mut team = load(&store, sid)?.ok_or("Team unavailable.")?;
     if stopped.load(Ordering::SeqCst) || !active(&team.status) || team.generation != generation {
         return Err("Team is no longer active.".into());
@@ -2591,10 +2637,10 @@ fn dispatch_as(
     let mut changed = false;
     // Council seats a new round overtook, stopped only once this call's changes are saved.
     let mut overtaken = Vec::new();
-    let transaction = store
-        .db
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
+    let transaction = match mcp_transaction {
+        Some(transaction) => transaction,
+        None => store.db.unchecked_transaction().map_err(|e| e.to_string())?,
+    };
     let result = match name {
         "pandacode_dispatch_workers" => {
             #[derive(Deserialize)]
@@ -2696,6 +2742,9 @@ fn dispatch_as(
                 // ZCode has no worker-management tool bridge. It can return a
                 // Council score, which needs no Architect host callbacks.
                 validate_worker_role(&profile.provider, seat.is_some())?;
+                if mcp.is_some() {
+                    crate::local_mcp::authorization::validate_full_access_provider(&profile.provider, &parent.mode)?;
+                }
                 let profile = &profile;
                 let session = store.create_session(
                     &parent.project_id,
@@ -2928,8 +2977,12 @@ fn dispatch_as(
                 .find(|w| w.id == cancel.worker_id && owned(w, owner))
                 .ok_or("Worker does not belong to this team.")?;
             council::refuse_unseat(worker)?;
-            if let Some(agent) = agents.get(&worker.session_id) {
-                let _ = agent.send(RunInput::Stop);
+            if mcp.is_some() && !stoppable(&worker.status) {
+                return Err("task_not_running: this worker is no longer queued or running.".into());
+            }
+            let live = agents.contains_key(&worker.session_id);
+            if live {
+                overtaken.push(worker.session_id.clone());
             }
             council::note_stopped(worker);
             worker.status = "stopped".into();
@@ -2938,9 +2991,14 @@ fn dispatch_as(
             worker.updated_at = storage::now();
             worker.result_revision = team.dispatch_revision + 1;
             let id = worker.id.clone();
-            settle_children(&mut team, &id, &agents, "Cancelled with its parent worker.");
+            let mut descendant_live = false;
+            settle_children_with(&mut team, &id, "Cancelled with its parent worker.", |sid| {
+                descendant_live |= agents.contains_key(sid);
+                overtaken.push(sid.to_owned());
+            });
             changed = true;
-            json!({"workerId":id,"status":"stopped","abandoned":true})
+            let status = if mcp.is_none() { "stopped" } else if live || descendant_live { "cancelling" } else { "cancelled" };
+            json!({"workerId":id,"status":status,"abandoned":true})
         }
         "pandacode_finish_team" => {
             #[derive(Deserialize)]
@@ -2974,6 +3032,9 @@ fn dispatch_as(
     if changed {
         team.dispatch_revision += 1;
         save(&store, &mut team)?;
+    }
+    if let (Some(request), Some(operation)) = (mcp, mcp_operation) {
+        receipt_store::complete_in(&transaction,request.client_id,operation,request.receipt_key,&result)?;
     }
     transaction.commit().map_err(|e| e.to_string())?;
     for sid in overtaken {

@@ -7584,7 +7584,7 @@ async function boot(): Promise<void> {
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
   await subscribe('sessions-changed', () => run(reloadSessions()));
-  await (subscribe as (name: string, callback: (event: { requestId: string; operation: string; sessionId: string; settings: unknown }) => void) => Promise<() => void>)('local-mcp-ui-request', event => run((async () => {
+  await subscribe('local-mcp-ui-request', event => run((async () => {
     let response: { ok: true; value: unknown } | { ok: false; error: string };
     try {
       response = { ok: true, value: await tokenSaver.mcpRequest(event.operation, event.sessionId, event.settings) };

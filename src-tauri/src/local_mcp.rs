@@ -15,11 +15,10 @@ pub(crate) use self::protocol::AuthenticatedClient;
 use self::protocol::{Protocol, ToolCall, ToolExecutor, ToolFailure};
 #[cfg(all(not(test), target_os = "windows"))]
 use self::protocol::{MAX_TOOL_REQUEST_BYTES, MAX_TOOL_RESULT_BYTES};
-#[cfg(all(not(test), target_os = "windows"))]
 #[path = "local_mcp/receipt_decision.rs"]
 mod receipt_decision;
-#[cfg(all(not(test), target_os = "windows"))]
-use self::receipt_decision::{decide_receipt, ReceiptDecision};
+#[path = "local_mcp/receipt_store.rs"]
+pub(crate) mod receipt_store;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_contract.rs"]
 mod task_contract;

@@ -94,6 +94,28 @@ const V70: &[(&str, &[&str])] = &[
     ("bot_capability_preferences", &["bot_id", "visibility", "declared_summary"]),
 ];
 
+/// v39/v41 writers did not create the advisory Council target table. The
+/// later v42/v43 writers added it to SCHEMA but did not replay SCHEMA when
+/// upgrading an existing v39/v41 Store. Restore only this additive core gap.
+/// The caller has classified the legacy lineage and holds the migration lock.
+pub(super) fn restore_early_council_target(db: &Connection) -> Result<()> {
+    if db.is_autocommit() { return Err(INCOMPATIBLE.into()); }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_council_targets' COLLATE NOCASE)",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if exists { return Ok(()); }
+    // Do not silently recreate missing historical Tickets, mandates or audit.
+    for (table, columns) in CORE {
+        if *table != "sa_council_targets" && !has_columns(db, table, columns)? {
+            return Err(INCOMPATIBLE.into());
+        }
+    }
+    // Reuse the canonical IF NOT EXISTS DDL; creates an empty advisory table,
+    // never a review, verdict, grant or original-admission identity.
+    db.execute_batch(crate::superagent::SCHEMA).map_err(|e| e.to_string())
+}
+
 fn canonical_shape(db: &Connection) -> Result<bool> {
     for group in [CORE, WRITE, ROSTER, TEAMS, COUNCIL, EFFECTS, V70] {
         if !has_all(db, group)? { return Ok(false); }

@@ -2241,27 +2241,28 @@ mod tests {
 
     #[test]
     fn schema_47_upgrade_preserves_legacy_observe_receipts_without_fabricated_repository_id() {
-        let (store, path) = fixture();
-        let off = create_source(&store, "orch", "owner/repo", "trusted-bot",
-            "issues.opened").unwrap();
-        let observed = set_mode(&store, &off.id, off.policy_revision, "observe").unwrap();
-        let envelope = EventEnvelope {
-            source_id: observed.id.clone(), delivery_id: "5000072001".into(),
-            repository: "owner/repo".into(), actor: "trusted-bot".into(),
-            event_kind: "issues.opened".into(), subject_key: "issue:42".into(),
-            sequence: 5_000_072_001,
-        };
-        let tx = store.db.unchecked_transaction().unwrap();
-        observe_authenticated_in_tx(&tx, &observed, &envelope, "operator").unwrap();
-        tx.commit().unwrap();
-        store.db.execute_batch(
-            "DROP TABLE sa_source_repository_identity; PRAGMA user_version=47;"
-        ).unwrap();
-        drop(store);
-        let reopened = Store::open(&path).unwrap();
-        assert_eq!(inspect_source_integrity(&reopened, &observed.id).unwrap().repository_id, None);
-        assert_eq!(list_decisions(&reopened, &observed.id, 10).unwrap().len(), 1);
-        assert_eq!(source(&reopened, &observed.id).unwrap().last_sequence, 5_000_072_001);
+        let fixture = storage::historical_superagent_fixture::Fixture::new(47);
+        let db = fixture.connection();
+        // The genuine v47 roster writer predates repository ID attestation.
+        db.execute_batch("INSERT INTO sa_orchestrations VALUES('orch','Disposable','router','worker','fixture',0,1,1,1);
+            INSERT INTO sa_event_sources VALUES('source','orch','owner/repo','trusted-bot','issues.opened','observe',2,5000072001,1,2);
+            INSERT INTO sa_event_decisions VALUES('source','5000072001','owner/repo','trusted-bot','issues.opened',
+                'issue:42',5000072001,'observed_permitted',2,2);").unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let reopened = Store::open(&fixture.path()).unwrap();
+            assert_eq!(inspect_source_integrity(&reopened, "source").unwrap().repository_id, None);
+            let decisions = list_decisions(&reopened, "source", 10).unwrap();
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0].delivery_id, "5000072001");
+            assert_eq!(decisions[0].decision, "observed_permitted");
+            assert_eq!(source(&reopened, "source").unwrap().last_sequence, 5_000_072_001);
+            for table in ["sa_tickets", "sa_mandates", "sa_worker_write_grants", "sa_effect_grants", "sa_source_repository_identity"] {
+                assert_eq!(reopened.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+            }
+            assert_eq!(reopened.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0)).unwrap(), "ok");
+            assert_eq!(reopened.db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -4584,17 +4585,30 @@ mod tests {
 
     #[test]
     fn source_thread_schema_upgrades_from_v41_without_dropping_event_receipts() {
-        let (store,path)=fixture();
-        let src=create_source(&store,"orch","test/fixture","trusted-bot","issues.opened").unwrap();
-        observe(&store,&event("delivery-kept",&src,1)).unwrap();
-        store.db.execute_batch("DROP TABLE sa_source_thread_links; PRAGMA user_version=41;").unwrap();
-        drop(store);
-        let upgraded=Store::open(&path).unwrap();
-        assert_eq!(list_decisions(&upgraded,&src.id,10).unwrap()[0].delivery_id,"delivery-kept");
+        let fixture = storage::historical_superagent_fixture::Fixture::new(41);
+        let db = fixture.connection();
+        // v41 observe() persisted Off receipts and advanced their cursor atomically.
+        db.execute_batch("INSERT INTO sa_orchestrations VALUES('orch','Disposable','router','worker','fixture',0,1,1,1);
+            INSERT INTO sa_event_sources VALUES('source','orch','test/fixture','trusted-bot','issues.opened','off',1,1,1,1);
+            INSERT INTO sa_event_decisions VALUES('source','delivery-kept','test/fixture','trusted-bot','issues.opened',
+                'issue:42',1,'ignored_off',1,2);").unwrap();
+        drop(db);
+        let upgraded = Store::open(&fixture.path()).unwrap();
+        let receipt = list_decisions(&upgraded, "source", 10).unwrap();
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].delivery_id, "delivery-kept");
+        assert_eq!(receipt[0].decision, "ignored_off");
+        assert_eq!(source(&upgraded, "source").unwrap().last_sequence, 1);
         insert_manual_ticket(&upgraded,"upgraded-ticket","orch");
-        assert!(link_thread(&upgraded,&src.id,"upgraded-ticket","pull:123").is_ok());
-        assert_eq!(upgraded.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),
-            storage::SCHEMA_VERSION);
+        assert!(link_thread(&upgraded,"source","upgraded-ticket","pull:123").is_ok());
+        assert_eq!(upgraded.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(), storage::SCHEMA_VERSION);
+        drop(upgraded);
+        let reopened = Store::open(&fixture.path()).unwrap();
+        assert_eq!(list_decisions(&reopened, "source", 10).unwrap()[0].delivery_id, "delivery-kept");
+        assert_eq!(list_thread_links(&reopened, "upgraded-ticket").unwrap().len(), 1);
+        assert_eq!(reopened.db.query_row("SELECT count(*) FROM sa_council_targets", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        assert_eq!(reopened.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0)).unwrap(), "ok");
+        assert_eq!(reopened.db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
     }
 
 }

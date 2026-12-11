@@ -14001,47 +14001,53 @@ mod tests {
 
     #[test]
     fn v39_upgrade_replaces_ticket_only_lease_without_losing_durable_history() {
-        let mut store = fixture();
-        let config = enabled(&store);
-        let (task, _) = admit(
-            &mut store, &config.id, "Keep original objective", "lease-migration-1", false,
-        ).unwrap();
-        // Reproduce a v39 installation. The old trigger constrained only the
-        // ticket worker project and missed the coordinator's real checkout.
-        store.db.execute_batch(
-            "DROP TRIGGER IF EXISTS sa_project_lease_insert;
-             DROP TRIGGER IF EXISTS sa_project_lease_update;
-             CREATE TRIGGER sa_project_lease_insert
-             BEFORE INSERT ON sa_assignments
-             WHEN NEW.state='running' AND EXISTS(
-                SELECT 1 FROM sa_assignments a
-                JOIN sa_tickets previous ON previous.id=a.ticket_id
-                JOIN sa_tickets incoming ON incoming.id=NEW.ticket_id
-                WHERE a.state='running' AND previous.project_id=incoming.project_id
-             )
-             BEGIN SELECT RAISE(ABORT,'old lease'); END;
-             PRAGMA user_version=39;",
-        ).unwrap();
-        let path = store.path.clone();
-        drop(store);
-        let upgraded = Store::open(&path).unwrap();
-        let version: i64 = upgraded.db.pragma_query_value(
-            None, "user_version", |row| row.get(0),
-        ).unwrap();
-        assert_eq!(version, storage::SCHEMA_VERSION);
-        let trigger: String = upgraded.db.query_row(
-            "SELECT sql FROM sqlite_master
-             WHERE type='trigger' AND name='sa_project_lease_insert'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert!(trigger.contains("previous_session.project_id"));
-        assert!(trigger.contains("incoming_session.project_id"));
-        assert_eq!(get_ticket(&upgraded, &task.id).unwrap().objective, "Keep original objective");
-        assert_eq!(get_ticket(&upgraded, &task.id).unwrap().state, "interrupted");
-        assert!(!history(&upgraded, &task.id, 10).unwrap().is_empty());
-        drop(upgraded);
-        let reopened = Store::open(&path).unwrap();
-        assert_eq!(get_ticket(&reopened, &task.id).unwrap().objective, "Keep original objective");
+        let fixture = storage::historical_superagent_fixture::Fixture::new(39);
+        let db = fixture.connection();
+        // Pinned v39 writer: manual admission and audit use one timestamp,
+        // no Council target or original-admission column existed yet.
+        db.execute_batch("INSERT INTO projects(id,name,path) VALUES('project','Disposable','/fixture');
+            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('session','project','Historical worker','codex','default','plan','running',2,2);
+            INSERT INTO sa_orchestrations VALUES('orch','Fixture','router','worker','project',1,2,1,1);
+            INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,
+                worker_bot_id,policy_revision,state,active_assignment_id,created_at,updated_at)
+                VALUES('ticket','orch','lease-migration-1','Keep original objective','local-user','manual',
+                    'project','worker',2,'running','assignment',2,2);
+            INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at)
+                VALUES('ticket','local-user','12345678-1234-4234-8234-123456789abc',2,'project',14400002,2);
+            INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+                VALUES('assignment','ticket','worker','session','running',1,2,2);
+            INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                VALUES('ticket','admitted','manual readonly worker reserved',2);").unwrap();
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_council_targets')",
+            [], |r| r.get::<_,bool>(0)).unwrap());
+        drop(db);
+        for _ in 0..2 {
+            let upgraded = Store::open(&fixture.path()).unwrap();
+            assert_eq!(upgraded.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), storage::SCHEMA_VERSION);
+            let trigger: String = upgraded.db.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='sa_project_lease_insert'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(trigger.contains("previous_session.project_id"));
+            assert!(trigger.contains("incoming_session.project_id"));
+            assert_eq!(get_ticket(&upgraded, "ticket").unwrap().objective, "Keep original objective");
+            assert_eq!(get_ticket(&upgraded, "ticket").unwrap().state, "interrupted");
+            assert!(!history(&upgraded, "ticket", 10).unwrap().is_empty());
+            assert_eq!(upgraded.db.query_row("SELECT state FROM sa_assignments WHERE id='assignment' AND attempt=1",
+                [], |r| r.get::<_,String>(0)).unwrap(), "interrupted");
+            assert_eq!(upgraded.db.query_row("SELECT revoked FROM sa_mandates WHERE ticket_id='ticket'",
+                [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+            assert_eq!(upgraded.db.query_row("SELECT original_admission_assignment_id FROM sa_tickets WHERE id='ticket'",
+                [], |r| r.get::<_,Option<String>>(0)).unwrap(), None);
+            for table in ["sa_council_targets", "sa_worker_write_grants", "sa_effect_grants"] {
+                assert_eq!(upgraded.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+            }
+            assert_eq!(upgraded.db.query_row("SELECT count(*) FROM sa_audit WHERE ticket_id='ticket' AND kind='restart_interrupted'",
+                [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+            assert_eq!(upgraded.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0)).unwrap(), "ok");
+            assert_eq!(upgraded.db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
     }
 
     #[test]

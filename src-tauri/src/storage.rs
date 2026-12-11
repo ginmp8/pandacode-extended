@@ -189,6 +189,8 @@ mod messages;
 pub(crate) mod model_audit;
 mod schema_v38;
 mod superagent_schema;
+#[cfg(test)]
+pub(crate) mod historical_superagent_fixture;
 mod sessions;
 mod sql;
 mod subagents;
@@ -475,7 +477,13 @@ impl Store {
         })
     }
 
-    fn migrate(db: &Connection) -> Result<i64> {
+    #[cfg(test)]
+    fn migrate(db: &Connection) -> Result<i64> { Self::migrate_inner(db, None) }
+
+    #[cfg(not(test))]
+    fn migrate(db: &Connection) -> Result<i64> { Self::migrate_inner(db) }
+
+    fn migrate_inner(db: &Connection, #[cfg(test)] fixture: Option<(i64, &str)>) -> Result<i64> {
         // One transactional backfill, using the existing session/message
         // index. Listing tasks subsequently reads only session metadata.
         with_migration_pragmas(db, true, || {
@@ -868,6 +876,15 @@ impl Store {
                       UPDATE scheduler_settings SET content=json_remove(content,'$.remoteSaved') WHERE id=1 AND json_valid(content);").map_err(|e| e.to_string())?;
                 }
             }
+            #[cfg(test)]
+            if let Some((fixture_version, sql)) = fixture {
+                // Build from a blank common prefix, before any current SuperAgent DDL.
+                assert_eq!(version, 0);
+                migration.execute_batch(sql).map_err(|e| e.to_string())?;
+                migration.pragma_update(None, "user_version", fixture_version).map_err(|e| e.to_string())?;
+                migration.commit().map_err(|e| e.to_string())?;
+                return Ok(fixture_version);
+            }
             if version < 39 {
                 // Both v38 histories are supported: create missing SuperAgent
                 // tables on the upstream layout, retain them on Extended v38.
@@ -909,6 +926,9 @@ impl Store {
                     .map_err(|e| e.to_string())?;
                 migration.execute_batch("PRAGMA user_version=43;")
                     .map_err(|e| e.to_string())?;
+            }
+            if !official && (39..=43).contains(&version) {
+                superagent_schema::restore_early_council_target(&migration)?;
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {

@@ -6,7 +6,13 @@ pub(super) const INCOMPATIBLE: &str = "This profile uses the unified SuperAgent 
 const FAMILY: &str = "extended-superagent-council-v71";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lineage { Legacy, Official, Reconciled }
+pub(super) enum Lineage { Legacy, Official, OfficialRosterV47, Reconciled }
+
+impl Lineage {
+    pub(super) fn is_official(self) -> bool {
+        matches!(self, Self::Official | Self::OfficialRosterV47)
+    }
+}
 
 fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> Result<bool> {
     let table_exists: bool = db.query_row(
@@ -95,6 +101,33 @@ fn canonical_shape(db: &Connection) -> Result<bool> {
     Ok(true)
 }
 
+/// PR #150's read-only roster writer (6643edfd204c30ab1df7152adc8ddad394ad2643)
+/// used v47 for checkout leases, not PR #151's write/effect schema. Recognize
+/// only its frozen domain layout, including the original constraints, indexes,
+/// and both lease triggers. Unknown/mixed shapes still take the existing guard.
+/// This is schema recognition, not proof of admission or authority from rows.
+fn historical_roster_v47(db: &Connection) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let mut stmt = db.prepare(
+        "SELECT type,name,sql FROM sqlite_schema WHERE (substr(lower(name),1,3)='sa_' OR substr(lower(tbl_name),1,3)='sa_')
+         AND NOT (type='index' AND sql IS NULL AND substr(name,1,17)='sqlite_autoindex_')
+         ORDER BY type COLLATE BINARY,name COLLATE BINARY",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| Ok((
+        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
+    ))).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    for row in rows {
+        let (kind, name, Some(sql)) = row.map_err(|e| e.to_string())? else { return Ok(false); };
+        let normalized = sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        hasher.update(format!("{kind}:{name}:{normalized}\n"));
+    }
+    // Derived from the eight SQL constants in the pinned historical writer;
+    // the test fixture freezes those constants, rather than downgrading v71.
+    Ok(format!("{:x}", hasher.finalize()) ==
+        "4850597437dfe434e8d43d79844fc5292b3505018982d192a94cfd226dc12912")
+}
+
 fn recognized_official(db: &Connection, version: i64) -> Result<bool> {
     if !(44..=70).contains(&version) || !has_all(db, CORE)? { return Ok(false); }
     if version <= 45 {
@@ -138,12 +171,16 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
         return Ok(Lineage::Legacy);
     }
     let collision: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives')
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives')
          AND (type<>'table' OR name<>lower(name)))
          OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_work_item_evidence_receipts_v66' COLLATE NOCASE)",
         [], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    if collision || !recognized_official(db, version)? { return Err(INCOMPATIBLE.into()); }
+    if collision { return Err(INCOMPATIBLE.into()); }
+    if version == 47 && has_all(db, CORE)? && historical_roster_v47(db)? {
+        return Ok(Lineage::OfficialRosterV47);
+    }
+    if !recognized_official(db, version)? { return Err(INCOMPATIBLE.into()); }
     Ok(Lineage::Official)
 }
 
@@ -164,8 +201,12 @@ pub(super) fn stamp(db: &Connection) -> Result<()> {
 
 /// Replays the official migration history without lowering user_version.
 /// The caller must identify the lineage and initialize the common v43 tables.
-pub(super) fn upgrade_official(migration: &Connection, version: i64) -> Result<()> {
-    if migration.is_autocommit() || !(0..=70).contains(&version) {
+/// The roster-only v47 flag is captured by classify under the same writer lock,
+/// before the Store adds any reconciliation sidecars.
+pub(super) fn upgrade_official(migration: &Connection, version: i64, roster_only_v47: bool) -> Result<()> {
+    if migration.is_autocommit() || !(0..=70).contains(&version)
+        || (roster_only_v47 && (version != 47 || has_all(migration, WRITE)? || has_all(migration, EFFECTS)?))
+    {
         return Err("Invalid official SuperAgent migration transaction.".into());
     }
     if version == 70 { return Ok(()); }
@@ -199,14 +240,14 @@ pub(super) fn upgrade_official(migration: &Connection, version: i64) -> Result<(
                 .map_err(|e| e.to_string())?;
         }
     }
-    if version < 44 {
+    if version < 44 || roster_only_v47 {
         // Worker file-write grants and per-write receipts are separate
         // from the immutable read-only mandate. Existing tickets remain
         // read-only unless a user explicitly grants an active worker.
         migration.execute_batch(crate::superagent::write_grants::SCHEMA)
             .map_err(|e| e.to_string())?;
     }
-    if version < 45 {
+    if version < 45 || roster_only_v47 {
         // Persist the exact canonical checkout captured at grant issue.
         // Older v44 grants did not bind a root, so revoke them instead
         // of silently widening them to the path currently on disk.
@@ -224,11 +265,11 @@ pub(super) fn upgrade_official(migration: &Connection, version: i64) -> Result<(
              ",
         ).map_err(|e| e.to_string())?;
     }
-    if version < 46 {
+    if version < 46 || roster_only_v47 {
         migration.execute_batch(crate::superagent::effects::GRANT_SCHEMA)
             .map_err(|e| e.to_string())?;
     }
-    if version < 47 {
+    if version < 47 || roster_only_v47 {
         // Keep only bounded outcome metadata beside the original exact
         // grant; never duplicate the comment body in a receipt.
         for (name, definition) in [
@@ -633,3 +674,7 @@ CREATE TRIGGER IF NOT EXISTS sa_approved_plan_reservation_audit AFTER INSERT ON 
  BEGIN INSERT INTO sa_audit(ticket_id,kind,detail,at)
   VALUES(NEW.ticket_id,'work_item_plan_reserved',lower(hex(NEW.review_sha256)),NEW.reserved_at); END;
 ";
+
+#[cfg(test)]
+#[path = "superagent_schema_v47_tests.rs"]
+mod historical_v47_tests;

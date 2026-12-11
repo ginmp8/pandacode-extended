@@ -228,7 +228,7 @@ fn contains_unified_superagent_markers(db: &Connection) -> Result<bool> {
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN
                ('sa_team_versions','sa_team_version_members','sa_council_requests',
                 'sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts',
-                'sa_effect_grants','sa_team_roles','sa_check_run_results',
+                'sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles',
                 'sa_ticket_team_snapshots','sa_source_repository_identity',
                 'sa_demand_plans','sa_work_items','sa_work_dependencies',
                 'sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts',
@@ -247,7 +247,7 @@ fn contains_unified_superagent_markers(db: &Connection) -> Result<bool> {
 }
 
 fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
-    if superagent_schema::classify(db)? == superagent_schema::Lineage::Official {
+    if superagent_schema::classify(db)?.is_official() {
         return Err(superagent_schema::INCOMPATIBLE.into());
     }
     Ok(())
@@ -482,7 +482,8 @@ impl Store {
             let migration = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
             // Re-check lineage under the same writer lock as migration DDL.
-            let official = superagent_schema::classify(&migration)? == superagent_schema::Lineage::Official;
+            let lineage = superagent_schema::classify(&migration)?;
+            let official = lineage.is_official();
             // Another app instance may have migrated while this one waited.
             let version: i64 = migration
                 .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -919,7 +920,9 @@ impl Store {
                 migration.execute_batch(superagent_schema::LEGACY_PLAN_RESERVATION_SCHEMA)
                     .map_err(|e| e.to_string())?;
                 let official_version = if official { version } else { version.min(43) };
-                superagent_schema::upgrade_official(&migration, official_version)?;
+                superagent_schema::upgrade_official(
+                    &migration, official_version, lineage == superagent_schema::Lineage::OfficialRosterV47,
+                )?;
                 // Native snapshots must exist and validate before reconstructing
                 // history. An existing column includes intentional immutable NULLs.
                 crate::superagent::migrate_original_admission_bindings(

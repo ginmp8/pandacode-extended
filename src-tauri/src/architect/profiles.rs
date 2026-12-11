@@ -339,6 +339,79 @@ pub(crate) fn create_user_task(
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(task)
 }
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) struct LocalMcpTaskRequest<'a> {
+    pub client_id: &'a str,
+    pub project_id: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub mode: Option<&'a str>,
+    pub title: &'a str,
+    pub description: &'a str,
+    pub receipt_key: &'a str,
+    pub payload_hash: &'a str,
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) fn create_local_mcp_task(
+    store: &Store,
+    request: LocalMcpTaskRequest<'_>,
+) -> Result<serde_json::Value> {
+    use crate::local_mcp::receipts::{self, ReceiptClaim};
+    use serde_json::json;
+
+    let LocalMcpTaskRequest {
+        client_id,
+        project_id,
+        provider,
+        model,
+        mode,
+        title,
+        description,
+        receipt_key,
+        payload_hash,
+    } = request;
+
+    let transaction = store
+        .db
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    // MCP never inherits PandaCode's Full Access default. New MCP tasks start
+    // with the native approval mode unless the owner selected another mode.
+    let selected_mode = mode.unwrap_or("ask");
+    crate::local_mcp::authorization::validate_full_access_provider(provider, selected_mode)?;
+    receipts::authorize(
+        store,
+        client_id,
+        "createTask",
+        Some(project_id),
+        selected_mode == "full",
+    )?;
+    match receipts::claim_in(&transaction, client_id, "create_task", receipt_key, payload_hash)? {
+        ReceiptClaim::Replay(result) => {
+            transaction.commit().map_err(|error| error.to_string())?;
+            return Ok(result);
+        }
+        ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different create_task payload.".into()),
+        ReceiptClaim::Pending => return Err("receipt_pending: this create_task request already has an unfinished receipt; it will not create a second task.".into()),
+        ReceiptClaim::New => {}
+    }
+    let task = store.create_session(project_id, provider, model, selected_mode)?;
+    store.update_task_details(&task.id, title, description)?;
+    // Local MCP tasks are configured explicitly; ambient UI defaults must not
+    // silently change the requested coordinator or enable a Team.
+    let task = store.session(&task.id)?;
+    crate::local_mcp::authorization::validate_full_access_provider(&task.provider, &task.mode)?;
+    transaction.execute(
+        "INSERT INTO local_mcp_tasks(session_id,client_id,project_id,created_at) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![task.id, client_id, project_id, storage::now()],
+    ).map_err(|error| error.to_string())?;
+    let result = json!({"taskId": task.id, "projectId": task.project_id, "status": "pending", "mode": task.mode});
+    receipts::complete_in(&transaction, client_id, "create_task", receipt_key, &result)?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
 /// Replaces the app-wide lead guidance. Blank or absent means the built-in rules alone.
 pub(crate) fn set_lead_guidance(
     store: &Store,

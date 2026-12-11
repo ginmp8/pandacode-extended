@@ -1,0 +1,431 @@
+#[cfg(target_os = "windows")]
+pub use super::receipt_store::{claim_in, complete_in, ReceiptClaim};
+use crate::storage::{Project, Session, Store};
+use rusqlite::OptionalExtension;
+#[cfg(target_os = "windows")]
+use rusqlite::params;
+use serde::Serialize;
+#[cfg(target_os = "windows")]
+use serde_json::Value;
+#[cfg(target_os = "windows")]
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Client {
+    pub client_id: String,
+    pub identity: String,
+    pub state: &'static str,
+    pub project_scope: &'static str,
+    pub capabilities: Vec<String>,
+    pub project_ids: Vec<String>,
+    pub last_seen: i64,
+}
+
+#[cfg(target_os = "windows")]
+pub fn payload_hash(payload: &Value) -> Result<String> {
+    let bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+#[cfg(target_os = "windows")]
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        result.push(DIGITS[(byte >> 4) as usize] as char);
+        result.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn require_active_pairing(store: &Store, client_id: &str) -> Result<()> {
+    super::authorization::require_active_pairing(&store.db, client_id)
+}
+
+pub fn clients(store: &Store) -> Result<Vec<Client>> {
+    let mut statement = store.db.prepare("SELECT c.id,c.display_name,c.granted,c.global_scope,c.last_seen,p.revoked FROM local_mcp_clients c LEFT JOIN local_mcp_pairings p ON p.client_id=c.id ORDER BY c.display_name COLLATE NOCASE,c.id")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<bool>>(5)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (client_id, display_name, granted, global_scope, last_seen, revoked) =
+            row.map_err(|error| error.to_string())?;
+        let state = match (revoked, granted) {
+            (None, _) => "legacy",
+            (Some(true), _) => "revoked",
+            (Some(false), true) => "granted",
+            (Some(false), false) => "pending",
+        };
+        let granted = state == "granted";
+        let (capabilities, project_ids) = if granted {
+            (client_capabilities(store, &client_id)?, client_projects(store, &client_id)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        result.push(Client {
+            client_id,
+            identity: display_name,
+            state,
+            project_scope: if granted && global_scope {
+                "all_projects"
+            } else if granted {
+                "selected_projects"
+            } else {
+                "none"
+            },
+            capabilities,
+            project_ids,
+            last_seen,
+        });
+    }
+    Ok(result)
+}
+
+pub fn registered_projects(store: &Store) -> Result<Vec<Project>> {
+    store.projects()
+}
+
+#[cfg(target_os = "windows")]
+pub fn projects_for_client(store: &Store, client_id: &str) -> Result<Vec<Project>> {
+    let global_scope: bool = store
+        .db
+        .query_row(
+            "SELECT global_scope FROM local_mcp_clients WHERE id=?1 AND granted=1",
+            [client_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    if global_scope {
+        return store.projects();
+    }
+    let mut projects = Vec::new();
+    for project_id in client_projects(store, client_id)? {
+        if let Ok(project) = store.project(&project_id) {
+            projects.push(project);
+        }
+    }
+    Ok(projects)
+}
+
+fn client_capabilities(store: &Store, client_id: &str) -> Result<Vec<String>> {
+    let mut statement = store.db.prepare("SELECT capability FROM local_mcp_client_capabilities WHERE client_id=?1 ORDER BY capability")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([client_id], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+fn client_projects(store: &Store, client_id: &str) -> Result<Vec<String>> {
+    let mut statement = store.db.prepare("SELECT project_id FROM local_mcp_client_projects WHERE client_id=?1 ORDER BY project_id")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([client_id], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+pub fn revoke_client(store: &Store, client_id: &str) -> Result<()> {
+    let mut transaction = store
+        .db
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    super::pairing::store::revoke(&mut transaction, client_id)
+        .map_err(|error| error.to_string())?;
+    let changed = transaction.execute(
+        "UPDATE local_mcp_clients SET granted=0,global_scope=0 WHERE id=?1",
+        [client_id],
+    ).map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("The local MCP client was not found.".into());
+    }
+    transaction
+        .execute(
+            "DELETE FROM local_mcp_client_capabilities WHERE client_id=?1",
+            [client_id],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "DELETE FROM local_mcp_client_projects WHERE client_id=?1",
+            [client_id],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn authorize(
+    store: &Store,
+    client_id: &str,
+    capability: &str,
+    project_id: Option<&str>,
+    require_full: bool,
+) -> Result<()> {
+    super::authorization::authorize(&store.db, client_id, capability, project_id, require_full)?;
+    if let Some(project_id) = project_id {
+        store.project(project_id)?;
+    }
+    Ok(())
+}
+
+pub fn authorize_project_task(
+    store: &Store,
+    client_id: &str,
+    task_id: &str,
+    capability: &str,
+    require_full: bool,
+) -> Result<Session> {
+    authorize(store, client_id, capability, None, require_full)?;
+    let task = store.session(task_id)?;
+    let full_mode_write = task.mode == "full"
+        && matches!(capability, "configureTasks" | "submitTurn");
+    authorize(
+        store,
+        client_id,
+        capability,
+        Some(&task.project_id),
+        require_full || full_mode_write,
+    )?;
+    if matches!(capability, "configureTasks" | "submitTurn" | "cancelTask" | "commitTasks" | "pushTasks" | "draftPullRequests") {
+        let owner: Option<String> = store
+            .db
+            .query_row(
+                "SELECT client_id FROM local_mcp_tasks WHERE session_id=?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if owner.as_deref() != Some(client_id) {
+            return Err("task_not_owned: this client may only operate tasks it created.".into());
+        }
+    }
+    Ok(task)
+}
+
+pub fn authorize_task_start(store: &Store, session_id: &str, capability: &str) -> Result<()> {
+    let origin: Option<(String, String, String, String, bool)> = store.db.query_row(
+        "WITH RECURSIVE lineage(session_id) AS (
+            SELECT ?1 UNION
+            SELECT workers.parent_session_id FROM architect_workers workers JOIN lineage ON workers.session_id=lineage.session_id
+         )
+         SELECT tasks.client_id,root.project_id,root.mode,root.provider,
+                EXISTS(SELECT 1 FROM architect_teams WHERE session_id=root.id)
+         FROM lineage JOIN local_mcp_tasks tasks ON tasks.session_id=lineage.session_id
+         JOIN sessions root ON root.id=tasks.session_id LIMIT 1",
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    let Some((client_id, project_id, mode, provider, has_team)) = origin else {
+        return Ok(());
+    };
+    if !crate::feature_controls::get().local_mcp_enabled {
+        return Err("service_disabled: local MCP was switched off before this task could start.".into());
+    }
+    let execution = store.session(session_id)?;
+    if execution.project_id != project_id {
+        return Err("project_not_granted: the execution project no longer matches its MCP root.".into());
+    }
+    authorize(
+        store,
+        &client_id,
+        capability,
+        Some(&project_id),
+        mode == "full",
+    )?;
+    if has_team { authorize(store, &client_id, "teams", Some(&project_id), mode == "full")?; }
+    super::authorization::validate_full_access_provider(&provider, &mode)?;
+    // Architect admission subsequently synchronizes the worker's mode to the
+    // parent under the same Store lock, including replacement and retry.
+    super::authorization::validate_full_access_provider(&execution.provider, &mode)
+}
+
+fn local_mcp_root(store: &Store, session_id: &str) -> Result<Option<String>> {
+    store
+        .db
+        .query_row(
+            "WITH RECURSIVE lineage(session_id) AS (
+                SELECT ?1 UNION
+                SELECT workers.parent_session_id FROM architect_workers workers JOIN lineage ON workers.session_id=lineage.session_id
+             )
+             SELECT tasks.session_id FROM lineage JOIN local_mcp_tasks tasks ON tasks.session_id=lineage.session_id LIMIT 1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn workspace_key(store: &Store, session_id: &str) -> Result<String> {
+    let task = store.session(session_id)?;
+    let path = store.workspace_root(&task.project_id, Some(session_id))?;
+    Ok(path.to_string_lossy().replace('/', "\\").to_lowercase())
+}
+
+/// Keep every run, including native runs started after an MCP run, out of an
+/// MCP task's live checkout. MCP roots are also globally bounded to four runs.
+pub fn guard_workspace_admission(
+    store: &Store,
+    session_id: &str,
+    running_sessions: &[String],
+) -> Result<()> {
+    let current_root = local_mcp_root(store, session_id)?;
+    let current_workspace = workspace_key(store, current_root.as_deref().unwrap_or(session_id))?;
+    let active_mcp = live_task_ids_all(store)?;
+    let mut active_roots = HashSet::new();
+    for active_id in active_mcp.iter().chain(running_sessions) {
+        if let Some(root) = local_mcp_root(store, active_id)? {
+            active_roots.insert(root);
+        }
+    }
+    let current_is_live = current_root
+        .as_deref()
+        .is_some_and(|root| active_roots.contains(root));
+    let projected_mcp_count = active_roots.len() + if current_is_live { 0 } else { 1 };
+    if current_root.is_some() && projected_mcp_count > 4 {
+        return Err("work_limit: at most four local MCP tasks may run at once; wait for one to finish.".into());
+    }
+
+    let mut checked = HashSet::new();
+    for active_id in active_mcp.iter().chain(running_sessions) {
+        if active_id == session_id || !checked.insert(active_id.as_str()) {
+            continue;
+        }
+        let active_root = local_mcp_root(store, active_id)?;
+        if current_root.is_none() && active_root.is_none() {
+            continue;
+        }
+        if current_root.is_some() && current_root == active_root {
+            continue;
+        }
+        let active_workspace = workspace_key(store, active_root.as_deref().unwrap_or(active_id))?;
+        if current_workspace == active_workspace {
+            return Err("workspace_busy: another task is active in this checkout; wait for it to finish or attach the pending task to a native worktree.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn authorize_task_configuration(
+    store: &Store,
+    session_id: &str,
+    project_id: &str,
+    mode: &str,
+) -> Result<()> {
+    let client_id: Option<String> = store
+        .db
+        .query_row(
+            "SELECT client_id FROM local_mcp_tasks WHERE session_id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if let Some(client_id) = client_id {
+        authorize(
+            store,
+            &client_id,
+            "configureTasks",
+            Some(project_id),
+            mode == "full",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn task_for_client(
+    store: &Store,
+    client_id: &str,
+    task_id: &str,
+    capability: &str,
+) -> Result<Session> {
+    authorize_project_task(store, client_id, task_id, capability, false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn claim(
+    store: &Store,
+    client_id: &str,
+    operation: &str,
+    key: &str,
+    payload_hash: &str,
+) -> Result<ReceiptClaim> {
+    let transaction = store
+        .db
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let claim = claim_in(&transaction, client_id, operation, key, payload_hash)?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(claim)
+}
+
+#[cfg(target_os = "windows")]
+pub fn complete(
+    store: &Store,
+    client_id: &str,
+    operation: &str,
+    key: &str,
+    result: &Value,
+) -> Result<()> {
+    let transaction = store
+        .db
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    complete_in(&transaction, client_id, operation, key, result)?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn abandon(
+    store: &Store,
+    client_id: &str,
+    operation: &str,
+    key: &str,
+    payload_hash: &str,
+) -> Result<()> {
+    store.db.execute("DELETE FROM local_mcp_receipts WHERE client_id=?1 AND operation=?2 AND receipt_key=?3 AND payload_hash=?4 AND state='pending'", params![client_id, operation, key, payload_hash])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn live_task_ids(store: &Store, client_id: &str) -> Result<Vec<String>> {
+    let mut statement = store.db.prepare("SELECT sessions.id FROM local_mcp_tasks tasks JOIN sessions ON sessions.id=tasks.session_id WHERE tasks.client_id=?1 AND sessions.status IN ('running','waiting') ORDER BY sessions.id")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([client_id], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+pub fn live_task_ids_all(store: &Store) -> Result<Vec<String>> {
+    let mut statement = store.db.prepare("SELECT sessions.id FROM local_mcp_tasks tasks JOIN sessions ON sessions.id=tasks.session_id WHERE sessions.status IN ('running','waiting') ORDER BY sessions.id")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}

@@ -161,7 +161,7 @@ pub struct Store {
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
-pub const SCHEMA_VERSION: i64 = 70;
+pub const SCHEMA_VERSION: i64 = 77;
 pub(crate) const COUNCIL_REVIEW_SNAPSHOT_DIRECTORY: &str = "council-review-snapshots";
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
@@ -1094,6 +1094,87 @@ impl Store {
                 migration.execute_batch("PRAGMA user_version=70;")
                     .map_err(|e| e.to_string())?;
             }
+            if version < 71 {
+                // The live Extended schema is v70; keep all local MCP objects after it.
+                migration.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_clients(
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    granted INTEGER NOT NULL DEFAULT 0 CHECK(granted IN (0,1)),
+                    global_scope INTEGER NOT NULL DEFAULT 0 CHECK(global_scope IN (0,1)),
+                    first_seen INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_client_capabilities(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    capability TEXT NOT NULL CHECK(capability IN ('read','manageProjects','createTasks','configureTasks','submitTurns','cancelTasks','teams','fullAccess')),
+                    PRIMARY KEY(client_id,capability)
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_client_projects(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    PRIMARY KEY(client_id,project_id)
+                );
+                CREATE TABLE IF NOT EXISTS local_mcp_tasks(
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS local_mcp_tasks_client ON local_mcp_tasks(client_id,created_at DESC);
+                CREATE TABLE IF NOT EXISTS local_mcp_receipts(
+                    client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+                    operation TEXT NOT NULL CHECK(operation IN ('create_project','register_project','create_task','submit_turn','cancel_task')),
+                    receipt_key TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+                    result TEXT CHECK(result IS NULL OR json_valid(result)),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(client_id,operation,receipt_key),
+                    CHECK((state='pending' AND result IS NULL) OR (state='complete' AND result IS NOT NULL))
+                );
+                PRAGMA user_version=71;")
+                    .map_err(|e| e.to_string())?;
+                let has_global_scope: bool = migration
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_mcp_clients') WHERE name='global_scope')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !has_global_scope {
+                    migration
+                        .execute_batch("ALTER TABLE local_mcp_clients ADD COLUMN global_scope INTEGER NOT NULL DEFAULT 0 CHECK(global_scope IN (0,1));")
+                        .map_err(|e| e.to_string())?;
+                }
+                crate::local_mcp::pairing::store::install_schema(&migration)
+                    .map_err(|error| error.to_string())?;
+            }
+            if version < 72 {
+                crate::local_mcp::receipt_store::upgrade_v72(&migration)?;
+                crate::local_mcp::run_observation::install_schema(&migration)?;
+                migration.execute_batch("PRAGMA user_version=72;").map_err(|e|e.to_string())?;
+            }
+            if version < 73 {
+                crate::local_mcp::receipt_store::upgrade_v73(&migration)?;
+                migration.execute_batch("PRAGMA user_version=73;").map_err(|e|e.to_string())?;
+            }
+            if version < 74 {
+                crate::local_mcp::test_observation::install_schema(&migration)?;
+                migration.execute_batch("PRAGMA user_version=74;").map_err(|e|e.to_string())?;
+            }
+            if version < 75 {
+                crate::local_mcp::receipt_store::upgrade_v75(&migration)?;
+                migration.execute_batch("PRAGMA user_version=75;").map_err(|e|e.to_string())?;
+            }
+            if version < 76 {
+                crate::local_mcp::receipt_store::upgrade_v76(&migration)?;
+                migration.execute_batch("PRAGMA user_version=76;").map_err(|e|e.to_string())?;
+            }
+            if version < 77 {
+                crate::local_mcp::run_observation::install_progress_schema(&migration)?;
+                migration.execute_batch("PRAGMA user_version=77;").map_err(|e|e.to_string())?;
+            }
             migration.commit().map_err(|e| e.to_string())?;
         }
         // Recovery can revoke a SuperAgent mandate. Serialize it with the
@@ -1149,6 +1230,7 @@ impl Store {
         recovery.execute_batch("UPDATE architect_teams SET content=json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1,
             '$.workers',json((SELECT json_group_array(json(CASE WHEN json_extract(value,'$.status') IN ('running','waiting') THEN json_set(value,'$.status','stopped') ELSE value END)) FROM json_each(content,'$.workers') WHERE type='object')))
             WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END IN ('running','waiting');").map_err(|e|e.to_string())?;
+        crate::local_mcp::run_observation::recover(&recovery)?;
         // Reconcile SuperAgent-owned running assignments without replaying effects.
         recovery.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
         recovery.execute_batch(crate::superagent::write_grants::RECOVER).map_err(|e| e.to_string())?;
@@ -2291,6 +2373,8 @@ impl Store {
             return Err("Write a message under 16 MiB first.".into());
         }
         let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::validate_current(&transaction, sid)?;
         let session = self.session(sid)?;
         let title: String = if kind.is_none() && session.title == "New conversation"
             && crate::session_titles::automatic(self, sid)? {
@@ -2322,6 +2406,8 @@ impl Store {
         } else {
             self.start_turn_message(sid, content)?
         };
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::record_current(&transaction, sid, message_id)?;
         for child in reported {
             // A thread still running (its computer went offline) stays unreported: the wake told
             // of it once (`reported_by`), and its end reports as usual.
@@ -2663,6 +2749,39 @@ mod sidebar_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_mcp_pairing_store_roundtrip_after_reopen() {
+        use crate::local_mcp::pairing::store as pairing;
+        let dir = std::env::temp_dir().join(format!("pandacode-pairing-store-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pairing.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let (principal, proof) =
+            pairing::issue_pending(&mut store.db, "Fixture client", now()).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            pairing::authenticate(&store.db, &principal, &proof)
+                .unwrap().unwrap().id(),
+            principal
+        );
+        let mut tx = store.db.transaction().unwrap();
+        assert!(pairing::revoke(&mut tx, &principal).unwrap());
+        tx.commit().unwrap();
+        // Exercise the historical replay path without changing the existing table.
+        store.db.pragma_update(None, "user_version", 70).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(pairing::authenticate(&store.db, &principal, &proof)
+            .unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_pr151_work_items_are_archived_with_original_foreign_keys() {

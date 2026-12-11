@@ -3434,6 +3434,7 @@ mod tests {
             updated_at: 300,
             generation: 1,
             objective: "Objective".into(),
+            mcp_saver_context: None,
             reviewed_revision: 0,
             dispatch_revision: 1,
             pending_turn: None,

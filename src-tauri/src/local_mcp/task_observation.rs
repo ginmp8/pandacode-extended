@@ -1,0 +1,440 @@
+//! Read bounded results only from a task owned by the authenticated MCP client.
+//! The cursor is the durable message ID, not an offset into a moving transcript.
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+const PREVIEW_BYTES: usize = 2048;
+const MAX_PAGE: usize = 4;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+pub(super) fn owned_project(db: &Connection, client_id: &str, task_id: &str) -> Result<String, String> {
+    super::authorization::authorize(db, client_id, "read", None, false)?;
+    let project: Option<String> = db.query_row(
+        "SELECT s.project_id FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE s.id=?1 AND t.client_id=?2",
+        params![task_id, client_id], |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())?;
+    let project = project.ok_or("task_not_owned: results are available only for tasks created by this client.")?;
+    super::authorization::authorize(db, client_id, "read", Some(&project), false)?;
+    Ok(project)
+}
+
+/// Apply a stable, bounded project page after native client-scope filtering.
+/// IDs, unlike display names or offsets, remain stable when another project is added.
+pub(super) fn projects_page(mut projects: Vec<(String, String)>, args: &Value) -> Result<Value, String> {
+    let after = args["cursor"].as_str().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+    if !(1..=20).contains(&limit) || after.len()>128 || after.contains('\0') {
+        return Err("invalid_arguments: invalid project page.".into());
+    }
+    projects.sort_by(|a,b|a.0.cmp(&b.0));
+    let rows = projects.into_iter().filter(|(id,_)| id.as_str()>after)
+        .take(limit+1).collect::<Vec<_>>();
+    let has_more = rows.len()>limit;
+    let next = if has_more { rows.get(limit-1).map(|row|row.0.clone()) } else { None };
+    let projects = rows.into_iter().take(limit).map(|(id,name)| {
+        let preview = super::protocol::redacted_text(&name,256);
+        json!({"projectId":id,"name":preview,"namePreview":preview!=name})
+    }).collect::<Vec<_>>();
+    Ok(json!({"projects":projects,"hasMore":has_more,"nextCursor":next}))
+}
+
+/// List persisted associations, not arbitrary Git worktrees or raw paths.
+pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> Result<Value, String> {
+    let project = args["project_id"].as_str().ok_or("invalid_arguments: project_id required.")?;
+    super::authorization::authorize(db, client, "read", Some(project), false)?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)", [project], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !exists { return Err("project_not_found: project is not registered.".into()); }
+    let cursor = args["cursor"].as_str().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(10);
+    if !(1..=10).contains(&limit) { return Err("invalid_arguments: invalid worktree page size.".into()); }
+    let mut stmt = db.prepare(
+        "SELECT s.id,s.worktree_branch,s.status,s.archived
+         FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE t.client_id=?1 AND t.project_id=?2 AND s.project_id=?2
+           AND s.id>?3 AND s.worktree_path IS NOT NULL AND s.draft=0
+           AND s.remote_device IS NULL AND s.cloud IS NULL
+         ORDER BY s.id LIMIT ?4").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![client,project,cursor,limit as i64+1], |r| {
+        let id = r.get::<_,String>(0)?;
+        let branch = r.get::<_,Option<String>>(1)?;
+        Ok((id.clone(),json!({"taskId":id,"branch":branch.as_deref().map(|b|super::protocol::redacted_text(b,512)),
+            "status":r.get::<_,String>(2)?,"archived":r.get::<_,bool>(3)?})))
+    }).map_err(|e| e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+    let has_more = rows.len()>limit as usize;
+    let last = rows.iter().take(limit as usize).next_back().map(|r|r.0.clone());
+    let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<_>>();
+    Ok(json!({"projectId":project,"items":items,"hasMore":has_more,
+        "nextCursor":if has_more { last } else { None },
+        "source":"registered_owned_task_associations","filesystemVerified":false}))
+}
+
+pub(super) fn branches_page(branches: crate::workspace::BranchList, project: &str, offset: usize, limit: usize) -> Value {
+    let total=branches.branches.len();
+    let items=branches.branches.iter().skip(offset).take(limit).map(|branch| {
+        let safe=super::protocol::redacted_text(branch,512);
+        json!({"branch":safe,"exact":safe==*branch})
+    }).collect::<Vec<_>>();
+    let next=offset.saturating_add(items.len());
+    json!({"projectId":project,"currentBranch":super::protocol::redacted_text(&branches.current,512),
+        "defaultBranch":super::protocol::redacted_text(&branches.default_branch,512),
+        "items":items,"nextOffset":(next<total).then_some(next),
+        "nativeCatalogLimit":200,"catalogMayBeIncomplete":total>=200,
+        "source":"native_local_branch_catalog"})
+}
+
+fn parse_cursor(cursor: Option<&str>) -> Result<(i64, Option<usize>), String> {
+    let Some(cursor) = cursor else { return Ok((0, None)); };
+    let (id, offset) = match cursor.split_once(':') {
+        Some((id, offset)) => (id, Some(offset)),
+        None => (cursor, None),
+    };
+    let id = id.parse::<i64>().ok().filter(|id| *id >= 0)
+        .ok_or("invalid_cursor: expected a nonnegative message ID.")?;
+    let offset = offset.map(|offset| {
+        offset.parse::<usize>().ok().filter(|n| *n > 0 && id > 0 && *n <= MAX_MESSAGE_BYTES * 3)
+            .ok_or("invalid_cursor: invalid message continuation offset.")
+    }).transpose()?;
+    Ok((id, offset))
+}
+
+pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(db, client_id, task_id)?;
+    let worker_id = args.get("worker_id").and_then(Value::as_str);
+    let session_id = if let Some(worker_id) = worker_id {
+        db.query_row(
+            "SELECT w.session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id
+             WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND s.project_id=?3",
+            params![task_id, worker_id, project], |row| row.get::<_, String>(0),
+        ).optional().map_err(|error| error.to_string())?
+            .ok_or("task_not_owned: the worker does not belong to this task.")?
+    } else {
+        task_id.to_owned()
+    };
+    let (after, within) = parse_cursor(args.get("cursor").and_then(Value::as_str))?;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64);
+    if !(1..=MAX_PAGE as u64).contains(&limit) {
+        return Err("invalid_arguments: result limit must be between one and four.".into());
+    }
+    // Never split a secret before redaction. Oversized messages are explicitly
+    // withheld rather than returning unsafe, independently redacted raw chunks.
+    let mut statement = db.prepare(
+        "SELECT id,CASE WHEN length(CAST(content AS BLOB))<=?3 THEN content ELSE NULL END,created_at
+         FROM messages WHERE session_id=?1 AND role='assistant'
+         AND (id>?2 OR (?5 AND id=?2)) ORDER BY id LIMIT ?4"
+    ).map_err(|error| error.to_string())?;
+    let rows = statement.query_map(params![session_id, after, MAX_MESSAGE_BYTES as i64, limit as i64 + 1, within.is_some()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?))
+    }).map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    if within.is_some() && rows.first().map(|row| row.0) != Some(after) {
+        return Err("invalid_cursor: continuation does not belong to this result stream.".into());
+    }
+    let mut has_more = rows.len() > limit as usize;
+    let mut last = after.to_string();
+    let mut items = Vec::new();
+    for (id, content, created_at) in rows.into_iter().take(limit as usize) {
+        let offset = if id == after { within.unwrap_or(0) } else { 0 };
+        last = id.to_string();
+        let Some(content) = content else {
+            if offset != 0 { return Err("invalid_cursor: message is unavailable for continuation.".into()); }
+            items.push(json!({"messageId":id.to_string(),"createdAt":created_at,
+                "content":"","truncated":true,"messageComplete":false,"reason":"message_size_limit"}));
+            continue;
+        };
+        let sanitized = super::protocol::redacted_text(&content, usize::MAX);
+        if offset > sanitized.len() || !sanitized.is_char_boundary(offset)
+            || (offset != 0 && offset == sanitized.len()) {
+            return Err("invalid_cursor: continuation is outside the redacted message.".into());
+        }
+        let mut end = (offset + PREVIEW_BYTES).min(sanitized.len());
+        while !sanitized.is_char_boundary(end) { end -= 1; }
+        let complete = end == sanitized.len();
+        items.push(json!({"messageId":id.to_string(),"createdAt":created_at,
+            "content":&sanitized[offset..end],"offset":offset,"truncated":offset!=0 || !complete,
+            "messageComplete":complete}));
+        if !complete {
+            last = format!("{id}:{end}");
+            has_more = true;
+            break;
+        }
+    }
+    Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,"hasMore":has_more,
+        "nextCursor":has_more.then(|| last.clone()),"afterCursor":last}))
+}
+
+fn observed_string(value: &Value, key: &str, max: usize) -> Value {
+    value[key].as_str().map(|s| super::protocol::redacted_text(s, usize::MAX).chars().take(max).collect::<String>())
+        .map(Value::String).unwrap_or(Value::Null)
+}
+
+/// Immutable, native turn-change capture metadata. No raw patches or command
+/// output are disclosed, and attribution/concurrent-capture flags are retained.
+pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(db, client_id, task_id)?;
+    let worker_id = args["worker_id"].as_str();
+    let session = match worker_id {
+        Some(worker) => db.query_row(
+            "SELECT w.session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id
+             WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND s.project_id=?3",
+            params![task_id,worker,project], |r| r.get::<_,String>(0)
+        ).optional().map_err(|e|e.to_string())?.ok_or("task_not_owned: worker does not belong to this task.")?,
+        None => task_id.to_owned(),
+    };
+    let (after,index) = match args["cursor"].as_str() {
+        None => (0i64,-1i64),
+        Some(cursor) => {
+            let (a,b) = cursor.split_once(':').ok_or("invalid_cursor: expected capture ID and file index.")?;
+            let a = a.parse::<i64>().ok().filter(|n|*n>0).ok_or("invalid_cursor: invalid capture ID.")?;
+            let b = b.parse::<i64>().ok().filter(|n|*n>=-1).ok_or("invalid_cursor: invalid file index.")?;
+            (a,b)
+        }
+    };
+    let limit = args["limit"].as_u64().unwrap_or(8);
+    if !(1..=8).contains(&limit) { return Err("invalid_arguments: change limit must be between one and eight.".into()); }
+    let mut stmt = db.prepare("SELECT c.message_id,c.id,c.created_at,
+        json_extract(c.summary,'$.additions'),json_extract(c.summary,'$.deletions'),
+        COALESCE(json_extract(c.summary,'$.truncated'),0),COALESCE(json_extract(c.summary,'$.concurrent'),0),
+        COALESCE(json_extract(c.summary,'$.attributed'),0),json_extract(c.summary,'$.error') IS NOT NULL,
+        COALESCE(CAST(f.key AS INTEGER),-1),f.value
+        FROM turn_changes c LEFT JOIN json_each(c.summary,'$.files') f
+        WHERE c.session_id=?1 AND (c.message_id>?2 OR (c.message_id=?2 AND COALESCE(CAST(f.key AS INTEGER),-1)>?3))
+        ORDER BY c.message_id,COALESCE(CAST(f.key AS INTEGER),-1) LIMIT ?4").map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![session,after,index,limit as i64+1], |r| {
+        Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
+            r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,
+            r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?,
+            r.get::<_,i64>(9)?,r.get::<_,Option<String>>(10)?))
+    }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let has_more = rows.len()>limit as usize;
+    let mut last = (after,index);
+    let mut items = Vec::new();
+    for (message,capture,created,adds,deletes,truncated,concurrent,attributed,error,idx,file) in rows.into_iter().take(limit as usize) {
+        let file = file.map(|value| serde_json::from_str::<Value>(&value)).transpose().map_err(|e|e.to_string())?;
+        let projected = file.map(|f| json!({
+            "path":observed_string(&f,"path",500),"oldPath":observed_string(&f,"oldPath",500),
+            "status":observed_string(&f,"status",32),"additions":f["additions"].as_u64(),
+            "deletions":f["deletions"].as_u64(),"binary":f["binary"].as_bool(),
+            "truncated":f["truncated"].as_bool(),
+            "pathPreview":f["path"].as_str().is_some_and(|s|s.chars().count()>500)
+        }));
+        items.push(json!({"captureId":capture,"messageId":message.to_string(),"createdAt":created,
+            "captureAdditions":adds,"captureDeletions":deletes,"captureTruncated":truncated,
+            "concurrent":concurrent,"attributed":attributed,"captureError":error,
+            "fileIndex":idx,"file":projected}));
+        last = (message,idx);
+    }
+    Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,
+        "source":"native_turn_change_capture","hasMore":has_more,
+        "nextCursor":has_more.then(||format!("{}:{}",last.0,last.1))}))
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(super) fn workspace_page(status: crate::workspace::GitStatus, task_id: &str, attached: bool,
+    expected: Option<&str>, offset: usize, limit: usize) -> Value {
+    let mut files = status.files;
+    files.sort_by(|a,b|a.path.cmp(&b.path));
+    let total = files.len();
+    let items = files.into_iter().skip(offset).take(limit).map(|file| {
+        let safe = super::protocol::redacted_text(&file.path, usize::MAX);
+        json!({"path":safe.chars().take(500).collect::<String>(),"index":file.index,
+            "working":file.working,"pathPreview":safe.chars().count()>500})
+    }).collect::<Vec<_>>();
+    let branch = super::protocol::redacted_text(&status.branch,usize::MAX);
+    let next = offset.saturating_add(items.len());
+    json!({"taskId":task_id,"attachedWorktree":attached,"isRepository":status.is_repo,
+        "expectedBranch":expected.map(|b|super::protocol::redacted_text(b,512)),
+        "observedBranch":branch.chars().take(512).collect::<String>(),
+        "branchMatches":expected.map(|b|b==status.branch),"dirty":total>0,
+        "totalChangedFiles":total,"items":items,"hasMore":next<total,
+        "nextOffset":(next<total).then_some(next),
+        "source":"native_git_status","attribution":"checkout_snapshot_not_task_attribution"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Store;
+
+    #[test]
+    fn project_pages_are_bounded_and_stable_after_insertions() {
+        let mut projects = vec![("c".to_string(),"last".to_string()),("a".to_string(),"first".to_string()),
+            ("b".to_string(),"x".repeat(10000))];
+        let first = projects_page(projects.clone(),&json!({"limit":2})).unwrap();
+        assert_eq!(first["projects"][0]["projectId"],"a");
+        assert_eq!(first["projects"][1]["projectId"],"b");
+        assert_eq!(first["projects"][1]["namePreview"],true);
+        assert_eq!(first["nextCursor"],"b");
+        projects.push(("aa".into(),"inserted before cursor".into()));
+        projects.push(("d".into(),"new after cursor".into()));
+        let next = projects_page(projects,&json!({"limit":2,"cursor":first["nextCursor"]})).unwrap();
+        assert_eq!(next["projects"][0]["projectId"],"c");
+        assert_eq!(next["projects"][1]["projectId"],"d");
+        assert_eq!(next["nextCursor"],Value::Null);
+        assert!(projects_page(vec![],&json!({"limit":21})).is_err());
+    }
+
+    #[test]
+    fn worktree_associations_are_owned_scoped_and_paged() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
+        let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture'),('q','Other','other')",[]).unwrap();
+        for client in [&first,&second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=0 WHERE id=?1",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_projects VALUES(?1,'p')",[client]).unwrap();
+        }
+        for (client,branch) in [(&first,"pandacode/a"),(&first,"pandacode/b"),(&second,"pandacode/private")] {
+            let task=store.create_session("p","codex","model","ask").unwrap();
+            db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+            db.execute("UPDATE sessions SET draft=0,worktree_path='private-absolute-path',worktree_branch=?2 WHERE id=?1",params![task.id,branch]).unwrap();
+        }
+        let page=project_worktrees(db,&first,&json!({"project_id":"p","limit":1})).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(),1);
+        assert_eq!(page["hasMore"],true);
+        let next=project_worktrees(db,&first,&json!({"project_id":"p","limit":1,"cursor":page["nextCursor"]})).unwrap();
+        assert_eq!(next["hasMore"],false);
+        assert_ne!(next["items"][0]["taskId"],page["items"][0]["taskId"]);
+        for result in [&page,&next] {
+            assert!(!result.to_string().contains("pandacode/private"));
+            assert!(!result.to_string().contains("private-absolute-path"));
+        }
+        assert!(project_worktrees(db,&first,&json!({"project_id":"q"})).is_err());
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&first]).unwrap();
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p"})).is_err());
+    }
+
+    #[test]
+    fn local_branch_catalog_is_bounded_and_paged() {
+        let page=branches_page(crate::workspace::BranchList{
+            current:"main".into(),default_branch:"main".into(),
+            branches:(0..200).map(|i|format!("branch-{i}")).collect()
+        },"project",199,10);
+        assert_eq!(page["items"][0]["branch"],"branch-199");
+        assert_eq!(page["items"][0]["exact"],true);
+        assert_eq!(page["nextOffset"],Value::Null);
+        assert_eq!(page["catalogMayBeIncomplete"],true);
+    }
+
+    #[test]
+    fn changes_are_owned_and_file_pages_preserve_capture_attribution() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
+        let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        for client in [&first,&second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+        }
+        let task=store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,first]).unwrap();
+        let message: i64=db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',1) RETURNING id",
+            [&task.id],|r|r.get(0)).unwrap();
+        let summary=json!({"files":[{"path":"a.rs","status":"modified","patch":"private-patch"},
+            {"path":"b.rs","status":"added"}],"additions":5,"deletions":1,
+            "truncated":false,"concurrent":true,"attributed":false});
+        db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at) VALUES('capture',?1,?2,?3,1)",
+            params![task.id,message,summary.to_string()]).unwrap();
+        let args=json!({"task_id":task.id,"limit":1});
+        assert!(changes(db,&second,&args).is_err());
+        let first_page=changes(db,&first,&args).unwrap();
+        assert_eq!(first_page["items"][0]["file"]["path"],"a.rs");
+        assert_eq!(first_page["items"][0]["attributed"],false);
+        assert_eq!(first_page["items"][0]["concurrent"],true);
+        assert!(!first_page.to_string().contains("private-patch"));
+        let next=changes(db,&first,&json!({"task_id":task.id,"limit":1,"cursor":first_page["nextCursor"]})).unwrap();
+        assert_eq!(next["items"][0]["file"]["path"],"b.rs");
+        assert_eq!(next["hasMore"],false);
+    }
+
+    #[test]
+    fn results_are_owned_paged_redacted_and_bounded() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first, _) = super::super::pairing::store::issue_pending(&mut store.db, "First", 1).unwrap();
+        let (second, _) = super::super::pairing::store::issue_pending(&mut store.db, "Second", 2).unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')", []).unwrap();
+        for client in [&first, &second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')", [client]).unwrap();
+        }
+        let task = store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)", params![task.id, first]).unwrap();
+        store.message(&task.id, "user", "private user prompt").unwrap();
+        store.message(&task.id, "assistant", "password: secret-value first").unwrap();
+        store.message(&task.id, "tool", "private tool output").unwrap();
+        store.message(&task.id, "assistant", &"é".repeat(3000)).unwrap();
+        let args = json!({"task_id":task.id,"limit":1});
+        assert!(results(db, &second, &args).is_err_and(|e| e.starts_with("task_not_owned:")));
+        let page = results(db, &first, &args).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["content"], "password: [redacted] first");
+        assert_eq!(page["hasMore"], true);
+        let next = results(db, &first, &json!({"task_id":task.id,"cursor":page["nextCursor"]})).unwrap();
+        assert_eq!(next["items"].as_array().unwrap().len(), 1);
+        assert_eq!(next["items"][0]["truncated"], true);
+        assert_eq!(next["items"][0]["content"].as_str().unwrap().len(), PREVIEW_BYTES);
+        assert_eq!(next["hasMore"], true);
+        let mut cursor = next["nextCursor"].clone();
+        let mut joined = next["items"][0]["content"].as_str().unwrap().to_owned();
+        while !cursor.is_null() {
+            let part = results(db, &first, &json!({"task_id":task.id,"cursor":cursor})).unwrap();
+            for item in part["items"].as_array().unwrap() {
+                joined.push_str(item["content"].as_str().unwrap());
+            }
+            cursor = part["nextCursor"].clone();
+        }
+        assert_eq!(joined, "é".repeat(3000));
+        let worker = store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-one',?2)", params![task.id, worker.id]).unwrap();
+        store.message(&worker.id, "assistant", &format!("{}password: hidden-across-page suffix", "x".repeat(PREVIEW_BYTES - 4))).unwrap();
+        let a = results(db, &first, &json!({"task_id":task.id,"worker_id":"worker-one"})).unwrap();
+        let b = results(db, &first, &json!({"task_id":task.id,"worker_id":"worker-one","cursor":a["nextCursor"]})).unwrap();
+        let sanitized = format!("{}{}", a["items"][0]["content"].as_str().unwrap(), b["items"][0]["content"].as_str().unwrap());
+        assert!(sanitized.ends_with("password: [redacted] suffix"));
+        assert!(!sanitized.contains("hidden-across-page"));
+        assert!(results(db, &first, &json!({"task_id":task.id,"worker_id":"not-a-worker"})).is_err());
+        assert!(results(db, &second, &json!({"task_id":task.id,"worker_id":"worker-one"})).is_err());
+        assert!(results(db, &first, &json!({"task_id":task.id,"cursor":a["nextCursor"]})).is_err());
+        store.message(&task.id, "assistant", &"x".repeat(MAX_MESSAGE_BYTES + 1)).unwrap();
+        let oversized = results(db, &first, &json!({"task_id":task.id,"cursor":next["items"][0]["messageId"]})).unwrap();
+        assert_eq!(oversized["items"][0]["reason"], "message_size_limit");
+        assert_eq!(oversized["items"][0]["content"], "");
+        assert_eq!(oversized["hasMore"], false);
+        assert!(results(db, &first, &json!({"task_id":task.id,"cursor":"-1"})).is_err());
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&first]).unwrap();
+        assert!(results(db, &first, &args).is_err());
+    }
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(&store.db, client_id, task_id)?;
+    let team = crate::architect::load(store,task_id)?.ok_or("task_not_pending: task has no configured Team.")?;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    if !(1..=10).contains(&limit) || offset>10000 {
+        return Err("invalid_arguments: invalid worker page.".into());
+    }
+    let mut items = Vec::new();
+    for worker in team.workers.iter().skip(offset).take(limit) {
+        let session = store.session(&worker.session_id)?;
+        if session.project_id != project { return Err("project_not_granted: worker project differs from its task.".into()); }
+        items.push(json!({"workerId":worker.id,"profileId":worker.profile_id,
+            "status":worker.status,"attempt":worker.attempt,"parentWorker":worker.parent_worker,
+            "abandoned":worker.abandoned,"readOnly":worker.read_only,
+            "configuration":{"provider":session.provider,"model":session.model,
+                "reasoningEffort":session.reasoning_effort,"mode":session.mode,"source":"native_saved_settings"},
+            "launchEvidence":false}));
+    }
+    let next = offset + items.len();
+    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,
+        "teamStatus":team.status,"items":items,"hasMore":next<team.workers.len(),
+        "nextOffset":(next<team.workers.len()).then_some(next)}))
+}

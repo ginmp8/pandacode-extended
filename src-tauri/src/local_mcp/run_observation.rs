@@ -127,7 +127,7 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
             "finishedAt":r.get::<_,Option<i64>>(19)?,"outcome":r.get::<_,Option<String>>(20)?})))
     }).map_err(|e|e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let has_more = rows.len()>limit as usize;
-    let last = rows.iter().take(limit as usize).last().map_or(after,|r|r.0).to_string();
+    let last = rows.iter().take(limit as usize).next_back().map_or(after,|r|r.0).to_string();
     let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<Value>>();
     Ok(json!({"taskId":task_id,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),"afterCursor":last,
         "evidenceScope":"Native launch configuration and separately reported thread settings; missing values are not inferred."}))

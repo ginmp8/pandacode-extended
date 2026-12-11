@@ -530,9 +530,11 @@ mod tests {
     #[test]
     fn task_settings_catalog_is_strict_and_exposes_both_tools() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.len(), 4);
         assert_eq!(catalog[0]["name"], "configure_task");
         assert_eq!(catalog[1]["name"], "get_task_settings");
+        assert_eq!(catalog[2]["name"], "add_task_worker");
+        assert_eq!(catalog[3]["name"], "cancel_task_worker");
         assert_eq!(catalog[0]["inputSchema"]["additionalProperties"], false);
         assert_eq!(catalog[1]["inputSchema"]["additionalProperties"], false);
         assert_eq!(

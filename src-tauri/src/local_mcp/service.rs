@@ -590,6 +590,9 @@ fn tool_failure(error: String) -> ToolFailure {
         "service_disabled",
         "ui_unavailable",
         "workspace_busy",
+        "workspace_unavailable",
+        "workspace_changed",
+        "worktree_failed",
         "work_limit",
     ];
     let (code, message) = CODES
@@ -671,6 +674,12 @@ impl DesktopExecutor {
             }
             "create_project" => self.create_project(client, args),
             "register_project" => self.register_project(client, args),
+            "list_project_branches" => self.project_branches(client,args).await,
+            "list_project_worktrees" => {
+                let state=self.app.state::<AppState>();
+                let store=state.store.lock().map_err(|e|e.to_string())?;
+                super::task_observation::project_worktrees(&store.db,client.id(),args)
+            }
             "list_tasks" => self.list_tasks(client, args),
             "create_task" => self.create_task(client, args),
             "submit_turn" => self.submit_turn(client, args).await,
@@ -1052,6 +1061,10 @@ impl DesktopExecutor {
             return Ok(result);
         }
 
+        if args.get("worktree").is_some() {
+            return self.attach_task_worktree(client,args).await;
+        }
+
         let (owner_setting, core_result) = {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|error| error.to_string())?;
@@ -1118,30 +1131,6 @@ impl DesktopExecutor {
                     let _ = self.app.emit("sessions-changed", json!({}));
                 }
                 Ok(core_result)
-            }
-            Some("worktree") => {
-                let requested = &args["worktree"];
-                if requested["action"].as_str() != Some("attach") {
-                    return Err("unsupported_tool: configure_task can attach this pending task to a worktree; create a separate native worktree task in PandaCode.".into());
-                }
-                let branch = requested["branch"].as_str().expect("schema requires worktree.branch").to_owned();
-                let base = requested.get("base").and_then(Value::as_str).map(str::to_owned);
-                let existing = requested.get("existing").and_then(Value::as_bool);
-                let task = crate::attach_worktree(
-                    self.app.state::<AppState>(),
-                    task_id.to_owned(),
-                    branch,
-                    base,
-                    existing,
-                )
-                .await?;
-                let _ = self.app.emit("sessions-changed", json!({}));
-                Ok(json!({
-                    "taskId":task_id,
-                    "requested":{"worktree":requested},
-                    "effective":{"worktree":{"path":task.worktree_path,"branch":task.worktree_branch}},
-                    "blocked":[]
-                }))
             }
             Some("token_saver") => {
                 let requested = args["token_saver"].clone();
@@ -1284,6 +1273,94 @@ impl DesktopExecutor {
         )
         .await?;
         serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    }
+
+    async fn project_branches(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let project=args["project_id"].as_str().ok_or("invalid_arguments: project_id required.")?;
+        let offset=args["offset"].as_u64().unwrap_or(0) as usize;
+        let limit=args["limit"].as_u64().unwrap_or(10) as usize;
+        if offset>200 || !(1..=10).contains(&limit) { return Err("invalid_arguments: invalid branch page.".into()); }
+        let state=self.app.state::<AppState>();
+        let root={
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            receipts::authorize(&store,client.id(),"read",Some(project),false)?;
+            store.workspace_root(project,None)?
+        };
+        let checkout=root.clone();
+        let branches=tauri::async_runtime::spawn_blocking(move ||crate::workspace::git_branches(&checkout))
+            .await.map_err(|e|e.to_string())?.map_err(|_|"workspace_unavailable: local branch discovery failed.".to_owned())?;
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        receipts::authorize(&store,client.id(),"read",Some(project),false)?;
+        if store.workspace_root(project,None)?!=root {
+            return Err("workspace_changed: project checkout changed during discovery.".into());
+        }
+        Ok(super::task_observation::branches_page(branches,project,offset,limit))
+    }
+
+    async fn attach_task_worktree(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+        let app=self.app.clone();
+        let client_id=client.id().to_owned();
+        let args=args.clone();
+        let result=tauri::async_runtime::spawn_blocking(move || -> Result<Value> {
+            let task_id=args["task_id"].as_str().ok_or("invalid_arguments: task_id required.")?;
+            let requested=&args["worktree"];
+            let branch=requested["branch"].as_str().ok_or("invalid_arguments: worktree branch required.")?;
+            let base=requested["base"].as_str();
+            let existing=requested["existing"].as_bool().unwrap_or(false);
+            if args.as_object().is_none_or(|value|value.len()!=2) || requested["action"]!="attach"
+                || (existing && base.is_some()) || (!existing && base.is_none_or(|value|value.trim().is_empty())) {
+                return Err("invalid_arguments: attach one worktree using an explicit base or an existing branch.".into());
+            }
+            crate::workspace::worktree_branch_name(branch)?;
+            let hash=receipts::payload_hash(&args)?;
+            // An omitted key uses the exact payload identity; explicit keys also
+            // detect conflicts. Never repeat a filesystem mutation with an ambiguous receipt.
+            let key=requested["idempotency_key"].as_str().unwrap_or(&hash);
+            let state=app.state::<AppState>();
+            // Native run admission takes agents before Store. Hold the Store
+            // through the bounded native Git mutation and durable attachment so
+            // another request cannot move or start this pending task in between.
+            let agents=state.agents.lock().map_err(|e|e.to_string())?;
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            let task=receipts::task_for_client(&store,&client_id,task_id,"configureTasks")?;
+            let agent_active=agents.contains_key(task_id);
+            drop(agents);
+            if task.remote_device.is_some() || task.cloud.is_some() {
+                return Err("permission_denied: only local pending tasks can attach local worktrees.".into());
+            }
+            // Consult existing receipts before checking pending state, so a
+            // retry after a successful attachment or subsequent start is safe.
+            match receipts::claim(&store,&client_id,"attach_worktree",key,&hash)? {
+                receipts::ReceiptClaim::Replay(result) => return Ok(result),
+                receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: worktree key already belongs to another payload.".into()),
+                receipts::ReceiptClaim::Pending => return Err("receipt_pending: worktree mutation outcome is ambiguous; inspect the native checkout before retrying.".into()),
+                receipts::ReceiptClaim::New => {}
+            }
+            let pending: bool=store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND draft=0 AND archived=0 AND status='idle' AND task_stage='pending')",
+                [task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+            if agent_active || !pending || !store.worktree_attachable(task_id)? {
+                receipts::abandon(&store,&client_id,"attach_worktree",key,&hash)?;
+                return Err("task_not_pending: a worktree can only be attached to an unstarted local task.".into());
+            }
+            let root=store.workspace_root(&task.project_id,None)?;
+            let worktree=crate::workspace::create_worktree_with(&root,branch,base,existing)
+                .map_err(|_|"worktree_failed: native Git worktree creation did not complete; inspect the checkout and receipt before another attempt.".to_owned())?;
+            // The native attachment and receipt settle in one SQLite transaction.
+            // If Git succeeds but persistence fails, the pending receipt prevents replay.
+            let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+            let attached=store.attach_worktree(task_id,&worktree.path,&worktree.branch)?;
+            let result=json!({"taskId":task_id,"requested":{"worktree":requested},
+                "effective":{"worktree":{"path":attached.worktree_path,"branch":attached.worktree_branch}},
+                "blocked":[]});
+            super::receipt_store::complete_in(&tx,&client_id,"attach_worktree",key,&result)?;
+            tx.commit().map_err(|e|e.to_string())?;
+            drop(store);
+            crate::skill_manager::projects_changed();
+            Ok(result)
+        }).await.map_err(|e|e.to_string())??;
+        let _=self.app.emit("sessions-changed",json!({}));
+        Ok(result)
     }
 
     async fn task_workspace(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {

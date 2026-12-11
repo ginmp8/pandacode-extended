@@ -19,6 +19,51 @@ pub(super) fn owned_project(db: &Connection, client_id: &str, task_id: &str) -> 
     Ok(project)
 }
 
+/// List persisted associations, not arbitrary Git worktrees or raw paths.
+pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> Result<Value, String> {
+    let project = args["project_id"].as_str().ok_or("invalid_arguments: project_id required.")?;
+    super::authorization::authorize(db, client, "read", Some(project), false)?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)", [project], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !exists { return Err("project_not_found: project is not registered.".into()); }
+    let cursor = args["cursor"].as_str().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(10);
+    if !(1..=10).contains(&limit) { return Err("invalid_arguments: invalid worktree page size.".into()); }
+    let mut stmt = db.prepare(
+        "SELECT s.id,s.worktree_branch,s.status,s.archived
+         FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE t.client_id=?1 AND t.project_id=?2 AND s.project_id=?2
+           AND s.id>?3 AND s.worktree_path IS NOT NULL AND s.draft=0
+           AND s.remote_device IS NULL AND s.cloud IS NULL
+         ORDER BY s.id LIMIT ?4").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![client,project,cursor,limit as i64+1], |r| {
+        let id = r.get::<_,String>(0)?;
+        let branch = r.get::<_,Option<String>>(1)?;
+        Ok((id.clone(),json!({"taskId":id,"branch":branch.as_deref().map(|b|super::protocol::redacted_text(b,512)),
+            "status":r.get::<_,String>(2)?,"archived":r.get::<_,bool>(3)?})))
+    }).map_err(|e| e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+    let has_more = rows.len()>limit as usize;
+    let last = rows.iter().take(limit as usize).next_back().map(|r|r.0.clone());
+    let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<_>>();
+    Ok(json!({"projectId":project,"items":items,"hasMore":has_more,
+        "nextCursor":if has_more { last } else { None },
+        "source":"registered_owned_task_associations","filesystemVerified":false}))
+}
+
+pub(super) fn branches_page(branches: crate::workspace::BranchList, project: &str, offset: usize, limit: usize) -> Value {
+    let total=branches.branches.len();
+    let items=branches.branches.iter().skip(offset).take(limit).map(|branch| {
+        let safe=super::protocol::redacted_text(branch,512);
+        json!({"branch":safe,"exact":safe==*branch})
+    }).collect::<Vec<_>>();
+    let next=offset.saturating_add(items.len());
+    json!({"projectId":project,"currentBranch":super::protocol::redacted_text(&branches.current,512),
+        "defaultBranch":super::protocol::redacted_text(&branches.default_branch,512),
+        "items":items,"nextOffset":(next<total).then_some(next),
+        "nativeCatalogLimit":200,"catalogMayBeIncomplete":total>=200,
+        "source":"native_local_branch_catalog"})
+}
+
 fn parse_cursor(cursor: Option<&str>) -> Result<(i64, Option<usize>), String> {
     let Some(cursor) = cursor else { return Ok((0, None)); };
     let (id, offset) = match cursor.split_once(':') {
@@ -192,6 +237,50 @@ pub(super) fn workspace_page(status: crate::workspace::GitStatus, task_id: &str,
 mod tests {
     use super::*;
     use crate::storage::Store;
+
+    #[test]
+    fn worktree_associations_are_owned_scoped_and_paged() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
+        let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture'),('q','Other','other')",[]).unwrap();
+        for client in [&first,&second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=0 WHERE id=?1",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_projects VALUES(?1,'p')",[client]).unwrap();
+        }
+        for (client,branch) in [(&first,"pandacode/a"),(&first,"pandacode/b"),(&second,"pandacode/private")] {
+            let task=store.create_session("p","codex","model","ask").unwrap();
+            db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+            db.execute("UPDATE sessions SET draft=0,worktree_path='private-absolute-path',worktree_branch=?2 WHERE id=?1",params![task.id,branch]).unwrap();
+        }
+        let page=project_worktrees(db,&first,&json!({"project_id":"p","limit":1})).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(),1);
+        assert_eq!(page["hasMore"],true);
+        let next=project_worktrees(db,&first,&json!({"project_id":"p","limit":1,"cursor":page["nextCursor"]})).unwrap();
+        assert_eq!(next["hasMore"],false);
+        assert_ne!(next["items"][0]["taskId"],page["items"][0]["taskId"]);
+        for result in [&page,&next] {
+            assert!(!result.to_string().contains("pandacode/private"));
+            assert!(!result.to_string().contains("private-absolute-path"));
+        }
+        assert!(project_worktrees(db,&first,&json!({"project_id":"q"})).is_err());
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&first]).unwrap();
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p"})).is_err());
+    }
+
+    #[test]
+    fn local_branch_catalog_is_bounded_and_paged() {
+        let page=branches_page(crate::workspace::BranchList{
+            current:"main".into(),default_branch:"main".into(),
+            branches:(0..200).map(|i|format!("branch-{i}")).collect()
+        },"project",199,10);
+        assert_eq!(page["items"][0]["branch"],"branch-199");
+        assert_eq!(page["items"][0]["exact"],true);
+        assert_eq!(page["nextOffset"],Value::Null);
+        assert_eq!(page["catalogMayBeIncomplete"],true);
+    }
 
     #[test]
     fn changes_are_owned_and_file_pages_preserve_capture_attribution() {

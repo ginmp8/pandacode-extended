@@ -42,8 +42,9 @@ fn configure_schema() -> Value {
                 "properties":{
                     "action":{"type":"string","enum":["attach"]},
                     "branch":{"type":"string","minLength":1,"maxLength":120},
-                    "base":{"type":"string","maxLength":120},
-                    "existing":{"type":"boolean"}
+                    "base":{"type":"string","minLength":1,"maxLength":120},
+                    "existing":{"type":"boolean"},
+                    "idempotency_key":{"type":"string","minLength":1,"maxLength":128}
                 },
                 "required":["action","branch"],
                 "additionalProperties":false
@@ -178,6 +179,16 @@ pub(crate) fn validate_arguments(name: &str, args: &Value) -> Result<()> {
         let object = args.as_object().expect("object schema was validated");
         if object.keys().all(|key| key == "task_id") {
             return Err("At least one task setting must be provided.".into());
+        }
+        if let Some(worktree) = object.get("worktree") {
+            if object.len() != 2 {
+                return Err("Configure worktree attachment separately from other settings.".into());
+            }
+            let existing = worktree["existing"].as_bool().unwrap_or(false);
+            let base = worktree["base"].as_str();
+            if (existing && base.is_some()) || (!existing && base.is_none_or(|value| value.trim().is_empty())) {
+                return Err("Choose an existing branch without a base, or specify an explicit base for a new worktree.".into());
+            }
         }
         if let Some(team) = object.get("team").and_then(Value::as_object) {
             if team.contains_key("setup") && team.contains_key("profile_id")

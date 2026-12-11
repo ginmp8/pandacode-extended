@@ -22,3 +22,17 @@ The new pairing has no permissions. In **Local MCP client permissions**, match t
 Enrollment and client management are unavailable in the browser and are not public MCP tools. Full Access is a separate owner grant (`fullAccess`) and must be explicitly requested as `mode: "full"`; the default remains `ask`. The current MCP admission mapping supports Codex and the native Claude Code/GLM/MiMo mappings; unverified harness combinations are denied. Pairing or generic task permissions alone do not grant Full Access. A project scope limits admission, not the operating-system authority of a Full Access harness. Native Token Saver Ultra is not proven, and no package or Rook-to-Windows launch is claimed. See issue #180 and PR #182 for the full acceptance criteria.
 
 Before enabling on a real profile, validate the packaged Windows Settings and two-client transport, separate grants, resume/replacement workers, revocation, effective coordinator/worker settings, actual harness start and stable idempotency receipts.
+
+## Worktree selection and durable attachment
+
+An authorized client can call `list_project_branches` with a registered project ID (read grant, paged native catalog capped at 200 local branches). `list_project_worktrees` lists only its own persisted local task/worktree associations within the project; it does not expose other clients' paths or assert that a checkout exists. Use `get_task_workspace` to observe the actual checkout.
+
+Create a pending task, then call `configure_task` separately with `worktree: {"action":"attach","branch":"mcp-demo","base":"main","idempotency_key":"attach-1"}` (or select an existing native branch with `existing: true` and no base). The native worktree naming and checkout rules apply. The configure-task grant, ownership and project scope are checked, including the separate Full Access grant for a full-mode task. An identical retry returns the durable result even after start; a changed payload using the same key is rejected. Omitting the key uses the exact payload hash. If the process stops between Git mutation and durable attachment, the receipt remains pending and the app never silently repeats that mutation. Inspect the checkout before any new attempt. This does not authorize merge, removal, arbitrary checkout paths, commit or push. Schema v73 preserves the existing receipt history.
+
+| Operation | Required grant and scope |
+| --- | --- |
+| list_project_branches | read, requested registered project |
+| list_project_worktrees | read, requested project, client-owned root tasks only |
+| configure_task (attach worktree) | configureTasks, client-owned idle pending local task, its project; fullAccess when the task is full |
+
+Native Windows execution and packaged UI validation remain pending.

@@ -63,6 +63,8 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "list_projects",
             "create_project",
             "register_project",
+            "list_project_branches",
+            "list_project_worktrees",
             "list_tasks",
             "create_task",
             "submit_turn",
@@ -140,9 +142,23 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
     .is_ok());
     assert!(protocol::validate_arguments(
         "configure_task",
-        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp"}})
+        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp","base":"main","idempotency_key":"attach-1"}})
     )
     .is_ok());
+    assert!(protocol::validate_arguments("configure_task",
+        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp"}})).is_err());
+    assert!(protocol::validate_arguments("configure_task",
+        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp","existing":true}})).is_ok());
+    assert!(protocol::validate_arguments("configure_task",
+        &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp","existing":true,"base":"main"}})).is_err());
+    assert!(protocol::validate_arguments("configure_task",
+        &json!({"task_id":"task-1","mode":"full","worktree":{"action":"attach","branch":"feature/mcp","base":"main"}})).is_err());
+    assert!(protocol::validate_arguments("list_project_branches",
+        &json!({"project_id":"p","offset":200,"limit":10})).is_ok());
+    assert!(protocol::validate_arguments("list_project_branches",
+        &json!({"project_id":"p","path":"C:/outside"})).is_err());
+    assert!(protocol::validate_arguments("list_project_worktrees",
+        &json!({"project_id":"p","limit":11})).is_err());
     assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"new","branch":"feature/mcp"}})

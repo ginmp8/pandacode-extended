@@ -1414,6 +1414,80 @@ test('Council inspector rejects child waves outside the configured native strate
   }
 });
 
+test('Council inspector omits child reservations outside the configured native reviewer sources', async ({ page }) => {
+  await open(page, '/?council');
+  const results = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const receipt = {
+      rootCycleId: 'session-1:1000', childSessionId: 'child-task', botId: 'security-child',
+      objectiveSha256: 'a'.repeat(64), policySha256: 'b'.repeat(64),
+      childConfigSha256: 'c'.repeat(64), lowestScore: 9.6, leafWorkerIds: ['first-a', 'first-b'],
+    };
+    const second = { ...receipt, leafWorkerIds: ['fresh-a', 'fresh-b'] };
+    const leaf = (workerId: string, round: number) => ({
+      workerId, round, name: workerId, lens: 'Security', reviewerSource: 'automatic',
+      status: 'completed', score: 9.6, provider: 'codex', model: 'native-reviewer', attempt: 1,
+    });
+    const first = receipt.leafWorkerIds.map(id => leaf(id, 1));
+    const fresh = second.leafWorkerIds.map(id => leaf(id, 2));
+    const child = {
+      rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId, botId: receipt.botId,
+      requiredLeafReviewers: 2, status: 'parent_composite_ready_root_pending', verifiedChildReceipt: receipt,
+      authenticatedParentSeat: {
+        rootSessionId: 'session-1', rootCycleId: receipt.rootCycleId,
+        childSessionId: receipt.childSessionId, botId: receipt.botId, parentWorkerId: 'composite-security',
+        objectiveSha256: receipt.objectiveSha256, policySha256: receipt.policySha256,
+        childReceiptSha256: 'd'.repeat(64), lowestScore: receipt.lowestScore,
+      },
+    };
+    const s2 = { ...child, status: 'child_escalation_evidence_ready_root_pending',
+      verifiedEscalationReceipt: second, leafAttempts: [...first, ...fresh] };
+    const s3 = { ...child, status: 'child_challenge_evidence_ready_root_pending',
+      verifiedChallengeReceipt: { rootCycleId: receipt.rootCycleId, childSessionId: receipt.childSessionId,
+        botId: receipt.botId, phaseOneReceiptSha256: 'e'.repeat(64), phaseTwo: second },
+      leafAttempts: [...first, ...fresh] };
+    const configurations = [
+      ['parallel', { ...child, leafAttempts: first }],
+      ['escalated', s2],
+      ['two_phase', s3],
+    ] as const;
+    return ['m1', 'm2', 'm3'].flatMap(mode =>
+      configurations.flatMap(([strategy, reserved]) =>
+        [false, true].flatMap(withChild =>
+          (['passed', 'accepted'] as const).map(state => {
+            const round = strategy === 'parallel' ? 1 : 2;
+            const html = councilInspectionHtml({
+              sessionId: 'session-1', mode, strategy, forceEscalation: false,
+              cycleStartedAt: 1000, teamRevision: 22,
+              status: { state, round, lowest: 9.6, target: 9, stale: false },
+              verifiedPass: state === 'passed',
+              verifiedCompletion: state === 'passed' ? {
+                sessionId: 'session-1', cycleId: receipt.rootCycleId,
+                teamRevision: 22, round, lowest: 9.6,
+              } : null,
+              criteria: [], attempts: [], reservedChildren: withChild ? [reserved] : [],
+            } as any);
+            return {
+              name: mode + '/' + strategy + '/' + state + '/' + withChild,
+              withChild, state,
+              verified: html.includes('Verified native pass'),
+              accepted: html.includes('Accepted by user (not a native pass)'),
+              completion: html.includes('council-verified-completion'),
+              childVisible: html.includes('security-child') || html.includes('child-task'),
+              warning: html.includes('foreign-cycle or malformed child Council reservation(s) omitted'),
+            };
+          }))));
+  });
+  expect(results).toHaveLength(36);
+  for (const result of results) {
+    expect(result.verified, result.name).toBe(!result.withChild && result.state === 'passed');
+    expect(result.accepted, result.name).toBe(!result.withChild && result.state === 'accepted');
+    expect(result.completion, result.name).toBe(!result.withChild && result.state === 'passed');
+    expect(result.childVisible, result.name).toBe(false);
+    expect(result.warning, result.name).toBe(result.withChild);
+  }
+});
+
 test('Council inspector rejects unreceipted S2 first-wave identities reused across the hierarchy', async ({ page }) => {
   await open(page, '/?council');
   const results = await page.evaluate(async () => {

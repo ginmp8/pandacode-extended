@@ -75,7 +75,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // Child reservations are current-cycle projections, never cross-task history.
   // A self-consistent child receipt cannot establish that it belongs to this root.
   const childInputs = Array.isArray(inspection.reservedChildren) ? inspection.reservedChildren : [];
-  const scopedChildren = childInputs.filter(child => child != null && sessionId !== null
+  // Flat modes cannot contain child Councils, even with matching task IDs.
+  const flatMode = inspection.mode === 'm1' || inspection.mode === 'm2' || inspection.mode === 'm3';
+  const scopedChildren = childInputs.filter(child => !flatMode && child != null && sessionId !== null
     && child.rootCycleId === `${sessionId}:${inspection.cycleStartedAt}`
     && typeof child.childSessionId === 'string' && child.childSessionId.trim().length > 0
     && child.childSessionId !== sessionId

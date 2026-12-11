@@ -116,6 +116,34 @@ pub(crate) fn upgrade_v75(tx: &Transaction<'_>) -> Result<()> {
         .map_err(|error| error.to_string())
 }
 
+/// New publication grants are opt-in; migration never adds them to existing clients.
+pub(crate) fn upgrade_v76(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE local_mcp_client_capabilities_v76(
+        client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+        capability TEXT NOT NULL CHECK(capability IN ('read','manageProjects','createTasks','configureTasks','submitTurns','cancelTasks','teams','fullAccess','commitTasks','pushTasks','draftPullRequests')),
+        PRIMARY KEY(client_id,capability)
+    );
+    INSERT INTO local_mcp_client_capabilities_v76 SELECT client_id,capability FROM local_mcp_client_capabilities;
+    DROP TABLE local_mcp_client_capabilities;
+    ALTER TABLE local_mcp_client_capabilities_v76 RENAME TO local_mcp_client_capabilities;
+    CREATE TABLE local_mcp_receipts_v76(
+        client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+        operation TEXT NOT NULL CHECK(operation IN ('create_project','register_project','create_task','submit_turn','cancel_task','add_task_worker','cancel_task_worker','attach_worktree','steer_task','stage_task_files','commit_task','push_task','create_draft_pr')),
+        receipt_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+        result TEXT CHECK(result IS NULL OR json_valid(result)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(client_id,operation,receipt_key),
+        CHECK((state='pending' AND result IS NULL) OR (state='complete' AND result IS NOT NULL))
+    );
+    INSERT INTO local_mcp_receipts_v76 SELECT client_id,operation,receipt_key,payload_hash,state,result,created_at,updated_at FROM local_mcp_receipts;
+    DROP TABLE local_mcp_receipts;
+    ALTER TABLE local_mcp_receipts_v76 RENAME TO local_mcp_receipts;")
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +152,8 @@ mod tests {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE local_mcp_clients(id TEXT PRIMARY KEY);
             INSERT INTO local_mcp_clients VALUES('client');
+            CREATE TABLE local_mcp_client_capabilities(client_id TEXT,capability TEXT,PRIMARY KEY(client_id,capability));
+            INSERT INTO local_mcp_client_capabilities VALUES('client','fullAccess');
             CREATE TABLE local_mcp_receipts(client_id TEXT,operation TEXT,receipt_key TEXT,payload_hash TEXT,state TEXT,result TEXT,created_at INTEGER,updated_at INTEGER);
             INSERT INTO local_mcp_receipts VALUES('client','submit_turn','old','hash','complete','{\"turnId\":\"42\"}',1,2);
             INSERT INTO local_mcp_receipts VALUES('client','cancel_task','pending','hash','pending',NULL,3,3);").unwrap();
@@ -154,6 +184,13 @@ mod tests {
         complete_in(&tx,"client","steer_task","steer",&serde_json::json!({"steerId":"native"})).unwrap();
         assert_eq!(claim_in(&tx,"client","steer_task","steer","hash").unwrap(),ReceiptClaim::Replay(serde_json::json!({"steerId":"native"})));
         assert_eq!(claim_in(&tx,"client","steer_task","steer","different").unwrap(),ReceiptClaim::Conflict);
+        upgrade_v76(&tx).unwrap();
+        let grants: i64 = tx.query_row("SELECT COUNT(*) FROM local_mcp_client_capabilities WHERE client_id='client'",[],|r|r.get(0)).unwrap();
+        assert_eq!(grants,1);
+        assert_eq!(claim_in(&tx,"client","steer_task","steer","hash").unwrap(),ReceiptClaim::Replay(serde_json::json!({"steerId":"native"})));
+        for operation in ["stage_task_files","commit_task","push_task","create_draft_pr"] {
+            assert_eq!(claim_in(&tx,"client",operation,"delivery","hash").unwrap(),ReceiptClaim::New);
+        }
         assert!(claim_in(&tx,"client","raw_shell","denied","hash").is_err());
         tx.commit().unwrap();
     }

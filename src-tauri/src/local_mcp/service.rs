@@ -713,6 +713,7 @@ impl DesktopExecutor {
                 super::task_observation::changes(&store.db,client.id(),args)
             }
             "get_task_workspace" => self.task_workspace(client,args).await,
+            "get_task_delivery" | "stage_task_files" | "commit_task" | "push_task" | "create_draft_pr" => self.task_delivery(client,name,args).await,
             "add_task_worker" | "cancel_task_worker" => self.worker_action(client,name,args),
             "cancel_task" => self.cancel_task(client, args).await,
             _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),
@@ -1476,6 +1477,79 @@ impl DesktopExecutor {
             return Err("workspace_changed: task checkout changed during inspection.".into());
         }
         Ok(super::task_observation::workspace_page(status,task_id,attached,expected.as_deref(),offset,limit))
+    }
+
+    async fn task_delivery(&self, client: &AuthenticatedClient, name: &str, args: &Value) -> Result<Value> {
+        let app=self.app.clone();
+        let client_id=client.id().to_owned();
+        let args=args.clone();
+        let operation=name.to_owned();
+        tauri::async_runtime::spawn_blocking(move || -> Result<Value> {
+            let task_id=args["task_id"].as_str().ok_or("invalid_arguments: task_id required.")?;
+            let capability=match operation.as_str() {
+                "get_task_delivery" => "read",
+                "stage_task_files" | "commit_task" => "commitTasks",
+                "push_task" => "pushTasks",
+                "create_draft_pr" => "draftPullRequests",
+                _ => return Err("unsupported_tool: unknown delivery operation.".into()),
+            };
+            let state=app.state::<AppState>();
+            let agents=state.agents.lock().map_err(|e|e.to_string())?;
+            let store=state.store.lock().map_err(|e|e.to_string())?;
+            let task=receipts::task_for_client(&store,&client_id,task_id,capability)?;
+            super::task_observation::owned_project(&store.db,&client_id,task_id)?;
+            if task.remote_device.is_some() || task.cloud.is_some() || task.archived || task.draft {
+                return Err("permission_denied: delivery requires an owned, non-archived local task.".into());
+            }
+            let read=operation=="get_task_delivery";
+            // Native starts take the same locks in this order. A single publisher
+            // waits for the project's existing native agents to settle; unrelated
+            // projects need not be idle. Keep Store locked until the receipt settles.
+            let active_agent=!read && agents.keys().any(|id| store.session(id).map_or(true,|session|session.project_id==task.project_id));
+            drop(agents);
+            if read {
+                let branch=task.worktree_branch.as_deref().ok_or("workspace_unavailable: attach an isolated worktree first.")?;
+                let main=store.workspace_root(&task.project_id,None)?;
+                let root=store.workspace_root(&task.project_id,Some(task_id))?;
+                crate::workspace::verify_task_worktree(&main,&root,branch)?;
+                return Ok(super::delivery::snapshot(&root,branch)?.receipt(task_id,"local_snapshot"));
+            }
+            let key=args["idempotency_key"].as_str().ok_or("invalid_arguments: idempotency_key required.")?;
+            let hash=receipts::payload_hash(&args)?;
+            match receipts::claim(&store,&client_id,&operation,key,&hash)? {
+                receipts::ReceiptClaim::Replay(result) => return Ok(result),
+                receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: delivery key already belongs to another payload.".into()),
+                receipts::ReceiptClaim::Pending => return Err("receipt_pending: delivery outcome is uncertain; inspect the native checkout or remote before using another key.".into()),
+                receipts::ReceiptClaim::New => {}
+            }
+            let prepared=(|| -> Result<(std::path::PathBuf,super::delivery::Snapshot)> {
+                let active: bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1 AND status IN ('running','waiting'))", [&task.project_id], |row|row.get(0)).map_err(|e|e.to_string())?;
+                if active_agent || active || !matches!(task.status.as_str(),"idle"|"interrupted"|"error") {
+                    return Err("workspace_busy: wait for the project's native tasks and workers to settle before delivery.".into());
+                }
+                let branch=task.worktree_branch.as_deref().ok_or("workspace_unavailable: attach an isolated worktree first.")?;
+                if task.worktree_path.is_none() || args["branch"].as_str()!=Some(branch) {
+                    return Err("workspace_changed: explicitly select the registered task branch.".into());
+                }
+                let main=store.workspace_root(&task.project_id,None)?;
+                let root=store.workspace_root(&task.project_id,Some(task_id))?;
+                crate::workspace::verify_task_worktree(&main,&root,branch)?;
+                let snapshot=super::delivery::snapshot(&root,branch)?;
+                super::delivery::validate(&root,&operation,&args,&snapshot)?;
+                Ok((root,snapshot))
+            })();
+            let (root,snapshot)=match prepared {
+                Ok(value)=>value,
+                Err(error)=>{
+                    receipts::abandon(&store,&client_id,&operation,key,&hash)?;
+                    return Err(error);
+                }
+            };
+            let result=super::delivery::execute(&root,&operation,&args,&snapshot)
+                .map_err(|_|"receipt_pending: native delivery did not return verified evidence; inspect its outcome before issuing a new key.".to_owned())?;
+            receipts::complete(&store,&client_id,&operation,key,&result)?;
+            Ok(result)
+        }).await.map_err(|e|e.to_string())?
     }
 
     fn worker_action(&self, client: &AuthenticatedClient, name: &str, args: &Value) -> Result<Value> {

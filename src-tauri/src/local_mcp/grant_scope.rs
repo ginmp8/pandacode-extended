@@ -14,6 +14,9 @@ const CAPABILITIES: &[&str] = &[
     "cancelTasks",
     "teams",
     "fullAccess",
+    "commitTasks",
+    "pushTasks",
+    "draftPullRequests",
 ];
 
 #[derive(Deserialize)]

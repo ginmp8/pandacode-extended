@@ -123,3 +123,18 @@ fn full_access_is_explicit_client_scoped_and_revocable() {
     assert!(authorize(&db, &first, "submitTurn", Some("first"), true)
         .is_err_and(|error| error.starts_with("client_not_granted:")));
 }
+
+#[test]
+fn publication_requires_separate_owner_grants_and_project_scope() {
+    let (db, client) = fixture();
+    let generic = ["createTasks".into(), "submitTurns".into(), "fullAccess".into()];
+    replace(&db,&client,&generic,&for_projects(&["first"])).unwrap();
+    for capability in ["commitTasks","pushTasks","draftPullRequests"] {
+        assert!(authorize(&db,&client,capability,Some("first"),false).is_err());
+    }
+    replace(&db,&client,&["commitTasks".into()],&for_projects(&["first"])).unwrap();
+    assert!(authorize(&db,&client,"commitTasks",Some("first"),false).is_ok());
+    assert!(authorize(&db,&client,"commitTasks",Some("second"),false).is_err());
+    assert!(authorize(&db,&client,"pushTasks",Some("first"),false).is_err());
+    assert!(authorize(&db,&client,"draftPullRequests",Some("first"),false).is_err());
+}

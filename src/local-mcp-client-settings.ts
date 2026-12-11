@@ -23,6 +23,9 @@ const CAPABILITIES = [
   ['cancelTasks', 'Stop tasks'],
   ['teams', 'Manage task teams'],
   ['fullAccess', 'Allow native Full Access tasks'],
+  ['commitTasks', 'Stage files and commit owned task worktrees'],
+  ['pushTasks', 'Publish owned task branches to verified GitHub origin (no force)'],
+  ['draftPullRequests', 'Create draft pull requests from published task branches'],
 ] as const;
 const STATE = {
   pending: 'No permissions',

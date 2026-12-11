@@ -263,6 +263,11 @@ fn tool_catalog() -> Vec<Value> {
         ("get_task_workspace", "Read a bounded current Git status page from the owned task's registered native checkout; no arbitrary filesystem paths", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_tests", "Page bounded native Codex test command receipts for an owned task and optional worker; report structured exits and before/after checkout digests, never raw command output or CI claims", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_changes", "Page immutable native turn-change capture metadata from an owned task or worker; preserve attribution and concurrent flags without raw patches", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":42},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_delivery", "Inspect the exact local worktree HEAD and staged content digest before delivery", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
+        ("stage_task_files", "Stage only explicitly selected changed files on an owned, settled worktree", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"branch":{"type":"string","minLength":1,"maxLength":128},"expected_head":{"type":"string","minLength":40,"maxLength":64},"paths":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":500}},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","branch","expected_head","paths","idempotency_key"],"additionalProperties":false})),
+        ("commit_task", "Commit the exact staged content on an owned, settled worktree using native Git hooks and signing", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"branch":{"type":"string","minLength":1,"maxLength":128},"expected_head":{"type":"string","minLength":40,"maxLength":64},"staged_sha256":{"type":"string","minLength":64,"maxLength":64},"message":{"type":"string","minLength":1,"maxLength":4096},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","branch","expected_head","staged_sha256","message","idempotency_key"],"additionalProperties":false})),
+        ("push_task", "Publish exactly one task branch and pinned commit to the registered GitHub origin without force, mirror, tags or submodule pushes", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"branch":{"type":"string","minLength":1,"maxLength":128},"expected_head":{"type":"string","minLength":40,"maxLength":64},"repository":{"type":"string","minLength":3,"maxLength":200},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","branch","expected_head","repository","idempotency_key"],"additionalProperties":false})),
+        ("create_draft_pr", "Create a draft PR for the already-pushed exact task branch in its registered GitHub repository; never push, merge or mark ready", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"branch":{"type":"string","minLength":1,"maxLength":128},"expected_head":{"type":"string","minLength":40,"maxLength":64},"repository":{"type":"string","minLength":3,"maxLength":200},"base":{"type":"string","minLength":1,"maxLength":200},"title":{"type":"string","minLength":1,"maxLength":256},"body":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","branch","expected_head","repository","base","title","body","idempotency_key"],"additionalProperties":false})),
         ("cancel_task", "Stop a running task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","idempotency_key"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| json!({
         "name":name,
@@ -292,6 +297,10 @@ pub(super) fn capability_inventory() -> Value {
             "configure_task" => (vec!["configureTasks"], "owned_task", "teams for Team/Council; fullAccess for full mode"),
             "submit_turn" => (vec!["submitTurns"], "owned_task", "teams for Team; fullAccess for full mode; settled local task only"),
             "steer_task" => (vec!["submitTurns"], "owned_task", "exact active root run; teams for Team; fullAccess for full mode"),
+            "get_task_delivery" => (vec!["read"], "owned_task", "verified attached worktree; local snapshot only"),
+            "stage_task_files" | "commit_task" => (vec!["commitTasks"], "owned_task", "settled attached worktree; exact branch and HEAD; explicit paths or staged digest"),
+            "push_task" => (vec!["pushTasks"], "owned_task", "settled clean worktree; exact branch and HEAD; verified GitHub origin; no force"),
+            "create_draft_pr" => (vec!["draftPullRequests"], "owned_task", "settled clean worktree; exact pushed HEAD; existing base; draft only"),
             "cancel_task" => (vec!["cancelTasks"], "owned_task", "running or waiting task"),
             "add_task_worker" => (vec!["submitTurns", "teams"], "owned_task", "fullAccess for full mode; active Team generation"),
             "cancel_task_worker" => (vec!["cancelTasks", "teams"], "owned_task", "active Team generation"),
@@ -303,14 +312,11 @@ pub(super) fn capability_inventory() -> Value {
         json!({"tool":name,"state":"implemented","requiredGrants":grants,
             "scope":scope,"conditional":conditional})
     }).collect::<Vec<_>>();
-    json!({"inventoryVersion":1,"transport":"windows_desktop_stdio",
+    json!({"inventoryVersion":2,"transport":"windows_desktop_stdio",
         "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
         "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
         "actions":actions,
         "unsupported":[
-            {"operation":"commit_task","state":"not_exposed","nextAction":"Use the native checkout commit workflow."},
-            {"operation":"push_task","state":"not_exposed","nextAction":"Use the native authorized branch publication workflow."},
-            {"operation":"create_draft_pr","state":"not_exposed","nextAction":"Use a separately authorized draft pull request workflow."},
             {"operation":"document_or_folder_attachments","state":"not_exposed","nextAction":"Only bounded inline images are supported by submit_turn."},
             {"operation":"external_rook_connection","state":"external_setup_required","nextAction":"Verify the authorized external client path to the running Windows desktop."}
         ]})
@@ -373,6 +379,9 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                 {
                     return Err(format!("{key} is outside its allowed range"));
                 }
+            }
+            Some("array") if name == "stage_task_files" && key == "paths" => {
+                task_contract::validate_value(property, value, "arguments.paths")?;
             }
             Some("array") if name == "submit_turn" && key == "attachments" => {
                 task_contract::validate_value(property, value, "arguments.attachments")?;
@@ -477,6 +486,11 @@ mod tests {
                 "get_task_workspace",
                 "get_task_tests",
                 "get_task_changes",
+                "get_task_delivery",
+                "stage_task_files",
+                "commit_task",
+                "push_task",
+                "create_draft_pr",
                 "cancel_task",
                 "configure_task",
                 "get_task_settings",
@@ -501,8 +515,11 @@ mod tests {
                 assert!(!action["requiredGrants"].as_array().unwrap().is_empty());
             }
         }
-        assert!(inventory["unsupported"].as_array().unwrap().iter().any(|item|
-            item["operation"] == "push_task" && item["state"] == "not_exposed"));
+        let push = actions.iter().find(|item| item["tool"] == "push_task").unwrap();
+        assert_eq!(push["requiredGrants"], json!(["pushTasks"]));
+        assert!(!inventory["unsupported"].as_array().unwrap().iter().any(|item| item["operation"] == "push_task"));
+        assert!(validate_arguments("push_task", &json!({"task_id":"task","branch":"pandacode/a","expected_head":"a".repeat(40),"repository":"owner/repo","idempotency_key":"push"})).is_ok());
+        assert!(validate_arguments("push_task", &json!({"task_id":"task","branch":"pandacode/a","expected_head":"a".repeat(40),"repository":"owner/repo","idempotency_key":"push","force":true})).is_err());
         assert!(validate_arguments("get_capability_inventory", &json!({})).is_ok());
         assert!(validate_arguments("get_capability_inventory", &json!({"client_id":"other"})).is_err());
         assert!(validate_arguments("list_projects", &json!({"cursor":"project","limit":20})).is_ok());

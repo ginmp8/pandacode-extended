@@ -207,7 +207,7 @@ pub fn authorize_project_task(
         Some(&task.project_id),
         require_full || full_mode_write,
     )?;
-    if matches!(capability, "configureTasks" | "submitTurn" | "cancelTask") {
+    if matches!(capability, "configureTasks" | "submitTurn" | "cancelTask" | "commitTasks" | "pushTasks" | "draftPullRequests") {
         let owner: Option<String> = store
             .db
             .query_row(

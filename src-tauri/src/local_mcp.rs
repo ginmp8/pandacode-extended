@@ -47,6 +47,9 @@ pub(crate) mod task_settings;
 #[path = "local_mcp/task_observation.rs"]
 mod task_observation;
 #[cfg(any(target_os = "windows", test))]
+#[path = "local_mcp/delivery.rs"]
+mod delivery;
+#[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/turn_claim.rs"]
 pub(crate) mod turn_claim;
 #[cfg(target_os = "windows")]

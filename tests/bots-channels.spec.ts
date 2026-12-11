@@ -259,16 +259,20 @@ test.describe('shared bot channels', () => {
 
   // Freeze only the unscoped startup queue read. The real preview still serves
   // all sidebar, Channel, task, and inspector requests normally.
-  async function holdBootQueue(page: Page): Promise<() => void> {
+  async function holdBootQueue(page: Page, startedAt: number): Promise<() => void> {
     await traceChannelStages(page);
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     const ingress: Record<string, unknown>[] = [];
+    let acknowledgeIngress!: () => void;
+    const ingressReady = new Promise<void>(resolve => { acknowledgeIngress = resolve; });
     // Browser invocation acknowledges the actual preview command on the test
     // runner, before waiting for release. Do not poll a page-local marker.
     await page.exposeFunction('__previewBootQueueGate', (args: Record<string, unknown>) => {
       ingress.push(args);
-      console.log('[channel-stage] ' + JSON.stringify({ stage: 'request', command: 'queue_list', scoped: Boolean(args.sessionId) }));
+      console.log('[channel-stage] ' + JSON.stringify({ stage: 'request', command: 'queue_list',
+        scoped: Boolean(args.sessionId), elapsed: Date.now() - startedAt }));
+      acknowledgeIngress();
       return held;
     });
     page.once('close', release);
@@ -285,14 +289,16 @@ test.describe('shared bot channels', () => {
         gateInstalled: typeof w.__previewBootQueueGate === 'function' });
     });
     await showBots(page);
-    // The held queue and the independently populated sidebar do not depend on
-    // one another. Witness both before allowing the actual navigation.
+    // Startup can be cold before the queue command even exists. The boot-only
+    // fixture owns a bounded setup budget; actual ingress, not a timer or a
+    // page-local marker, must acknowledge the held command before navigation.
     await Promise.all([
-      expect.poll(() => ingress.length > 0).toBe(true),
+      ingressReady,
       expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible(),
     ]);
     expect(ingress[0]?.sessionId).toBeUndefined();
     await expect(page.locator('html')).not.toHaveAttribute('data-preview-boot-complete', 'true');
+    console.log('[channel-stage] ' + JSON.stringify({ stage: 'boot-setup-ready', elapsed: Date.now() - startedAt }));
     return release;
   }
 
@@ -303,9 +309,20 @@ test.describe('shared bot channels', () => {
     await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
   }
 
-  test('a Channel selected during the boot queue read survives default task restoration', async ({ page }) => {
-    const startedAt = Date.now();
-    const release = await holdBootQueue(page);
+  // Playwright gives an explicitly timed fixture its own setup deadline. Keep
+  // the existing 20s test body and 5s DOM expectations unchanged; report cold
+  // startup separately instead of spending the navigation budget before ingress.
+  const bootTest = test.extend<{ heldBoot: { release: () => void; startedAt: number } }>({
+    heldBoot: [async ({ page }, use) => {
+      const startedAt = Date.now();
+      const release = await holdBootQueue(page, startedAt);
+      try { await use({ release, startedAt }); }
+      finally { release(); }
+    }, { timeout: 20_000 }],
+  });
+
+  bootTest('a Channel selected during the boot queue read survives default task restoration', async ({ page, heldBoot }) => {
+    const { startedAt, release } = heldBoot;
     const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
     const changes = page.locator('#inspector-content .changes-view');
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
@@ -340,9 +357,8 @@ test.describe('shared bot channels', () => {
     });
   });
 
-  test('the boot queue read restores the ordinary default without Channel intent', async ({ page }) => {
-    const startedAt = Date.now();
-    const release = await holdBootQueue(page);
+  bootTest('the boot queue read restores the ordinary default without Channel intent', async ({ page, heldBoot }) => {
+    const { startedAt, release } = heldBoot;
     await releaseBootQueue(page, release);
     await traceChannelExpectation('boot-no-intent-restored-changes', startedAt, async () => {
       await expect(page.locator('.conversation-pane.channel-thread .bc-channel')).toHaveCount(0);

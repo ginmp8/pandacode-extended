@@ -1712,6 +1712,8 @@ fn prepare_task_run_in_project(
     let store = state.store.lock().map_err(|e| e.to_string())?;
     #[cfg(not(test))]
     local_mcp::receipts::authorize_task_start(&store, &session_id, "submitTurn")?;
+    #[cfg(any(target_os = "windows", test))]
+    local_mcp::turn_claim::validate_current(&store.db, &session_id)?;
     let team_maintenance = admission.team.is_none()
         && admission.command.as_ref().is_some_and(PreparedCommand::runs_bare_on_team);
     let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;

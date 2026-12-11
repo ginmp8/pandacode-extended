@@ -1783,6 +1783,8 @@ pub(crate) fn start_state(
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
+    #[cfg(any(target_os = "windows", test))]
+    crate::local_mcp::turn_claim::validate_current(&store.db, session_id)?;
     if let Some(project) = expected_project {
         if store.session(session_id)?.project_id != project {
             return Err("Task moved to a different project. Read its details again.".into());

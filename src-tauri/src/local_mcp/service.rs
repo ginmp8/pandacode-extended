@@ -581,6 +581,9 @@ fn tool_failure(error: String) -> ToolFailure {
         "task_not_running",
         "idempotency_conflict",
         "receipt_pending",
+        "submit_failed",
+        "permission_denied",
+        "assignment_limit",
         "invalid_arguments",
         "invalid_cursor",
         "unsupported_tool",
@@ -865,26 +868,15 @@ impl DesktopExecutor {
     }
 
     async fn submit_turn(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
-        let task_id = args["task_id"]
-            .as_str()
-            .ok_or("invalid_arguments: task_id is required.")?
-            .to_owned();
-        let prompt = args["prompt"]
-            .as_str()
-            .ok_or("invalid_arguments: prompt is required.")?
-            .to_owned();
-        let key = args["idempotency_key"]
-            .as_str()
-            .ok_or("invalid_arguments: idempotency_key is required.")?
-            .to_owned();
+        let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?.to_owned();
+        let prompt = args["prompt"].as_str().ok_or("invalid_arguments: prompt is required.")?.to_owned();
+        let key = args["idempotency_key"].as_str().ok_or("invalid_arguments: idempotency_key is required.")?.to_owned();
         let hash = receipts::payload_hash(args)?;
-        {
+        let (project_id, previous_turn_id) = {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|error| error.to_string())?;
-            receipts::authorize(&store, client.id(), "submitTurn", None, false)?;
             let task = receipts::task_for_client(&store, client.id(), &task_id, "submitTurn")?;
-            let claim = receipts::claim(&store, client.id(), "submit_turn", &key, &hash)?;
-            match claim {
+            match receipts::claim(&store, client.id(), "submit_turn", &key, &hash)? {
                 receipts::ReceiptClaim::Replay(result) => {
                     if result.get("_mcpTerminalError").is_some() {
                         return Err("submit_failed: submit_turn could not start the task; retrying this key will not launch another run.".into());
@@ -893,48 +885,26 @@ impl DesktopExecutor {
                 }
                 receipts::ReceiptClaim::Conflict => return Err("idempotency_conflict: this receipt key was already used with a different submit_turn payload.".into()),
                 receipts::ReceiptClaim::Pending => {
-                    let last_user_message: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&task_id], |row| row.get(0)).optional().map_err(|error| error.to_string())?;
-                    if last_user_message.as_deref() == Some(prompt.as_str()) {
-                        let result = json!({"taskId":task_id,"status":task.status,"replayed":true});
-                        receipts::complete(&store, client.id(), "submit_turn", &key, &result)?;
-                        return Ok(result);
-                    }
-                    return Err("receipt_pending: this submit_turn may already have started; it will not start a second run.".into());
+                    // New accepted turns complete their receipt in the native
+                    // message transaction. Legacy or pre-admission pending
+                    // receipts are ambiguous: never infer identity from text.
+                    return Err("receipt_pending: this key has no durable native turn acknowledgement; it will not launch a second run.".into());
                 }
                 receipts::ReceiptClaim::New => {}
             }
-            if task.archived || task.task_stage != "pending" || !matches!(task.status.as_str(), "idle")
+            if task.archived || task.task_stage == "completed"
+                || !matches!(task.status.as_str(), "idle" | "interrupted" | "error")
+                || crate::send_target(&store, &task_id)? == crate::SendTarget::Mirror
+                || crate::cloud_agents::transport::is_cloud(&task_id)
             {
                 receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
-                return Err("task_not_pending: submit_turn requires an idle pending task.".into());
+                return Err("task_not_pending: submit_turn requires a settled, non-archived local task; use its existing native Team controls if work remains active.".into());
             }
-            let message_exists: bool = store
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)",
-                    [&task_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| error.to_string())?;
-            if message_exists {
-                receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
-                return Err(
-                    "task_not_pending: submit_turn requires an idle task with no previous turns."
-                        .into(),
-                );
-            }
-        }
-        let saver_context = match request_ui(
-            &self.app,
-            "token_saver.context",
-            &task_id,
-            None,
-        )
-        .await
-        {
-            Ok(value) => value.as_str().map(str::to_owned).ok_or_else(|| {
-                "ui_unavailable: Token Saver returned an invalid context block.".to_string()
-            }),
+            (task.project_id, super::turn_claim::latest_turn(&store.db, &task_id)?)
+        };
+        let saver_context = match request_ui(&self.app, "token_saver.context", &task_id, None).await {
+            Ok(value) => value.as_str().map(str::to_owned).ok_or_else(||
+                "ui_unavailable: Token Saver returned an invalid context block.".to_string()),
             Err(error) => Err(error),
         };
         let saver_context = match saver_context {
@@ -946,35 +916,30 @@ impl DesktopExecutor {
                 return Err(error);
             }
         };
+        let claim = super::turn_claim::TurnClaim {
+            client_id:client.id().to_owned(), task_id:task_id.clone(), project_id,
+            receipt_key:key.clone(),payload_hash:hash.clone(),previous_turn_id,
+            saver_context_bytes:saver_context.len(),
+        };
         let prompt = format!("{prompt}{saver_context}");
-        if let Err(_error) = crate::send_prompt(
-            self.app.clone(),
-            self.app.state::<AppState>(),
-            task_id.clone(),
-            prompt,
-            None,
-        )
-        .await
-        {
-            let state = self.app.state::<AppState>();
-            let store = state.store.lock().map_err(|error| error.to_string())?;
-            let terminal_error = json!({"_mcpTerminalError":{"code":"submit_failed","message":"submit_turn could not start the task."}});
-            receipts::complete(&store, client.id(), "submit_turn", &key, &terminal_error)?;
-            return Err("submit_failed: submit_turn could not start the task; retrying this key will not launch another run.".into());
-        }
+        let launch = super::turn_claim::MCP_TURN_CLAIM.scope(claim, crate::send_prompt(
+            self.app.clone(), self.app.state::<AppState>(), task_id.clone(), prompt, None,
+        )).await;
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
-        let status: String = store
-            .db
-            .query_row(
-                "SELECT status FROM sessions WHERE id=?1",
-                [&task_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let result = json!({"taskId":task_id,"status":status});
-        receipts::complete(&store, client.id(), "submit_turn", &key, &result)?;
-        Ok(result)
+        match receipts::claim(&store, client.id(), "submit_turn", &key, &hash)? {
+            receipts::ReceiptClaim::Replay(result) => {
+                // Acceptance proves the native turn was persisted, not that the
+                // harness acknowledged execution. Poll get_task_status/results.
+                Ok(result)
+            }
+            receipts::ReceiptClaim::Pending if launch.is_err() => {
+                let terminal_error = json!({"_mcpTerminalError":{"code":"submit_failed","message":"submit_turn could not start the task."}});
+                receipts::complete(&store, client.id(), "submit_turn", &key, &terminal_error)?;
+                Err("submit_failed: native turn admission failed; retrying this key will not launch another run.".into())
+            }
+            _ => Err("receipt_pending: native launch has no durable turn acknowledgement; it will not be automatically repeated.".into()),
+        }
     }
 
     fn get_task_status(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
@@ -1509,6 +1474,7 @@ fn notify_projects_changed(app: &AppHandle) {
     let _ = app.emit("local-mcp-projects-changed", ());
 }
 
+#[cfg(target_os = "windows")]
 fn explicit_team_setup(value: &Value) -> Result<crate::architect::profiles::TeamSetup> {
     use crate::architect::{profiles::{ModelSelection, TeamSetup}, TeamConfig, WorkerProfile};
     let coordinator = &value["coordinator"];

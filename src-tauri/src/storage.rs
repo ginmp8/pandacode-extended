@@ -2347,6 +2347,8 @@ impl Store {
             return Err("Write a message under 16 MiB first.".into());
         }
         let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::validate_current(&transaction, sid)?;
         let session = self.session(sid)?;
         let title: String = if kind.is_none() && session.title == "New conversation"
             && crate::session_titles::automatic(self, sid)? {
@@ -2378,6 +2380,8 @@ impl Store {
         } else {
             self.start_turn_message(sid, content)?
         };
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::record_current(&transaction, sid, message_id)?;
         for child in reported {
             // A thread still running (its computer went offline) stays unreported: the wake told
             // of it once (`reported_by`), and its end reports as usual.

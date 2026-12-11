@@ -14,6 +14,9 @@ pub(crate) struct TurnClaim {
     pub previous_turn_id: i64,
     /// First-party guidance captured before native turn admission, not prompt text.
     pub saver_context: String,
+    /// Number of newly imported inline images supplied to native admission,
+    /// not proof of provider delivery or subsequent attachment persistence.
+    pub attachment_images_supplied: usize,
 }
 
 tokio::task_local! {
@@ -73,7 +76,8 @@ pub(crate) fn record_current(db: &Connection, task_id: &str, message_id: i64) ->
     MCP_TURN_CLAIM.try_with(|claim| {
         if claim.task_id != task_id { return Err("MCP turn claim task mismatch.".into()); }
         let result = json!({"taskId":task_id,"turnId":message_id.to_string(),"status":"accepted",
-            "saverContextSuppliedBytes":claim.saver_context.len()}).to_string();
+            "saverContextSuppliedBytes":claim.saver_context.len(),
+            "attachmentImagesSupplied":claim.attachment_images_supplied}).to_string();
         let changed = db.execute(
             "UPDATE local_mcp_receipts SET state='complete',result=?4,updated_at=?5
              WHERE client_id=?1 AND operation='submit_turn' AND receipt_key=?2 AND payload_hash=?3 AND state='pending'",
@@ -104,7 +108,7 @@ mod tests {
                  VALUES(?1,'submit_turn',?2,'hash','pending',NULL,0,0)", params![client,key]).unwrap();
         }
         let claim = TurnClaim { client_id:client.clone(),task_id:task.id.clone(),project_id:"p".into(),
-            receipt_key:"first".into(),payload_hash:"hash".into(),previous_turn_id:0,saver_context:"saver bytes!".into() };
+            receipt_key:"first".into(),payload_hash:"hash".into(),previous_turn_id:0,saver_context:"saver bytes!".into(),attachment_images_supplied:2 };
         let turn = MCP_TURN_CLAIM.scope(claim.clone(), async {
             assert_eq!(saver_context_for(&task.id).as_deref(), Some("saver bytes!"));
             assert!(saver_context_for("unrelated").is_none());
@@ -117,6 +121,7 @@ mod tests {
         assert_eq!(result["turnId"], turn.to_string());
         assert_eq!(result["status"], "accepted");
         assert_eq!(result["saverContextSuppliedBytes"], 12);
+        assert_eq!(result["attachmentImagesSupplied"],2);
         store.finish_task_turn(&task.id,true,false).unwrap();
         let mut competing = claim;
         competing.receipt_key = "competing".into();

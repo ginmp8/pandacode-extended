@@ -12,7 +12,7 @@ use super::task_contract::tool_catalog;
 
 type Result<T> = std::result::Result<T, String>;
 
-const ATTACHMENTS_UNSUPPORTED: &str = "Attachments are per-turn context. The local MCP submit_turn contract has no attachment transport, so no task settings were changed.";
+const ATTACHMENTS_UNSUPPORTED: &str = "Attachments are per-turn context. Use submit_turn with bounded inline image attachments; host file paths and existing capture IDs are not accepted.";
 const TOKEN_SAVER_UNSUPPORTED: &str = "Token Saver settings are stored in per-thread webview localStorage, not native task storage; the local MCP service has no native persistence seam for them.";
 const TEAM_UNSUPPORTED: &str = "Team changes must go through architect setup and its scheduler transition; task_settings cannot safely rewrite architect_teams directly.";
 const COUNCIL_UNSUPPORTED: &str = "Council changes must go through the native Council state transition and scheduler; task_settings cannot safely rewrite an architect snapshot directly.";
@@ -151,7 +151,7 @@ fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<V
         "branch":current.worktree_branch
     });
     effective["worktree"] = worktree.clone();
-    effective["attachments"] = json!({"state":"inapplicable","scope":"turn"});
+    effective["attachments"] = json!({"state":"inapplicable","scope":"turn","inlineImages":"submit_turn","maxImages":4,"maxCombinedDataBytes":40960});
     effective["tokenSaver"] = json!({"state":"unavailable","source":"webview_local_storage"});
 
     if has_team && !teams_allowed {

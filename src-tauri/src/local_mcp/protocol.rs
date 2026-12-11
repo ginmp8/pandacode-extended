@@ -253,7 +253,7 @@ fn tool_catalog() -> Vec<Value> {
         ("list_project_worktrees", "Page registered worktree associations for tasks owned by this client in the specified project; does not enumerate other clients' checkouts or prove filesystem existence", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["project_id"],"additionalProperties":false})),
         ("list_tasks", "List tasks in a project", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":1024},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["project_id"],"additionalProperties":false})),
         ("create_task", "Create a pending task in a registered project; submit_turn is the separate native start operation", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"provider":{"type":"string","minLength":1,"maxLength":40},"model":{"type":"string","minLength":1,"maxLength":200},"mode":{"type":"string","enum":["ask","auto","review","plan","full"]},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["project_id","provider","model","title","description","idempotency_key"],"additionalProperties":false})),
-        ("submit_turn", "Admit a turn to a pending or settled local task; retry returns the same durable turn ID, not a harness-start assertion", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
+        ("submit_turn", "Admit a turn to a pending or settled local task with optional small inline image attachments; retry returns the same durable turn ID, not a harness-start assertion", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"attachments":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["image"]},"name":{"type":"string","minLength":1,"maxLength":128},"data_url":{"type":"string","minLength":1,"maxLength":40960}},"required":["kind","name","data_url"],"additionalProperties":false}}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
         ("get_task_status", "Read a task's canonical status and native approval/input state", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_results", "Read redacted saved assistant results from an owned task or its worker; follow nextCursor across messages and within long messages, no tool or user transcript; oversized messages are explicitly withheld", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":40},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
@@ -329,6 +329,27 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                     || integer > property["maximum"].as_u64().unwrap_or(u64::MAX)
                 {
                     return Err(format!("{key} is outside its allowed range"));
+                }
+            }
+            Some("array") if name == "submit_turn" && key == "attachments" => {
+                task_contract::validate_value(property, value, "arguments.attachments")?;
+                let mut total = 0usize;
+                for attachment in value.as_array().expect("validated array") {
+                    let filename = attachment["name"].as_str().expect("validated name");
+                    let url = attachment["data_url"].as_str().expect("validated data");
+                    if filename.trim().is_empty() || filename.contains(['/', '\\', ':', '(', ')']) {
+                        return Err("attachments require a simple display filename".into());
+                    }
+                    let (prefix, encoded) = url.split_once(',').ok_or("invalid inline image data")?;
+                    if !matches!(prefix,"data:image/png;base64"|"data:image/jpeg;base64"|"data:image/webp;base64")
+                        || encoded.is_empty() || encoded.len()%4!=0
+                        || !encoded.bytes().all(|b|b.is_ascii_alphanumeric() || b"+/=".contains(&b)) {
+                        return Err("attachments require inline PNG, JPEG or WebP base64 data".into());
+                    }
+                    total=total.saturating_add(url.len());
+                    if total>40*1024 {
+                        return Err("combined inline attachment data exceeds 40 KiB".into());
+                    }
                 }
             }
             _ => return Err(format!("unsupported schema for {key}")),

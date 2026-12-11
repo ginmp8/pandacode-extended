@@ -220,7 +220,7 @@ pub(crate) fn validate_arguments(name: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<()> {
+pub(super) fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<()> {
     if let Some(choices) = schema.get("anyOf").and_then(Value::as_array) {
         if choices
             .iter()

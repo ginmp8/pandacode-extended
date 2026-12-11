@@ -582,6 +582,7 @@ fn tool_failure(error: String) -> ToolFailure {
         "idempotency_conflict",
         "receipt_pending",
         "submit_failed",
+        "attachment_invalid",
         "permission_denied",
         "assignment_limit",
         "invalid_arguments",
@@ -947,14 +948,56 @@ impl DesktopExecutor {
                 return Err(error);
             }
         };
+        // Import only the caller's inline bytes after ownership and receipt
+        // admission. Never accept an existing capture UUID or local file path.
+        let imported: Result<Vec<(String,String)>> = async {
+            let attachments=args.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+            if attachments.is_empty() {return Ok(Vec::new());}
+            let dir=self.app.path().app_cache_dir()
+                .map_err(|_|"attachment_invalid: native capture storage is unavailable.".to_owned())?
+                .join("browser-captures");
+            tauri::async_runtime::spawn_blocking(move || -> Result<Vec<(String,String)>> {
+                let mut imported: Vec<(String,String)>=Vec::new();
+                for attachment in attachments {
+                    let name=attachment["name"].as_str().ok_or("attachment_invalid: missing image name.")?;
+                    let data=attachment["data_url"].as_str().ok_or("attachment_invalid: missing inline image data.")?;
+                    match crate::prompt_attachments::import_mcp_image(&dir,name.to_owned(),data.to_owned()) {
+                        Ok(image)=>imported.push((image.id,image.name)),
+                        Err(_)=>{
+                            for (id,_) in imported {
+                                let _=std::fs::remove_file(dir.join(format!("{id}.png")));
+                            }
+                            return Err("attachment_invalid: image could not be decoded within the native MCP limits.".into());
+                        }
+                    }
+                }
+                Ok(imported)
+            }).await.map_err(|_|"attachment_invalid: native image import did not complete.".to_owned())?
+        }.await;
+        let imported=match imported {
+            Ok(images)=>images,
+            Err(error)=>{
+                let state=self.app.state::<AppState>();
+                let store=state.store.lock().map_err(|e|e.to_string())?;
+                receipts::abandon(&store,client.id(),"submit_turn",&key,&hash)?;
+                return Err(error);
+            }
+        };
+        let attachment_count=imported.len();
+        let mut prompt=prompt;
+        for (_,name) in &imported {
+            prompt.push_str(&format!("\nAttached image: {name}"));
+        }
+        let image_ids=(!imported.is_empty()).then(||imported.into_iter().map(|(id,_)|id).collect::<Vec<_>>());
         let claim = super::turn_claim::TurnClaim {
             client_id:client.id().to_owned(), task_id:task_id.clone(), project_id,
             receipt_key:key.clone(),payload_hash:hash.clone(),previous_turn_id,
             saver_context:saver_context.clone(),
+            attachment_images_supplied:attachment_count,
         };
         let prompt = format!("{prompt}{saver_context}");
         let launch = super::turn_claim::MCP_TURN_CLAIM.scope(claim, crate::send_prompt(
-            self.app.clone(), self.app.state::<AppState>(), task_id.clone(), prompt, None,
+            self.app.clone(), self.app.state::<AppState>(), task_id.clone(), prompt, image_ids,
         )).await;
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;

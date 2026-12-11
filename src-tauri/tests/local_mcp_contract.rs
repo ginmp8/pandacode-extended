@@ -166,6 +166,16 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         &json!({"task_id":"task-1","command":"cargo test"})).is_err());
     assert!(protocol::validate_arguments("get_task_tests",
         &json!({"task_id":"task-1","limit":11})).is_err());
+    let inline=json!({"kind":"image","name":"mockup.png","data_url":"data:image/png;base64,AAAA"});
+    let submit=|attachments:Value|json!({"task_id":"t","prompt":"Inspect this","idempotency_key":"turn-1","attachments":attachments});
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([inline.clone()]))).is_ok());
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([{"kind":"image","name":"x","path":"C:/private.png"}]))).is_err());
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([{"kind":"image","name":"x","data_url":"https://example.invalid/x.png"}]))).is_err());
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([{"kind":"image","name":"x","data_url":"data:image/svg+xml;base64,AAAA"}]))).is_err());
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([{"kind":"image","name":"C:/private.png","data_url":"data:image/png;base64,AAAA"}]))).is_err());
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([inline.clone(),inline.clone(),inline.clone(),inline.clone(),inline.clone()]))).is_err());
+    let large=json!({"kind":"image","name":"x.png","data_url":format!("data:image/png;base64,{}","AAAA".repeat(6000))});
+    assert!(protocol::validate_arguments("submit_turn",&submit(json!([large.clone(),large]))).is_err());
     assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"new","branch":"feature/mcp"}})

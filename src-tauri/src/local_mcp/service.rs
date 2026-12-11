@@ -686,6 +686,11 @@ impl DesktopExecutor {
                 let store = state.store.lock().map_err(|error| error.to_string())?;
                 super::task_observation::workers(&store,client.id(),args)
             }
+            "get_task_executions" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                super::run_observation::page(&store.db,client.id(),args)
+            }
             "add_task_worker" | "cancel_task_worker" => self.worker_action(client,name,args),
             "cancel_task" => self.cancel_task(client, args).await,
             _ => Err("unsupported_tool: this local MCP operation is not implemented.".into()),

@@ -2346,8 +2346,20 @@ impl Protocol {
                     if self.remote_id.is_empty() {
                         return Err("Codex did not return a thread ID".into());
                     }
+                    let result = &value["result"];
+                    let identifier = |value: &Value| {
+                        value.as_str().filter(|s| !s.is_empty() && s.len() <= 200
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b)))
+                            .map(str::to_owned)
+                    };
+                    let reported = json!({"nativeSettings": {
+                        "model": identifier(&result["model"]),
+                        "reasoningEffort": identifier(&result["reasoningEffort"]),
+                        "sandbox": identifier(&result["sandbox"]).or_else(|| identifier(&result["sandbox"]["type"])),
+                        "approvalPolicy": identifier(&result["approvalPolicy"])
+                    }});
                     step.events
-                        .push(self.event("session", self.remote_id.clone(), None));
+                        .push(self.event("session", self.remote_id.clone(), Some(&reported)));
                     if let Some(model) = value["result"]["model"].as_str() {
                         self.active_model = model.into();
                     }

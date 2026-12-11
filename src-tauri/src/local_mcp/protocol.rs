@@ -255,6 +255,7 @@ fn tool_catalog() -> Vec<Value> {
         ("get_task_status", "Read a task's canonical status and native approval/input state", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_results", "Read redacted saved assistant results from an owned task or its worker; follow nextCursor across messages and within long messages, no tool or user transcript; oversized messages are explicitly withheld", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":40},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_executions", "List durable native execution records for an owned task; distinguish prepared configuration, provider handoff, native acknowledgement and provider-reported settings", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("cancel_task", "Stop a running task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","idempotency_key"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| json!({
         "name":name,
@@ -399,6 +400,7 @@ mod tests {
                 "get_task_status",
                 "get_task_results",
                 "list_task_workers",
+                "get_task_executions",
                 "cancel_task",
                 "configure_task",
                 "get_task_settings",

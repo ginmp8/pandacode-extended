@@ -54,3 +54,47 @@ pub fn complete_in(
     Ok(())
 }
 
+
+/// v71 constrained receipts to the original tools. Rebuild atomically, retaining
+/// every pending/completed receipt and adding only the new typed operations.
+pub(crate) fn upgrade_v72(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE local_mcp_receipts_v72(
+        client_id TEXT NOT NULL REFERENCES local_mcp_clients(id) ON DELETE CASCADE,
+        operation TEXT NOT NULL CHECK(operation IN ('create_project','register_project','create_task','submit_turn','cancel_task','add_task_worker','cancel_task_worker')),
+        receipt_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+        result TEXT CHECK(result IS NULL OR json_valid(result)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(client_id,operation,receipt_key),
+        CHECK((state='pending' AND result IS NULL) OR (state='complete' AND result IS NOT NULL))
+    );
+    INSERT INTO local_mcp_receipts_v72 SELECT client_id,operation,receipt_key,payload_hash,state,result,created_at,updated_at FROM local_mcp_receipts;
+    DROP TABLE local_mcp_receipts;
+    ALTER TABLE local_mcp_receipts_v72 RENAME TO local_mcp_receipts;")
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn v72_keeps_old_receipts_and_admits_only_typed_new_operations() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE local_mcp_clients(id TEXT PRIMARY KEY);
+            INSERT INTO local_mcp_clients VALUES('client');
+            CREATE TABLE local_mcp_receipts(client_id TEXT,operation TEXT,receipt_key TEXT,payload_hash TEXT,state TEXT,result TEXT,created_at INTEGER,updated_at INTEGER);
+            INSERT INTO local_mcp_receipts VALUES('client','submit_turn','old','hash','complete','{\"turnId\":\"42\"}',1,2);
+            INSERT INTO local_mcp_receipts VALUES('client','cancel_task','pending','hash','pending',NULL,3,3);").unwrap();
+        let tx = db.transaction().unwrap();
+        upgrade_v72(&tx).unwrap();
+        assert_eq!(claim_in(&tx,"client","submit_turn","old","hash").unwrap(),
+            ReceiptClaim::Replay(serde_json::json!({"turnId":"42"})));
+        assert_eq!(claim_in(&tx,"client","cancel_task","pending","hash").unwrap(),ReceiptClaim::Pending);
+        assert_eq!(claim_in(&tx,"client","add_task_worker","new","hash").unwrap(),ReceiptClaim::New);
+        complete_in(&tx,"client","add_task_worker","new",&serde_json::json!({"workerIds":["worker"]})).unwrap();
+        assert!(claim_in(&tx,"client","raw_shell","denied","hash").is_err());
+        tx.commit().unwrap();
+    }
+}

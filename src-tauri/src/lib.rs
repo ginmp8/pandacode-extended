@@ -1970,6 +1970,9 @@ fn prepare_task_run_in_project(
     } else {
         agents.insert(session_id.clone(), agent);
     }
+    if let Err(error) = local_mcp::run_observation::prepare(&store, &config, &run_id, turn_message_id) {
+        eprintln!("Could not record local MCP execution metadata: {error}");
+    }
     Ok(PreparedRun {
         config,
         restore_stage,
@@ -2464,6 +2467,13 @@ async fn launch_operation_admitted(
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
                 return;
             }
+            if matches!(e.kind.as_str(), "session" | "turn_start") {
+                if let Ok(db) = store_sink.lock() {
+                    if let Err(error) = local_mcp::run_observation::event(&db, &run_id, &e) {
+                        eprintln!("Could not record local MCP provider acknowledgement: {error}");
+                    }
+                }
+            }
             let usage = if e.kind == "usage" {
                 let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {
                     return;
@@ -2678,6 +2688,13 @@ async fn launch_operation_admitted(
         });
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
+        let record_handoff = || {
+            if let Ok(db) = store.lock() {
+                if let Err(error) = local_mcp::run_observation::dispatched(&db, &registered_run_id) {
+                    eprintln!("Could not record local MCP provider handoff: {error}");
+                }
+            }
+        };
         let reached_harness = Arc::new(AtomicBool::new(false));
         let result = if stopped.load(Ordering::SeqCst) || !native_current() {
             Ok(())
@@ -2689,10 +2706,12 @@ async fn launch_operation_admitted(
                     .into(),
             )
         } else if let Some(run) = native_desktop {
+            record_handoff();
             providers::run_with_desktop_tools(
                 config, sink, rx, host, reached_harness.clone(), run.epoch, stopped.clone(),
             ).await
         } else {
+            record_handoff();
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };
         flush_coalesced(&app, &coalescer);
@@ -2865,6 +2884,9 @@ async fn launch_operation_admitted(
                         }
                     }
                 }
+            }
+            if let Err(error) = local_mcp::run_observation::finish(&db, &registered_run_id, successful, was_stopped) {
+                eprintln!("Could not finalize local MCP execution metadata: {error}");
             }
             if let Some(title) = &title_run {
                 if title.finish(&db, successful).unwrap_or(false) {

@@ -19,6 +19,8 @@ use self::protocol::{MAX_TOOL_REQUEST_BYTES, MAX_TOOL_RESULT_BYTES};
 mod receipt_decision;
 #[path = "local_mcp/receipt_store.rs"]
 pub(crate) mod receipt_store;
+#[path = "local_mcp/run_observation.rs"]
+pub(crate) mod run_observation;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_contract.rs"]
 mod task_contract;

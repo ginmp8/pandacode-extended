@@ -952,14 +952,12 @@ pub(crate) fn prompt(
     let seen = previous.as_ref().map_or(0, |b| b.message_id);
     let (coordination, seen) = coordination::context(store, &team, &actor, seen, full)?;
     let mut head = if full { rules } else { reminder };
-    // Workers start their own harness conversations; the lead having received
-    // guidance does not imply that a new, resumed, or replacement worker has.
-    if sid != team.session_id {
-        if let Some(context) = &team.mcp_saver_context {
-            head.push_str(context);
-        }
-    }
+    // Every native launch must get the captured guidance, including later
+    // coordinator review turns. Avoid duplicating a block already in the turn.
     let original = if full { original.to_string() } else { objective_excerpt(&team, sid, original) };
+    if let Some(context) = team.mcp_saver_context.as_ref().filter(|context| !original.contains(context.as_str())) {
+        head.push_str(context);
+    }
     let text = [head, coordination, original]
         .into_iter()
         .filter(|part| !part.is_empty())

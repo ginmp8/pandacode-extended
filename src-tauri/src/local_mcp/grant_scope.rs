@@ -13,6 +13,7 @@ const CAPABILITIES: &[&str] = &[
     "submitTurns",
     "cancelTasks",
     "teams",
+    "fullAccess",
 ];
 
 #[derive(Deserialize)]

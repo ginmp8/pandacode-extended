@@ -379,6 +379,7 @@ pub(crate) fn create_local_mcp_task(
     // MCP never inherits PandaCode's Full Access default. New MCP tasks start
     // with the native approval mode unless the owner selected another mode.
     let selected_mode = mode.unwrap_or("ask");
+    crate::local_mcp::authorization::validate_full_access_provider(provider, selected_mode)?;
     receipts::authorize(
         store,
         client_id,
@@ -399,6 +400,7 @@ pub(crate) fn create_local_mcp_task(
     store.update_task_details(&task.id, title, description)?;
     apply_default(store, &task.id)?;
     let task = store.session(&task.id)?;
+    crate::local_mcp::authorization::validate_full_access_provider(&task.provider, &task.mode)?;
     transaction.execute(
         "INSERT INTO local_mcp_tasks(session_id,client_id,project_id,created_at) VALUES(?1,?2,?3,?4)",
         rusqlite::params![task.id, client_id, project_id, storage::now()],

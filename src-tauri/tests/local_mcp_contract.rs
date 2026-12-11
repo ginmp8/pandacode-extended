@@ -82,7 +82,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         .unwrap()
         .iter()
         .any(|field| field == "mode"));
-    assert!(!create["inputSchema"]["properties"]["mode"]["enum"]
+    assert!(create["inputSchema"]["properties"]["mode"]["enum"]
         .as_array()
         .unwrap()
         .iter()
@@ -109,7 +109,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         "create_task",
         &json!({"project_id":"project","provider":"codex","model":"model","title":"task","description":"brief","mode":"full","idempotency_key":"create-2"})
     )
-    .is_err());
+    .is_ok());
     assert!(tools.iter().any(|tool| tool["name"] == "configure_task"));
     assert!(tools.iter().any(|tool| tool["name"] == "get_task_settings"));
     assert!(protocol::validate_arguments(
@@ -121,7 +121,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         "configure_task",
         &json!({"task_id":"task-1","mode":"full"})
     )
-    .is_err());
+    .is_ok());
     assert!(protocol::validate_arguments(
         "configure_task",
         &json!({"task_id":"task-1","worktree":{"action":"attach","branch":"feature/mcp"}})

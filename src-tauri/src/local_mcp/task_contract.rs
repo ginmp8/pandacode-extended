@@ -25,7 +25,7 @@ pub(super) const PROVIDERS: &[&str] = &[
     "hermes",
 ];
 
-pub(super) const MODES: &[&str] = &["ask", "auto", "review", "plan"];
+pub(super) const MODES: &[&str] = &["ask", "auto", "review", "plan", "full"];
 
 fn configure_schema() -> Value {
     json!({

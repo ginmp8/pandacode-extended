@@ -45,7 +45,14 @@ pub(super) fn authorize(
         other => other,
     };
     if require_full {
-        return Err("full_access_denied: Full Access tasks are not available through local MCP; choose a native approval mode.".into());
+        let full_granted: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_mcp_client_capabilities WHERE client_id=?1 AND capability='fullAccess')",
+            [client_id],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if !full_granted {
+            return Err("full_access_denied: the owner must explicitly grant Full Access to this paired client.".into());
+        }
     }
     if requested == "manageProjects" && project_id.is_none() && !grant.1 {
         return Err("app_scope_required: review and save this client's grant to enable app-wide project management.".into());
@@ -80,6 +87,16 @@ pub(super) fn authorize(
                 return Err("project_not_granted: this client is not granted access to the requested project.".into());
             }
         }
+    }
+    Ok(())
+}
+
+// Only advertise native Full Access combinations whose harness launch path
+// implements the mode explicitly. Other providers remain available in their
+// supported approval modes; a future provider adapter must prove its semantics.
+pub(crate) fn validate_full_access_provider(provider: &str, mode: &str) -> Result<()> {
+    if mode == "full" && !matches!(provider, "codex" | "claude" | "glm" | "mimo") {
+        return Err("full_access_denied: this harness has no verified native Full Access mapping for local MCP.".into());
     }
     Ok(())
 }

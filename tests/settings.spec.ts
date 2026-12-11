@@ -718,6 +718,7 @@ test.describe('local MCP owner settings component', () => {
     const save = page.getByRole('button', { name: 'Save permissions' });
     const register = page.getByRole('checkbox', { name: 'Create or register projects' });
     await expect(scope).toBeFocused();
+    await expect(page.getByRole('checkbox', { name: 'Allow native Full Access tasks' })).not.toBeChecked();
     await page.getByRole('checkbox', { name: 'Read project and task information' }).check();
     await expect(save).toBeDisabled();
     await scope.selectOption('all_projects');
@@ -738,9 +739,10 @@ test.describe('local MCP owner settings component', () => {
     ]);
     await page.getByRole('button', { name: 'Edit permissions' }).click();
     await scope.selectOption('all_projects');
+    await page.getByRole('checkbox', { name: 'Allow native Full Access tasks' }).check();
     await save.click();
-    expect(await page.evaluate(() => (window as any).ownerInvocations.at(-1)[1].scope))
-      .toEqual({ projectScope: 'all_projects' });
+    expect(await page.evaluate(() => (window as any).ownerInvocations.at(-1)[1]))
+      .toEqual({ clientId: 'pending-id', capabilities: ['read', 'fullAccess'], scope: { projectScope: 'all_projects' } });
   });
 
   test('can revoke with MCP off and reconciles a partially successful response', async ({ page }) => {

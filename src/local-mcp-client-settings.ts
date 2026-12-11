@@ -22,6 +22,7 @@ const CAPABILITIES = [
   ['submitTurns', 'Send prompts to tasks'],
   ['cancelTasks', 'Stop tasks'],
   ['teams', 'Manage task teams'],
+  ['fullAccess', 'Allow native Full Access tasks'],
 ] as const;
 const STATE = {
   pending: 'No permissions',
@@ -158,6 +159,7 @@ export function mountLocalMcpClients(host: HTMLElement, invoke: Invoke): () => v
             (scope.value !== 'selected_projects' || !selected().length));
         }
         form.append(scope, projects, capabilities,
+          element('p', 'Full Access is a separate opt-in. A Full Access harness can act with the desktop account’s OS permissions; selected projects restrict MCP admission, not filesystem access by that harness. Grant only to a trusted paired client.'),
           element('p', 'Reducing access can stop all running tasks started by this client, even in projects you keep. Registering projects requires all-projects access.'),
           save, cancel);
         form.onchange = applySelection;

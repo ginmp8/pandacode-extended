@@ -75,7 +75,7 @@ fn invalid_grants_do_not_change_an_existing_valid_selection() {
     replace(&db, &client, &caps, &for_projects(&["first"])).unwrap();
     assert!(replace(&db, &client, &caps, &for_projects(&["second", "missing"])).is_err());
     assert!(replace(&db, &client, &["manageProjects".into()], &for_projects(&["first"])).is_err());
-    assert!(replace(&db, &client, &["fullAccess".into()], &OwnerProjectScope::AllProjects {}).is_err());
+    assert!(replace(&db, &client, &["unknownCapability".into()], &OwnerProjectScope::AllProjects {}).is_err());
     assert!(authorize(&db, &client, "createTask", Some("first"), false).is_ok());
     assert!(authorize(&db, &client, "createTask", Some("second"), false).is_err());
 }
@@ -91,4 +91,35 @@ fn revoked_or_unpaired_identity_cannot_receive_a_grant() {
         assert!(replace(&db, id, &["read".into()], &OwnerProjectScope::AllProjects {}).is_err());
         assert!(authorize(&db, id, "read", None, false).is_err());
     }
+}
+
+#[test]
+fn full_access_is_explicit_client_scoped_and_revocable() {
+    let (mut db, first) = fixture();
+    let (second, _) = pairing::issue_pending(&mut db, "Second fixture", 2).unwrap();
+    let generic = ["createTasks".into(), "configureTasks".into(), "submitTurns".into()];
+    let mut full = generic.to_vec();
+    full.push("fullAccess".into());
+    replace(&db, &first, &full, &for_projects(&["first"])).unwrap();
+    replace(&db, &second, &generic, &OwnerProjectScope::AllProjects {}).unwrap();
+    for action in ["createTask", "configureTasks", "submitTurn"] {
+        assert!(authorize(&db, &first, action, Some("first"), true).is_ok());
+        assert!(authorize(&db, &first, action, Some("second"), true)
+            .is_err_and(|error| error.starts_with("project_not_granted:")));
+        assert!(authorize(&db, &second, action, Some("first"), true)
+            .is_err_and(|error| error.starts_with("full_access_denied:")));
+    }
+    replace(&db, &first, &["fullAccess".into()], &for_projects(&["first"])).unwrap();
+    assert!(authorize(&db, &first, "submitTurn", Some("first"), true).is_err());
+    assert!(authorize(&db, &first, "read", Some("first"), false).is_err());
+    replace(&db, &first, &generic, &for_projects(&["first"])).unwrap();
+    assert!(authorize(&db, &first, "submitTurn", Some("first"), false).is_ok());
+    assert!(authorize(&db, &first, "submitTurn", Some("first"), true)
+        .is_err_and(|error| error.starts_with("full_access_denied:")));
+    replace(&db, &first, &full, &for_projects(&["first"])).unwrap();
+    let mut tx = db.transaction().unwrap();
+    assert!(pairing::revoke(&mut tx, &first).unwrap());
+    tx.commit().unwrap();
+    assert!(authorize(&db, &first, "submitTurn", Some("first"), true)
+        .is_err_and(|error| error.starts_with("client_not_granted:")));
 }

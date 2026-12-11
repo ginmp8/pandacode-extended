@@ -139,7 +139,11 @@ fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<V
         json!({"setting":"token_saver","state":"unavailable","reason":TOKEN_SAVER_UNSUPPORTED}),
     ];
     if current.mode == "full" {
-        blocked.push(json!({"setting":"mode","state":"full_access_denied","reason":"Full Access tasks cannot be started or configured through local MCP; choose a native approval mode."}));
+        if let Err(reason) = authorize(db, client_id, "submitTurn", &current.project_id, true)
+            .and_then(|_| super::authorization::validate_full_access_provider(&current.provider, &current.mode))
+        {
+            blocked.push(json!({"setting":"mode","state":"full_access_denied","reason":reason}));
+        }
     }
 
     let worktree = json!({
@@ -257,6 +261,7 @@ fn configure_task(db: &Connection, client_id: &str, args: &Value) -> Result<Valu
     if !MODES.contains(&mode) || !crate::storage::valid_permission_mode(mode) {
         return Err("invalid_arguments: mode is not a supported native permission mode.".into());
     }
+    super::authorization::validate_full_access_provider(provider, mode)?;
     if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo") {
         return Err("invalid_arguments: review mode is only supported by Claude Code, GLM and MiMo; this provider uses a different native approval contract.".into());
     }
@@ -481,6 +486,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(changed["effective"]["model"], "after");
+        let full_denied = execute(
+            db, &client, "configure_task", &json!({"task_id":task.id,"mode":"full"}),
+        ).unwrap_err();
+        assert!(full_denied.starts_with("full_access_denied:"));
+        assert_eq!(store.session(&task.id).unwrap().mode, "plan");
+        db.execute(
+            "INSERT INTO local_mcp_client_capabilities VALUES (?1,'fullAccess')",
+            [&client],
+        ).unwrap();
+        let full = execute(
+            db, &client, "configure_task", &json!({"task_id":task.id,"mode":"full"}),
+        ).unwrap();
+        assert_eq!(full["effective"]["mode"], "full");
+        assert_eq!(store.session(&task.id).unwrap().mode, "full");
+        let unsupported = execute(
+            db, &client, "configure_task", &json!({"task_id":task.id,"provider":"kimi"}),
+        ).unwrap_err();
+        assert!(unsupported.starts_with("full_access_denied:"));
+        assert_eq!(store.session(&task.id).unwrap().provider, "codex");
         let outside_scope = execute(
             db, &client, "configure_task",
             &json!({"task_id":task.id,"project_id":"b","model":"do-not-write"}),

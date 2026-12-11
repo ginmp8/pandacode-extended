@@ -25,7 +25,7 @@ use self::receipt_decision::{decide_receipt, ReceiptDecision};
 mod task_contract;
 
 #[path = "local_mcp/authorization.rs"]
-mod authorization;
+pub(crate) mod authorization;
 #[path = "local_mcp/grant_scope.rs"]
 pub(crate) mod grant_scope;
 #[path = "local_mcp/pairing.rs"]

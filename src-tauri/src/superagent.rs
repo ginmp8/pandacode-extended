@@ -794,33 +794,25 @@ UPDATE sa_tickets SET state='interrupted',revision=revision+1,active_assignment_
 UPDATE sa_mandates SET revoked=1 WHERE revoked=0 AND ticket_id IN (
  SELECT id FROM sa_tickets WHERE state='interrupted'
 );
--- A `starting` request may have committed its frozen snapshot before the
--- native team/session ID was linked. Keep that one narrow transition pending
--- until the app-level Council reconciler can either bind its exact saved seats
--- or block it without replaying a reviewer dispatch.
+-- A crash may leave a frozen snapshot in `starting` before the native
+-- session link was committed. Desktop startup already holds the dispatch
+-- fence and a Store recovery transaction. Block every unfinished required
+-- review here, including that uncertain start, without replaying a reviewer
+-- or synthesizing its identity. Keep the frozen evidence for explicit recovery.
 INSERT INTO sa_audit(ticket_id,kind,detail,at)
  SELECT id,'council_interrupted','Required native review interrupted by restart; explicit recovery is required',
  CAST(strftime('%s','now') AS INTEGER)*1000
- FROM sa_tickets t WHERE state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=t.id AND r.state='starting'
- );
+ FROM sa_tickets WHERE state='waiting_review';
 UPDATE sa_mandates SET revoked=1 WHERE revoked=0 AND ticket_id IN (
- SELECT t.id FROM sa_tickets t WHERE t.state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=t.id AND r.state='starting'
- )
+ SELECT id FROM sa_tickets WHERE state='waiting_review'
 );
 UPDATE sa_council_requests SET state='blocked',updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
- WHERE (state IN ('admitted','bound','dispatched') AND ticket_id IN (
+ WHERE state IN ('admitted','bound','starting','dispatched') AND ticket_id IN (
    SELECT id FROM sa_tickets WHERE state IN ('waiting_review','interrupted','blocked','failed','stopped','inconclusive')
-  ))
-  OR (state='starting' AND ticket_id IN (
-   SELECT id FROM sa_tickets WHERE state IN ('interrupted','blocked','failed','stopped','inconclusive')
-  ));
+ );
 UPDATE sa_tickets SET state='blocked',active_assignment_id=NULL,revision=revision+1,
  updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
- WHERE state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=sa_tickets.id AND r.state='starting'
- );
+ WHERE state='waiting_review';
 ";
 
 #[derive(Debug, Clone, Deserialize)]

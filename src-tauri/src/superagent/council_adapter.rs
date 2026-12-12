@@ -2458,6 +2458,142 @@ mod tests {
         assert!(inspect(&store,&first).unwrap().is_none());
     }
 
+    // Reuse native Ticket/Team/Worker contracts. Only the reviewer executable
+    // preflight and the durable crash point are staged by this test; there is
+    // no provider launch or synthetic Council verdict.
+    fn assert_required_review_restart_blocks(state: &str) {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("sa-council-crash-{}",storage::id()));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let path = root.join("store.sqlite3");
+        let store = Store::open(&path).unwrap();
+        fs::write(workspace.join("artifact.txt"),"Original artifact").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('project','Disposable',?1)",
+            [workspace.to_string_lossy().into_owned()]).unwrap();
+        for id in ["router","worker","reviewer-a","reviewer-b"] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES(?1,?1,'project','codex','default','plan',?2,?2)",
+                params![id,storage::now()],
+            ).unwrap();
+        }
+        let config = superagent::create_configuration_roles_with_policy(&store, NewOrchestration {
+            name: "Required review crash".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }, vec!["worker".into()], vec!["reviewer-a".into(),"reviewer-b".into()], true).unwrap();
+        superagent::change_enabled(&store,&config.id,config.policy_revision,true).unwrap();
+        let config = superagent::configuration(&store,&config.id).unwrap();
+        let snapshot = superagent::make_team_snapshot(
+            &store.db,&config.id,config.team_version,&config.name,&config.project_id,
+            config.policy_revision,&config.coordinator_bot_id,&config.worker_bot_ids,
+            &config.reviewer_bot_ids,config.council_required,
+            superagent::TeamSnapshotProvenance::Native,
+        ).unwrap();
+        assert!(snapshot.policy.council_required);
+        let ticket_id=storage::id();
+        let assignment_id=storage::id();
+        let worker=bots::get(&store,"worker").unwrap();
+        let session=bots::thread_session(&store,&worker,superagent::CHANNEL,&ticket_id,
+            "SuperAgent - Manual task").unwrap().0;
+        let now=storage::now();
+        let tx=store.db.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,
+              project_id,worker_bot_id,policy_revision,state,revision,active_assignment_id,
+              original_admission_assignment_id,created_at,updated_at)
+             VALUES(?1,?2,?3,'Inspect safely','local-user','manual',?4,'worker',?5,
+              'running',0,?6,?6,?7,?7)",
+            params![ticket_id,config.id,state,config.project_id,config.policy_revision,assignment_id,now],
+        ).unwrap();
+        superagent::insert_ticket_team_snapshot(&tx,&ticket_id,&snapshot,"native").unwrap();
+        tx.execute(
+            "INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,
+              project_id,expires_at,created_at)
+             VALUES(?1,'local-user',?2,?3,?4,?5,?6)",
+            params![ticket_id,superagent::new_task_client_seed(),config.policy_revision,
+                config.project_id,now+4*60*60*1000,now],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+             VALUES(?1,?2,'worker',?3,'running',1,?4,?4)",
+            params![assignment_id,ticket_id,session,now],
+        ).unwrap();
+        superagent::record_native_worker_mode(&store,&ticket_id,&session,&worker,&snapshot.policy.autonomy).unwrap();
+        tx.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'admitted','manual readonly worker reserved',?2)",params![ticket_id,now]).unwrap();
+        let (policy,policy_hash)=frozen_reviewer_policy(&snapshot).unwrap();
+        let config_json=serde_json::to_string(&council_config(&snapshot).unwrap()).unwrap();
+        let config_hash=sha256(config_json.as_bytes());
+        tx.execute(
+            "INSERT INTO sa_council_requests(id,ticket_id,assignment_id,worker_session_id,
+              admitted_ticket_revision,ticket_revision,policy_revision,cycle_id,cycle_started_at,generation,
+              reviewer_policy_json,reviewer_policy_sha256,council_config_json,council_config_sha256,
+              state,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,0,0,?5,?6,?7,1,?8,?9,?10,?11,'admitted',?7,?7)",
+            params![storage::id(),ticket_id,assignment_id,session,config.policy_revision,
+                storage::id(),now,policy,policy_hash,config_json,config_hash],
+        ).unwrap();
+        tx.commit().unwrap();
+        assert!(superagent::read_only_policy(&store,&session).unwrap().is_some(), "fixture must have native Worker authority");
+        assert!(superagent::on_run_finished(&store,&session,true,"Original artifact").unwrap());
+        let ticket=superagent::get_ticket(&store,&ticket_id).unwrap();
+        assert_eq!(ticket.state,"waiting_review");
+        let bound=request_for_ticket(&store,&ticket.id).unwrap().unwrap();
+        assert_eq!(bound.state,"bound");
+        let frozen=freeze_workspace_snapshot_for_database(&path,
+            &assignment_workspace_root(&store,&session).unwrap(),bound.workspace_sha256.as_deref().unwrap()).unwrap();
+        // This is the interrupted transaction boundary, not a test-only launch.
+        let native_session=(state == "dispatched").then_some("fixture-native-review");
+        assert_eq!(store.db.execute("UPDATE sa_council_requests SET state=?2,
+            workspace_snapshot_id=?3,workspace_snapshot_sha256=?4,native_session_id=?5
+            WHERE id=?1 AND state='bound'",params![bound.id,state,frozen.id,frozen.sha256,native_session]).unwrap(),1);
+        assert!(!superagent::mandate(&store,&ticket.id).unwrap().revoked);
+        let before=request_for_ticket(&store,&ticket.id).unwrap().unwrap();
+        let count_sessions = |db: &Store| db.db.query_row::<i64,_,_>(
+            "SELECT COUNT(*) FROM sessions", [], |row| row.get(0),
+        ).unwrap();
+        let sessions_before=count_sessions(&store);
+        drop(store);
+        for _ in 0..2 {
+            let reopened=Store::open(&path).unwrap();
+            let recovered=superagent::get_ticket(&reopened,&ticket.id).unwrap();
+            assert_eq!(recovered.state,"blocked");
+            assert_eq!(recovered.revision,ticket.revision+1);
+            assert_eq!(recovered.evidence,ticket.evidence);
+            assert!(superagent::mandate(&reopened,&ticket.id).unwrap().revoked);
+            let after=request_for_ticket(&reopened,&ticket.id).unwrap().unwrap();
+            let mut expected=before.clone();
+            expected.state="blocked".into();
+            assert_eq!(after,expected,"only request state may change; no invented native link");
+            assert!(!superagent::on_run_finished(&reopened,&session,true,"late worker result").unwrap());
+            assert!(superagent::accept(&reopened,&ticket.id,recovered.revision).is_err());
+            assert_eq!(count_sessions(&reopened),sessions_before);
+            assert_eq!(reopened.db.query_row::<i64,_,_>(
+                "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='council_interrupted'",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap(),1);
+            assert_eq!(reopened.db.query_row::<i64,_,_>(
+                "SELECT COUNT(*) FROM sa_council_finalizations WHERE ticket_id=?1",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap(),0);
+            assert_eq!(workspace_snapshot_sha256(&frozen.root).unwrap(),frozen.sha256);
+        }
+        remove_workspace_snapshot_for_database(&path,&frozen.id).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restart_blocks_required_review_before_native_session_link() {
+        assert_required_review_restart_blocks("starting");
+    }
+
+    #[test]
+    fn restart_blocks_dispatched_required_review_without_replay() {
+        assert_required_review_restart_blocks("dispatched");
+    }
+
     #[test]
     fn council_off_manual_ticket_has_no_implicit_reviewer_or_gate() {
         let mut store=fixture();

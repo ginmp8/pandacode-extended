@@ -613,6 +613,13 @@ let sidebarDragging = false, orderingBusy = false;
 let projectsListed = false;
 /** Startup still running: a New task pressed now waits for it, or it would find no projects and boot would then select another thread over it. */
 let bootPending: Promise<void> | undefined;
+let previewBootTracing = false, previewBootTraceCount = 0;
+// Fixed stage names and local sequence numbers only; never log task or workspace data.
+function tracePreviewStartup(stage: string, sequence = 0): void {
+  if (!preview || !previewBootTracing || previewBootTraceCount >= 64) return;
+  previewBootTraceCount++;
+  console.debug('[preview-boot]', stage, Math.round(performance.now()), sequence);
+}
 let deferredBootChannelTask: { sessionId?: string; projectId: string } | undefined;
 let sectionHold: { id: string; section: HeldSection } | undefined, completedOpen = readOpen(localStorage, COMPLETED_OPEN_KEY);
 const collapsedSections = readCollapsed(localStorage, COLLAPSED_SECTIONS_KEY);
@@ -3567,9 +3574,11 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
   const settle = changingTask && Boolean(previousTask);
   if (settle && remembered) settleIn($('#transcript'));
   if (focusComposer) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+  tracePreviewStartup('thread-read-start', generation);
   let page: MessagePage, details: Session;
   try { [page, details] = await Promise.all([latestMessagePage(id), call<Session>('get_task', { sessionId: id }), loadTeam(id)]); }
   catch (error) {
+    tracePreviewStartup('thread-read-failed', generation);
     if (generation !== state.generation) return;
     // A failed thread load still owns the inspector cleared during the switch.
     run(refreshInspector());
@@ -3577,6 +3586,7 @@ async function openThread(id: string, focusComposer: boolean): Promise<void> {
     if (state.messages !== requestedMessages) return;
     state.messagesError = errorText(error); renderTranscript(); renderComposer(); throw error;
   }
+  tracePreviewStartup('thread-read-settled', generation);
   if (generation !== state.generation) return;
   fullTaskDescription = { id, value: details.taskDescription ?? '' };
   const loaded = state.sessions.find(task => task.id === id);
@@ -4935,10 +4945,12 @@ async function refreshInspector(): Promise<void> {
   const p = project(); if (!p) { state.git = null; state.jj = null; state.files = []; state.gitError = ''; state.filesError = ''; state.inspectorLoading = false; renderInspector(); return; }
   state.inspectorLoading = true; renderInspector();
   const id = p.id, folders = [...state.openFolders], context = workspaceContext(), key = workspaceKey();
+  tracePreviewStartup('inspector-read-start', request);
   const [results, children] = await Promise.all([
     Promise.allSettled([call<GitStatus>('git_status', context), call<FileEntry[]>('list_files', { ...context, path: '' }), call<JjStatus>('jj_status', context)]),
     Promise.allSettled(folders.map(path => call<FileEntry[]>('list_files', { ...context, path }))),
   ]);
+  tracePreviewStartup('inspector-read-settled', request);
   if (request !== inspectorRequest || id !== state.projectId || key !== workspaceKey()) return;
   // Only folders still open take the new listing; a failed read keeps the last one rather than collapsing the folder.
   children.forEach((result, index) => {
@@ -8018,6 +8030,8 @@ if (localStorage.getItem('pandacode.compact') === 'true') document.body.classLis
 // A full render() here would close open menus mid-click; other icon spots pick the icons up on their next render.
 function refreshFileIcons(): void { if (state.inspector && state.inspectorTab === 'files' && !state.selectedFile) renderInspector(); }
 async function boot(): Promise<void> {
+  if (preview) previewBootTracing = true;
+  tracePreviewStartup('boot-start');
   await subscribe('agent-event', onAgent);
   await subscribe('provider-models-changed', event => invalidateModels(event.provider));
   await subscribe('architect-event', onArchitect);
@@ -8129,14 +8143,18 @@ async function boot(): Promise<void> {
     }
   })()));
   await connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction);
+  tracePreviewStartup('catalog-read-start');
   [state.projects, state.sessions, state.providers] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions'), call<Provider[]>('list_providers')]);
   projectsListed = true;
+  tracePreviewStartup('catalog-read-settled');
   run(call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   // Queues from an earlier launch wait for an explicit Resume.
+  tracePreviewStartup('queue-read-start');
   for (const entry of await call<QueuedMessage[]>('queue_list').catch(() => [])) {
     state.queues.set(entry.sessionId, [...(state.queues.get(entry.sessionId) ?? []), entry]);
     state.queueHolds.set(entry.sessionId, 'restart');
   }
+  tracePreviewStartup('queue-read-settled');
   scheduleLimitResumes();
   if (state.projectFilter && !state.projects.some(p => p.id === state.projectFilter)) setProjectFilter('');
   const savedProject = localStorage.getItem('pandacode.project');
@@ -8148,14 +8166,17 @@ async function boot(): Promise<void> {
   if (channelSelectedDuringBoot && !state.sessionId) {
     deferredBootChannelTask = { sessionId: first?.id, projectId: state.projectId };
   }
+  tracePreviewStartup('default-selection-start');
   const selecting = !channelSelectedDuringBoot && first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
   if (selecting) await selecting; else if (!channelSelectedDuringBoot) { render(); await refreshInspector(); }
   else renderNavigation();
+  tracePreviewStartup('default-selection-settled', bootGeneration);
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
   if (!preview && !state.providers.some(p => p.installed)) notify('Open Settings to check your installed agent CLIs.');
   // Only the browser preview exposes a positive boot-completion test barrier.
+  tracePreviewStartup('boot-complete');
   if (preview) document.documentElement.dataset.previewBootComplete = 'true';
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
@@ -8167,6 +8188,6 @@ const agentUpdates = initializeAgentUpdates({
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
 renderThemeToggle(); render(); renderInspector();
 // A failed boot still ends in a usable empty state (its error is reported by run()).
-bootPending = boot().finally(() => { bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });
+bootPending = boot().finally(() => { previewBootTracing = false; bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });
 run(bootPending);
 if (!preview) initializeNativeAppearance();

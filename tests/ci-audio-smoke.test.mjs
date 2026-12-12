@@ -55,3 +55,18 @@ test('Linux native tests retain bubblewrap and bounded ALSA dependency recovery'
   assert.ok(packages?.includes('libasound2-plugins'), 'real audio must exercise ALSA fallback');
   assert.match(linux, /cargo test --locked --manifest-path src-tauri\/Cargo\.toml --lib/);
 });
+
+test('Apple silicon release audio executes the recorded compile-only artifact through Cargo', () => {
+  const audio = platforms?.split('\n      - name: Real audio smoke (release profile)\n')[1]?.split(/\n      - /)[0];
+  assert.ok(audio);
+  const gate = 'if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then';
+  const compile = 'cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics';
+  const record = 'node scripts/release/audio-smoke-identity.mjs record "$RUNNER_TEMP/real-audio-build.jsonl" "$PANDACODE_AUDIO_RECEIPT"';
+  const runner = 'export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="bash $GITHUB_WORKSPACE/scripts/release/audio-smoke-runner.sh"';
+  const run = 'cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture';
+  const verify = "grep -q 'release audio: verified executable; starting test at'";
+  const positions = [gate, compile, record, runner, run, verify].map(value => audio.indexOf(value));
+  assert.ok(positions.every((value, index) => value >= 0 && (index === 0 || value > positions[index - 1])), 'record and install the runner before executing the exact test; require its verification afterward');
+  assert.equal(audio.split(gate).length - 1, 2, 'both identity phases are Apple silicon only');
+  assert.equal(ci.split(compile).length - 1, 1, 'do not change standalone or other platform recipes');
+});

@@ -721,6 +721,17 @@ jobs:
         # The exact filter can select zero tests. Require one passing release-audio smoke test.
         # Bash propagates cargo failures through tee with -eo pipefail.
         run: |
-          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          # Keep both phases inside the bounded platform step budget. On Apple silicon,
+          # Cargo's runner verifies that the launched test is the exact compile-only artifact.
+          if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then
+            echo "release audio: compile-only phase started at $(date -u)"
+            time cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-audio-build.jsonl"
+            export PANDACODE_AUDIO_RECEIPT="$RUNNER_TEMP/real-audio-identity.json"
+            node scripts/release/audio-smoke-identity.mjs record "$RUNNER_TEMP/real-audio-build.jsonl" "$PANDACODE_AUDIO_RECEIPT"
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="bash $GITHUB_WORKSPACE/scripts/release/audio-smoke-runner.sh"
+            echo "release audio: compile-only phase finished at $(date -u); starting Cargo test phase"
+          fi
+          time cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi
+          if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then grep -q 'release audio: verified executable; starting test at' "$RUNNER_TEMP/real-audio.log"; fi

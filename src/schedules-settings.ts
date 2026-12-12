@@ -8,6 +8,7 @@ import { openChoiceMenu } from './choice-menu';
 import { trackSegment } from './motion';
 import { infoMark } from './tooltip';
 import { cadence, clockAt, clockTime, schedulesApi, when, SCHEDULES_CHANGED, type ScheduleInput, type ScheduleKind, type ScheduleRun, type SchedulerSettings, type TaskSchedule, isFinished } from './schedules-api';
+import { groupSchedules } from './schedule-groups.ts';
 import type { Project, Session } from './types';
 
 export interface SchedulesSettingsOptions {
@@ -227,14 +228,8 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     }
     const shown = schedules.filter(s => filter === 'all' || (filter === 'paused' ? !s.enabled : s.createdBy === filter));
     if (!shown.length) { list.innerHTML = '<p class="schedules-none">No schedules match.</p>'; return; }
-    const groups = new Map<string, string[]>(), placed = new Set<string>();
-    for (const schedule of shown) {
-      if (schedule.workflowId && placed.has(schedule.workflowId)) continue;
-      const name = schedule.projectName || 'Threads';
-      if (schedule.workflowId) placed.add(schedule.workflowId);
-      groups.set(name, [...groups.get(name) ?? [], schedule.workflowId ? flowHtml(schedule.workflowId) : rowHtml(schedule)]);
-    }
-    list.innerHTML = [...groups].map(([name, rows]) => `<section class="schedules-group settings-group" aria-label="${escape(name)}"><h4>${escape(name)}</h4><ul>${rows.join('')}</ul></section>`).join('');
+    const groups = groupSchedules(shown, projects);
+    list.innerHTML = groups.map(({ name, schedules }) => `<section class="schedules-group settings-group" aria-label="${escape(name)}"><h4>${escape(name)}</h4><ul>${schedules.map(schedule => schedule.workflowId ? flowHtml(schedule.workflowId) : rowHtml(schedule)).join('')}</ul></section>`).join('');
     host.querySelector<HTMLElement>('[data-remove-no]')?.focus();
   }
   function renderActivity(): void {

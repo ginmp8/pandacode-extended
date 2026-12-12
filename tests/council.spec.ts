@@ -80,6 +80,51 @@ const settle = async (page: Page) => { await expect(button(page)).toBeVisible();
 
 // One describe, so the WebKit config's title grep can select every Council test.
 test.describe('Council', () => {
+test('a removed Council cannot reappear when the Architect view finishes loading', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+  const host = page.locator('.architect-host');
+  await expect(host).toHaveCount(0);
+
+  let release!: () => void;
+  let entered!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const requested = new Promise<void>(resolve => { entered = resolve; });
+  await page.route('**/src/architect.ts*', async route => {
+    entered();
+    await held;
+    await route.continue();
+  });
+  const configure = (enabled: boolean) => page.evaluate(async ({ enabled, path }) => {
+    const { invoke } = await import(path);
+    const sessionId = 'session-1';
+    if (!enabled) return invoke('architect_configure', { sessionId, config: null });
+    await invoke('architect_configure', { sessionId, config: {
+      workers: [{ id: 'reviewer', name: 'Reviewer', provider: 'claude', model: 'sonnet', reasoningEffort: null }],
+      maxParallel: 2, maxRounds: 4, maxAssignments: 8, workspace: 'shared', summaryLimit: 1800,
+    } });
+    return invoke('architect_set_council', { sessionId, council: { target: 9, maxRounds: 2, reviewers: 0 } });
+  }, { enabled, path: '/src/preview.ts' });
+  try {
+    expect(await configure(true)).toMatchObject({ config: { council: { target: 9 } } });
+    await requested;
+    expect(await configure(false)).toBeNull();
+    expect(await page.evaluate(async path => (await import(path)).invoke('architect_get', { sessionId: 'session-1' }), '/src/preview.ts')).toBeNull();
+    await expect(host).toHaveCount(0);
+  } finally { release(); }
+
+  await expect(host).toHaveCount(1);
+  // Let the lazy view's scheduled paint settle before observing its state.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(host).toHaveJSProperty('hidden', true);
+  // A fresh native configuration still reaches the mounted view.
+  expect(await configure(true)).toMatchObject({ config: { council: { target: 9 } } });
+  await expect(host).toHaveJSProperty('hidden', false);
+  expect(await configure(false)).toBeNull();
+  await expect(host).toHaveJSProperty('hidden', true);
+});
+
 test('a late reviewer-options failure cannot replace a fresh lookup after reopening Council', async ({ page }) => {
   await open(page, '/', {}, 0, '', {}, { ids: [], bots: [
     { id: 'qa-reviewer', name: 'QA Reviewer', role: 'QA', provider: 'codex', model: 'gpt', paused: false },

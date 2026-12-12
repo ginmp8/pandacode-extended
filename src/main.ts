@@ -308,7 +308,10 @@ function onArchitect(team: TeamEvent): void {
   const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
   if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
   if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
-  void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); });
+  void ensureArchitectView().then(view => {
+    // A native update or removal may supersede this snapshot during lazy loading.
+    if (!deletedSessions.has(team.sessionId) && teams.get(team.sessionId) === team) view.update(team);
+  });
   // A snapshot that only moved its revision shows nothing new: no composer, thread or sidebar paint.
   if (current && teamSignature(current) === teamSignature(team) && taskState === `${task?.status}:${task?.taskStage}`) return;
   if (team.sessionId === state.sessionId) scheduleTeamRender(wasActive !== teamActive(team));
@@ -333,8 +336,11 @@ async function loadTeam(id: string): Promise<TeamSnapshot | null> {
   teams.set(id, loaded);
   if (teams.size > 64) { const old = [...teams].find(([key, value]) => key !== state.sessionId && !teamActive(value)); if (old) teams.delete(old[0]); }
   if (loaded) await ensureArchitectView();
-  if (id === state.sessionId) architectView?.setTask(id, loaded, state.providers);
-  return loaded;
+  // Recheck ownership after the lazy view has loaded, not only after the fetch.
+  if (deletedSessions.has(id)) return null;
+  const current = teams.get(id) ?? null;
+  if (id === state.sessionId) architectView?.setTask(id, current, state.providers);
+  return current;
 }
 /** A mirror's host reports changed worker rows (`team` events) and run ends: reread its team. */
 const mirrorTeamReads = new Map<string, number>();

@@ -76,3 +76,29 @@ test('the chip names the change for colocated repos', async ({ page }) => {
   expect(html[1]).toContain('jj abcdefgh · conflict');
   expect(html[1]).not.toContain('<b>');
 });
+
+test('ordinary preview skips the optional Jujutsu module until enabled', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/src/preview-jj.ts') requests.push(request.url());
+  });
+  await page.goto('/');
+  const disabled = await page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts' as string);
+    return invoke('jj_status', {});
+  });
+  expect(disabled).toEqual({ isRepo: false, colocated: false, change: null, files: [] });
+  expect(requests).toHaveLength(0);
+  const result = await page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts' as string);
+    (window as any).__previewJj = 'colocated';
+    const enabled = await invoke('jj_status', {});
+    const direct = (await import('/src/preview-jj.ts' as string)).invokeJj('jj_status', {});
+    (window as any).__previewJj = false;
+    return { enabled, direct, disabledAgain: await invoke('jj_status', {}) };
+  });
+  expect(result.enabled).toMatchObject({ isRepo: true, colocated: true });
+  expect(result.enabled).toEqual(result.direct);
+  expect(result.disabledAgain).toEqual(disabled);
+  expect(requests).toHaveLength(1);
+});

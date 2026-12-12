@@ -1496,6 +1496,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
+  // Ordinary Git previews do not need the optional Jujutsu module during boot.
+  // Keep the disabled projection identical to preview-jj's jj_status result.
+  if (command === 'jj_status' && !(globalThis as any).__previewJj)
+    return { isRepo: false, colocated: false, change: null, files: [] } as T;
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
   if (command.startsWith('superagent_')) return (await import('./preview-superagent')).invokeSuperagent<T>(command, args, () => invoke<any[]>('bots_list', {}));

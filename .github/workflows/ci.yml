@@ -246,21 +246,38 @@ jobs:
           root = Path("test-results")
           destination = Path("channel-failure-diagnostics")
           remaining = 32 * 1024 * 1024
-          trace_count = sum(1 for source in root.glob("*/trace.zip") if source.is_file() and not source.is_symlink())
+
+          def eligible(source):
+              return not source.parent.is_symlink() and not source.is_symlink() and source.is_file()
+
+          trace_count = sum(1 for source in root.glob("*/trace.zip") if eligible(source))
           # Retain the complete trace of a lone failure within the existing total budget.
           trace_limit = remaining if trace_count == 1 else 16 * 1024 * 1024
           for pattern, per_file in (("*/error-context.md", 128 * 1024), ("*/trace.zip", trace_limit)):
-              for source in sorted(root.glob(pattern)):
-                  if not source.is_file() or source.is_symlink():
+              # The report-navigation denial case has repeatedly lost its trace to the total cap.
+              # Prioritize it without increasing either cap or dropping the other candidates.
+              sources = sorted(root.glob(pattern), key=lambda source: (
+                  not source.parent.name.endswith("-livery-not-a-DOM-session-ID"), source))
+              for source in sources:
+                  relative = source.relative_to(root)
+                  if source.parent.is_symlink() or source.is_symlink():
+                      print(f"Skipped {str(relative)!r}: symlink (size not inspected)")
+                      continue
+                  if not eligible(source):
+                      print(f"Skipped {str(relative)!r}: not a regular file (size not inspected)")
                       continue
                   size = source.stat().st_size
-                  if size > min(remaining, per_file):
-                      print(f"Skipping oversized diagnostic: {source.name} ({size} bytes)")
+                  if size > per_file:
+                      print(f"Skipped {str(relative)!r} ({size} bytes): per-file-limit")
                       continue
-                  target = destination / source.relative_to(root)
+                  if size > remaining:
+                      print(f"Skipped {str(relative)!r} ({size} bytes): remaining-budget")
+                      continue
+                  target = destination / relative
                   target.parent.mkdir(parents=True, exist_ok=True)
                   copyfile(source, target)
                   remaining -= size
+                  print(f"Included {str(relative)!r} ({size} bytes): within budget")
           PY
       - name: Publish failed Channel diagnostics
         if: ${{ failure() }}

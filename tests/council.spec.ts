@@ -248,13 +248,13 @@ test('a malformed root attempt cannot retain the verified native completion badg
       verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 2, round: 1, lowest: 9.1 },
       criteria: [], attempts: [attempt, { ...attempt, workerId: 'security', name: 'Security', lens: 'Security' }],
     };
-    const render = (attempts: unknown) => {
+    const render = (attempts: unknown, omittedCount = 1) => {
       const container = document.createElement('div');
       container.innerHTML = councilInspectionHtml({ ...base, attempts } as any);
       return {
         verified: container.textContent?.includes('Verified native pass'),
         completed: Boolean(container.querySelector('.council-verified-completion')),
-        omitted: container.textContent?.includes('1 malformed native reviewer attempt(s) omitted'),
+        omitted: container.textContent?.includes(`${omittedCount} malformed native reviewer attempt(s) omitted`),
         unverified: container.textContent?.includes('Native pass not verified'),
         malformedList: container.textContent?.includes('Native reviewer attempt list is malformed'),
       };
@@ -266,6 +266,8 @@ test('a malformed root attempt cannot retain the verified native completion badg
       nullSource: render([...base.attempts, { ...attempt, workerId: 'bad', reviewerSource: null }]),
       unknownSource: render([...base.attempts, { ...attempt, workerId: 'bad', reviewerSource: 'nested_child' }]),
       missingIdentity: render([...base.attempts, { ...attempt, workerId: undefined }]),
+      duplicateRoot: render([...base.attempts, attempt], 2),
+      duplicateAcrossRounds: render([...base.attempts, { ...attempt, round: 2 }], 2),
       nullList: render(null),
       objectList: render({}),
     };
@@ -279,6 +281,8 @@ test('a malformed root attempt cannot retain the verified native completion badg
     nullSource: malformedEntry,
     unknownSource: malformedEntry,
     missingIdentity: malformedEntry,
+    duplicateRoot: malformedEntry,
+    duplicateAcrossRounds: malformedEntry,
     nullList: malformedList,
     objectList: malformedList,
   });

@@ -1,5 +1,6 @@
 import { escape } from './dom';
 import { apiEstimate, localLogCoverage } from './council-usage-coverage';
+import { inspectRootAttempts } from './council-inspection-attempts';
 import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
@@ -214,13 +215,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // across all children and root reviewers. A leaf receipt is not that seat.
   // Validate the native root attempt projection before using its identities or
   // rendering reviewer sources. A malformed list cannot support a native pass.
-  const attemptInputs = Array.isArray(inspection.attempts) ? inspection.attempts : null;
-  const validAttempts = (attemptInputs ?? []).filter(attempt => attempt != null
-    && Number.isSafeInteger(attempt.round) && attempt.round > 0
-    && typeof attempt.workerId === 'string' && attempt.workerId.trim().length > 0
-    && (attempt.reviewerSource === 'automatic' || attempt.reviewerSource === 'direct_bot'));
-  const malformedAttemptCount = attemptInputs === null ? null : attemptInputs.length - validAttempts.length;
-  const parentWorkerIds = new Set(validAttempts.map(attempt => attempt.workerId));
+  const { validAttempts, malformedAttemptCount, parentWorkerIds } = inspectRootAttempts(inspection.attempts);
   let duplicateParentSeat = false;
   for (const evidence of childEvidence) {
     if (!evidence.compositeCorrelated || !evidence.composite) continue;
@@ -603,7 +598,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     ? '<p role="alert">Native reviewer attempt list is malformed; native pass is not verified.</p>'
     : malformedAttemptCount > 0
       ? '<p role="status">' + escape(String(malformedAttemptCount)) +
-        ' malformed native reviewer attempt(s) omitted: invalid round, reviewer identity or source.</p>'
+        ' malformed native reviewer attempt(s) omitted: invalid round, duplicate or invalid reviewer identity, or invalid source.</p>'
       : '';
   const logInputs = Array.isArray(inspection.localLogObservations) ? inspection.localLogObservations : null;
   const logSeats = [

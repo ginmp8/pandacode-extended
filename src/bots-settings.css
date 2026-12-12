@@ -186,9 +186,9 @@ dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
 
 .bots-superagent-threads,.bots-ordinary-threads{display:grid;gap:10px;margin-bottom:18px}
 .bots-conversations-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
-.bots-conversations-heading h3{margin:0;font-size:var(--text-sm);font-weight:650;color:var(--text)}
-.bots-conversations-heading small{font-size:var(--text-xs);color:var(--muted)}
-.bots-superagent-threads>p{color:var(--muted);font-size:var(--text-sm);margin:0;line-height:1.5}
+.bots-conversations-heading h3:not(.markdown *){margin:0;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);color:var(--text)}
+.bots-conversations-heading small{font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted)}
+.bots-superagent-threads>p:not(.markdown *){color:var(--muted);font-size:var(--type-body);margin:0;line-height:var(--type-body-leading)}
 .bots-superagent-threads .bots-items,.bots-ordinary-threads .bots-items{margin:0}
 .bots-superagent-threads .bots-items li{border-color:var(--ds-border-strong);background:var(--ds-card-inner)}
 .bots-superagent-threads .bots-items b{overflow-wrap:anywhere}

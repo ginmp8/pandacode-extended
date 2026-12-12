@@ -12588,6 +12588,34 @@ fn native_task_admission_insert_rejects_revoked_preflight() {
                 rusqlite::params![owner, key],
             ).unwrap();
         }
+        // A retained native session pin survives detached worker and team rows.
+        // A stale INSERT must agree with the ordinary native ownership gate.
+        for (grant_key, kind, content, owned) in [
+            ("other-grant", "reviewer_authority", json!({"nativeSessionId": &sid}).to_string(), true),
+            ("native-reviewer-authority:old-seat", "relabeled", json!({"nativeSessionId": &sid}).to_string(), true),
+            ("native-reviewer-authority:old-seat", "reviewer_authority", "{}".into(), false),
+            ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": &parent.id}).to_string(), false),
+            ("unrelated", "task", json!({"nativeSessionId": &sid}).to_string(), false),
+            ("native-reviewer-authority:old-seat", "reviewer_authority", "invalid JSON".into(), false),
+            ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": 123}).to_string(), false),
+            ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": ""}).to_string(), false),
+        ] {
+            store.db.execute_batch("SAVEPOINT native_session_pin_admission").unwrap();
+            store.db.execute(
+                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                 VALUES(?1,?2,?3,?4,'old-seat')",
+                rusqlite::params![parent.id, grant_key, kind, content],
+            ).unwrap();
+            assert!(parent_of(&store, &sid).unwrap().is_none());
+            assert_eq!(ordinary_architect_session_is_owned(&store, &sid).unwrap(), owned);
+            if owned {
+                assert!(council_requests::admit_native_task(
+                    &store, &sid, &project, "racing-task", &"a".repeat(64),
+                ).unwrap_err().contains("task-owned or retired reviewers"));
+            }
+            assert_eq!(insert(), if owned { 0 } else { 1 }, "{grant_key}: {content}");
+            store.db.execute_batch("ROLLBACK TO native_session_pin_admission; RELEASE native_session_pin_admission").unwrap();
+        }
         // Local native authority cannot be inherited by a foreign execution
         // context, even with no remote-device marker and an unchanged team.
         for sql in [
@@ -12875,6 +12903,39 @@ fn native_task_receipt_update_rejects_revoked_preflight() {
             "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
             rusqlite::params![owner, conflict_key],
         ).unwrap();
+    }
+    // The native grant alone can revoke root ownership after preflight.
+    // The write must deny that exact session without blocking unrelated grants.
+    for (grant_key, kind, content, owned) in [
+        ("other-grant", "reviewer_authority", json!({"nativeSessionId": &sid}).to_string(), true),
+        ("native-reviewer-authority:old-seat", "relabeled", json!({"nativeSessionId": &sid}).to_string(), true),
+        ("native-reviewer-authority:old-seat", "reviewer_authority", "{}".into(), false),
+        ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": &parent.id}).to_string(), false),
+        ("unrelated", "task", json!({"nativeSessionId": &sid}).to_string(), false),
+        ("native-reviewer-authority:old-seat", "reviewer_authority", "invalid JSON".into(), false),
+        ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": 123}).to_string(), false),
+        ("native-reviewer-authority:old-seat", "reviewer_authority", json!({"nativeSessionId": ""}).to_string(), false),
+    ] {
+        store.db.execute_batch("SAVEPOINT native_session_pin_receipt").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+             VALUES(?1,?2,?3,?4,'old-seat')",
+            rusqlite::params![parent.id, grant_key, kind, content],
+        ).unwrap();
+        assert!(parent_of(&store, &sid).unwrap().is_none());
+        assert_eq!(ordinary_architect_session_is_owned(&store, &sid).unwrap(), owned);
+        if owned {
+            assert!(council_requests::inspect_native_task(
+                &store, &sid, &project, "racing-receipt", &"a".repeat(64), &request.request_id,
+            ).unwrap_err().contains("task-owned or retired reviewers"));
+        }
+        assert_eq!(persist(), if owned { 0 } else { 1 }, "{grant_key}: {content}");
+        let actual: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+            rusqlite::params![sid, key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(actual.as_str(), if owned { raw.as_str() } else { updated.as_str() });
+        store.db.execute_batch("ROLLBACK TO native_session_pin_receipt; RELEASE native_session_pin_receipt").unwrap();
     }
     // A foreign execution binding revokes both read and atomic receipt
     // authority, even if all frozen task policy and workspace fields match.

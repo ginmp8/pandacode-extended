@@ -1030,6 +1030,14 @@ pub(super) const NATIVE_TASK_ADMISSION_SQL: &str = "INSERT INTO architect_reques
                AND kind='council_revoked_leaf' AND worker_id=?1
          )
          AND NOT EXISTS (
+             SELECT 1 FROM architect_requests AS grant_row
+             WHERE (grant_row.kind='reviewer_authority' OR grant_row.key GLOB 'native-reviewer-authority:*')
+               AND CASE WHEN json_valid(grant_row.content) THEN
+                     json_type(grant_row.content,'$.nativeSessionId')='text'
+                     AND json_extract(grant_row.content,'$.nativeSessionId')=?1
+                   ELSE 0 END
+         )
+         AND NOT EXISTS (
              SELECT 1 FROM architect_teams AS team,
                   json_each(CASE WHEN json_valid(team.content) THEN team.content ELSE '{}' END, '$.workers') AS worker
              WHERE json_extract(worker.value, '$.sessionId')=?1
@@ -1402,6 +1410,14 @@ pub(super) const NATIVE_TASK_RECEIPT_SQL: &str = "UPDATE architect_requests SET 
              SELECT 1 FROM architect_requests
              WHERE parent_session_id=?2 AND key='native-council-revoked-leaf'
                AND kind='council_revoked_leaf' AND worker_id=?2
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM architect_requests AS grant_row
+             WHERE (grant_row.kind='reviewer_authority' OR grant_row.key GLOB 'native-reviewer-authority:*')
+               AND CASE WHEN json_valid(grant_row.content) THEN
+                     json_type(grant_row.content,'$.nativeSessionId')='text'
+                     AND json_extract(grant_row.content,'$.nativeSessionId')=?2
+                   ELSE 0 END
          )
          AND NOT EXISTS (
              SELECT 1 FROM architect_teams AS team,

@@ -54,3 +54,29 @@ test('rejects changed bytes and another path even with identical bytes', t => {
     assert.match(result.stderr, /release audio: executable changed/);
   }
 });
+
+test('accepts the rlib test executable emitted for the desktop library', t => {
+  const f = fixture(t);
+  const rlib = { ...f.artifact, target: { name: 'pandacode_lib', kind: ['rlib'], crate_types: ['rlib'] } };
+  const recorded = f.record([rlib]);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.equal(f.verify().status, 0);
+});
+
+test('rejects unrelated targets and mixed lib/rlib ambiguity', t => {
+  const f = fixture(t);
+  const rlib = { ...f.artifact, target: { name: 'pandacode_lib', kind: ['rlib'], crate_types: ['rlib'] } };
+  for (const entries of [
+    [{ ...rlib, target: { ...rlib.target, name: 'other_lib' } }],
+    [{ ...rlib, target: { ...rlib.target, kind: ['bin'] } }],
+    [{ ...rlib, profile: { test: false } }],
+    [{ ...rlib, executable: null }],
+  ]) {
+    const result = f.record(entries);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /expected exactly one library test executable.*found 0/);
+  }
+  const ambiguous = f.record([f.artifact, rlib]);
+  assert.notEqual(ambiguous.status, 0);
+  assert.match(ambiguous.stderr, /expected exactly one library test executable.*found 2/);
+});

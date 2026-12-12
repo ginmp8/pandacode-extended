@@ -1472,6 +1472,7 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
 type PreviewChannelFixtures = Window & {
   __previewChannelTrace?: (event: Record<string, unknown>) => void;
   __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
+  __previewChannelDetailGate?: (args: Record<string, unknown>) => void;
   __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
   __previewBootQueueGate?: (args: Record<string, unknown>) => Promise<void>;
   __previewBootQueueTrace?: (event: Record<string, unknown>) => void;
@@ -1506,6 +1507,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   // Observe the real preview command ingress without rewriting a Vite module
   // in flight or intercepting the actual Channel post response.
   if (command === 'bot_shared_channel_post') fixture.__previewChannelPostTrace?.(structuredClone(args));
+  // A browser fixture may deny a detail read without rewriting the preview module.
+  if (command === 'bot_shared_channel_detail') fixture.__previewChannelDetailGate?.(structuredClone(args));
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); return p; },

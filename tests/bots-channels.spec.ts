@@ -2640,13 +2640,27 @@ test.describe('shared bot channels', () => {
 
   test('Channel Council report navigation requires the current native delivery, not a DOM session ID', async ({ page }) => {
     await seedCouncilDelivery(page, 'Reviewing', null, undefined, 'session-1');
-    await page.route('**/src/preview.ts*', async route => {
-      const response = await route.fetch();
-      const source = await response.text();
-      const body = source.replace(/if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
-        'if (command === "bot_shared_channel_detail" && args.channelId === "sample-launch" && window.__denyReportDetail) throw new Error("Native delivery no longer available"); if (command === "bots_list" || command.startsWith("bot_"))');
-      if (body === source) throw new Error('Channel report authority interceptor was not installed.');
-      await route.fulfill({ response, body });
+    // Keep the actual preview dispatcher and its cache; deny only the
+    // requested synthetic Channel detail at command ingress.
+    page.on('console', message => {
+      if (message.text().startsWith('[channel-report-detail] ')) console.log(message.text());
+    });
+    await page.addInitScript(() => {
+      const w = window as Window & {
+        __denyReportDetail?: boolean;
+        __reportDetailDenials?: number;
+        __previewChannelDetailGate?: (args: Record<string, unknown>) => void;
+      };
+      w.__reportDetailDenials = 0;
+      w.__previewChannelDetailGate = args => {
+        if (args.channelId !== 'sample-launch') return;
+        const denied = w.__denyReportDetail === true;
+        console.info('[channel-report-detail] ' + JSON.stringify({ denied, at: Math.round(performance.now()) }));
+        if (denied) {
+          w.__reportDetailDenials!++;
+          throw new Error('Native delivery no longer available');
+        }
+      };
     });
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
@@ -2666,6 +2680,7 @@ test.describe('shared bot channels', () => {
     await page.evaluate(() => { (window as any).__denyReportDetail = true; });
     await report.click();
     await expect(page.locator('#toast')).toHaveText('This Council delivery report is unavailable.');
+    expect(await page.evaluate(() => (window as any).__reportDetailDenials)).toBeGreaterThan(0);
     await expect(channel).toHaveAttribute('data-channel-id', 'sample-launch');
     await page.evaluate(() => { (window as any).__denyReportDetail = false; });
     // A valid click owns a frozen delivery intent. Replace the rendered row

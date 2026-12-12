@@ -267,7 +267,7 @@ test('a malformed root attempt cannot retain the verified native completion badg
       unknownSource: render([...base.attempts, { ...attempt, workerId: 'bad', reviewerSource: 'nested_child' }]),
       missingIdentity: render([...base.attempts, { ...attempt, workerId: undefined }]),
       duplicateRoot: render([...base.attempts, attempt], 2),
-      duplicateAcrossRounds: render([...base.attempts, { ...attempt, round: 2 }], 2),
+      duplicateSourceConflict: render([...base.attempts, { ...attempt, reviewerSource: 'automatic' }], 2),
       nullList: render(null),
       objectList: render({}),
     };
@@ -282,7 +282,7 @@ test('a malformed root attempt cannot retain the verified native completion badg
     unknownSource: malformedEntry,
     missingIdentity: malformedEntry,
     duplicateRoot: malformedEntry,
-    duplicateAcrossRounds: malformedEntry,
+    duplicateSourceConflict: malformedEntry,
     nullList: malformedList,
     objectList: malformedList,
   });
@@ -2562,6 +2562,8 @@ test('native inspector attributes reported findings to the exact reviewer and ro
   const inspector = panel(page).locator('.council-inspection');
   const firstRound = inspector.getByRole('region', { name: 'Review round 1' });
   const seats = firstRound.locator(':scope > ul > li');
+  await expect(seats).toHaveCount(2);
+  await expect(inspector).not.toContainText('malformed native reviewer attempt(s) omitted');
   await seats.nth(0).locator('details > summary').click();
   await expect(seats.nth(0).getByText('<img src=x onerror=alert(1)>', { exact: false })).toBeVisible();
   await expect(seats.nth(0).getByText('Bob claim')).toHaveCount(0);
@@ -2569,6 +2571,7 @@ test('native inspector attributes reported findings to the exact reviewer and ro
   await expect(seats.nth(1).getByText('Bob claim')).toBeVisible();
   await expect(seats.nth(1).getByText('Later round claim')).toHaveCount(0);
   const secondRound = inspector.getByRole('region', { name: 'Review round 2' });
+  await expect(secondRound.locator(':scope > ul > li')).toHaveCount(1);
   await secondRound.locator('.council-reviewer-findings > summary').click();
   await expect(secondRound.getByText('Later round claim')).toBeVisible();
   const unlinked = inspector.getByRole('region', { name: 'Reviewer-reported findings' });

@@ -184,8 +184,10 @@ jobs:
           destination = Path('council-first-send-diagnostics')
           remaining = 16 * 1024 * 1024
           for name, per_file in (('error-context.md', 128 * 1024), ('trace.zip', 8 * 1024 * 1024)):
-              for source in sorted(root.glob(f'council-Council-a-failed-f-*--and-the-message-still-goes*/{name}')):
-                  if not source.is_file() or source.is_symlink():
+              patterns = ('council-Council-a-failed-f-*--and-the-message-still-goes*',
+                          'council-Council-a-removed-*-itect-view-finishes-loading*')
+              for source in sorted(path for pattern in patterns for path in root.glob(f'{pattern}/{name}')):
+                  if not source.is_file() or source.is_symlink() or source.parent.is_symlink():
                       continue
                   size = source.stat().st_size
                   if size > min(remaining, per_file):

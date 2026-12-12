@@ -2073,6 +2073,80 @@ fn state_fixture() -> (AppState, String) {
         sid,
     )
 }
+// A synthetic origin marker exercises fail-closed controls only. It is not a
+// dispatched Council request or a verified reviewer receipt.
+fn bind_superagent_control_fixture(team: &mut TeamSnapshot) {
+    let now = storage::now().max(1);
+    team.council_since = now;
+    team.config.council = Some(council::CouncilConfig::default());
+    team.superagent_review = Some(SuperAgentCouncilBinding {
+        ticket_id: "guard-fixture-ticket".into(),
+        assignment_id: "guard-fixture-assignment".into(),
+        worker_session_id: "guard-fixture-worker".into(),
+        ticket_revision: 1,
+        policy_revision: 1,
+        cycle_id: format!("{}:{now}", team.session_id),
+        cycle_started_at: now,
+        generation: team.generation,
+        artifact_sha256: "a".repeat(64),
+        workspace_sha256: "b".repeat(64),
+        workspace_snapshot_id: "guard-fixture-snapshot".into(),
+        workspace_snapshot_sha256: "c".repeat(64),
+        reviewer_policy_sha256: "d".repeat(64),
+        council_config_sha256: "e".repeat(64),
+    });
+}
+
+#[test]
+fn superagent_bound_resume_requires_new_ticket_attempt() {
+    for action in ["pause", "stop"] {
+        let (state, sid) = state_fixture();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            bind_superagent_control_fixture(&mut team);
+            let mut review = worker("guard-review", "queued", &[], &[]);
+            review.read_only = true;
+            team.workers.push(review);
+            save(&store, &mut team).unwrap();
+        }
+        let paused = control_state(&state, &sid, action).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.workers[0].status, "stopped");
+        let before = serde_json::to_value(&paused).unwrap();
+        let messages_before = state.store.lock().unwrap().messages(&sid, None).unwrap().len();
+        let error = control_state(&state, &sid, "resume").unwrap_err();
+        assert_eq!(error, "A failed or interrupted SuperAgent Council cycle requires a new explicit Ticket attempt.");
+        let store = state.store.lock().unwrap();
+        let after = load(&store, &sid).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&after).unwrap(), before);
+        assert_eq!(store.messages(&sid, None).unwrap().len(), messages_before);
+        drop(store);
+        assert!(state.agents.lock().unwrap().is_empty());
+        assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    }
+}
+
+#[test]
+fn superagent_bound_guard_preserves_ordinary_architect_resume_and_lead() {
+    let (state, sid) = state_fixture();
+    control_state(&state, &sid, "pause").unwrap();
+    let resumed = control_state(&state, &sid, "resume").unwrap();
+    assert_eq!(resumed.status, "running");
+    assert!(resumed.superagent_review.is_none());
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.pending_turn = Some(PendingTurn {
+            prompt: "Ordinary Architect turn".into(), images: None,
+            reserved: false, reserved_at: 0, kind: None,
+        });
+        save(&store, &mut team).unwrap();
+    }
+    let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert_eq!(launch.sid, sid);
+}
+
 fn call(state: &AppState, sid: &str, name: &str, args: Value) -> Result<Value> {
     let gen = load(&state.store.lock().unwrap(), sid)?.unwrap().generation;
     dispatch_state(state, sid, gen, name, args, &AtomicBool::new(false)).map(|x| x.0)

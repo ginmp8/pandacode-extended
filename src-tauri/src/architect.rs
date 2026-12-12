@@ -5911,6 +5911,10 @@ pub(crate) fn control_state(
             return Ok(load(&store, session_id)?.ok_or("Team is unavailable.")?);
         }
         let mut team = load(&store, session_id)?.ok_or("Team is unavailable.")?;
+        // A bound review can only retry under a new, explicit Ticket attempt.
+        if team.superagent_review.is_some() && action == "resume" {
+            return Err("A failed or interrupted SuperAgent Council cycle requires a new explicit Ticket attempt.".into());
+        }
         let child_links = council_child_links_for_root_cycle(
             &store,
             session_id,

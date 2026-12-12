@@ -1,3 +1,5 @@
+import typeBase from './type-base.css?inline';
+import shadowBase from './shadow-base.css?inline';
 import './rich-markdown.css';
 import { markdownHtml } from './dom';
 
@@ -18,6 +20,8 @@ const TOKEN = 'PANDACODERICH';
 const FENCE = /```(chart|svg|html)[ \t]*\n([\s\S]*?)```/g;
 const IMAGE = /!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 const BLOCK_LIMIT = 64 * 1024;
+const SAFE_LINK = /^(?:https?:|mailto:)/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
 let purify: Promise<typeof import('dompurify').default> | undefined;
 const sanitizer = () => (purify ??= import('dompurify').then(module => module.default));
@@ -57,12 +61,26 @@ export async function richMarkdown(target: HTMLElement, source: string, context:
   await Promise.all(pending);
 }
 
-/** Web links open in the browser; anything else (a relative path) never navigates the app. */
+/** Web links open in the browser; anything else (a relative path, tel:, xlink:href) never navigates the app. */
 function safeLinks(root: ParentNode): void {
   for (const anchor of root.querySelectorAll('a')) {
-    const href = anchor.getAttribute('href') ?? '';
-    if (/^(?:https?:|mailto:)/i.test(href)) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
-    else anchor.removeAttribute('href');
+    const rawHref = anchor.getAttribute('href') ?? anchor.getAttributeNS(XLINK_NS, 'href') ?? anchor.getAttribute('xlink:href');
+    for (const attribute of [...anchor.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (name === 'xlink:href' || (attribute.localName.toLowerCase() === 'href' && attribute.namespaceURI)) {
+        anchor.removeAttributeNode(attribute);
+      }
+    }
+    const href = rawHref?.trim() ?? '';
+    if (SAFE_LINK.test(href) && !/[\u0000-\u001f\u007f]/.test(href)) {
+      anchor.setAttribute('href', href);
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
+    } else {
+      anchor.removeAttribute('href');
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    }
   }
 }
 
@@ -101,6 +119,7 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
     if (kind === 'svg') {
       const clean = purify.sanitize(code, { USE_PROFILES: { svg: true, svgFilters: true }, RETURN_DOM_FRAGMENT: true });
       if (!clean.querySelector('svg')) { failed(figure, 'This drawing could not be shown.', code); return; }
+      safeLinks(clean);
       figure.append(clean);
     } else {
       // Static HTML in its own shadow root: its styles cannot leak out, and nothing in it runs.
@@ -114,7 +133,7 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
       for (const image of clean.querySelectorAll('img')) if (!/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(image.getAttribute('src') ?? '')) image.remove();
       const root = figure.attachShadow({ mode: 'open' });
       const base = document.createElement('style');
-      base.textContent = ':host{display:block;color:var(--text);font:inherit}*{box-sizing:border-box;max-width:100%}img{height:auto}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}a{color:var(--accent-ink)}';
+      base.textContent = typeBase + shadowBase + '*{max-width:100%}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
       root.append(base, clean);
     }
   }).catch(() => failed(figure, 'This view could not be shown.', code)));
@@ -173,7 +192,7 @@ export function chart(value: unknown): HTMLElement {
         ? `M ${cx - r} ${cy} a ${r} ${r} 0 1 0 ${2 * r} 0 a ${r} ${r} 0 1 0 ${-2 * r} 0`
         : `M ${cx} ${cy} L ${cx + r * Math.cos(angle)} ${cy + r * Math.sin(angle)} A ${r} ${r} 0 ${large} 1 ${cx + r * Math.cos(end)} ${cy + r * Math.sin(end)} Z`;
       svg.append(el('path', { d: path, fill: PALETTE[i % PALETTE.length], stroke: 'var(--panel)', 'stroke-width': 2 }));
-      svg.append(el('rect', { x: 268, y: 24 + i * 22, width: 12, height: 12, rx: 3, fill: PALETTE[i % PALETTE.length] }));
+      svg.append(el('rect', { x: 268, y: 24 + i * 22, width: 12, height: 12, rx: 2, fill: PALETTE[i % PALETTE.length] }));
       svg.append(el('text', { x: 288, y: 35 + i * 22, class: 'rich-chart-label' }, `${labels[i] ?? ''} · ${Math.round((v / total) * 100)}%`));
       angle = end;
     });

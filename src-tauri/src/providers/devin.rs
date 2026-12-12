@@ -261,6 +261,7 @@ pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
 /// `thought_level` option (`Null` when it has none).
 pub(super) fn catalog(session: &Value, efforts: &HashMap<String, Value>) -> Vec<ModelInfo> {
     let mut models = vec![ModelInfo {
+        speed_tiers: Vec::new(),
         description: "Use the model set in Devin (agent.model, or your plan's default)".into(),
         ..ModelInfo::default_choice()
     }];
@@ -291,6 +292,7 @@ pub(super) fn catalog(session: &Value, efforts: &HashMap<String, Value>) -> Vec<
             .filter(|value| reasoning_efforts.iter().any(|effort| effort.id == *value))
             .map(str::to_owned);
         models.push(ModelInfo {
+            speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(choice["name"].as_str(), id, 160),
             description: if choice["_meta"]["cognition.ai/supportsImages"] == false { "Text only".into() } else { String::new() },
@@ -340,7 +342,9 @@ pub(super) fn decision(request: &Value, approved: bool) -> Value {
     let selected = if approved {
         options.iter().find(|option| option["optionId"] == IMPLEMENT_PLAN || option["optionId"] == "allow_once")
     } else {
-        options.iter().find(|option| option["kind"] == "reject_once")
+        options
+            .iter()
+            .find(|option| option["kind"] == "reject_once" && option["optionId"] != IMPLEMENT_PLAN)
     };
     let outcome = selected
         .map(|option| json!({"outcome":"selected","optionId":option["optionId"]}))
@@ -544,6 +548,17 @@ mod tests {
         assert_eq!(p.approve(&id, true).unwrap()["result"]["outcome"]["optionId"], IMPLEMENT_PLAN);
         let (id, _) = ask(&mut p, plan_exit_request());
         assert_eq!(p.approve(&id, false).unwrap()["result"]["outcome"]["optionId"], "reject_once");
+        // Even if reject_once is absent, declining plan_exit cancels and never picks IMPLEMENT_PLAN.
+        let no_reject = json!({"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"garnet-sweater",
+            "toolCall":{"toolCallId":"exit_plan_mode:3#abcd"},
+            "options":[{"optionId":"plan_accept_edits","name":"Yes, implement plan","kind":"allow_once"}]}});
+        let declined = decision(&no_reject, false);
+        assert_eq!(declined["result"]["outcome"], json!({"outcome": "cancelled"}));
+        let mut mislabeled = no_reject.clone();
+        mislabeled["params"]["options"][0]["kind"] = json!("reject_once");
+        assert_eq!(decision(&mislabeled, false)["result"]["outcome"], json!({"outcome": "cancelled"}));
+        mislabeled["params"]["options"].as_array_mut().unwrap().push(json!({"optionId":"reject_once","kind":"reject_once"}));
+        assert_eq!(decision(&mislabeled, false)["result"]["outcome"]["optionId"], "reject_once");
     }
 
     #[test]
@@ -553,6 +568,18 @@ mod tests {
         assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "allow_once");
         assert!(step.events.iter().all(|event| event.kind != "approval"));
         ask(&mut p, plan_exit_request());
+    }
+
+    #[test]
+    fn full_access_asks_when_a_request_offers_more_than_one_one_time_allow() {
+        let (mut p, _) = started(cfg("full", "default", None), session("bypass", "swe-2-high", "high"));
+        let mut request = exec_request();
+        request["params"]["options"] = json!([
+            {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+            {"optionId":"allow_other","name":"Allow the other way","kind":"allow_once"},
+            {"optionId":"reject_once","name":"Reject","kind":"reject_once"}
+        ]);
+        ask(&mut p, request);
     }
 
     #[test]

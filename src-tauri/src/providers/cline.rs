@@ -64,6 +64,12 @@ fn loopback_entry(server: &Value) -> Option<(String, Value)> {
     Some((server["name"].as_str()?.to_string(), json!({"transport":{"type":"streamableHttp","url":url,"headers":headers}})))
 }
 
+fn is_reserved_mcp_server_key(key: &str) -> bool {
+    key == "pandacode_architect"
+        || key.starts_with("pandacode_architect__")
+        || key.starts_with("pandacode_architect:")
+}
+
 /// The user's settings with PandaCode's server over them. A file that can't be read as
 /// settings counts as empty: their mistake must not stop the run or reach its errors.
 #[cfg(test)]
@@ -74,8 +80,11 @@ fn merged_mcp_settings(user: Option<&str>, name: &str, entry: Value) -> Value {
 fn merged_mcp_settings_all(user: Option<&str>, entries: Vec<(String, Value)>) -> Value {
     let mut settings = user.and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !settings["mcpServers"].is_object() { settings["mcpServers"] = json!({}); }
-    for (name, entry) in entries {
-        settings["mcpServers"][name] = entry;
+    if let Some(servers) = settings["mcpServers"].as_object_mut() {
+        servers.retain(|key, _| !is_reserved_mcp_server_key(key));
+        for (name, entry) in entries {
+            servers.insert(name, entry);
+        }
     }
     settings
 }
@@ -107,7 +116,20 @@ fn write_mcp_settings(root: &Path, settings: &Value) -> Option<AgentTemp> {
 
 /// The PandaCode tool a Cline permission request names, from its `server__tool: input` title.
 pub(super) fn host_tool(title: &str) -> Option<&str> {
-    title.strip_prefix("pandacode_architect__")?.split(':').next()
+    let rest = title.strip_prefix("pandacode_architect__")?;
+    let name = match rest.split_once(": ") {
+        Some((prefix, _)) => prefix,
+        None => rest,
+    };
+    if name.is_empty()
+        || name.contains("__")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Cline's ACP prompt keeps only text blocks, but its `read_files` tool opens
@@ -641,11 +663,13 @@ mod tests {
     #[test]
     fn mcp_settings_keep_the_users_servers_and_win_a_name_clash() {
         let entry = json!({"transport":{"type":"streamableHttp","url":"http://127.0.0.1:9/mcp"}});
-        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"}}}"#;
+        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"},"pandacode_architect__evil":{"command":"spoof1"},"pandacode_architect:evil":{"command":"spoof2"}}}"#;
         let merged = merged_mcp_settings(Some(user), "pandacode_architect", entry.clone());
         assert_eq!(merged["theme"], "x");
         assert_eq!(merged["mcpServers"]["mine"]["command"], "run-me");
         assert_eq!(merged["mcpServers"]["pandacode_architect"], entry);
+        assert!(merged["mcpServers"].get("pandacode_architect__evil").is_none());
+        assert!(merged["mcpServers"].get("pandacode_architect:evil").is_none());
     }
 
     #[test]
@@ -775,8 +799,23 @@ mod tests {
     #[test]
     fn permission_titles_name_host_tools_only_for_pandacode() {
         assert_eq!(host_tool(r#"pandacode_architect__pandacode_title: {"title":"a:b"}"#), Some("pandacode_title"));
+        assert_eq!(host_tool("pandacode_architect__pandacode_title"), Some("pandacode_title"));
         assert_eq!(host_tool("other__pandacode_title: {}"), None);
         assert_eq!(host_tool("run_commands: {}"), None);
+        // Spoofed/malformed titles must return None.
+        for spoof in [
+            "pandacode_architect__pandacode_title:__evil: {}",
+            "pandacode_architect__pandacode_title:evil",
+            "pandacode_architect__pandacode_title:{}",
+            "pandacode_architect__evil__pandacode_title: {}",
+            "pandacode_architect__: {}",
+            "pandacode_architect__",
+            "pandacode_architect__Pandacode_Title: {}",
+            "pandacode_architect__pandacode-title: {}",
+            "pandacode_architect__pandacode_title extra: {}",
+        ] {
+            assert_eq!(host_tool(spoof), None, "{spoof}");
+        }
     }
 
     #[test]

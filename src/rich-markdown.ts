@@ -20,6 +20,8 @@ const TOKEN = 'PANDACODERICH';
 const FENCE = /```(chart|svg|html)[ \t]*\n([\s\S]*?)```/g;
 const IMAGE = /!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 const BLOCK_LIMIT = 64 * 1024;
+const SAFE_LINK = /^(?:https?:|mailto:)/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
 let purify: Promise<typeof import('dompurify').default> | undefined;
 const sanitizer = () => (purify ??= import('dompurify').then(module => module.default));
@@ -59,12 +61,26 @@ export async function richMarkdown(target: HTMLElement, source: string, context:
   await Promise.all(pending);
 }
 
-/** Web links open in the browser; anything else (a relative path) never navigates the app. */
+/** Web links open in the browser; anything else (a relative path, tel:, xlink:href) never navigates the app. */
 function safeLinks(root: ParentNode): void {
   for (const anchor of root.querySelectorAll('a')) {
-    const href = anchor.getAttribute('href') ?? '';
-    if (/^(?:https?:|mailto:)/i.test(href)) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
-    else anchor.removeAttribute('href');
+    const rawHref = anchor.getAttribute('href') ?? anchor.getAttributeNS(XLINK_NS, 'href') ?? anchor.getAttribute('xlink:href');
+    for (const attribute of [...anchor.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (name === 'xlink:href' || (attribute.localName.toLowerCase() === 'href' && attribute.namespaceURI)) {
+        anchor.removeAttributeNode(attribute);
+      }
+    }
+    const href = rawHref?.trim() ?? '';
+    if (SAFE_LINK.test(href) && !/[\u0000-\u001f\u007f]/.test(href)) {
+      anchor.setAttribute('href', href);
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
+    } else {
+      anchor.removeAttribute('href');
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    }
   }
 }
 
@@ -103,6 +119,7 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
     if (kind === 'svg') {
       const clean = purify.sanitize(code, { USE_PROFILES: { svg: true, svgFilters: true }, RETURN_DOM_FRAGMENT: true });
       if (!clean.querySelector('svg')) { failed(figure, 'This drawing could not be shown.', code); return; }
+      safeLinks(clean);
       figure.append(clean);
     } else {
       // Static HTML in its own shadow root: its styles cannot leak out, and nothing in it runs.

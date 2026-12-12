@@ -337,11 +337,21 @@ pub(crate) fn clear_staged_readonly(path: &Path) -> Result<(), String> {
     use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
-        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
+        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAGS_AND_ATTRIBUTES,
     };
 
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    // std::fs uses extended Windows paths, but the raw Win32 call below
+    // does not. Canonicalize only the parent to get its verbatim path; do
+    // not resolve the final file through a symlink before checking its type.
+    let name = path.file_name().ok_or("reviewer_skill_cleanup_blocked: expected an ordinary staged file.")?;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path = fs::canonicalize(parent).map_err(|error| error.to_string())?.join(name);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    {
         return Err("reviewer_skill_cleanup_blocked: expected an ordinary staged file.".into());
     }
     let flags = metadata.file_attributes() & !FILE_ATTRIBUTE_READONLY.0;
@@ -760,6 +770,43 @@ mod tests {
         for path in [first_path, second_path] {
             clear_staged_readonly(&Path::new(path).join("SKILL.md")).unwrap();
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_staged_readonly_supports_long_windows_paths() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY};
+
+        let (_library, root) = fixture();
+        let dir = root.join("a".repeat(140)).join("b".repeat(140));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        assert!(path.as_os_str().encode_wide().count() > 260);
+        fs::write(&path, b"immutable staged skill").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let before = fs::symlink_metadata(&path).unwrap().file_attributes();
+        assert_ne!(before & FILE_ATTRIBUTE_READONLY.0, 0);
+        assert!(clear_staged_readonly(&dir).unwrap_err().contains("expected an ordinary staged file"));
+        let result = clear_staged_readonly(&path);
+        if result.is_err() {
+            // Even the failing RED case must remove the owned test file.
+            let extended = fs::canonicalize(&path).unwrap();
+            clear_staged_readonly(&extended).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+        }
+        result.unwrap();
+        let after = fs::symlink_metadata(&path).unwrap().file_attributes();
+        assert_eq!(after & FILE_ATTRIBUTE_READONLY.0, 0);
+        // NORMAL is the sentinel for no other attributes, not an extra flag.
+        let ignored = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_NORMAL.0;
+        assert_eq!(after & !ignored, before & !ignored);
+        assert_eq!(fs::read(&path).unwrap(), b"immutable staged skill");
+        clear_staged_readonly(&path).unwrap();
+        fs::remove_file(&path).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

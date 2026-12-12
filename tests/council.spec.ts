@@ -248,7 +248,7 @@ test('a malformed root attempt cannot retain the verified native completion badg
       verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 2, round: 1, lowest: 9.1 },
       criteria: [], attempts: [attempt, { ...attempt, workerId: 'security', name: 'Security', lens: 'Security' }],
     };
-    const render = (attempts: unknown[]) => {
+    const render = (attempts: unknown) => {
       const container = document.createElement('div');
       container.innerHTML = councilInspectionHtml({ ...base, attempts } as any);
       return {
@@ -256,13 +256,31 @@ test('a malformed root attempt cannot retain the verified native completion badg
         completed: Boolean(container.querySelector('.council-verified-completion')),
         omitted: container.textContent?.includes('1 malformed native reviewer attempt(s) omitted'),
         unverified: container.textContent?.includes('Native pass not verified'),
+        malformedList: container.textContent?.includes('Native reviewer attempt list is malformed'),
       };
     };
-    return { clean: render(base.attempts), malformed: render([...base.attempts, { ...attempt, workerId: 'bad', round: '1' }]) };
+    return {
+      clean: render(base.attempts),
+      malformed: render([...base.attempts, { ...attempt, workerId: 'bad', round: '1' }]),
+      nullEntry: render([...base.attempts, null]),
+      nullSource: render([...base.attempts, { ...attempt, workerId: 'bad', reviewerSource: null }]),
+      unknownSource: render([...base.attempts, { ...attempt, workerId: 'bad', reviewerSource: 'nested_child' }]),
+      missingIdentity: render([...base.attempts, { ...attempt, workerId: undefined }]),
+      nullList: render(null),
+      objectList: render({}),
+    };
   });
+  const malformedEntry = { verified: false, completed: false, omitted: true, unverified: true, malformedList: false };
+  const malformedList = { verified: false, completed: false, omitted: false, unverified: true, malformedList: true };
   expect(result).toEqual({
-    clean: { verified: true, completed: true, omitted: false, unverified: false },
-    malformed: { verified: false, completed: false, omitted: true, unverified: true },
+    clean: { verified: true, completed: true, omitted: false, unverified: false, malformedList: false },
+    malformed: malformedEntry,
+    nullEntry: malformedEntry,
+    nullSource: malformedEntry,
+    unknownSource: malformedEntry,
+    missingIdentity: malformedEntry,
+    nullList: malformedList,
+    objectList: malformedList,
   });
 });
 

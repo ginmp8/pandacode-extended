@@ -212,7 +212,15 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   });
   // The native hierarchical gate authenticates distinct composite worker IDs
   // across all children and root reviewers. A leaf receipt is not that seat.
-  const parentWorkerIds = new Set(inspection.attempts.map(attempt => attempt.workerId));
+  // Validate the native root attempt projection before using its identities or
+  // rendering reviewer sources. A malformed list cannot support a native pass.
+  const attemptInputs = Array.isArray(inspection.attempts) ? inspection.attempts : null;
+  const validAttempts = (attemptInputs ?? []).filter(attempt => attempt != null
+    && Number.isSafeInteger(attempt.round) && attempt.round > 0
+    && typeof attempt.workerId === 'string' && attempt.workerId.trim().length > 0
+    && (attempt.reviewerSource === 'automatic' || attempt.reviewerSource === 'direct_bot'));
+  const malformedAttemptCount = attemptInputs === null ? null : attemptInputs.length - validAttempts.length;
+  const parentWorkerIds = new Set(validAttempts.map(attempt => attempt.workerId));
   let duplicateParentSeat = false;
   for (const evidence of childEvidence) {
     if (!evidence.compositeCorrelated || !evidence.composite) continue;
@@ -265,10 +273,6 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       ? evidence.escalationReceipt == null || (inspection.forceEscalation === true && evidence.receipt == null)
       : evidence.receipt == null;
   });
-  // Native Rust serializes rounds as integers. Treat malformed/foreign projections
-  // as untrusted data before using round labels to construct HTML attributes.
-  const validAttempts = inspection.attempts.filter(attempt => Number.isSafeInteger(attempt.round) && attempt.round > 0);
-  const malformedRoundCount = inspection.attempts.length - validAttempts.length;
   const proof = inspection.verifiedCompletion;
   const verified = inspection.verifiedPass === true && inspection.status.state === 'passed' && inspection.status.stale === false
     && proof != null && typeof inspection.sessionId === 'string' && inspection.sessionId.length > 0
@@ -278,7 +282,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     && proof.round === inspection.status.round
     && Number.isFinite(inspection.status.target) && inspection.status.target >= 1 && inspection.status.target <= 10
     && Number.isFinite(proof.lowest) && proof.lowest >= 0 && proof.lowest <= 10 && proof.lowest === inspection.status.lowest
-    && proof.lowest >= inspection.status.target && malformedRoundCount === 0 && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
+    && proof.lowest >= inspection.status.target && malformedAttemptCount === 0 && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
   // A historical user exception is not authorization for a newer revision.
   // Native legacy and Channel acceptances may omit the direct-task record;
   // when supplied, a contradictory record must not support current acceptance.
@@ -595,10 +599,12 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       }).join('') + '</ul></section>'
     : '';
   const hidden = validAttempts.length - shown.length;
-  const malformedRoundsHtml = malformedRoundCount > 0
-    ? '<p role="status">' + escape(String(malformedRoundCount)) +
-      ' malformed native reviewer attempt(s) omitted: invalid round identifier.</p>'
-    : '';
+  const malformedAttemptsHtml = malformedAttemptCount === null
+    ? '<p role="alert">Native reviewer attempt list is malformed; native pass is not verified.</p>'
+    : malformedAttemptCount > 0
+      ? '<p role="status">' + escape(String(malformedAttemptCount)) +
+        ' malformed native reviewer attempt(s) omitted: invalid round, reviewer identity or source.</p>'
+      : '';
   const logInputs = Array.isArray(inspection.localLogObservations) ? inspection.localLogObservations : null;
   const logSeats = [
     ...validAttempts.map(attempt => ({ attempt, location: 'Root',
@@ -762,7 +768,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     ': ' + escape(inspection.status.state) + ' · Revision ' + escape(String(inspection.teamRevision)) +
     '</p>' + exceptionHtml + acceptanceWarning + criteriaHtml + observedCriteriaHtml +
     passWarning + conflictWarning + pendingPhaseWarning + completion + sourceBreakdown + strategyHtml + usageHtml + composedHtml + localUsageHtml + groupHtml + allGroupsHtml + (hidden ? '<p>' + hidden + ' older attempts are not shown.</p>' : '') +
-    (attempts || '<p>No valid-round reviewer attempts are available.</p>') + malformedRoundsHtml + childScopeWarning + childHtml + findingScopeWarning + findingTriageHtml + findingsHtml + historicalHtml + '</div>';
+    (attempts || '<p>No valid-round reviewer attempts are available.</p>') + malformedAttemptsHtml + childScopeWarning + childHtml + findingScopeWarning + findingTriageHtml + findingsHtml + historicalHtml + '</div>';
 }
 
 /** Native lookup on demand; closing and reopening always retrieves fresh evidence. */

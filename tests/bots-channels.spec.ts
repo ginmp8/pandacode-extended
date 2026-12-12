@@ -303,7 +303,24 @@ test.describe('shared bot channels', () => {
   }
 
   async function releaseBootQueue(page: Page, release: () => void): Promise<void> {
+    // The host's release resolves the exposed binding, not the browser's
+    // awaited queue read. Arm the acknowledgement before releasing it so the
+    // existing readiness budget measures restoration after browser ingress.
+    const acknowledged = page.waitForEvent('console', {
+      timeout: 5_000,
+      predicate: message => {
+        const value = message.text();
+        const prefix = '[channel-stage] ';
+        if (!value.startsWith(prefix)) return false;
+        try {
+          const event = JSON.parse(value.slice(prefix.length));
+          return event?.stage === 'boot-gate-released' && event.command === 'queue_list'
+            && event.scoped === false && event.gateInstalled === true;
+        } catch { return false; }
+      },
+    });
     release();
+    await acknowledged;
     // Positive completion barrier: assertions cannot pass simply because the
     // delayed default openThread has not run yet.
     await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');

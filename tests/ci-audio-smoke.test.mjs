@@ -9,7 +9,8 @@ test('release-profile audio smoke reaches all upstream platforms with required m
   assert.ok(platforms, 'Rust platform matrix must be present');
   assert.match(platforms, /if: runner\.os == 'macOS' \|\| matrix\.target == 'windows-x86_64' \|\| matrix\.target == 'linux-aarch64'/);
   assert.match(platforms, /PANDACODE_REQUIRE_REAL_MIC: \$\{\{ runner\.os != 'Windows' && '1' \|\| '' \}\}/);
-  assert.match(platforms, /timeout-minutes: 75/, 'Upstream cold macOS release smoke allowance must remain');
+  assert.match(platforms, /timeout-minutes: \$\{\{ matrix\.target == 'darwin-aarch64' && 150 \|\| 120 \}\}/, 'ARM64 job must leave time for Clippy and the release smoke');
+  assert.match(platforms, /timeout-minutes: \$\{\{ matrix\.target == 'darwin-aarch64' && 120 \|\| 75 \}\}/, 'Only the Apple silicon release smoke gets the longer cold-build budget');
   assert.match(platforms, /name: Release startup smoke tests \(Windows arm64\)/);
 });
 

@@ -385,7 +385,7 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 150 || 120 }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
@@ -547,8 +547,8 @@ jobs:
       # the smoke lists devices, opens the default if one exists, and passes without one.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Upstream release smoke now allows 75 minutes for cold Intel builds.
-        timeout-minutes: 75
+        # Apple silicon cold builds can exceed 75 minutes; preserve the shipped profile and identity gate.
+        timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 120 || 75 }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
@@ -557,7 +557,7 @@ jobs:
         # The exact filter can select zero tests. Require one passing release-audio smoke test.
         # Bash propagates cargo failures through tee with -eo pipefail.
         run: |
-          # Keep both phases inside the existing 75-minute step budget. On Apple silicon,
+          # Keep both phases inside the bounded platform step budget. On Apple silicon,
           # Cargo's runner verifies that the launched test is the exact compile-only artifact.
           if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then
             echo "release audio: compile-only phase started at $(date -u)"

@@ -818,6 +818,47 @@ mod tests {
         }
     }
 
+    // Exercise the real ACP producer and worker gate rather than the parser's source spelling.
+    #[test]
+    fn permission_titles_match_worker_always_ask_gate() {
+        for &name in crate::cloud::deploy::ALWAYS_ASK {
+            for (tool, expected) in [
+                (name.to_owned(), Some(name)),
+                (format!("{name}_extra"), None),
+                (format!("x{name}"), None),
+            ] {
+                for title in [
+                    format!("pandacode_architect__{tool}"),
+                    format!(r#"pandacode_architect__{tool}: {{"input":"a:b"}}"#),
+                ] {
+                    assert_eq!(host_tool(&title), Some(tool.as_str()));
+                    let mut p = Protocol::new(super::super::tests::config("cline"));
+                    p.remote_id = "s".into();
+                    p.mcp_tool_names.insert(name.into());
+                    let step = p.receive(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "s",
+                            "toolCall": {"toolCallId": "c", "title": title.as_str(), "kind": "other"},
+                            "options": [
+                                {"optionId": "y", "kind": "allow_once"},
+                                {"optionId": "n", "kind": "reject_once"}
+                            ]
+                        }
+                    })).unwrap();
+                    assert!(step.write.is_empty(), "{title} must wait for approval");
+                    let mut approvals = step.events.iter().filter(|event| event.kind == "approval");
+                    let event = approvals.next().expect("Cline must emit an approval");
+                    assert!(approvals.next().is_none(), "{title}: duplicate approval");
+                    assert_eq!(event.text, title);
+                    assert_eq!(crate::worker_approvals::always_ask_tool(event), expected, "{title}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn registered_self_scoped_tools_skip_the_prompt_and_others_keep_it() {
         let permission = |title: &str| json!({"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":title,"kind":"other"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});

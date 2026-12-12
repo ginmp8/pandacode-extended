@@ -19,10 +19,20 @@ fn configuration(mode: &str, inherited: Option<&str>) -> String {
     inline["permission"] = policy.clone();
     // Kilo merges legacy modes into agents after loading inline configuration.
     for section in ["agent", "mode"] {
-        if !inline[section].is_object() { inline[section] = json!({}); }
+        if !inline[section].is_object() {
+            inline[section] = json!({});
+        }
         for agent in ["code", "plan"] {
-            if !inline[section][agent].is_object() { inline[section][agent] = json!({}); }
-            inline[section][agent]["permission"] = policy.clone();
+            if !inline[section][agent].is_object() {
+                inline[section][agent] = json!({});
+            }
+        }
+        if let Some(entries) = inline[section].as_object_mut() {
+            for (_, entry) in entries.iter_mut() {
+                if entry.is_object() {
+                    entry["permission"] = policy.clone();
+                }
+            }
         }
     }
     inline.to_string()
@@ -160,6 +170,47 @@ mod tests {
         let inline: Value = serde_json::from_str(inline.to_str().unwrap()).unwrap();
         assert_eq!(inline["model"], "custom/model");
         assert_eq!(inline["permission"]["*"], "ask");
+    }
+
+    #[test]
+    fn configuration_overwrites_permissions_for_all_builtin_and_custom_agents_and_modes() {
+        let inherited = json!({
+            "model": "custom/model",
+            "permission": {"*": "allow"},
+            "agent": {
+                "code": {"permission": {"bash": "allow"}, "temperature": 0.1},
+                "plan": {"permission": "allow"},
+                "ask": {"permission": {"*": "allow"}, "temperature": 0.4},
+                "debug": {"permission": {"bash": "allow", "edit": "allow"}},
+                "orchestrator": {"permission": "allow"},
+                "custom_agent": {"permission": {"*": "allow"}, "model": "kilo/custom"}
+            },
+            "mode": {
+                "ask": {"permission": {"*": "allow"}, "temperature": 0.5},
+                "debug": {"permission": "allow"},
+                "orchestrator": {"permission": {"bash": "allow"}},
+                "custom_agent": {"permission": {"*": "allow"}}
+            }
+        })
+        .to_string();
+
+        for mode in ["plan", "ask", "auto", "full"] {
+            let config: Value = serde_json::from_str(&configuration(mode, Some(&inherited))).unwrap();
+            let policy = json!({"*": if mode == "full" { "allow" } else { "ask" }});
+            assert_eq!(config["permission"], policy, "{mode} top-level");
+            for section in ["agent", "mode"] {
+                for entry in ["code", "plan", "ask", "debug", "orchestrator", "custom_agent"] {
+                    assert_eq!(
+                        config[section][entry]["permission"], policy,
+                        "{mode} {section}.{entry} must receive PandaCode's permission policy"
+                    );
+                }
+            }
+            assert_eq!(config["agent"]["code"]["temperature"], 0.1);
+            assert_eq!(config["agent"]["ask"]["temperature"], 0.4);
+            assert_eq!(config["agent"]["custom_agent"]["model"], "kilo/custom");
+            assert_eq!(config["mode"]["ask"]["temperature"], 0.5);
+        }
     }
 
     #[test]

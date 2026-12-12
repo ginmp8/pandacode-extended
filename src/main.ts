@@ -44,6 +44,7 @@ import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManua
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
+import { createTeamReadFence } from './team-read-fence';
 import { installedCatalog, setTeamRecency } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
@@ -253,6 +254,7 @@ let inspectorChosen = true;
 type ThreadPanel = { workspace: string; open: boolean; tab: typeof state.inspectorTab; folders: string[]; file: string; kind: typeof state.selectedKind; staged: boolean; context?: FileLinkContext; browserUrl: string };
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
+const teamReadFence = createTeamReadFence(teams);
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
 let architectSetupCleanup: (() => void) | undefined;
@@ -279,6 +281,7 @@ async function ensureArchitectView(): Promise<ArchitectView> {
 function onArchitect(team: TeamEvent): void {
   if (deletedSessions.has(team.sessionId)) return;
   if ('removed' in team) {
+    teamReadFence.invalidate(team.sessionId);
     teams.set(team.sessionId, null);
     if (team.sessionId === state.sessionId) {
       // A removed task cannot retain a displayed, previously verified Council pass.
@@ -296,6 +299,7 @@ function onArchitect(team: TeamEvent): void {
   // Asking is announced once, by the composer's live region, so it gets no toast as well.
   if (team.sessionId === state.sessionId && team.error && team.error !== current?.error && team.councilStatus?.state !== 'asking' && !/^Team (paused|stopped)\./.test(team.error) && !LEAD_RETRY.test(team.error)) notify(councilNotice(team) ?? team.error);
   const wasActive = teamActive(current);
+  teamReadFence.invalidate(team.sessionId);
   teams.set(team.sessionId, team);
   // The direct-chat results inspector shares the Channel inspector's native
   // invalidation contract. Revision-only changes can invalidate earlier proof
@@ -327,12 +331,15 @@ function scheduleTeamRender(composer: boolean): void {
   });
 }
 async function loadTeam(id: string): Promise<TeamSnapshot | null> {
-  const known = teams.has(id), before = teams.get(id);
-  // A task on another computer shows the team its host runs; older hosts have none to show.
-  const loaded = state.sessions.find(task => task.id === id)?.remoteDevice ? await call<TeamSnapshot | null>('remote_team', { sessionId: id }).catch(() => null) : await call<TeamSnapshot | null>('architect_get', { sessionId: id });
+  const finish = teamReadFence.begin(id);
+  let loaded: TeamSnapshot | null, currentRead: boolean;
+  try {
+    // A task on another computer shows the team its host runs; older hosts have none to show.
+    loaded = state.sessions.find(task => task.id === id)?.remoteDevice ? await call<TeamSnapshot | null>('remote_team', { sessionId: id }).catch(() => null) : await call<TeamSnapshot | null>('architect_get', { sessionId: id });
+  } finally { currentRead = finish(); }
   if (deletedSessions.has(id)) return null;
-  // An update or a removal that arrived during the fetch is newer than this snapshot.
-  if (teams.has(id) !== known || teams.get(id) !== before) return teams.get(id) ?? null;
+  // An event during the fetch is newer, even if the cache returned to null.
+  if (!currentRead) return teams.get(id) ?? null;
   teams.set(id, loaded);
   if (teams.size > 64) { const old = [...teams].find(([key, value]) => key !== state.sessionId && !teamActive(value)); if (old) teams.delete(old[0]); }
   if (loaded) await ensureArchitectView();

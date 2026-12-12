@@ -232,6 +232,40 @@ test('Council inspector omits malformed native round data without interpreting i
   await expect(inspector).toContainText('Native pass not verified');
 });
 
+test('a malformed root attempt cannot retain the verified native completion badge', async ({ page }) => {
+  await page.goto('/?council');
+  const result = await page.evaluate(async () => {
+    const { councilInspectionHtml } = await import('/src/council-inspector.ts');
+    const attempt = {
+      workerId: 'qa', name: 'QA', lens: 'Quality', round: 1,
+      reviewerSource: 'direct_bot', status: 'completed', score: 9.1,
+      abandoned: false, provider: 'codex', model: 'default', attempt: 1,
+      createdAt: 1000, startedAt: 1001, lastUpdatedAt: 1002, usageProvenance: 'unknown',
+    };
+    const base = {
+      sessionId: 'session-1', mode: 'm2', strategy: 'parallel', cycleStartedAt: 1000, teamRevision: 2,
+      status: { state: 'passed', round: 1, lowest: 9.1, target: 9, stale: false },
+      verifiedPass: true, verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 2, round: 1, lowest: 9.1 },
+      criteria: [], attempts: [attempt, { ...attempt, workerId: 'security', name: 'Security', lens: 'Security' }],
+    };
+    const render = (attempts: unknown[]) => {
+      const container = document.createElement('div');
+      container.innerHTML = councilInspectionHtml({ ...base, attempts } as any);
+      return {
+        verified: container.textContent?.includes('Verified native pass'),
+        completed: Boolean(container.querySelector('.council-verified-completion')),
+        omitted: container.textContent?.includes('1 malformed native reviewer attempt(s) omitted'),
+        unverified: container.textContent?.includes('Native pass not verified'),
+      };
+    };
+    return { clean: render(base.attempts), malformed: render([...base.attempts, { ...attempt, workerId: 'bad', round: '1' }]) };
+  });
+  expect(result).toEqual({
+    clean: { verified: true, completed: true, omitted: false, unverified: false },
+    malformed: { verified: false, completed: false, omitted: true, unverified: true },
+  });
+});
+
 test('direct Council inspector invalidates an open approved result when a native team event starts another round', async ({ page }) => {
   const approved = {
     sessionId: 'session-1', cycleStartedAt: 1000, teamRevision: 7,

@@ -265,6 +265,10 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       ? evidence.escalationReceipt == null || (inspection.forceEscalation === true && evidence.receipt == null)
       : evidence.receipt == null;
   });
+  // Native Rust serializes rounds as integers. Treat malformed/foreign projections
+  // as untrusted data before using round labels to construct HTML attributes.
+  const validAttempts = inspection.attempts.filter(attempt => Number.isSafeInteger(attempt.round) && attempt.round > 0);
+  const malformedRoundCount = inspection.attempts.length - validAttempts.length;
   const proof = inspection.verifiedCompletion;
   const verified = inspection.verifiedPass === true && inspection.status.state === 'passed' && inspection.status.stale === false
     && proof != null && typeof inspection.sessionId === 'string' && inspection.sessionId.length > 0
@@ -274,7 +278,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     && proof.round === inspection.status.round
     && Number.isFinite(inspection.status.target) && inspection.status.target >= 1 && inspection.status.target <= 10
     && Number.isFinite(proof.lowest) && proof.lowest >= 0 && proof.lowest <= 10 && proof.lowest === inspection.status.lowest
-    && proof.lowest >= inspection.status.target && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
+    && proof.lowest >= inspection.status.target && malformedRoundCount === 0 && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
   // A historical user exception is not authorization for a newer revision.
   // Native legacy and Channel acceptances may omit the direct-task record;
   // when supplied, a contradictory record must not support current acceptance.
@@ -319,10 +323,6 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // A reserved child is neither a native leaf attempt nor a passing parent
   // seat. Display root reviewer activity separately from the task-owned
   // child reservations, including when M4 has no root reviewer attempts.
-  // Native Rust serializes rounds as integers. Treat malformed/foreign projections
-  // as untrusted data before using round labels to construct HTML attributes.
-  const validAttempts = inspection.attempts.filter(attempt => Number.isSafeInteger(attempt.round) && attempt.round > 0);
-  const malformedRoundCount = inspection.attempts.length - validAttempts.length;
   const sourceBreakdown = nativeMode
     ? '<p class="council-native-mode">Native mode: ' + escape(nativeMode) +
       ' · Observed root reviewer attempts (not a passing quorum): ' +

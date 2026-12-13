@@ -259,7 +259,7 @@ fn tool_catalog() -> Vec<Value> {
         ("get_task_status", "Read a task's canonical status and native approval/input state", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_results", "Read redacted saved assistant results from an owned task or its worker; follow nextCursor across messages and within long messages, no tool or user transcript; oversized messages are explicitly withheld", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":40},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
-        ("get_task_executions", "List durable native execution records for an owned task; distinguish prepared configuration, provider handoff, native acknowledgement and provider-reported settings", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
+        ("get_task_executions", "Page durable native execution records, or refresh one known run_id without a cursor, for an owned task; distinguish prepared configuration, provider handoff, native acknowledgement and provider-reported settings", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"run_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_events", "Page ordered redacted native lifecycle progress for an owned task and its workers; no raw transcript, bounded per-run history and explicit omissions", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_workspace", "Read a bounded current Git status page from the owned task's registered native checkout; no arbitrary filesystem paths", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":8}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_tests", "Page bounded native Codex test command receipts for an owned task and optional worker; report structured exits and before/after checkout digests, never raw command output or CI claims", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":20},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
@@ -421,6 +421,14 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn execution_refresh_accepts_only_a_bounded_run_id() {
+        assert!(validate_arguments("get_task_executions",&json!({"task_id":"task","run_id":"run"})).is_ok());
+        assert!(validate_arguments("get_task_executions",&json!({"task_id":"task","cursor":"4"})).is_ok());
+        assert!(validate_arguments("get_task_executions",&json!({"task_id":"task","run_id":""})).is_err());
+        assert!(validate_arguments("get_task_executions",&json!({"task_id":"task","run_id":"r".repeat(129)})).is_err());
+    }
 
     #[tokio::test]
     async fn blank_task_prompts_never_reach_the_executor() {

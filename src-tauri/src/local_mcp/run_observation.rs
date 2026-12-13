@@ -197,6 +197,13 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     use serde_json::{json,Value};
     let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id required.")?;
     super::task_observation::owned_project(db,client,task_id)?;
+    let run_id = args["run_id"].as_str();
+    if run_id.is_some_and(|id| id.is_empty() || id.len() > 128) {
+        return Err("invalid_arguments: invalid run ID.".into());
+    }
+    if run_id.is_some() && args.get("cursor").is_some() {
+        return Err("invalid_arguments: choose run_id for a refresh or cursor for a page.".into());
+    }
     let after = match args["cursor"].as_str() {
         Some(value) => value.parse::<i64>().ok().filter(|value| *value>=0).ok_or("invalid_cursor: invalid execution cursor.")?,
         None => 0,
@@ -207,8 +214,10 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
         saver_context_bytes,saver_context_present,prepared_at,dispatched_at,native_session_at,native_turn_at,
         reported_model,reported_effort,reported_sandbox,reported_approval,finished_at,outcome,
         handoff_provider,handoff_model,handoff_effort,handoff_mode,handoff_saver_present,handoff_recorded_at
-        FROM local_mcp_runs LEFT JOIN local_mcp_run_handoff USING(run_id) WHERE task_id=?1 AND id>?2 ORDER BY id LIMIT ?3").map_err(|e|e.to_string())?;
-    let rows = stmt.query_map(params![task_id,after,limit as i64+1], |r| {
+        FROM local_mcp_runs LEFT JOIN local_mcp_run_handoff USING(run_id)
+        WHERE task_id=?1 AND id>?2 AND (?4 IS NULL OR local_mcp_runs.run_id=?4)
+        ORDER BY id LIMIT ?3").map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![task_id,after,limit as i64+1,run_id], |r| {
         let id = r.get::<_,i64>(0)?;
         let handoff_at=r.get::<_,Option<i64>>(26)?;
         let handoff=if handoff_at.is_some() {json!({"provider":r.get::<_,Option<String>>(21)?,"model":r.get::<_,Option<String>>(22)?,
@@ -318,6 +327,19 @@ mod tests {
         assert_eq!(page(&store.db,&client,&args).unwrap()["items"][0]["outcome"],"interrupted");
         let terminal: i64=store.db.query_row("SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id='run' AND kind='recovered_interrupted'",[],|row|row.get(0)).unwrap();
         assert_eq!(terminal,1);
+
+        prepare(&store,&config,"later",43).unwrap();
+        let exact = json!({"task_id":task.id,"run_id":"later"});
+        let refresh = page(&store.db,&client,&exact).unwrap();
+        assert_eq!(refresh["items"].as_array().unwrap().len(),1);
+        assert_eq!(refresh["items"][0]["runId"],"later");
+        assert!(refresh["items"][0]["outcome"].is_null());
+        finish(&store,"later",true,false).unwrap();
+        assert_eq!(page(&store.db,&client,&exact).unwrap()["items"][0]["outcome"],"completed");
+        assert!(page(&store.db,&other,&exact).is_err());
+        let unknown = page(&store.db,&client,&json!({"task_id":task.id,"run_id":"unknown"})).unwrap();
+        assert_eq!(unknown["items"],json!([]));
+        assert!(page(&store.db,&client,&json!({"task_id":task.id,"run_id":"later","cursor":"1"})).is_err());
     }
 
     #[test]

@@ -271,6 +271,8 @@ pub(super) fn bind_finished(
     let matched: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_assignments a
          JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sa_mandates m ON m.ticket_id=t.id AND m.project_id=t.project_id
+         JOIN sessions original ON original.id=a.session_id AND original.project_id=m.project_id
          WHERE a.id=?1 AND a.ticket_id=?2 AND a.session_id=?3
            AND a.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=a.id) AND a.state='finished'
            AND a.result=t.evidence
@@ -377,6 +379,8 @@ pub(super) fn inspect(store: &Store, ticket: &Ticket) -> Result<Option<CouncilOb
     let assignment: Option<(String, String)> = store.db.query_row(
         "SELECT a.id,a.session_id FROM sa_assignments a
          JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sa_mandates m ON m.ticket_id=t.id AND m.project_id=t.project_id
+         JOIN sessions original ON original.id=a.session_id AND original.project_id=m.project_id
          WHERE t.id=?1 AND a.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=a.id)
            AND a.state='finished' AND a.result=t.evidence
            AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments
@@ -590,6 +594,65 @@ mod tests {
             [&saved.id]).unwrap();
         let revised=superagent::get_ticket(&store,&saved.id).unwrap();
         assert!(!inspect(&store,&revised).unwrap().unwrap().ticket_artifact_bound);
+    }
+
+    #[test]
+    fn council_observation_and_binding_require_the_original_mandated_project() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Council project scope".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit(
+            &mut store, &cfg.id, "Review the original checkout", "project-scope", false,
+        ).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        assert!(superagent::on_run_finished(&store, &session, true, "Exact evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let observed = inspect(&store, &waiting).unwrap().unwrap();
+        assert!(observed.ticket_artifact_bound);
+        let assignment = observed.frozen_assignment_id.unwrap();
+
+        let foreign = store.path.with_extension("foreign-checkout");
+        std::fs::create_dir(&foreign).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('foreign','Foreign',?1)",
+            [foreign.to_str().unwrap()],
+        ).unwrap();
+        store.db.execute("UPDATE sessions SET project_id='foreign' WHERE id=?1", [&session]).unwrap();
+        assert!(super::super::assignment_thread_current(&store, &session, &ticket.id).unwrap());
+        assert!(inspect(&store, &waiting).unwrap().is_none());
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+
+        // Restoring the original project recovers the original observation,
+        // without manufacturing a new review or changing the Ticket revision.
+        store.db.execute("UPDATE sessions SET project_id='project' WHERE id=?1", [&session]).unwrap();
+        let restored = inspect(&store, &waiting).unwrap().unwrap();
+        assert!(restored.ticket_artifact_bound);
+        assert_eq!(restored.frozen_assignment_id.as_deref(), Some(assignment.as_str()));
+        assert!(!restored.native_pass_verified);
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+
+        // Inject a missing pin in this disposable database to exercise the
+        // initial binding boundary independently of the existing-pin CAS.
+        store.db.execute("DELETE FROM sa_council_targets WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        store.db.execute("UPDATE sessions SET project_id='foreign' WHERE id=?1", [&session]).unwrap();
+        bind_finished(&store, &ticket.id, &assignment, &session).unwrap();
+        let pins: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_council_targets WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(pins, 0);
+        assert!(inspect(&store, &waiting).unwrap().is_none());
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
     }
 
     #[test]

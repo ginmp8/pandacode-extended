@@ -1836,6 +1836,132 @@ test('SuperAgent inspector pages verified linked history without duplicate tasks
     command.includes('grant')||command.includes('admit'))).toBe(false);
 });
 
+for (const [older,failedRefresh] of [[false,false],[false,true],[true,true]] as const) {
+  test(`SuperAgent linked activity ${older ? 'continuation' : 'first page'} cannot overwrite a ${failedRefresh ? 'failed' : 'new'} Ticket observation`, async ({page}) => {
+    test.setTimeout(60_000);
+    await page.route('**/__superagent_linked_activity_race__',route=>route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_linked_activity_race__');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');host.id='sa-linked-race';document.body.appendChild(host);
+      const calls:{command:string;args:unknown}[]=[];
+      let revision=1, hold=false, failDirectory=false;
+      let pending:{resolve:()=>void;reject:()=>void}|null=null;
+      const ticket=()=>({id:'ticket',orchestrationId:'team',objective:'Keep linked history current',
+        state:'queued',revision,evidence:null});
+      const rows=Array.from({length:52},(_,index)=>({sourceId:'source',
+        deliveryId:'old-receipt-'+String(52-index).padStart(3,'0'),
+        eventKind:'issues.opened',subjectKey:'issue:42',decision:'observed_permitted',
+        sequence:52-index,policyRevision:1,at:1700000000000}));
+      const fresh={...rows[0],deliveryId:'fresh-receipt',subjectKey:'issue:43'};
+      const read=<T,>(value:T):Promise<T>=>{
+        if(!hold)return Promise.resolve(value);
+        hold=false;
+        return new Promise<T>((resolve,reject)=>{
+          pending={resolve:()=>resolve(value),reject:()=>reject(Error('Obsolete linked activity error'))};
+        });
+      };
+      const mounted=mountSuperagent(host,async(command,args)=>{
+        calls.push({command,args});
+        if(command==='bots_list'){
+          if(failDirectory)throw Error('Native directory unavailable');
+          return [{id:'a',name:'Coordinator',paused:false},{id:'b',name:'Worker',paused:false}] as never;
+        }
+        if(command==='superagent_list')return [{id:'team',name:'Team',coordinatorBotId:'a',
+          workerBotId:'b',enabled:true,policyRevision:1}] as never;
+        if(command==='superagent_tickets')return [ticket()] as never;
+        if(command==='superagent_snapshot')return {ticket:ticket(),
+          mandate:{actor:'local-user',authorizationId:'manual',policyRevision:1,projectId:'fixture',
+            expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+          assignments:[],activity:[],timeline:[]} as never;
+        if(command==='superagent_source_thread_links')return [{sourceId:'source',ticketId:'ticket',
+          repository:'test/fixture',subjectKey:revision===1?'issue:42':'issue:43',createdAt:1700000000000}] as never;
+        if(command==='superagent_source_thread_activity'){
+          if(args?.ticketId!=='ticket'||args?.limit!==50)throw Error('Unexpected linked page request');
+          return await read(revision===1?rows.slice(0,50):[fresh]) as never;
+        }
+        if(command==='superagent_source_thread_activity_page'){
+          const before=args?.before as {at:number;sourceId:string;deliveryId:string};
+          if(args?.ticketId!=='ticket'||args?.limit!==50||before?.deliveryId!=='old-receipt-003'||
+              before?.sourceId!=='source'||before?.at!==1700000000000)throw Error('Unexpected linked cursor');
+          return await read({decisions:rows.slice(50),nextCursor:null}) as never;
+        }
+        throw Error('Unexpected command: '+command);
+      });
+      (window as unknown as {saLinkedRace:unknown}).saLinkedRace={
+        hold:()=>{hold=true;},pending:()=>Boolean(pending),calls:()=>calls,
+        refresh:async(fail:boolean)=>{
+          failDirectory=fail;
+          if(!fail)revision++;
+          try {await mounted.refresh();} finally {failDirectory=false;}
+        },
+        release:(reject:boolean)=>{
+          if(!pending)throw Error('Missing held linked activity request');
+          const request=pending;pending=null;
+          if(reject)request.reject();else request.resolve();
+        },
+      };
+    });
+    const host=page.locator('#sa-linked-race');
+    const region=host.getByRole('region',{name:'Observed linked GitHub activity'});
+    const evidence=host.getByRole('region',{name:'Ticket evidence'});
+    type Control={hold:()=>void;pending:()=>boolean;refresh:(fail:boolean)=>Promise<void>;
+      release:(reject:boolean)=>void;calls:()=>{command:string;args:unknown}[]};
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    await host.getByRole('button',{name:'View evidence'}).click();
+    await expect(evidence.getByText('queued / 1',{exact:true})).toBeVisible();
+    if(older){
+      await region.getByRole('button',{name:'Load linked source decisions'}).click();
+      await expect(region.locator('ol li')).toHaveCount(50);
+      await expect(region).toContainText('old-receipt-052');
+    }
+    await page.evaluate(()=>(window as unknown as {saLinkedRace:Control}).saLinkedRace.hold());
+    await region.getByRole('button',{name:older?'Load older linked activity':'Load linked source decisions'}).click();
+    await expect.poll(()=>page.evaluate(()=>(window as unknown as {saLinkedRace:Control}).saLinkedRace.pending())).toBe(true);
+    const refresh=(fail:boolean)=>page.evaluate(value=>
+      (window as unknown as {saLinkedRace:Control}).saLinkedRace.refresh(value),fail);
+    try {
+      await refresh(failedRefresh);
+      await expect(host).toHaveAttribute('aria-busy','true');
+      if(failedRefresh){
+        await expect(host.getByRole('alert')).toContainText('Native directory unavailable');
+        await expect(evidence).toHaveCount(0);
+      }else{
+        await expect(evidence.getByText('queued / 2',{exact:true})).toBeVisible();
+        await expect(region).not.toContainText('old-receipt-');
+        await expect(region.getByRole('button',{name:'Load linked source decisions'})).toBeDisabled();
+      }
+    }finally{
+      await page.evaluate(reject=>(window as unknown as {saLinkedRace:Control}).saLinkedRace.release(reject),failedRefresh);
+    }
+    await expect(host).toHaveAttribute('aria-busy','false');
+    if(failedRefresh){
+      await expect(host.getByRole('alert')).toContainText('Native directory unavailable');
+      await expect(evidence).toHaveCount(0);
+      await refresh(false);
+    }else{
+      await expect(region).not.toContainText('old-receipt-');
+      await expect(region.locator('ol li')).toHaveCount(0);
+      await expect(region.getByRole('button',{name:'Load older linked activity'})).toHaveCount(0);
+    }
+    await expect(evidence.getByText('ticket',{exact:true})).toBeVisible();
+    await expect(evidence.getByText('queued / 2',{exact:true})).toBeVisible();
+    await expect(host.getByRole('alert')).toHaveCount(0);
+    await region.getByRole('button',{name:'Load linked source decisions'}).click();
+    await expect(region).toContainText('fresh-receipt');
+    await expect(region).not.toContainText('old-receipt-');
+    await expect(region.locator('ol li')).toHaveCount(1);
+    await expect(region.getByRole('button',{name:'Load older linked activity'})).toHaveCount(0);
+    const calls=await page.evaluate(()=>(window as unknown as {saLinkedRace:Control}).saLinkedRace.calls());
+    expect(calls.filter(item=>item.command==='superagent_source_thread_activity')).toHaveLength(2);
+    expect(calls.filter(item=>item.command==='superagent_source_thread_activity_page')).toHaveLength(older?1:0);
+    expect(calls.every(item=>['bots_list','superagent_list','superagent_tickets','superagent_snapshot',
+      'superagent_source_thread_links','superagent_source_thread_activity','superagent_source_thread_activity_page'].includes(item.command))).toBe(true);
+  });
+}
+
 test('Bots Orchestrations is a persistent main workspace with native-backed Teams and Runs', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
@@ -5465,6 +5591,123 @@ test('desktop native Ticket activity pages are keyset-bound, filterable and neve
   expect(calls.some(item=>/submit|dispatch|accept|stop|grant|reserve/.test(item.command))).toBe(false);
 });
 
+for (const rejectOldPage of [false, true]) {
+  test('native audit pagination reanchors when the latest Ticket activity window moves: '+(rejectOldPage?'late failure':'late success'), async ({page}) => {
+    test.setTimeout(45_000);
+    await page.goto('/?bots=sample');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div'); host.id='sa-audit-window'; document.body.appendChild(host);
+      let newest=55, revision=2, holdNext=false, release:((fail:boolean)=>void)|null=null;
+      const calls:string[]=[];
+      const cursors:number[]=[];
+      const ticket=()=>({id:'ticket',orchestrationId:'team',objective:'Audit window',
+        state:'running',revision,evidence:null});
+      const rows=(top:number,count:number)=>Array.from({length:count},(_,i)=>({
+        id:top-i,kind:'native',detail:'audit-'+(top-i),at:1800000000000+top-i,
+      }));
+      const mounted=mountSuperagent(host, async (command,args) => {
+        calls.push(command);
+        if(command==='bots_list')return [{id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false}] as never;
+        if(command==='superagent_list')return [{id:'team',name:'History Team',
+          coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:1}] as never;
+        if(command==='superagent_tickets')return [ticket()] as never;
+        if(command==='superagent_source_thread_links')return [] as never;
+        if(command==='superagent_snapshot')return {
+          ticket:ticket(),mandate:{actor:'operator',authorizationId:'manual',policyRevision:1,
+            projectId:'project',expiresAt:1800000000000,revoked:false,
+            allowedTools:[],allowedSideEffects:false},assignments:[],activity:rows(newest,50),
+          finalizationGate:'not_pending',unresolvedExternalEffects:0,
+        } as never;
+        if(command==='superagent_activity_page') {
+          if(args?.ticketId!=='ticket'||args?.limit!==50)throw Error('Unexpected audit page identity');
+          const before=Number(args?.beforeId);
+          cursors.push(before);
+          const items=rows(before-1,Math.min(before-1,50));
+          const hasMore=before-1>50;
+          if(holdNext) {
+            holdNext=false;
+            await new Promise<void>((resolve,reject)=>{release=fail=>{release=null; if(fail)reject(Error('Retired audit page failed'));else resolve();};});
+            release=null;
+          }
+          return {ticketId:'ticket',items,hasMore,nextCursor:hasMore?items[items.length-1].id:null} as never;
+        }
+        throw Error('Unexpected native command: '+command);
+      });
+      (window as unknown as {saAuditWindow:unknown}).saAuditWindow={
+        append:()=>{newest+=2;revision++;},
+        refresh:mounted.refresh,
+        hold:()=>{holdNext=true;},
+        held:()=>release!==null,
+        release:(fail:boolean)=>release?.(fail),
+        results:()=>({calls,cursors}),
+      };
+    });
+    type Controls={append:()=>void;refresh:()=>Promise<void>;hold:()=>void;held:()=>boolean;
+      release:(fail:boolean)=>void;results:()=>{calls:string[];cursors:number[]}};
+    const host=page.locator('#sa-audit-window');
+    const audit=host.locator('.sa-audit-list li');
+    const older=host.getByRole('button',{name:'Load older native events'});
+    const refresh=host.locator('[data-sa-refresh]');
+    const visibleIds=()=>audit.evaluateAll(items=>items.map(item=>Number(/audit-(\d+)/.exec(item.textContent??'')?.[1])));
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    await host.getByRole('button',{name:'View evidence'}).click();
+    await expect(audit).toHaveCount(50);
+    await older.click();
+    await expect(audit).toHaveCount(55);
+    await expect(older).toHaveCount(0);
+    await refresh.click();
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(audit).toHaveCount(55);
+    await expect(older).toHaveCount(0);
+    await page.evaluate(()=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.append());
+    await refresh.click();
+    await expect(audit).toHaveCount(50);
+    await expect(audit.first()).toContainText('audit-57');
+    await older.click();
+    await expect(audit).toHaveCount(57);
+    expect(await visibleIds()).toEqual(Array.from({length:57},(_,i)=>57-i));
+    await expect(older).toHaveCount(0);
+
+    // A pending historical read must not attach to a newer snapshot of the same Ticket.
+    await page.evaluate(()=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.append());
+    await refresh.click();
+    await expect(audit).toHaveCount(50);
+    await expect(audit.first()).toContainText('audit-59');
+    await page.evaluate(()=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.hold());
+    await older.click();
+    try {
+      await expect.poll(()=>page.evaluate(()=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.held())).toBe(true);
+      await page.evaluate(async ()=>{
+        const control=(window as unknown as {saAuditWindow:Controls}).saAuditWindow;
+        control.append(); await control.refresh();
+      });
+      // The old page is still held: show only the refreshed observation,
+      // with all native actions disabled until that read settles.
+      await expect(host).toHaveAttribute('aria-busy','true');
+      await expect(audit).toHaveCount(50);
+      await expect(audit.first()).toContainText('audit-61');
+      await expect(older).toBeDisabled();
+      await expect(host.getByRole('alert')).toHaveCount(0);
+    } finally {
+      await page.evaluate(fail=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.release(fail),rejectOldPage);
+    }
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(audit).toHaveCount(50);
+    await expect(audit.first()).toContainText('audit-61');
+    await expect(host.getByRole('alert')).toHaveCount(0);
+    await older.click();
+    await expect(audit).toHaveCount(61);
+    expect(await visibleIds()).toEqual(Array.from({length:61},(_,i)=>61-i));
+    await expect(older).toHaveCount(0);
+    const result=await page.evaluate(()=>(window as unknown as {saAuditWindow:Controls}).saAuditWindow.results());
+    expect(result.cursors).toEqual([6,8,10,12]);
+    expect(result.calls.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_snapshot','superagent_source_thread_links','superagent_activity_page'].includes(command))).toBe(true);
+  });
+}
+
 
 test('Demand inspector preserves native admitted Team identity across revisions without exposing paths', async ({page}) => {
   await page.goto('/?bots=sample');
@@ -6872,3 +7115,119 @@ test('failed native Ticket refresh retires evidence and human decisions until ex
     (window as unknown as {saTicketRefresh:{calls:()=>string[]}}).saTicketRefresh.calls());
   expect(calls.some(command=>/superagent_(accept|reject|stop|dispatch|retry)/.test(command))).toBe(false);
 });
+
+for (const scenario of ['late-success', 'late-failure', 'failed-refresh'] as const) {
+  test('superseded Ticket inspector cannot restore old native evidence: '+scenario, async ({page}) => {
+    await page.route('**/__superagent_ticket_race_fixture__', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_ticket_race_fixture__');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div'); host.id='sa-ticket-race-test'; document.body.appendChild(host);
+      const calls:string[]=[];
+      let revision=3, failure='', holdNext=false;
+      let release:((rejectOld:boolean)=>void)|null=null;
+      const ticket=()=>({id:'race-ticket',orchestrationId:'race-team',objective:'Inspect native evidence',
+        state:'waiting_approval',revision,evidence:'Native evidence '+revision});
+      const mounted=mountSuperagent(host,async (command,args)=>{
+        calls.push(command);
+        if(command===failure) throw Error('Native refresh unavailable: '+command);
+        if(command==='bots_list') return [{id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false}] as never;
+        if(command==='superagent_list') return [{id:'race-team',name:'Race Team',
+          coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:1}] as never;
+        if(command==='superagent_tickets') return [ticket()] as never;
+        if(command==='superagent_source_thread_links') {
+          if(args?.ticketId!=='race-ticket') throw Error('Wrong source thread identity');
+          return [{ticketId:'race-ticket',sourceId:'source',repository:'example/repo',
+            subjectKey:'issue:'+revision}] as never;
+        }
+        if(command==='superagent_snapshot') {
+          if(args?.ticketId!=='race-ticket') throw Error('Wrong Ticket identity');
+          const audit={id:revision,kind:'revision_observed',detail:'Race evidence at revision '+revision,
+            at:1800000000000+revision};
+          const snapshot={ticket:ticket(),mandate:{actor:'operator',authorizationId:'manual',policyRevision:1,
+            projectId:'fixture',expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+            assignments:[],activity:[audit],timeline:[{at:audit.at,key:'audit:'+audit.id,
+              label:audit.kind,detail:audit.detail,assignmentId:null}]};
+          if(holdNext) {
+            holdNext=false;
+            await new Promise<void>((resolve,reject)=>{
+              release=rejectOld=>{release=null; if(rejectOld) reject(Error('Superseded inspector unavailable')); else resolve();};
+            });
+          }
+          return snapshot as never;
+        }
+        throw Error('Unexpected command: '+command);
+      });
+      (window as unknown as {saTicketRace:unknown}).saTicketRace={
+        hold:()=>{holdNext=true;}, held:()=>release!==null,
+        release:(rejectOld:boolean)=>release?.(rejectOld),
+        refresh:async (command:string)=>{
+          revision++; failure=command;
+          try {await mounted.refresh();} finally {failure='';}
+        }, calls:()=>calls,
+      };
+    });
+    type Controls={hold:()=>void;held:()=>boolean;release:(rejectOld:boolean)=>void;
+      refresh:(command:string)=>Promise<void>;calls:()=>string[]};
+    const host=page.locator('#sa-ticket-race-test');
+    const evidence=host.getByRole('region',{name:'Ticket evidence'});
+    const accept=host.locator('[data-sa-accept="race-ticket"]');
+    const reject=host.locator('[data-sa-reject="race-ticket"]');
+    const confirm=host.getByRole('alertdialog',{name:'Confirm orchestration action'});
+    const refresh=(command:string)=>page.evaluate(value=>
+      (window as unknown as {saTicketRace:Controls}).saTicketRace.refresh(value),command);
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    await expect(host.getByRole('button',{name:'View evidence'})).toBeVisible();
+    await page.evaluate(()=>(window as unknown as {saTicketRace:Controls}).saTicketRace.hold());
+    await host.getByRole('button',{name:'View evidence'}).click();
+    try {
+      await expect.poll(()=>page.evaluate(()=>(window as unknown as {saTicketRace:Controls}).saTicketRace.held())).toBe(true);
+      await refresh(scenario==='failed-refresh'?'superagent_source_thread_links':'');
+      await expect(host).toHaveAttribute('aria-busy','true');
+      await expect(confirm).toHaveCount(0);
+      if(scenario==='failed-refresh') {
+        await expect(host.getByRole('alert')).toContainText('Native refresh unavailable: superagent_source_thread_links');
+        await expect(evidence).toHaveCount(0);
+        await expect(accept).toHaveCount(0);
+        await expect(reject).toHaveCount(0);
+        await expect(host.locator('[data-sa-stop="race-ticket"]')).toHaveCount(0);
+      } else {
+        await expect(evidence.getByText('race-ticket',{exact:true})).toBeVisible();
+        await expect(evidence.getByText('waiting_approval / 4',{exact:true})).toBeVisible();
+        await expect(accept).toBeDisabled();
+      }
+    } finally {
+      await page.evaluate(rejectOld=>(window as unknown as {saTicketRace:Controls}).saTicketRace.release(rejectOld),scenario==='late-failure');
+    }
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(confirm).toHaveCount(0);
+    const expectRevision=async (revision:number)=>{
+      await expect(evidence.getByText('race-ticket',{exact:true})).toBeVisible();
+      await expect(evidence.getByText('waiting_approval / '+revision,{exact:true})).toBeVisible();
+      await expect(evidence.getByRole('region',{name:'Task timeline'})).toContainText('Race evidence at revision '+revision);
+      await expect(evidence.getByRole('region',{name:'Task timeline'})).not.toContainText('Race evidence at revision 3');
+      await expect(evidence).toContainText('example/repo / issue:'+revision);
+      await expect(evidence).not.toContainText('example/repo / issue:3');
+    };
+    if(scenario==='failed-refresh') {
+      await expect(host.getByRole('alert')).toContainText('Native refresh unavailable: superagent_source_thread_links');
+      await expect(accept).toHaveCount(0);
+      await expect(reject).toHaveCount(0);
+      await expect(host.locator('[data-sa-stop="race-ticket"]')).toHaveCount(0);
+      await expect(evidence).toHaveCount(0);
+      await refresh('');
+      await expectRevision(5);
+    } else {
+      await expect(host.getByRole('alert')).toHaveCount(0);
+      await expectRevision(4);
+    }
+    await expect(accept).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+    const calls=await page.evaluate(()=>(window as unknown as {saTicketRace:Controls}).saTicketRace.calls());
+    expect(calls.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_snapshot','superagent_source_thread_links'].includes(command))).toBe(true);
+  });
+}

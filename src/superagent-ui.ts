@@ -379,6 +379,7 @@ let demandArchived = false;
   let activityMode: 'all' | 'compact' | 'json' = 'all';
   let activityFilter = '';
   let olderActivity: Activity[] = [], olderActivityTicketId = '', olderActivityHasMore = true;
+  let olderActivityAnchorId: number | undefined;
   let ticketDetails: TicketDetails | null = null;
   let recoveryInspection: RecoveryInspection | null = null;
   let demandUsage: DemandUsage | null = null;
@@ -423,6 +424,16 @@ let demandArchived = false;
   let sourceIntegrity: SourceIntegrity | null = null;
   let linkedDecisions: SourceDecision[] = [], linkedDecisionsLoaded = false;
   let linkedDecisionsHasMore = false;
+  // A native linked receipt belongs to the Ticket/link observation that
+  // initiated the read, not merely to its persistent Ticket ID.
+  const linkedActivityObservation = () => {
+    const detail = ticketDetails, ticketId = inspectedTicket, teamId = selected;
+    const generation = nativeSnapshotGeneration, links = threadLinks;
+    if (!detail || detail.ticket.id !== ticketId || detail.ticket.orchestrationId !== teamId) return null;
+    return { ticketId, current: () => nativeSnapshotGeneration === generation &&
+      ticketDetails === detail && threadLinks === links &&
+      inspectedTicket === ticketId && selected === teamId };
+  };
   const linkedCheckSource = (link: ThreadLink): EventSource | undefined =>
     sourcesLoaded && link.ticketId === inspectedTicket && /^pull:[1-9][0-9]{0,11}$/.test(link.subjectKey)
       ? sources.find(source => source.id === link.sourceId &&
@@ -2218,10 +2229,12 @@ let demandArchived = false;
     }
     effectReceipts = page.receipts; effectReceiptsLoaded = true; effectPage = page;
   }
+  class SupersededTicketObservation extends Error {}
   async function refreshTicketDetails(preloaded?: {snapshot:TicketDetails; links:ThreadLink[]}): Promise<void> {
     demandUsage = null;
     attemptUsage = null;
     const id = inspectedTicket;
+    const generation = nativeSnapshotGeneration;
     if (!id || !tickets.some(ticket => ticket.id === id)) {
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       inspectedAssignmentId = ''; return;
@@ -2230,18 +2243,35 @@ let demandArchived = false;
     // revision change refreshes the snapshot before a later human decision.
     effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
     runGraph = null; runGraphLoaded = false;
-    const [snapshot, links] = preloaded ? [preloaded.snapshot, preloaded.links] as const : await Promise.all([
-      call<TicketDetails>('superagent_snapshot', { ticketId:id, limit:50 }),
-      call<ThreadLink[]>('superagent_source_thread_links', { ticketId:id }),
-    ]);
+    let snapshot: TicketDetails, links: ThreadLink[];
+    try {
+      [snapshot, links] = preloaded ? [preloaded.snapshot, preloaded.links] : await Promise.all([
+        call<TicketDetails>('superagent_snapshot', { ticketId:id, limit:50 }),
+        call<ThreadLink[]>('superagent_source_thread_links', { ticketId:id }),
+      ]);
+    } catch (cause) {
+      if (generation !== nativeSnapshotGeneration) {
+        throw new SupersededTicketObservation('Native Ticket observation superseded by refresh.');
+      }
+      throw cause;
+    }
+    // Reopening the workspace can refresh its native state while an inspector
+    // read is pending. Neither stale evidence nor its error owns that refresh.
+    if (generation !== nativeSnapshotGeneration) {
+      throw new SupersededTicketObservation('Native Ticket observation superseded by refresh.');
+    }
     if (inspectedTicket === id) {
       if (snapshot.ticket.id !== id || snapshot.ticket.orchestrationId !== selected) {
         ticketDetails = null; threadLinks = []; inspectedAssignmentId = '';
         throw new Error('Native Ticket identity or Team changed; reload before acting.');
       }
-      if (olderActivityTicketId !== id) {
+      // Older pages are contiguous only with the latest page's original tail.
+      // A moving native window otherwise skips events between the two pages.
+      const anchorId = snapshot.activity[snapshot.activity.length - 1]?.id;
+      if (olderActivityTicketId !== id || olderActivityAnchorId !== anchorId) {
         olderActivity = []; olderActivityHasMore = true; olderActivityTicketId = id;
       }
+      olderActivityAnchorId = anchorId;
       ticketDetails = snapshot;
       if (!snapshot.assignments.some(item => item.id === inspectedAssignmentId)) {
         inspectedAssignmentId = '';
@@ -2397,9 +2427,9 @@ let demandArchived = false;
     reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
     globalRejection = null; globalAcceptance = null;
     demandPreflight = null;
-    // Keep updated controls hidden until the mutating operation has settled.
-    // Exposing them mid-reload would allow silently discarded submissions.
-    if (!busy) render();
+    // Mutating work keeps its existing paint deferral. A held read-only Ticket
+    // observation must not keep retired evidence or confirmation in the DOM.
+    if (!busy || observingTicket) render();
     try {
       const [known, configs] = await Promise.all([call<Bot[]>('bots_list'), call<Config[]>('superagent_list')]);
       bots = known; presets = configs;
@@ -2470,11 +2500,12 @@ let demandArchived = false;
       sourceIntegrity = null;
       error = cause instanceof Error ? cause.message : String(cause);
     }
-    finally { loading = false; if (!busy) render(); }
+    finally { loading = false; if (!busy || observingTicket) render(); }
   }
-  async function work(action: () => Promise<void>, freezeTeamDraft = false): Promise<void> {
+  let observingTicket = false;
+  async function work(action: () => Promise<void>, freezeTeamDraft = false, observational = false): Promise<void> {
     if (busy) return;
-    busy = true; creatingTeam = freezeTeamDraft; error = ''; feedback = '';
+    busy = true; creatingTeam = freezeTeamDraft; observingTicket = observational && !freezeTeamDraft; error = ''; feedback = '';
     host.setAttribute('aria-busy', 'true');
     // A native create owns the submitted draft until its ACK and identity
     // checks finish. Other operations (e.g. portable preview) still permit
@@ -2482,8 +2513,14 @@ let demandArchived = false;
     host.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
       creatingTeam ? 'button, input, select, textarea' : 'button',
     ).forEach(control => { control.disabled = true; });
-    try { await action(); } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
-    finally { busy = false; creatingTeam = false; render(); }
+    try { await action(); } catch (cause) {
+      // A superseded read must abort the caller's continuation without
+      // replacing a newer refresh's evidence or error with a stale result.
+      if (!(cause instanceof SupersededTicketObservation)) {
+        error = cause instanceof Error ? cause.message : String(cause);
+      }
+    }
+    finally { busy = false; creatingTeam = false; observingTicket = false; render(); }
   }
   function ask(message: string, action: () => Promise<void>, returnFocus?: () => HTMLElement | null): void {
     confirm = { message, action, returnFocus }; render();
@@ -2929,9 +2966,16 @@ let demandArchived = false;
       const beforeId = Math.min(...known.map(entry => entry.id));
       if (!Number.isSafeInteger(beforeId) || beforeId <= 0) return;
       void work(async () => {
-        const page = await call<ActivityPage>('superagent_activity_page',
-          {ticketId:id,beforeId,limit:50});
-        if (inspectedTicket !== id || ticketDetails?.ticket.id !== id) return;
+        let page: ActivityPage;
+        try {
+          page = await call<ActivityPage>('superagent_activity_page',
+            {ticketId:id,beforeId,limit:50});
+        } catch (cause) {
+          // A retired page cannot replace a newer Ticket refresh's error.
+          if (inspectedTicket !== id || ticketDetails !== details) return;
+          throw cause;
+        }
+        if (inspectedTicket !== id || ticketDetails !== details) return;
         if (page.ticketId !== id || !Array.isArray(page.items) || page.items.length > 50 ||
             page.items.some((entry, index) =>
               !Number.isSafeInteger(entry.id) || entry.id <= 0 ||
@@ -2946,7 +2990,7 @@ let demandArchived = false;
           ...page.items.filter(entry => !seen.has(entry.id))];
         olderActivityTicketId = id;
         olderActivityHasMore = page.hasMore;
-      });
+      }, false, true);
       return;
     }
     if (target.dataset.saActivityMode) {
@@ -3087,24 +3131,26 @@ let demandArchived = false;
       return;
     }
     if (target.hasAttribute('data-sa-load-linked-activity')) {
-      const ticketId = inspectedTicket;
-      if (ticketId && ticketDetails) void work(async () => {
+      const observation = linkedActivityObservation();
+      if (observation) void work(async () => {
         const receipts = await call<SourceDecision[]>('superagent_source_thread_activity',
-          {ticketId, limit:50});
+          {ticketId:observation.ticketId, limit:50}).catch(cause => {
+            if (observation.current()) throw cause;
+            return null;
+          });
+        if (!observation.current()) return;
         if (!Array.isArray(receipts) || receipts.length > 50) {
           throw new Error('Invalid native linked source receipt page.');
         }
-        if (inspectedTicket === ticketId) {
-          linkedDecisions = receipts; linkedDecisionsLoaded = true;
-          linkedDecisionsHasMore = receipts.length === 50;
-        }
-      });
+        linkedDecisions = receipts; linkedDecisionsLoaded = true;
+        linkedDecisionsHasMore = receipts.length === 50;
+      }, false, true);
       return;
     }
     if (target.hasAttribute('data-sa-load-older-linked-activity')) {
-      const ticketId = inspectedTicket;
+      const observation = linkedActivityObservation();
       const last = linkedDecisions[linkedDecisions.length - 1];
-      if (!ticketId || busy || !linkedDecisionsLoaded || !linkedDecisionsHasMore || !last) return;
+      if (!observation || busy || !linkedDecisionsLoaded || !linkedDecisionsHasMore || !last) return;
       const validKey = (key:string) => /^[A-Za-z0-9_-]{1,128}$/.test(key);
       if (!Number.isSafeInteger(last.at) || last.at <= 0 ||
           !validKey(last.sourceId) || !validKey(last.deliveryId)) {
@@ -3117,8 +3163,12 @@ let demandArchived = false;
           at:last.at, sourceId:last.sourceId, deliveryId:last.deliveryId,
         };
         const page = await call<LinkedActivityPage>('superagent_source_thread_activity_page', {
-          ticketId, limit:50, before,
+          ticketId:observation.ticketId, limit:50, before,
+        }).catch(cause => {
+          if (observation.current()) throw cause;
+          return null;
         });
+        if (!observation.current()) return;
         const older = (a:SourceDecision, b:SourceDecision) =>
           b.at < a.at || (b.at === a.at && (b.sourceId < a.sourceId ||
             (b.sourceId === a.sourceId && b.deliveryId < a.deliveryId)));
@@ -3138,11 +3188,9 @@ let demandArchived = false;
             continuation.deliveryId !== end.deliveryId)) {
           throw new Error('Native linked activity continuation is inconsistent.');
         }
-        if (inspectedTicket === ticketId) {
-          linkedDecisions = [...linkedDecisions,...page.decisions];
-          linkedDecisionsHasMore = Boolean(continuation);
-        }
-      });
+        linkedDecisions = [...linkedDecisions,...page.decisions];
+        linkedDecisionsHasMore = Boolean(continuation);
+      }, false, true);
       return;
     }
     if (target.hasAttribute('data-sa-global-accept-cancel')) {
@@ -4242,7 +4290,7 @@ let demandArchived = false;
         render();
       } else {
         inspectedTicket = id; ticketDetails = null; inspectedAssignmentId = '';
-        void work(refreshTicketDetails);
+        void work(refreshTicketDetails, false, true);
       }
       return;
     }

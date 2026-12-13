@@ -4146,6 +4146,7 @@ test(loseAcknowledgement
     const seen:string[] = [];
     let quarantined = false;
     let repeatBoundary = !loseAcknowledgement;
+    let omitInitialTerminal = !loseAcknowledgement;
     let quarantineArgs: unknown = null;
     mountSuperagent(host, async (command,args) => {
       seen.push(command);
@@ -4180,9 +4181,11 @@ test(loseAcknowledgement
             query.beforeCreatedAt !== recent.createdAt || !query.unresolvedOnly)) throw Error('Wrong native cursor');
         const repeatedBoundary = Boolean(query.beforeKey && repeatBoundary);
         if (repeatedBoundary) repeatBoundary = false;
+        const omitted = Boolean(query.unresolvedOnly && !query.beforeKey && omitInitialTerminal);
+        if (omitted) omitInitialTerminal = false;
         return {ticketId:'ticket',ticketRevision:7,
-          receipts:query.unresolvedOnly ? (query.beforeKey ? (repeatedBoundary ? [recent] : [older]) : [recent]) : [recent,older],
-          nextCursor:query.unresolvedOnly && !query.beforeKey ?
+          receipts:omitted ? [] : query.unresolvedOnly ? (query.beforeKey ? (repeatedBoundary ? [recent] : [older]) : [recent]) : [recent,older],
+          nextCursor:query.unresolvedOnly && !query.beforeKey && !omitted ?
             {createdAt:recent.createdAt,effectKey:recent.effectKey} : null,
           filter:query.unresolvedOnly?'unresolved':'all',totalUnresolved:2,
           pendingTotal:quarantined?0:1,uncertainTotal:quarantined?2:1,
@@ -4245,6 +4248,18 @@ test(loseAcknowledgement
       ticketId:'ticket',expectedRevision:7,effectKey:'github:comment:43',payloadSha256:'a'.repeat(64),
     });
   await region.getByRole('button',{name:'Inspect unresolved receipts'}).click();
+  if (!loseAcknowledgement) {
+    // The first page claims two unresolved effects but omits both and ends pagination.
+    await expect(host).toContainText('Native effect receipt page coverage is inconsistent');
+    await expect(region).toContainText('Receipts not loaded.');
+    await expect(region).not.toContainText('github:comment:43');
+    await expect(region).not.toContainText('github:issue:42');
+    await expect(region.locator('[data-sa-quarantine-effect]')).toHaveCount(0);
+    const afterOmission=await page.evaluate(() =>
+      (window as unknown as {saEffectCalls:()=>string[]}).saEffectCalls());
+    expect(afterOmission.filter(value=>value==='superagent_quarantine_pending_effect')).toHaveLength(1);
+    await region.getByRole('button',{name:'Inspect unresolved receipts'}).click();
+  }
   await expect(region).toContainText('2 unresolved');
   await expect(region).toContainText('github:comment:43');
   await expect(region).not.toContainText('github:issue:42');

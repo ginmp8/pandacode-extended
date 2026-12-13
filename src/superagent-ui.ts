@@ -2186,6 +2186,15 @@ let demandArchived = false;
         (page.pendingTotal > 0 && !page.requiresLiveHostVerification)) {
       throw new Error('Native effect receipt counts or recovery requirements are inconsistent; inspect again.');
     }
+    // Counters and rows come from the same native SQLite read snapshot.
+    // An initial terminal page contains every receipt for the selected filter.
+    // Later pages legitimately omit receipts preceding their cursor.
+    if (!cursor && ((page.nextCursor === null &&
+          (pending !== page.pendingTotal || uncertain !== page.uncertainTotal)) ||
+        (unresolvedOnly && page.nextCursor !== null &&
+          page.receipts.length >= page.totalUnresolved))) {
+      throw new Error('Native effect receipt page coverage is inconsistent; inspect again.');
+    }
     const last = page.receipts[page.receipts.length - 1];
     if (page.nextCursor !== null && (!last || page.nextCursor.createdAt !== last.createdAt ||
         page.nextCursor.effectKey !== last.effectKey ||

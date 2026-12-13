@@ -1601,6 +1601,101 @@ test('failed native refresh retires GitHub source decisions and health until rei
   await expect(health).toHaveCount(0);
 });
 
+test('native source observations reject foreign identities and retire failed direct reads', async ({page}) => {
+  await page.route('**/__superagent_source_scope_fixture__', route => route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_source_scope_fixture__');
+  await page.evaluate(async () => {
+    const {mountSuperagent} = await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');
+    host.id='sa-source-scope-test'; document.body.appendChild(host);
+    const calls:string[]=[];
+    let fault='foreign-list';
+    const source={id:'source-a',orchestrationId:'team-a',repository:'local/repo',
+      actorFilter:'bot',eventKind:'issues.opened',mode:'observe',policyRevision:2,lastSequence:20};
+    const foreign={...source,id:'source-b',orchestrationId:'team-b',repository:'foreign/repo'};
+    const receipt={sourceId:source.id,deliveryId:'historical-delivery',eventKind:source.eventKind,
+      subjectKey:'issue:42',sequence:10,decision:'observed_permitted',policyRevision:1,
+      at:1794444000000,linkedTicketId:'historical-ticket'};
+    const integrity={sourceId:source.id,repository:source.repository,mode:source.mode,policyRevision:2,
+      cursorKind:'github_event_identity_high_watermark',lastSequence:20,receiptCount:1,
+      permittedReceiptCount:1,maxReceiptSequence:20,cursorConsistent:true,receiptCapacityReached:false,
+      backgroundSelected:true,nextAction:'none',observationalOnly:true};
+    const mounted=mountSuperagent(host,async command=>{
+      calls.push(command);
+      if(command==='bots_list') return [{id:'router',name:'Router',paused:false},
+        {id:'worker',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list') return [{id:'team-a',name:'Local Team',
+        coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:2}] as never;
+      if(command==='superagent_tickets') return [] as never;
+      if(command==='superagent_source_list') return (fault==='foreign-list'?[source,foreign]:
+        fault==='duplicate-list'?[source,source]:[source]) as never;
+      if(command==='superagent_source_decisions') {
+        if(fault==='decision-error') throw new Error('Native decision read unavailable');
+        return (fault==='foreign-decision'?[receipt,{...receipt,sourceId:foreign.id,
+          deliveryId:'foreign-delivery',subjectKey:'issue:99'}]:[receipt]) as never;
+      }
+      if(command==='superagent_source_integrity') {
+        if(fault==='health-error') throw new Error('Native health read unavailable');
+        return (fault==='foreign-health'?{...integrity,sourceId:foreign.id,
+          repository:foreign.repository}:integrity) as never;
+      }
+      throw new Error('Unexpected native command: '+command);
+    });
+    (window as unknown as {saSourceScope:{fault:(value:string)=>void;refresh:()=>Promise<void>;calls:()=>string[]}})
+      .saSourceScope={fault:value=>{fault=value;},refresh:()=>mounted.refresh(),calls:()=>calls};
+  });
+  const host=page.locator('#sa-source-scope-test');
+  const decision=host.getByRole('region',{name:'Source decisions'});
+  const health=host.getByRole('region',{name:'Source integrity'});
+  const load=host.getByRole('button',{name:'Load sources'});
+  const read=host.getByRole('button',{name:'View decisions'});
+  const inspect=host.getByRole('button',{name:'Inspect source health'});
+  const setFault=(value:string)=>page.evaluate(v=>
+    (window as unknown as {saSourceScope:{fault:(value:string)=>void}}).saSourceScope.fault(v),value);
+  const refresh=()=>page.evaluate(()=>
+    (window as unknown as {saSourceScope:{refresh:()=>Promise<void>}}).saSourceScope.refresh());
+  await host.getByRole('button',{name:'Sources',exact:true}).click();
+  for(const fault of ['foreign-list','duplicate-list']) {
+    await setFault(fault); await load.click();
+    await expect(host.getByRole('alert')).toContainText('Native source list identity');
+    await expect(host.locator('.sa-source-list')).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Poll authenticated GitHub'})).toHaveCount(0);
+    await expect(host).not.toContainText('foreign/repo');
+  }
+  await setFault(''); await load.click(); await read.click();
+  await expect(decision).toContainText('historical-delivery');
+  await expect(host.getByRole('button',{name:'Open linked Demand historical-ticket'})).toBeVisible();
+  for(const fault of ['foreign-decision','decision-error']) {
+    await setFault(fault); await read.click();
+    await expect(host.getByRole('alert')).toContainText(fault==='foreign-decision'?
+      'Native source decision identity':'Native decision read unavailable');
+    await expect(decision).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Open linked Demand historical-ticket'})).toHaveCount(0);
+    await expect(host).not.toContainText('foreign-delivery');
+    await setFault(''); await read.click(); await expect(decision).toContainText('historical-delivery');
+  }
+  for(const fault of ['foreign-health','health-error']) {
+    await inspect.click(); await expect(health).toBeVisible();
+    await setFault(fault); await inspect.click();
+    await expect(host.getByRole('alert')).toContainText(fault==='foreign-health'?
+      'Native source integrity identity':'Native health read unavailable');
+    await expect(health).toHaveCount(0); await expect(decision).toHaveCount(0);
+    await expect(host).not.toContainText('foreign/repo');
+    await setFault(''); await read.click(); await expect(decision).toContainText('historical-delivery');
+  }
+  await setFault('foreign-decision'); await refresh();
+  await expect(host.getByRole('alert')).toContainText('Native source decision identity');
+  await expect(decision).toHaveCount(0); await expect(health).toHaveCount(0);
+  await expect(host.locator('.sa-source-list')).toHaveCount(0);
+  await setFault(''); await load.click(); await read.click();
+  await expect(decision).toContainText('historical-delivery');
+  const calls=await page.evaluate(()=>
+    (window as unknown as {saSourceScope:{calls:()=>string[]}}).saSourceScope.calls());
+  expect(calls.some(command=>/submit|dispatch|grant|accept|reserve|source_set_mode|source_poll/.test(command))).toBe(false);
+});
+
 test('SuperAgent preset draft survives an asynchronous native list reload', async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {

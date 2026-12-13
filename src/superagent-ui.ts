@@ -287,6 +287,24 @@ interface SourceIntegrity {
   observationalOnly: boolean;
 }
 
+// Native source observations are scoped to one Team or source. Historical
+// policy revisions remain readable; a foreign or duplicate identity does not.
+function verifySourceList(rows: EventSource[], teamId: string): EventSource[] {
+  if (!Array.isArray(rows) || rows.some(row => !row || row.orchestrationId !== teamId ||
+      typeof row.id !== 'string' || !row.id) || new Set(rows.map(row => row.id)).size !== rows.length) {
+    throw new Error('Native source list identity does not match the selected Team. Refresh before acting.');
+  }
+  return rows;
+}
+function verifySourceDecisions(rows: SourceDecision[], sourceId: string): SourceDecision[] {
+  if (!Array.isArray(rows) || rows.some(row => !row || row.sourceId !== sourceId ||
+      typeof row.deliveryId !== 'string' || !row.deliveryId) ||
+      new Set(rows.map(row => row.deliveryId)).size !== rows.length) {
+    throw new Error('Native source decision identity does not match the selected source. Refresh before acting.');
+  }
+  return rows;
+}
+
 type NativeAssignmentChatRoute = {
   teamId: string; ticketId: string; assignmentId: string; botId: string; sessionId: string;
 };
@@ -2472,12 +2490,13 @@ let demandArchived = false;
       // Any native refresh invalidates this non-authoritative, time-bound scan.
       effectiveTeam = null; clearMemberActivity();
       if (reloadSourceTeam && selected === reloadSourceTeam) {
-        const refreshedSources = await call<EventSource[]>('superagent_source_list',
-          {orchestrationId:reloadSourceTeam});
+        const refreshedSources = verifySourceList(await call<EventSource[]>('superagent_source_list',
+          {orchestrationId:reloadSourceTeam}),reloadSourceTeam);
         const refreshedDecisionId = refreshedSources.some(item => item.id === reloadDecisionSource)
           ? reloadDecisionSource : '';
-        const refreshedDecisions = refreshedDecisionId ? await call<SourceDecision[]>('superagent_source_decisions',
-          {sourceId:refreshedDecisionId,limit:50}) : [];
+        const refreshedDecisions = refreshedDecisionId ? verifySourceDecisions(
+          await call<SourceDecision[]>('superagent_source_decisions',
+            {sourceId:refreshedDecisionId,limit:50}),refreshedDecisionId) : [];
         if (selected === reloadSourceTeam) {
           sources = refreshedSources; decisionSourceId = refreshedDecisionId;
           decisions = refreshedDecisions; sourcesLoaded = true;
@@ -3901,9 +3920,17 @@ let demandArchived = false;
       return;
     }
     if (target.hasAttribute('data-sa-load-sources')) {
-      if (selected) void work(async () => {
-        sources = await call<EventSource[]>('superagent_source_list',{orchestrationId:selected});
-        sourcesLoaded = true;
+      const teamId = selected, generation = nativeSnapshotGeneration;
+      if (teamId) void work(async () => {
+        const currentRead = () => generation === nativeSnapshotGeneration && selected === teamId;
+        try {
+          const loaded = await call<EventSource[]>('superagent_source_list',{orchestrationId:teamId});
+          if (!currentRead()) return;
+          sources = verifySourceList(loaded,teamId);
+          sourcesLoaded = true;
+        } catch (cause) {
+          if (currentRead()) throw cause;
+        }
       });
       return;
     }
@@ -4001,9 +4028,31 @@ let demandArchived = false;
     }
     if (target.dataset.saSourceHealth) {
       const sourceId = target.dataset.saSourceHealth;
-      if (sources.some(item => item.id === sourceId)) void work(async () => {
-        const diagnosis = await call<SourceIntegrity>('superagent_source_integrity', {sourceId});
-        if (sources.some(item => item.id === sourceId)) sourceIntegrity = diagnosis;
+      const source = sources.find(item => item.id === sourceId && item.orchestrationId === selected);
+      const generation = nativeSnapshotGeneration;
+      if (source) void work(async () => {
+        const currentRead = () => generation === nativeSnapshotGeneration &&
+          selected === source.orchestrationId && sources.includes(source);
+        sourceIntegrity = null;
+        // A different health context cannot replace the quarantine evidence
+        // used by the currently displayed source's Demand staging controls.
+        if (decisionSourceId && decisionSourceId !== sourceId) {
+          decisionSourceId = ''; decisions = [];
+        }
+        try {
+          const diagnosis = await call<SourceIntegrity>('superagent_source_integrity', {sourceId});
+          if (!currentRead()) return;
+          if (!diagnosis || diagnosis.sourceId !== sourceId || diagnosis.repository !== source.repository ||
+              diagnosis.mode !== source.mode || diagnosis.policyRevision !== source.policyRevision ||
+              diagnosis.observationalOnly !== true) {
+            throw new Error('Native source integrity identity does not match the selected source policy. Refresh before acting.');
+          }
+          sourceIntegrity = diagnosis;
+        } catch (cause) {
+          if (!currentRead()) return;
+          if (decisionSourceId === sourceId) { decisionSourceId = ''; decisions = []; }
+          throw cause;
+        }
       });
       return;
     }
@@ -4026,7 +4075,7 @@ let demandArchived = false;
               row.linkedTicketId === ticketId)) {
           throw new Error('Native source link changed; refresh source decisions before opening the Demand.');
         }
-        return rows;
+        return verifySourceDecisions(rows,source.id);
       };
       void work(async () => {
         // A decision directory row is context, not authority. Recheck the
@@ -4052,14 +4101,24 @@ let demandArchived = false;
     }
     if (target.dataset.saSourceDecisions) {
       const id = target.dataset.saSourceDecisions;
-      if (sources.some(item => item.id === id)) void work(async () => {
-        const loaded = await call<SourceDecision[]>('superagent_source_decisions',
-          {sourceId:id,limit:50});
-        decisionSourceId = id; decisions = loaded;
-        const team = current();
-        if (team && (team.workerCount ?? 0) > 1 && team.reviewerCount === 0 &&
-            sources.some(src => src.id === id && src.mode === 'observe' && isDemandIntakeKind(src.eventKind))) {
-          await loadVerifiedRoster(team);
+      const source = sources.find(item => item.id === id && item.orchestrationId === selected);
+      const generation = nativeSnapshotGeneration;
+      if (source) void work(async () => {
+        const currentRead = () => generation === nativeSnapshotGeneration &&
+          selected === source.orchestrationId && sources.includes(source);
+        decisionSourceId = ''; decisions = [];
+        try {
+          const loaded = await call<SourceDecision[]>('superagent_source_decisions',
+            {sourceId:id,limit:50});
+          if (!currentRead()) return;
+          decisions = verifySourceDecisions(loaded,id); decisionSourceId = id;
+          const team = current();
+          if (team && (team.workerCount ?? 0) > 1 && team.reviewerCount === 0 &&
+              source.mode === 'observe' && isDemandIntakeKind(source.eventKind)) {
+            await loadVerifiedRoster(team);
+          }
+        } catch (cause) {
+          if (currentRead()) throw cause;
         }
       });
       return;

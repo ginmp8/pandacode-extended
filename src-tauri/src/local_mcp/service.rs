@@ -917,7 +917,10 @@ impl DesktopExecutor {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|error| error.to_string())?;
             let task = receipts::task_for_client(&store, client.id(), &task_id, "submitTurn")?;
-            match receipts::claim(&store, client.id(), "submit_turn", &key, &hash)? {
+            // Preparation below is read-only. Keep the claim uncommitted until it succeeds, so a
+            // local lookup error cannot leave an ambiguous receipt for a turn we never dispatched.
+            let transaction = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+            match receipts::claim_in(&transaction, client.id(), "submit_turn", &key, &hash)? {
                 receipts::ReceiptClaim::Replay(result) => {
                     if result.get("_mcpTerminalError").is_some() {
                         return Err("submit_failed: submit_turn could not start the task; retrying this key will not launch another run.".into());
@@ -938,10 +941,11 @@ impl DesktopExecutor {
                 || crate::send_target(&store, &task_id)? == crate::SendTarget::Mirror
                 || crate::cloud_agents::transport::is_cloud(&task_id)
             {
-                receipts::abandon(&store, client.id(), "submit_turn", &key, &hash)?;
                 return Err("task_not_pending: submit_turn requires a settled, non-archived local task; use its existing native Team controls if work remains active.".into());
             }
-            (task.project_id, super::turn_claim::latest_turn(&store.db, &task_id)?)
+            let previous_turn_id = super::turn_claim::latest_turn(&transaction, &task_id)?;
+            transaction.commit().map_err(|error| error.to_string())?;
+            (task.project_id, previous_turn_id)
         };
         let saver_context = match request_ui(&self.app, "token_saver.context", &task_id, None).await {
             Ok(value) => value.as_str().filter(|context| context.len() <= 16 * 1024 && context.starts_with("\n\nResponse style (PandaCode token saver")).map(str::to_owned).ok_or_else(||

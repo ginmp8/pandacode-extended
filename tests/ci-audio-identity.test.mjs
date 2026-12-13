@@ -114,3 +114,31 @@ fi
   assert.notEqual(run('macOS', 'ARM64', {MUTATE: '1'}).status, 0);
   assert.equal(existsSync(f.marker), false, 'changed executable must not run');
 });
+
+test('identity accepts the rlib test executable emitted for the desktop library', t => {
+  const f = fixture(t);
+  const rlib = {...artifact(f.executable), target: {name: 'pandacode_lib', kind: ['rlib'], crate_types: ['rlib']}};
+  const recorded = f.record([rlib]);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.equal(node('verify', f.receipt, f.executable).status, 0);
+});
+
+test('identity rejects unrelated rlib targets and mixed lib/rlib ambiguity', t => {
+  const f = fixture(t);
+  const rlib = {...artifact(f.executable), target: {name: 'pandacode_lib', kind: ['rlib'], crate_types: ['rlib']}};
+  for (const rows of [
+    [{...rlib, target: {...rlib.target, name: 'other_lib'}}],
+    [{...rlib, target: {...rlib.target, kind: ['bin']}}],
+    [{...rlib, profile: {test: false}}],
+    [{...rlib, executable: null}],
+  ]) {
+    const result = f.record(rows);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /expected exactly one library test executable.*found 0/);
+    assert.equal(existsSync(f.receipt), false);
+  }
+  const ambiguous = f.record([artifact(f.executable), rlib]);
+  assert.notEqual(ambiguous.status, 0);
+  assert.match(ambiguous.stderr, /expected exactly one library test executable.*found 2/);
+  assert.equal(existsSync(f.receipt), false);
+});

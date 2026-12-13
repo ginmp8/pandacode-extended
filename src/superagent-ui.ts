@@ -149,6 +149,8 @@ interface AssignmentChatLink {
 interface CouncilObservation {
   nativeStatus: string; nativeRound: number; nativeStale: boolean;
   nativePassVerified: boolean; ticketArtifactBound: boolean;
+  frozenAssignmentId?: string; frozenTicketRevision?: number;
+  reviewStartedAfterBinding?: boolean;
 }
 interface AdmittedMemberProfile {
   role: string; position: number; botId: string; projectId: string;
@@ -1250,8 +1252,20 @@ let demandArchived = false;
             '<h5>Native Council (advisory)</h5><p>Native team status: ' +
             safe(ticketDetails.council.nativeStatus) + ' · Round ' +
             safe(ticketDetails.council.nativeRound) +
-            (ticketDetails.council.nativeStale ? ' · stale' : '') +
-            '. Not bound to this ticket artifact; cannot authorize SuperAgent completion.</p></section>'
+            (ticketDetails.council.nativeStale ? ' · stale' : '') + '. ' +
+            (ticketDetails.council.ticketArtifactBound === true &&
+             typeof ticketDetails.council.frozenAssignmentId === 'string' &&
+             ticketDetails.council.frozenAssignmentId.trim() !== '' &&
+             ticketDetails.council.frozenTicketRevision === ticketDetails.ticket.revision
+              ? 'Frozen review target: Assignment ' + safe(ticketDetails.council.frozenAssignmentId) +
+                ', Ticket revision ' + safe(ticketDetails.council.frozenTicketRevision) + '. ' +
+                (ticketDetails.council.reviewStartedAfterBinding === true
+                  ? 'Review start after binding verified (timing only)'
+                  : 'Review start after binding is not verified')
+              : ticketDetails.council.ticketArtifactBound === false
+                ? 'Not bound to this ticket artifact'
+                : 'Binding not verified for this ticket revision') +
+            '; cannot authorize SuperAgent completion.</p></section>'
           : '') +
         '<button type="button" data-sa-close-details>Close evidence</button></section>'
       : '';

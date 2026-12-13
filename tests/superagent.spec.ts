@@ -1176,6 +1176,79 @@ test('native Council observation is advisory and never authorizes task completio
   await expect(host.getByRole('heading',{name:'Native Council (advisory)'})).toBeVisible();
 });
 
+for (const observation of [
+  {name:'current target',frozenTicketRevision:3,reviewStartedAfterBinding:true,
+    expected:'Review start after binding verified (timing only)'},
+  {name:'target without fresh review',frozenTicketRevision:3,reviewStartedAfterBinding:false,
+    expected:'Review start after binding is not verified'},
+  {name:'mismatched revision',frozenTicketRevision:2,reviewStartedAfterBinding:true,
+    expected:'Binding not verified for this ticket revision'},
+]) {
+  test(`native Council ${observation.name} remains advisory`, async ({page}) => {
+    await page.goto('/?bots=sample');
+    await page.evaluate(async ({frozenTicketRevision,reviewStartedAfterBinding}) => {
+      const {mountSuperagent} = await import('/src/superagent-ui.ts');
+      const host = document.createElement('div');
+      host.id = 'sa-council-target-test';
+      document.body.appendChild(host);
+      const calls: string[] = [];
+      (window as unknown as {councilTargetCalls:string[]}).councilTargetCalls = calls;
+      const ticket = {id:'ticket-bound',orchestrationId:'preset',objective:'Review artifact',
+        state:'waiting_review',revision:3,evidence:'worker evidence'};
+      mountSuperagent(host, async command => {
+        calls.push(command);
+        if (command === 'bots_list') return [
+          {id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false},
+        ] as never;
+        if (command === 'superagent_list') return [{
+          id:'preset',name:'Council example',coordinatorBotId:'router',
+          workerBotId:'worker',enabled:true,policyRevision:2
+        }] as never;
+        if (command === 'superagent_tickets') return [ticket] as never;
+        if (command === 'superagent_source_thread_links') return [] as never;
+        if (command === 'superagent_snapshot') return {
+          ticket,
+          mandate:{actor:'local-user',authorizationId:'manual',policyRevision:2,
+            projectId:'fixture',expiresAt:1800000000000,revoked:false,
+            allowedTools:[],allowedSideEffects:false},
+          assignments:[{id:'assignment-7',botId:'worker',sessionId:'worker-session',
+            state:'finished',attempt:1}],activity:[],
+          finalizationGate:'council_required',unresolvedExternalEffects:0,
+          council:{nativeStatus:'passed',nativeRound:1,nativeStale:false,
+            nativePassVerified:true,ticketArtifactBound:true,frozenAssignmentId:'assignment-7',
+            frozenTicketRevision,reviewStartedAfterBinding}
+        } as never;
+        throw new Error('Unexpected readonly Council command: '+command);
+      });
+    }, {frozenTicketRevision:observation.frozenTicketRevision,
+      reviewStartedAfterBinding:observation.reviewStartedAfterBinding});
+    const host = page.locator('#sa-council-target-test');
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    await host.getByRole('button',{name:'View evidence'}).click();
+    const evidence = host.getByRole('region',{name:'Ticket evidence'});
+    await expect(evidence).toContainText('ticket-bound');
+    await expect(evidence).toContainText('waiting_review / 3');
+    await expect(evidence).toContainText('Blocked: native Council task review required');
+    const note = host.getByRole('note',{name:'Native Council observation'});
+    await expect(note).toContainText(observation.expected);
+    if (observation.frozenTicketRevision === 3) {
+      await expect(note).toContainText('Frozen review target: Assignment assignment-7, Ticket revision 3');
+      await expect(note).not.toContainText('Not bound to this ticket artifact');
+    } else {
+      await expect(note).not.toContainText('Frozen review target:');
+      await expect(note).not.toContainText('Review start after binding verified');
+    }
+    await expect(note).toContainText('cannot authorize SuperAgent completion');
+    await expect(host.getByRole('button',{name:'Accept evidence'})).toHaveCount(0);
+    const calls=await page.evaluate(() =>
+      (window as unknown as {councilTargetCalls:string[]}).councilTargetCalls);
+    expect(calls).toContain('superagent_snapshot');
+    expect(calls).not.toContain('superagent_accept');
+    expect(calls).not.toContain('superagent_reject');
+  });
+}
+
 test('SuperAgent examples only fill names and leave all authorization disabled', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');

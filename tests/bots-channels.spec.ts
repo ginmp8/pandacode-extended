@@ -1289,15 +1289,13 @@ test.describe('shared bot channels', () => {
       if (traceS2) page.on('console', message => {
         if (message.text().startsWith('[channel-s2-draft] ')) console.log(message.text());
       });
-      await page.route('**/src/preview.ts*', async route => {
-        const response = await route.fetch();
-        const source = await response.text();
-        const body = source.replace(
-          /if\s*\(\s*command\s*===\s*['"]bots_list['"]\s*\|\|\s*command\.startsWith\(\s*['"]bot_['"]\s*\)\s*\)/,
-          "if (command === 'bot_shared_channel_post') (window.__channelCouncilPosts ??= []).push(structuredClone(args));\n  if (command === 'bots_list' || command.startsWith('bot_'))",
-        );
-        if (body === source) throw new Error('Channel Council preview command interceptor was not installed.');
-        await route.fulfill({ response, body });
+      // Observe the same command ingress through the existing preview fixture.
+      await page.addInitScript(() => {
+        const w = window as Window & { __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
+          __channelCouncilPosts?: Record<string, unknown>[] };
+        const posts: Record<string, unknown>[] = [];
+        w.__channelCouncilPosts = posts;
+        w.__previewChannelPostTrace = args => { posts.push(args); };
       });
       await showBots(page);
       await sidebar(page).getByRole('button', { name: '#launch' }).click();

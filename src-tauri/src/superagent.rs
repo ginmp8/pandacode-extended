@@ -5014,7 +5014,7 @@ fn coordinator_plan_current(
 
 fn assignment_session(store: &Store, task_id: &str) -> Result<Option<String>> {
     store.db.query_row(
-        "SELECT a.session_id FROM sa_assignments a JOIN sa_tickets t ON t.active_assignment_id=a.id
+        "SELECT a.session_id FROM sa_assignments a JOIN sa_tickets t ON t.active_assignment_id=a.id AND t.id=a.ticket_id
          WHERE t.id=?1 AND a.state='running'", [task_id],
         |r| r.get(0),
     ).optional().map_err(|e| e.to_string())
@@ -15555,6 +15555,66 @@ console.log("scoped file verified");
         let reopened = Store::open_read_only(&path).unwrap();
         assert_eq!(get_ticket(&reopened, &ticket.id).unwrap().state, "stopped");
         assert!(mandate(&reopened, &ticket.id).unwrap().revoked);
+    }
+
+    #[test]
+    fn stop_never_targets_another_tickets_assignment_even_with_a_corrupt_pointer() {
+        for cross_team in [false, true] {
+            let mut store = fixture();
+            let live_team = enabled(&store);
+            let target_team_id = if cross_team {
+                let other = create_configuration(&store, NewOrchestration {
+                    name: "Other stop target".into(),
+                    coordinator_bot_id: "router".into(), worker_bot_id: "worker".into(),
+                }).unwrap();
+                store.db.execute(
+                    "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+                    [&other.id],
+                ).unwrap();
+                other.id
+            } else {
+                live_team.id.clone()
+            };
+            let (live, launched) = admit(&mut store, &live_team.id,
+                "Unrelated live demand", "stop-live-control", false).unwrap();
+            assert!(launched);
+            let live_session = assignment_session(&store, &live.id).unwrap().unwrap();
+            let foreign_assignment = live.active_assignment_id.as_deref().unwrap();
+            let (target, launched) = admit(&mut store, &target_team_id,
+                "Blocked stop target", "stop-corrupt-pointer", true).unwrap();
+            assert!(!launched);
+            assert_eq!(target.state, "blocked");
+            // A damaged legacy pointer must not authorize cancelling a provider
+            // belonging to another Ticket, even in the same Team.
+            store.db.execute(
+                "UPDATE sa_tickets SET active_assignment_id=?1 WHERE id=?2",
+                params![foreign_assignment, &target.id],
+            ).unwrap();
+            assert!(stop_with_expected_revision(&store, &target.id,
+                Some(target.revision + 1)).is_err());
+            assert!(!mandate(&store, &target.id).unwrap().revoked);
+            let (stopped, session_to_cancel) = stop_with_expected_revision(
+                &store, &target.id, Some(target.revision),
+            ).unwrap();
+            assert_eq!(stopped.state, "stopped");
+            assert!(stopped.active_assignment_id.is_none());
+            assert_eq!(stopped.revision, target.revision + 1);
+            assert!(mandate(&store, &target.id).unwrap().revoked);
+            assert!(session_to_cancel.is_none(), "Stop must not return the foreign provider session");
+            let still_live = get_ticket(&store, &live.id).unwrap();
+            assert_eq!(still_live.state, "running");
+            assert_eq!(still_live.revision, live.revision);
+            assert_eq!(still_live.active_assignment_id, live.active_assignment_id);
+            assert!(!mandate(&store, &live.id).unwrap().revoked);
+            assert!(headless_cancelled_assignments_with_pause(
+                &store, std::slice::from_ref(&live_session), false,
+            ).unwrap().is_empty());
+            // The legitimate Stop still returns the exact native session.
+            let (_, owned_session) = stop_with_expected_revision(
+                &store, &live.id, Some(live.revision),
+            ).unwrap();
+            assert_eq!(owned_session.as_deref(), Some(live_session.as_str()));
+        }
     }
 
     #[test]

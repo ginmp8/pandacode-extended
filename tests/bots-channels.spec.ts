@@ -293,10 +293,11 @@ test.describe('shared bot channels', () => {
     // Startup can be cold before the queue command even exists. The boot-only
     // fixture owns a bounded setup budget; actual ingress, not a timer or a
     // page-local marker, must acknowledge the held command before navigation.
-    await Promise.all([
-      ingressReady,
-      expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible(),
-    ]);
+    // The sidebar witness describes the held-queue state, not the cold module
+    // import before that state exists. Keep its five-second assertion and the
+    // fixture's twenty-second setup deadline, and require both before release.
+    await ingressReady;
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
     expect(ingress[0]?.sessionId).toBeUndefined();
     await expect(page.locator('html')).not.toHaveAttribute('data-preview-boot-complete', 'true');
     console.log('[channel-stage] ' + JSON.stringify({ stage: 'boot-setup-ready', elapsed: Date.now() - startedAt }));

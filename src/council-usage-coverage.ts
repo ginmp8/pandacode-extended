@@ -48,3 +48,19 @@ export function localLogCoverage(
   return totals.observedAttempts + '/' + totals.admittedAttempts + ' admitted attempts observed · ' + tokens
     + ' · ' + estimate + ' (' + totals.pricedAttempts + '/' + totals.observedAttempts + ' observed reviewers priced)';
 }
+
+/** Native usage has one aggregate per round and reviewer source. Omit all conflicting rows. */
+export function inspectUsageGroups<T extends { round: number; reviewerSource: string; usage: unknown }>(groups: readonly T[], includeChild: boolean): T[] {
+  const identified = groups.filter(group => group != null && Number.isSafeInteger(group.round) && group.round > 0
+    && (group.reviewerSource === 'automatic' || group.reviewerSource === 'direct_bot'
+      || (includeChild && group.reviewerSource === 'nested_child')));
+  const key = (group: T) => JSON.stringify([group.round, group.reviewerSource]);
+  const counts = new Map<string, number>();
+  for (const group of identified) {
+    const id = key(group);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  // Even a malformed duplicate makes the otherwise valid aggregate ambiguous.
+  return identified.filter(group => counts.get(key(group)) === 1
+    && group.usage != null && typeof group.usage === 'object' && !Array.isArray(group.usage));
+}

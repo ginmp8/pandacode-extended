@@ -1095,11 +1095,16 @@ test('native Council inspector rejects malformed usage sources and rounds withou
       { round: malformedRound, reviewerSource: 'automatic', usage },
       { round: 1, reviewerSource: 'nested_child', usage }, // A child is not a root reviewer.
       { round: 1, reviewerSource: 'automatic', usage: null },
+      // Neither a valid-looking aggregate nor its malformed duplicate wins.
+      { round: 2, reviewerSource: 'automatic', usage },
+      { round: 2, reviewerSource: 'automatic', usage: null },
     ],
     composedUsageByRoundSource: [
       { round: 1, reviewerSource: 'nested_child', usage },
       { round: 0, reviewerSource: 'direct_bot', usage },
       { round: 1, reviewerSource: '<img src=x>', usage },
+      { round: 2, reviewerSource: 'nested_child', usage },
+      { round: 2, reviewerSource: 'nested_child', usage: { ...usage, uniqueAttempts: 999 } },
     ],
   };
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
@@ -1110,10 +1115,10 @@ test('native Council inspector rejects malformed usage sources and rounds withou
   const composed = inspector.getByRole('region', { name: 'Root and child usage by round and source' });
   await expect(root.locator('li')).toHaveCount(1);
   await expect(root.locator('li')).toContainText('Round 1 · direct bot · Native attempts 1');
-  await expect(root).toContainText('3 malformed root usage group(s) omitted');
+  await expect(root).toContainText('5 malformed root usage group(s) omitted');
   await expect(composed.locator('li')).toHaveCount(1);
   await expect(composed.locator('li')).toContainText('Round 1 · nested child · Native attempts 1');
-  await expect(composed).toContainText('2 malformed composed usage group(s) omitted');
+  await expect(composed).toContainText('4 malformed composed usage group(s) omitted');
   await expect(inspector).toContainText('Native pass not verified');
   await expect(inspector.locator('img')).toHaveCount(0);
   expect(await page.evaluate(() => Boolean((window as any).__groupInjected))).toBe(false);
@@ -1129,8 +1134,8 @@ test('native Council inspector rejects malformed usage sources and rounds withou
     view.open = true;
   }, inspection);
   const embedded = page.locator('#embedded-group-inspector .council-inspection');
-  await expect(embedded).toContainText('3 malformed root usage group(s) omitted');
-  await expect(embedded).toContainText('2 malformed composed usage group(s) omitted');
+  await expect(embedded).toContainText('5 malformed root usage group(s) omitted');
+  await expect(embedded).toContainText('4 malformed composed usage group(s) omitted');
   await expect(embedded.locator('img')).toHaveCount(0);
 });
 

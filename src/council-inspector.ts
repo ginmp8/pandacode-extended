@@ -1,7 +1,7 @@
 import { escape } from './dom';
-import { apiEstimate, localLogCoverage } from './council-usage-coverage';
+import { apiEstimate, inspectUsageGroups, localLogCoverage } from './council-usage-coverage';
 import { inspectRootAttempts } from './council-inspection-attempts';
-import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding, CouncilUsageGroup } from './architect-types';
+import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
 function observedDuration(label: string, ms: number | null | undefined): string {
@@ -26,14 +26,6 @@ function composedAttemptBreakdown(total: number, retired: number | null | undefi
     return 'Current/retired attempt breakdown unknown';
   return 'Current root and child reservation attempts: ' + (total - retired) +
     ' · Retired child attempts (included in total): ' + retired;
-}
-
-/** An invalid native usage group must not produce a claimed source or round. */
-function validUsageGroup(group: CouncilUsageGroup, includeChild: boolean): boolean {
-  return group != null && Number.isSafeInteger(group.round) && group.round > 0
-    && (group.reviewerSource === 'automatic' || group.reviewerSource === 'direct_bot'
-      || (includeChild && group.reviewerSource === 'nested_child'))
-    && group.usage != null && typeof group.usage === 'object';
 }
 
 /** Keep malformed/foreign-cycle reports out of the shared task inspector. */
@@ -662,9 +654,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     && nativeLog.composed.observedAttempts === logRows.length
     ? '<div class="council-local-log-coverage"><p>' + escape('Root: ' + rootCoverage) + '</p>'
       + (inspection.composedUsage ? '<p>' + escape('Root + child: ' + composedCoverage) + '</p>' : '')
-      + '<ul>' + (Array.isArray(nativeLog.byRoundSource) ? nativeLog.byRoundSource : []).flatMap(group => {
-        if (!group || !Number.isSafeInteger(group.round) || group.round < 1
-          || !['automatic', 'direct_bot', 'nested_child'].includes(group.reviewerSource)) return [];
+      + '<ul>' + inspectUsageGroups(Array.isArray(nativeLog.byRoundSource) ? nativeLog.byRoundSource : [], true).flatMap(group => {
         const coverage = localLogCoverage(group.usage, logRows.filter(row =>
           row.round === group.round && row.reviewerSource === group.reviewerSource));
         return coverage ? ['<li>' + escape('Round ' + group.round + ' · ' + group.reviewerSource.replace('_', ' ') + ': ' + coverage) + '</li>'] : [];
@@ -710,7 +700,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       '. Retired attempts are usage history, not current evidence or approval.</p>'
     : '';
   const rootGroupInputs = Array.isArray(inspection.usageByRoundSource) ? inspection.usageByRoundSource : [];
-  const groups = rootGroupInputs.filter(group => validUsageGroup(group, false));
+  const groups = inspectUsageGroups(rootGroupInputs, false);
   const omittedRootGroups = rootGroupInputs.length - groups.length;
   const groupHtml = groups.length || omittedRootGroups
     ? '<section aria-label="Root usage by round and source" class="council-usage-breakdown">' +
@@ -729,7 +719,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       '</ul></section>'
     : '';
   const composedGroupInputs = Array.isArray(inspection.composedUsageByRoundSource) ? inspection.composedUsageByRoundSource : [];
-  const allGroups = composedGroupInputs.filter(group => validUsageGroup(group, true));
+  const allGroups = inspectUsageGroups(composedGroupInputs, true);
   const omittedComposedGroups = composedGroupInputs.length - allGroups.length;
   const allGroupsHtml = children.length && omittedChildren === 0 && (allGroups.length || omittedComposedGroups)
     ? '<section aria-label="Root and child usage by round and source" class="council-usage-breakdown">' +

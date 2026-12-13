@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { capturePreviewBoot } from './preview-boot-diagnostics.mjs';
 
 const button = (page: Page) => page.locator('.composer-council-button');
 const panel = (page: Page) => page.locator('.council-panel');
@@ -81,6 +82,7 @@ const settle = async (page: Page) => { await expect(button(page)).toBeVisible();
 // One describe, so the WebKit config's title grep can select every Council test.
 test.describe('Council', () => {
 test('a removed Council cannot reappear when the Architect view finishes loading', async ({ page }) => {
+  capturePreviewBoot(page);
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');
   await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');

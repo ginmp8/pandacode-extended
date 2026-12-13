@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { capturePreviewBoot } from './preview-boot-diagnostics.mjs';
 
 const sidebar = (page: Page) => page.getByRole('region', { name: 'Bots', exact: true });
 
@@ -3195,6 +3196,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('a bot-only group change preserves the Channel row and its navigation identity', async ({ page }) => {
+    capturePreviewBoot(page);
     await preferFilesForChannelEvidence(page);
     await showBots(page);
     await page.locator('html[data-preview-boot-complete="true"]').waitFor({ state: 'attached' });
@@ -3236,6 +3238,7 @@ test.describe('shared bot channels', () => {
   });
 
   test('a pressed Channel row cannot be retargeted by an archive refresh', async ({ page }) => {
+    capturePreviewBoot(page);
     await preferFilesForChannelEvidence(page);
     await showBots(page);
     await expect(page.locator('html')).toHaveAttribute('data-preview-boot-complete', 'true');

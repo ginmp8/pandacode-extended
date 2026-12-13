@@ -1,6 +1,7 @@
 import { escape } from './dom';
 import { apiEstimate, inspectUsageGroups, localLogCoverage } from './council-usage-coverage';
 import { inspectRootAttempts } from './council-inspection-attempts';
+import { inspectRootFindings, validTaskFinding } from './council-inspection-findings';
 import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
@@ -28,28 +29,6 @@ function composedAttemptBreakdown(total: number, retired: number | null | undefi
     ' · Retired child attempts (included in total): ' + retired;
 }
 
-/** Keep malformed/foreign-cycle reports out of the shared task inspector. */
-function validTaskFinding(
-  f: CouncilReportedFinding, sessionId: string | null, cycleStartedAt: number, history: boolean,
-): boolean {
-  if (f == null || f.schemaVersion !== 1
-    || typeof f.id !== 'string' || !f.id
-    || typeof f.workerId !== 'string' || !f.workerId
-    || typeof f.cycleId !== 'string'
-    || !Number.isSafeInteger(f.round) || f.round <= 0
-    || !(['critical', 'high', 'medium', 'low', 'info'] as string[]).includes(f.severity)
-    || typeof f.title !== 'string' || typeof f.category !== 'string'
-    || typeof f.lens !== 'string' || typeof f.explanation !== 'string') return false;
-  if (!sessionId) return true; // Legacy projections may omit the native task identity.
-  const prefix = sessionId + ':';
-  if (!f.cycleId.startsWith(prefix)) return false;
-  const suffix = f.cycleId.slice(prefix.length);
-  if (!/^\d+$/.test(suffix)) return false;
-  const since = Number(suffix);
-  return Number.isSafeInteger(since) && since > 0
-    && (history ? since <= cycleStartedAt : since === cycleStartedAt);
-}
-
 /** Safe read-only native projection, reusable without the task orchestrator. */
 export function councilInspectionHtml(inspection: CouncilInspection | null): string {
   if (!inspection) return '<p>No task-owned Council is available.</p>';
@@ -57,12 +36,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // an older cycle, but must still belong to the same native root task.
   const sessionId = typeof inspection.sessionId === 'string' && inspection.sessionId.trim()
     ? inspection.sessionId : null;
-  const currentInputs = Array.isArray(inspection.reportedFindings) ? inspection.reportedFindings : [];
-  const historyInputs = Array.isArray(inspection.historicalReportedFindings) ? inspection.historicalReportedFindings : [];
-  const currentFindings = currentInputs.filter(f => validTaskFinding(f, sessionId, inspection.cycleStartedAt, false));
-  const historyFindings = historyInputs.filter(f => validTaskFinding(f, sessionId, inspection.cycleStartedAt, true));
-  const omittedFindingCount = currentInputs.length + historyInputs.length
-    - currentFindings.length - historyFindings.length;
+  const { currentFindings, historyFindings, omittedFindingCount } = inspectRootFindings(
+    inspection.reportedFindings, inspection.historicalReportedFindings, sessionId, inspection.cycleStartedAt,
+  );
   // Display-only hints are not approval. Require a matching native completion
   // for this exact session/cycle, revision, round and minimum score.
   // Child reservations are current-cycle projections, never cross-task history.

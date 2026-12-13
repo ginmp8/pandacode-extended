@@ -629,6 +629,9 @@ test(`Council inspector rejects cross-task and malformed finding claims without 
     suggestedFix: 'Private foreign remediation' };
   const foreignHistory = finding('another-task:800', 'Foreign historical claim');
   const malformed = { ...own, id: 'bad-severity', title: 'Malformed claim', severity: null };
+  const duplicate = { ...finding('session-1:1000', 'Conflicting root claim'), id: 'duplicate-root-claim' };
+  const duplicateHistory = { ...finding('session-1:800', 'Conflicting earlier claim'), id: duplicate.id };
+  const forgedLocation = { ...finding('session-1:1000', 'Forged location claim'), locationVerified: true };
   const inspection = {
     sessionId: 'session-1', mode: 'm2', cycleStartedAt: 1000, teamRevision: 7,
     status: { state: 'passed', round: 1, lowest: 9.8, target: 9, stale: false },
@@ -636,9 +639,9 @@ test(`Council inspector rejects cross-task and malformed finding claims without 
     verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000',
       teamRevision: 7, round: 1, lowest: 9.8 },
     criteria: [], attempts: [], reservedChildren: [],
-    reportedFindings: [own, foreign, malformed],
-    historicalReportedFindings: [history, foreignHistory],
-    findingTriage: { reported: 3, highPriorityClaims: 3, unverifiedClaims: 3 },
+    reportedFindings: [own, foreign, malformed, duplicate, forgedLocation],
+    historicalReportedFindings: [history, foreignHistory, duplicateHistory],
+    findingTriage: { reported: 5, highPriorityClaims: 5, unverifiedClaims: 5 },
   };
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
   // The Council modal closes on an outside pointer interaction. Exercise
@@ -667,7 +670,8 @@ test(`Council inspector rejects cross-task and malformed finding claims without 
   await expect(view).toContainText('Reviewer suggestion (unverified advice): Earlier suggested guard');
   await expect(view.locator('img[src="x"]')).toHaveCount(0);
   await expect(view).not.toContainText('Private foreign remediation');
-  await expect(view.getByRole('alert')).toContainText('3 malformed or foreign-cycle reviewer finding(s) omitted');
+  await expect(view.getByRole('alert')).toContainText('6 malformed or foreign-cycle reviewer finding(s) omitted');
+  await expect(view).not.toContainText(/Conflicting root claim|Conflicting earlier claim|Forged location claim/);
   await expect(view).not.toContainText('Private foreign task finding');
   await expect(view).not.toContainText('Foreign historical claim');
   await expect(view).not.toContainText('Malformed claim');

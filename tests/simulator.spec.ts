@@ -6,7 +6,7 @@ import { openInspectorTab } from './inspector-tab-helper';
 const calls = (page: Page, command: string): Promise<any[]> => page.evaluate(command => ((window as any).__simCalls ?? []).filter((entry: any) => entry.command === command), command);
 const inputs = async (page: Page) => (await calls(page, 'simulator_input')).map(entry => entry.args.input);
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, missingAxe = false): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
@@ -17,6 +17,10 @@ async function open(page: Page): Promise<void> {
       if (command === 'simulator_pose' && window.__simPoseHold) await window.__simPoseHold;
       if (command === 'simulator_pose' && window.__simPoseFail) throw new Error(window.__simPoseFail);
       if (command === 'simulator_frame' && window.__simFrameHold) await window.__simFrameHold;
+      ${missingAxe ? `
+        if (command === 'simulator_status') return { ...previewSimulator.status(), axe: false };
+        if (command === 'simulator_select') return { ...previewSimulator.select(args.udid), axe: false };
+      ` : ''}
       switch (command) {
     `) });
   });
@@ -187,6 +191,25 @@ test('Android emulators sit beside iOS simulators with Back and Recents', async 
   const tap = (await inputs(page))[3];
   expect(Math.abs(tap.x - 206)).toBeLessThan(14);
   expect(Math.abs(tap.y - 457)).toBeLessThan(22);
+});
+
+test('missing AXe is shown only for the selected iOS simulator on macOS', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'MacIntel' }));
+  await open(page, true);
+  await showSimulator(page);
+  const panel = page.locator('#simulator-panel');
+  const note = panel.locator('.sim-axe');
+  await expect(panel.locator('.sim-device-name')).toHaveText('iPhone 17 Pro');
+  await expect(note).toBeVisible();
+  await expect(note.locator('code')).toHaveText('brew install cameroncooke/axe/axe');
+  await panel.getByRole('button', { name: 'Choose simulator' }).click();
+  await page.getByRole('menuitemradio', { name: /Pixel 9/ }).click();
+  await expect(panel.locator('.sim-device-name')).toHaveText('Pixel 9 API 35');
+  await expect(note).toBeHidden();
+  await panel.getByRole('button', { name: 'Choose simulator' }).click();
+  await page.getByRole('menuitemradio', { name: /iPhone 17 Pro/ }).click();
+  await expect(panel.locator('.sim-device-name')).toHaveText('iPhone 17 Pro');
+  await expect(note).toBeVisible();
 });
 
 test('Android can be set up in one click when the SDK is missing', async ({ page }) => {

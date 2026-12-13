@@ -138,7 +138,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     button('finish').setAttribute('aria-label', `Device finish: ${look.name}`); button('finish').title = look.name;
     button('finish').disabled = !chosen;
     const axeNote = root.querySelector<HTMLElement>('.sim-axe')!;
-    axeNote.hidden = !status || !status.available || status.axe;
+    axeNote.hidden = androidOnly || !status?.available || status.axe || !chosen || android;
     axeNote.querySelector('code')!.textContent = status?.axeInstall ?? '';
     if (!status) return;
     if (!status.available) { say(androidOnly ? NO_SDK : status.error ?? 'Install Xcode to use the iOS Simulator.'); message(androidOnly ? 'Android SDK needed' : 'Xcode needed'); return; }

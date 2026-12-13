@@ -2,7 +2,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, base/development]
+    branches: [main, base/development, feat/issue-148-superagent-cg]
   workflow_dispatch:
 permissions:
   contents: read

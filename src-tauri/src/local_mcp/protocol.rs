@@ -364,6 +364,12 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                 {
                     return Err(format!("{key} is outside its allowed length"));
                 }
+                if key == "prompt"
+                    && matches!(name, "submit_turn" | "steer_task")
+                    && text.trim().is_empty()
+                {
+                    return Err("prompt must contain non-whitespace text".into());
+                }
                 if property["enum"]
                     .as_array()
                     .is_some_and(|values| !values.iter().any(|value| value.as_str() == Some(text)))
@@ -415,6 +421,35 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn blank_task_prompts_never_reach_the_executor() {
+        let mut protocol = Protocol::new(client("a"), InertExecutor::default());
+
+        for tool in ["submit_turn", "steer_task"] {
+            for prompt in [" ", "\t\r\n", "\u{2003}\u{00a0}"] {
+                let mut arguments = json!({"task_id":"t1","prompt":prompt,"idempotency_key":"key"});
+                if tool == "steer_task" {
+                    arguments["run_id"] = json!("run-1");
+                }
+                let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":tool,"arguments":arguments}});
+                let response = protocol.handle(&request.to_string()).await.unwrap();
+                assert_eq!(response["result"]["isError"], true, "{tool} accepted blank text");
+                assert!(protocol.executor.calls.is_empty(), "{tool} reached task admission");
+            }
+
+            let actual_prompt = "\n  Run the tests.\n";
+            let mut arguments = json!({"task_id":"t1","prompt":actual_prompt,"idempotency_key":"key"});
+            if tool == "steer_task" {
+                arguments["run_id"] = json!("run-1");
+            }
+            let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments}});
+            protocol.handle(&request.to_string()).await.unwrap();
+            assert_eq!(protocol.executor.calls.pop().unwrap().2["prompt"], actual_prompt);
+        }
+    }
 
     #[derive(Default)]
     struct InertExecutor {

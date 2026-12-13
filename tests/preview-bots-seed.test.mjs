@@ -27,18 +27,25 @@ async function fixture(search = '?bots=sample', reenter = false, sampleMessages)
     let release, entered;
     const held = new Promise(resolve => { release = resolve; });
     const atCreate = new Promise(resolve => { entered = resolve; });
-    let projects = 0, sessions = 0, fail = false, reentrantRead;
+    let projects = 0, sessions = 0, fail = false, creationRead, reentrantRead;
+    let botChanges = 0, sessionChanges = 0;
     const host = {
       emit(event) {
-        if (reenter && event === 'bots-changed' && !reentrantRead) {
-          reentrantRead = invokeBots('bot_shared_channels', {}, host);
-        }
+        if (event === 'bots-changed') botChanges++;
+        if (event === 'sessions-changed') sessionChanges++;
       },
-      addProject(name) { return { id: `project-${++projects}`, name, path: name }; },
+      addProject(name) {
+        const id = `project-${++projects}`;
+        // Reenter before the first bot is registered, independent of event batching.
+        if (reenter && projects === 1) creationRead = invokeBots('bot_shared_channels', {}, host);
+        return { id, name, path: name };
+      },
       async invoke(command) {
         switch (command) {
           case 'create_session': {
             const id = `session-${++sessions}`;
+            // Reenter while desktop sessions are still held, not on the final roster notification.
+            if (reenter && sessions === 1) reentrantRead = invokeBots('bot_shared_channels', {}, host);
             entered();
             await held;
             if (fail) throw new Error('Sample session unavailable');
@@ -51,8 +58,8 @@ async function fixture(search = '?bots=sample', reenter = false, sampleMessages)
       },
     };
     return { invoke: (command, args = {}) => invokeBots(command, args, host), atCreate, release,
-      fail: () => { fail = true; }, reentrantRead: () => reentrantRead,
-      counts: () => ({ projects, sessions }), cleanup };
+      fail: () => { fail = true; }, creationRead: () => creationRead, reentrantRead: () => reentrantRead,
+      counts: () => ({ projects, sessions }), notifications: () => ({ botChanges, sessionChanges }), cleanup };
   } catch (error) { cleanup(); throw error; }
 }
 
@@ -71,9 +78,14 @@ test('concurrent sample lists cannot expose a partial boot roster', async () => 
         'Channel list must wait for the shared sample initialization');
       assert.equal(await Promise.race([third.then(() => 'resolved'), nextTurn()]), 'pending',
         'Bot list must not expose uninitialized desktop sessions');
-      assert.ok(f.reentrantRead(), 'Bot creation must have issued a reentrant Channel read');
+      assert.ok(f.creationRead(), 'Project creation must have issued a reentrant Channel read');
+      assert.equal(await Promise.race([f.creationRead().then(() => 'resolved'), nextTurn()]), 'pending',
+        'Reads during bot creation must wait for the complete roster');
+      assert.ok(f.reentrantRead(), 'Session creation must have issued a reentrant Channel read');
       assert.equal(await Promise.race([f.reentrantRead().then(() => 'resolved'), nextTurn()]), 'pending',
         'Reentrant reads must share the published initialization promise');
+      assert.deepEqual(f.notifications(), { botChanges: 0, sessionChanges: 0 },
+        'No roster or session completion notification while session creation is held');
     } finally { f.release(); }
     const [bots, channels, concurrentBots] = await Promise.all([first, second, third]);
     assert.equal(channels.length, 1);
@@ -83,10 +95,13 @@ test('concurrent sample lists cannot expose a partial boot roster', async () => 
     assert.equal(bots.filter(bot => bot.desktopSession).length, 3);
     assert.equal(bots.filter(bot => bot.paused).length, 1);
     assert.deepEqual(concurrentBots, bots);
+    assert.deepEqual(await f.creationRead(), channels);
     assert.deepEqual(await f.reentrantRead(), channels);
     assert.deepEqual(await f.invoke('bot_shared_channels'), channels);
     assert.deepEqual(f.counts(), { projects: 4, sessions: 3 });
-  } finally { f.release(); await Promise.allSettled([first, second, third, f.reentrantRead()]); f.cleanup(); }
+    assert.deepEqual(f.notifications(), { botChanges: 1, sessionChanges: 3 },
+      'Sample initialization must emit one roster update and retain each session update');
+  } finally { f.release(); await Promise.allSettled([first, second, third, f.creationRead(), f.reentrantRead()]); f.cleanup(); }
 });
 
 test('failed sample initialization never becomes a successful partial roster', async () => {
@@ -103,6 +118,7 @@ test('failed sample initialization never becomes a successful partial roster', a
     await assert.rejects(f.invoke('bots_list'), /Sample session unavailable/);
     await assert.rejects(f.invoke('bot_shared_channels'), /Sample session unavailable/);
     assert.deepEqual(f.counts(), { projects: 4, sessions: 3 });
+    assert.deepEqual(f.notifications(), { botChanges: 0, sessionChanges: 0 });
   } finally { f.release(); await Promise.allSettled([first, second]); f.cleanup(); }
 });
 
@@ -139,7 +155,7 @@ test('sample Channel delivery is frozen into the actual preview history without 
     await f.invoke('bots_list');
     assert.deepEqual((await detail()).messages, expected);
     assert.deepEqual(f.counts(), { projects: 4, sessions: 3 });
-  } finally { f.release(); await Promise.allSettled([first, f.reentrantRead()]); f.cleanup(); }
+  } finally { f.release(); await Promise.allSettled([first, f.creationRead(), f.reentrantRead()]); f.cleanup(); }
 });
 
 test('non-sample preview ignores the sample delivery fixture', async () => {

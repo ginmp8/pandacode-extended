@@ -264,6 +264,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   const verified = inspection.verifiedPass === true && inspection.status.state === 'passed' && inspection.status.stale === false
     && proof != null && typeof inspection.sessionId === 'string' && inspection.sessionId.length > 0
     && proof.sessionId === inspection.sessionId
+    && Number.isSafeInteger(inspection.cycleStartedAt) && inspection.cycleStartedAt > 0
+    && Number.isSafeInteger(inspection.teamRevision) && inspection.teamRevision >= 0
+    && Number.isSafeInteger(inspection.status.round) && inspection.status.round > 0
     && proof.cycleId === `${proof.sessionId}:${inspection.cycleStartedAt}`
     && proof.teamRevision === inspection.teamRevision
     && proof.round === inspection.status.round

@@ -2646,7 +2646,7 @@ test('Council inspector rejects self-consistent malformed native root scores and
       verifiedCompletion: { sessionId: 'session-1', cycleId: 'session-1:1000', teamRevision: 17, round: 1, lowest: 9.4 },
       criteria: [], attempts: [],
     };
-    const cases = [
+    const cases: { name: string; root?: Record<string, unknown>; status: Record<string, unknown>; proof: Record<string, unknown>; pass: boolean }[] = [
       { name: 'valid', status: {}, proof: {}, pass: true },
       { name: 'valid upper boundary', status: { lowest: 10, target: 10 }, proof: { lowest: 10 }, pass: true },
       { name: 'valid lower boundary', status: { lowest: 1, target: 1 }, proof: { lowest: 1 }, pass: true },
@@ -2659,10 +2659,23 @@ test('Council inspector rejects self-consistent malformed native root scores and
       { name: 'missing stale flag', status: { stale: undefined }, proof: {}, pass: false },
       { name: 'foreign round', status: {}, proof: { round: 2 }, pass: false },
       { name: 'below target matching score', status: { lowest: 8 }, proof: { lowest: 8 }, pass: false },
+      { name: 'valid zero revision', root: { teamRevision: 0 }, status: {}, proof: { teamRevision: 0 }, pass: true },
+      ...[undefined, -1, 1.5, '17', Number.MAX_SAFE_INTEGER + 1, Infinity].map(value => ({
+        name: `matching invalid revision ${String(value)}`, root: { teamRevision: value }, status: {},
+        proof: { teamRevision: value }, pass: false,
+      })),
+      ...[undefined, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1].map(value => ({
+        name: `matching invalid round ${String(value)}`, root: {}, status: { round: value },
+        proof: { round: value }, pass: false,
+      })),
+      ...[undefined, 0, -1, 1.5, '1000', Number.MAX_SAFE_INTEGER + 1].map(value => ({
+        name: `matching invalid cycle ${String(value)}`, root: { cycleStartedAt: value }, status: {},
+        proof: { cycleId: `session-1:${value}` }, pass: false,
+      })),
     ];
-    return cases.map(({ name, status, proof, pass }) => {
+    return cases.map(({ name, root = {}, status, proof, pass }) => {
       const html = councilInspectionHtml({
-        ...base, status: { ...base.status, ...status },
+        ...base, ...root, status: { ...base.status, ...status },
         verifiedCompletion: { ...base.verifiedCompletion, ...proof },
       } as any);
       const host = document.createElement('div');

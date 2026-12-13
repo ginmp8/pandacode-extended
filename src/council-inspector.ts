@@ -828,8 +828,9 @@ export function createCouncilInspector(read: (includeLocalUsage?: boolean) => Pr
     body.textContent = 'Loading native Council result…';
     // A synchronous read failure must also fail closed and release the button.
     void Promise.resolve().then(async () => {
-      // The queued read may outlive its visible inspector before it starts.
-      if (!canRender()) return;
+      // A queued read may be superseded or lose visibility before it starts.
+      // Only the latest request should cross the native boundary.
+      if (serial !== current || !canRender()) return;
       const result = boundSessionId ? await read(includeLocalUsage) : null;
       if (serial !== current || !canRender()) return;
       const nextScope = scopeOf(result);

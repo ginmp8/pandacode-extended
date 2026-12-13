@@ -2388,8 +2388,11 @@ test('overlapping native evidence refreshes preserve only the owning inspector d
   await second.evaluate(node => node.dispatchEvent(new Event('council-evidence-invalidated')));
   await expect(summary).toBeFocused();
   await page.evaluate(() => { (window as any).__deferInspectorReads = true; });
-  const invalidateTwice = () => first.evaluate(node => {
+  const invalidateTwice = () => first.evaluate(async node => {
     node.dispatchEvent(new Event('council-evidence-invalidated'));
+    // Witness the first queued read entering the host before superseding it.
+    // Both reads must really be in flight for this stale-response regression.
+    await Promise.resolve();
     node.dispatchEvent(new Event('council-evidence-invalidated'));
   });
   const pendingCount = () => page.evaluate(() => (window as any).__overlappingInspectorReads.length);
@@ -4334,7 +4337,7 @@ test('Auto is explained, the off note is plain, and the button is busy while a s
   await expect(button(page)).toHaveAttribute('aria-busy', 'false', { timeout: 5000 });
 });
 
-test('queued Council inspection cannot start after its disclosure loses visibility', async ({ page }) => {
+test('queued Council inspection cannot start after supersession or loss of visibility', async ({ page }) => {
   await page.goto('/?council');
   const results = await page.evaluate(async () => {
     const { createCouncilInspector } = await import('/src/council-inspector.ts');
@@ -4362,7 +4365,7 @@ test('queued Council inspection cannot start after its disclosure loses visibili
           details.addEventListener('toggle', () => { void idle(refresh).then(resolve); }, { once: true });
           details.open = true;
         });
-        if (mode === 'two-live-invalidations') {
+        if (mode === 'two-queued-invalidations') {
           details.dispatchEvent(new Event('council-evidence-invalidated'));
           details.dispatchEvent(new Event('council-evidence-invalidated'));
         } else {
@@ -4370,20 +4373,22 @@ test('queued Council inspection cannot start after its disclosure loses visibili
           if (mode === 'close') dialog.close();
           if (mode === 'detach') details.remove();
           if (mode === 'collapse') details.open = false;
+          if (mode === 'manual-superseded') details.dispatchEvent(new Event('council-evidence-invalidated'));
         }
         await idle(refresh);
         return { reads, busy: refresh.hasAttribute('aria-busy'), disabled: refresh.disabled };
       } finally { dialog.remove(); }
     };
     const results: Record<string, Awaited<ReturnType<typeof run>>> = {};
-    for (const mode of ['close', 'detach', 'collapse', 'open', 'two-live-invalidations']) results[mode] = await run(mode);
+    for (const mode of ['close', 'detach', 'collapse', 'open', 'two-queued-invalidations', 'manual-superseded']) results[mode] = await run(mode);
     return results;
   });
   const retired = { reads: [false], busy: false, disabled: true };
   expect(results).toEqual({
     close: retired, detach: retired, collapse: retired,
     open: { reads: [false, true], busy: false, disabled: false },
-    'two-live-invalidations': { reads: [false, false, false], busy: false, disabled: false },
+    'two-queued-invalidations': { reads: [false, false], busy: false, disabled: false },
+    'manual-superseded': { reads: [false, false], busy: false, disabled: false },
   });
 });
 

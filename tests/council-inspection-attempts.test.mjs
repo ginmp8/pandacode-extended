@@ -43,3 +43,16 @@ test('malformed rows and missing lists retain their existing fail-closed classif
   }
   assert.equal(inspectRootAttempts([]).malformedAttemptCount, 0);
 });
+
+test('a malformed source claiming the same round and worker makes both rows ambiguous', () => {
+  const history = reviewer('qa', 1), current = reviewer('qa', 2), independent = reviewer('security', 2);
+  for (const source of ['nested_child', '', null, undefined]) {
+    const conflict = { ...current, reviewerSource: source };
+    for (const rows of [[history, current, conflict, independent], [history, conflict, current, independent]]) {
+      const result = inspectRootAttempts(rows);
+      assert.deepEqual(result.validAttempts, [history, independent]);
+      assert.equal(result.malformedAttemptCount, 2);
+      assert.equal(result.parentWorkerIds.has('qa'), true);
+    }
+  }
+});

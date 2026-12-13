@@ -135,6 +135,15 @@ pub(super) fn review_policy(
 
 /// Called on a user setting change and again before dispatch, not by model output.
 pub(super) fn validate_roster(store: &Store, session_id: &str, council: &CouncilConfig) -> Result<()> {
+    validate_roster_inner(store, session_id, council, true)
+}
+
+#[cfg(test)]
+pub(super) fn validate_roster_for_test(store: &Store, session_id: &str, council: &CouncilConfig) -> Result<()> {
+    validate_roster_inner(store, session_id, council, false)
+}
+
+fn validate_roster_inner(store: &Store, session_id: &str, council: &CouncilConfig, check_executable: bool) -> Result<()> {
     council.validate()?;
     let roster = selected_roster(council);
     if roster.is_empty() { return Ok(()); }
@@ -146,7 +155,7 @@ pub(super) fn validate_roster(store: &Store, session_id: &str, council: &Council
             return Err("reviewer_unavailable: repeated reviewer bot ID.".into());
         }
         let bot = bots::get(store, id).map_err(|_| format!("reviewer_unavailable: selected bot {id} was removed."))?;
-        valid_bot(&bot, executor.as_deref(), true)?;
+        valid_bot(&bot, executor.as_deref(), check_executable)?;
         available_skills.extend(bot.skills.iter().cloned());
         if let Some(permissions) = &council.review_permissions {
             review_policy(&bot, permissions)?;

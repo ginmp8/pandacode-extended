@@ -2208,14 +2208,34 @@ fn prepare_task_run_in_project(
     {
         return Err("Native assignment registration requires its current launch claim.".into());
     }
-    let native_desktop = if native_assignment {
+    let (native_council_policy, native_council_checkout) = if let Some(team) = admission.team.as_ref() {
+        if let Some(root) = architect::native_review_root_for_team(&store, &team.parent)? {
+            superagent::council_adapter::guard_native_review_launch(&store, &root)?;
+            if native_assignment || headless::active() {
+                return Err("A bound native Council seat cannot also be a native assignment or a headless run.".into());
+            }
+            let policy = architect::reviewer_policy(&store, &session_id, Some(team))?;
+            if !matches!(&policy, Some(architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly)) {
+                return Err("A bound native Council requires an exact native read-only reviewer policy.".into());
+            }
+            let checkout = superagent::council_adapter::native_review_checkout(&store, &root, &session_id)?;
+            (policy, Some(checkout))
+        } else { (None, None) }
+    } else {
+        if team_maintenance && architect::native_review_root_for_team(&store, &session_id)?.is_some() {
+            return Err("A bound native Council does not admit generic maintenance turns.".into());
+        }
+        (None, None)
+    };
+    let native_council = native_council_policy.is_some();
+    let native_desktop = if native_assignment || native_council {
         if admission.cloud_attach || session.remote_device.is_some() || session.cloud.is_some() {
-            return Err("SuperAgent assignments require a local desktop.".into());
+            return Err("SuperAgent assignments and Council seats require a local desktop.".into());
         }
         let epoch = admission.observed_desktop
             .filter(|expected| crate::tray::open_epoch() == Some(*expected))
             .ok_or("SuperAgent requires the same open local PandaCode workspace.")?;
-        Some(NativeDesktopRun { epoch, assignment: true })
+        Some(NativeDesktopRun { epoch, assignment: native_assignment })
     } else {
         None
     };
@@ -2281,7 +2301,10 @@ fn prepare_task_run_in_project(
     if text.len() > MESSAGE_LIMIT {
         return Err("Message and attached context must be under 16 MiB.".into());
     }
-    let cwd = store.workspace_root(&session.project_id, Some(&session_id))?;
+    let cwd = match native_council_checkout {
+        Some(checkout) => checkout,
+        None => store.workspace_root(&session.project_id, Some(&session_id))?,
+    };
     // Discovery awaits outside the locks. Recheck the exact command and checkout
     // when claiming the task so changing its harness/project cannot run stale metadata.
     let (prompt, skill, maintenance) = match admission.command {
@@ -2379,12 +2402,17 @@ fn prepare_task_run_in_project(
         error
     };
     let prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
-    let reviewer_policy = match superagent::read_only_policy(&store, &session_id).map_err(restore)? {
-        Some(_) if headless::active() => {
-            return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
+    let reviewer_policy = if native_council {
+        // The exact native policy was checked before the turn was persisted.
+        native_council_policy
+    } else {
+        match superagent::read_only_policy(&store, &session_id).map_err(restore)? {
+            Some(_) if headless::active() => {
+                return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
+            }
+            Some(policy) => Some(policy),
+            None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,
         }
-        Some(policy) => Some(policy),
-        None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,
     };
     let reviewer_boundary = reviewer_policy.is_some();
     let config = RunConfig {
@@ -3148,8 +3176,9 @@ async fn launch_operation_admitted(
             ).unwrap_or(false);
         let native_leaf_reviewer = native_read_only
             && team.as_ref().is_some_and(|admission| admission.parent != session_id);
+        let native_council_epoch = native_desktop.filter(|run| !run.assignment).map(|run| run.epoch);
         let (host, team_tools_missing, reviewer_host_error, native_host_kind) =
-            if native_child_coordinator || native_leaf_reviewer {
+            if native_council_epoch.is_none() && (native_child_coordinator || native_leaf_reviewer) {
                 // Build only the Architect's app-owned task host. In particular,
                 // do NOT append the general bot, shell, deployment or MCP catalogs.
                 let host = team.as_ref().and_then(|admission| {
@@ -3223,7 +3252,7 @@ async fn launch_operation_admitted(
                 // dispatch/finish tools; reviewer leaves receive only evidence.
                 let built = team.as_ref().map(|admission| {
                     architect::native_reviewer_host(
-                        app.clone(), session_id.clone(), stopped.clone(), admission,
+                        app.clone(), session_id.clone(), stopped.clone(), admission, native_council_epoch,
                     )
                 }).transpose();
                 match built {
@@ -3549,7 +3578,7 @@ async fn launch_operation_admitted(
         drop(children);
         // Read before the team scheduler can start this task's next turn.
         let launch = providers::warm_epoch(&session_id);
-        if let Some(registry) = registry.as_ref() {
+        if let Some(registry) = registry.as_ref().filter(|_| native_desktop.is_none_or(NativeDesktopRun::is_current)) {
             if let Some(reason) = &unresolved {
                 architect::completed_after_request_failure(&app, &session_id, team.as_ref(), reason, registry);
             } else if refused_resume {
@@ -3563,6 +3592,26 @@ async fn launch_operation_admitted(
         // A turn's approval requests expire even if Council is still reviewing
         // or the user stopped the run. This must precede deferred final callbacks.
         bots::gateway::turn_ended(&session_id);
+        // Inspect the exact native root only after Architect persisted its
+        // seat result. The ordinary Channel callback below keeps its order.
+        if let Some(run) = native_desktop.filter(|run| !run.assignment && run.is_current()) {
+            if let Err(error) = superagent::council_adapter::finalize_after_native_run_from_app(&app, &session_id, run.epoch) {
+                eprintln!("SuperAgent Council finalization failed: {error}");
+            }
+        }
+        if successful && !was_stopped && unresolved.is_none() && !refused_resume {
+            if let Some(run) = native_desktop.filter(|run| run.assignment && run.is_current()) {
+                match superagent::council_adapter::settle_required_worker_for_review(&store, &session_id, run.epoch) {
+                    Ok(true) if run.is_current() => {
+                        if let Err(error) = superagent::council_adapter::start_after_worker_completion(&app, &session_id, run.epoch) {
+                            eprintln!("SuperAgent Council dispatch failed: {error}");
+                        }
+                    }
+                    Ok(_) => {},
+                    Err(error) => eprintln!("SuperAgent pre-Council settlement failed: {error}"),
+                }
+            }
+        }
         // The Architect must persist its final Council verdict before bot callbacks
         // inspect it; otherwise an asynchronous bot finish may race the Team save
         // and strand a genuinely completed Channel Council delivery.
@@ -3574,6 +3623,7 @@ async fn launch_operation_admitted(
                 None => bots::run_finished(&app, &session_id, successful),
             }
         }
+        superagent::scheduler::wake();
         // Start the next turn's agent now, so a follow-up skips the CLI's own startup.
         if let (true, Some((mut next, (tools, approvals)))) = (successful && !was_stopped, warm_next) {
             // A turn that ended without any reply (seen after background commands) may have

@@ -1308,7 +1308,9 @@ pub(crate) fn verified_council_task_evidence(
             let request_id = format!("native-council-request:{}:{}:{}", binding.council_cycle_id, worker.id, worker.attempt);
             let idempotency_key = format!("native-council-terminal:{}:{}:{}", binding.council_cycle_id, worker.id, worker.attempt);
             let artifact_digest = council_artifact_digest(&binding.artifact_revision);
-            let receipt = raw.iter().find(|receipt| receipt.request_id == request_id)?;
+            // A second receipt for the same native attempt is ambiguous, even
+            // if one copy would otherwise validate. Never select the first.
+            let receipt = unique_council_receipt(&raw, |receipt| receipt.request_id == request_id)?;
             receipt.validate_for(&request_id, &binding.council_cycle_id, &artifact_digest, &idempotency_key).ok()?;
             if receipt.assignment_id.as_deref() != Some(worker.id.as_str())
                 || receipt.task_id.as_deref() != Some(team.session_id.as_str())
@@ -2581,6 +2583,17 @@ pub(crate) fn parent_of(store: &Store, sid: &str) -> Result<Option<String>> {
         .prepare_cached("SELECT parent_session_id FROM architect_workers WHERE session_id=?1")
         .and_then(|mut query| query.query_row([sid], |r| r.get(0)).optional())
         .map_err(|e| e.to_string())
+}
+
+/// Resolve the task-owned root through the same canonical nested link used by
+/// native reviewer admission. Ordinary Architect teams are not SuperAgent runs.
+pub(crate) fn native_review_root_for_team(store: &Store, team_id: &str) -> Result<Option<TeamSnapshot>> {
+    if let Some(team) = load(store, team_id)? {
+        if team.superagent_review.is_some() { return Ok(Some(team)); }
+    }
+    let Some(link) = validate_council_child_link(store, team_id)? else { return Ok(None) };
+    let root = load(store, &link.root_session_id)?.ok_or("Native Council root disappeared.")?;
+    Ok(root.superagent_review.is_some().then_some(root))
 }
 
 /// Durable ownership link for a nested Council task. This is stored in the
@@ -4606,6 +4619,11 @@ pub(crate) fn validate_admission(
         return Ok(());
     };
     let mut team = load(store, &admission.parent)?.ok_or("Team is no longer configured.")?;
+    // A stale reservation cannot start a model lead on a bound native root.
+    // Nested Council coordinators and ordinary Architect teams keep their path.
+    if sid == team.session_id && team.superagent_review.is_some() {
+        return Err("A bound SuperAgent Council has no model lead.".into());
+    }
     if !active(&team.status) || team.generation != admission.generation {
         return Err("Team was paused or changed before this run started.".into());
     }
@@ -5029,6 +5047,44 @@ pub(crate) fn interrupt_superagent_review(
     }).collect();
     save(store, &mut team)?;
     Ok(sessions)
+}
+
+/// Materialize an inert, task-owned Council root in the caller's Store transaction.
+/// The adapter must bind its exact native session before any reviewer becomes
+/// runnable. No provider or model lead is launched here.
+pub(crate) fn create_inert_superagent_review_root(
+    store: &Store, binding: SuperAgentCouncilBinding, council: CouncilConfig,
+    snapshot_root: &std::path::Path, objective: &str,
+) -> Result<String> {
+    council.validate()?;
+    if !(2..=8).contains(&council.reviewer_bot_ids.len()) {
+        return Err("Council-required Tickets need two to eight selected native reviewers.".into());
+    }
+    let worker = store.session(&binding.worker_session_id)?;
+    let native = store.create_session(&worker.project_id, &worker.provider, &worker.model, &worker.mode)?;
+    let worktree_path = snapshot_root.to_str().ok_or("Council snapshot root is not UTF-8.")?;
+    let title = format!("SuperAgent Council · {}", binding.ticket_id);
+    store.db.execute(
+        "UPDATE sessions SET title=?2,title_origin='manual',task_description=?3,worktree_path=?4 WHERE id=?1",
+        params![native.id,title,objective,worktree_path],
+    ).map_err(|error| error.to_string())?;
+    // The adapter already verified the private snapshot before staging this
+    // root. It has no Git metadata and must not enter the worktree resolver.
+    let config = TeamConfig {
+        auto: true, roster_only: false, name: Some("SuperAgent Council".into()),
+        workers: Vec::new(), catalog: Vec::new(), max_parallel: 0,
+        max_rounds: council.max_rounds, max_assignments: 0, workspace: "shared".into(),
+        summary_limit: 0, lead_guidance: None, council: Some(council),
+    };
+    config.validate()?;
+    let mut team = new_team(native.id.clone(), config);
+    // A ready root is not runnable. Activation must follow the committed link.
+    team.generation = binding.generation;
+    team.council_since = binding.cycle_started_at;
+    team.objective = format!("SuperAgent Ticket {}: {}", binding.ticket_id, objective);
+    team.superagent_review = Some(binding);
+    save(store, &mut team)?;
+    Ok(native.id)
 }
 
 /// Validate a SuperAgent roster through the canonical native Council.
@@ -6159,8 +6215,7 @@ fn verified_council_file_evidence(
         .into_iter()
         .next()
         .ok_or("reviewer_evidence_invalid: evidence path is empty.")?;
-    let task = store.session(root_session_id)?;
-    let root = std::fs::canonicalize(store.workspace_root(&task.project_id, Some(&task.id))?)
+    let root = std::fs::canonicalize(council_team_checkout(store, root_session_id)?)
         .map_err(|_| "reviewer_evidence_invalid: task checkout is unavailable.".to_string())?;
     let path = std::fs::canonicalize(root.join(&relative)).map_err(|_| {
         "reviewer_evidence_invalid: evidence file does not exist in the task checkout.".to_string()
@@ -7191,24 +7246,27 @@ fn native_reviewer_host_from_resolver(
         .filter_map(|spec| spec["name"].as_str().map(str::to_owned))
         .collect::<HashSet<_>>();
     let handler = filtered.handler.clone();
-    let frozen = access.clone();
+    let frozen = Arc::new(access.clone());
     Ok((Some(ToolHost {
         tools: filtered.tools,
         approval_tools: HashSet::new(),
         handler: Arc::new(move |name, args| {
-            let validation = if allowed.contains(&name) {
-                resolve().and_then(|current| {
-                    if current == frozen {
-                        Ok(())
-                    } else {
-                        Err("reviewer_session_mismatch: native reviewer authority changed during this turn.".into())
-                    }
-                })
-            } else {
-                Err("capability_not_authorized: tool is outside the frozen reviewer role.".into())
-            };
+            let permitted = allowed.contains(&name);
+            let resolve = resolve.clone();
+            let frozen = frozen.clone();
             let handler = handler.clone();
-            Box::pin(async move { validation?; (handler)(name, args).await })
+            Box::pin(async move {
+                if !permitted {
+                    return Err("capability_not_authorized: tool is outside the frozen reviewer role.".into());
+                }
+                // A provider may construct the future before it is polled. Do not
+                // carry a successful authority check across that scheduling gap.
+                let current = resolve()?;
+                if current != *frozen {
+                    return Err("reviewer_session_mismatch: native reviewer authority changed during this turn.".into());
+                }
+                (handler)(name, args).await
+            })
         }),
     }), access.coordinator))
 }
@@ -7220,13 +7278,22 @@ pub(crate) fn native_reviewer_host(
     session_id: String,
     stopped: Arc<AtomicBool>,
     admission: &Admission,
+    native_epoch: Option<crate::tray::OpenEpoch>,
 ) -> Result<(Option<ToolHost>, bool)> {
-    let raw = host(app.clone(), session_id.clone(), stopped, admission)
+    let raw = host(app.clone(), session_id.clone(), stopped.clone(), admission)
         .ok_or("policy_unsupported: native reviewer host is unavailable.")?;
     let admission = admission.clone();
     let resolver = Arc::new(move || {
         let state = app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
+        if stopped.load(Ordering::SeqCst) {
+            return Err("reviewer_session_mismatch: native reviewer turn was stopped.".into());
+        }
+        if let Some(epoch) = native_epoch {
+            crate::superagent::council_adapter::guard_native_review_tool_authority(
+                &store, &admission, epoch,
+            )?;
+        }
         NativeReviewerAccess::resolve(&store, &session_id, &admission)
     });
     native_reviewer_host_from_resolver(resolver, raw)
@@ -7642,6 +7709,13 @@ fn preflight_dispatch_batch(
             .as_ref()
             .filter(|config| !config.reviewer_bot_ids.is_empty())
         {
+            #[cfg(test)]
+            if test_reviewer_execution {
+                bot_reviewers::validate_roster_for_test(store, sid, config)?;
+            } else {
+                bot_reviewers::validate_roster(store, sid, config)?;
+            }
+            #[cfg(not(test))]
             bot_reviewers::validate_roster(store, sid, config)?;
         }
     }
@@ -8007,7 +8081,37 @@ fn dispatch_as(
     routes: &routing::AutoRoutes,
     library: Option<&crate::skills::Library>,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
-    dispatch_as_inner(state, sid, generation, caller, name, args, stopped, routes, library, false)
+    dispatch_as_inner(state, sid, generation, caller, name, args, stopped, routes, library, false, None)
+}
+
+/// The native adapter already owns the dispatch fence and exact linked request.
+/// Use the canonical dispatcher, but do not wake a provider until activation
+/// commits and the caller releases its effect fence.
+pub(crate) fn activate_linked_superagent_review(
+    app: &tauri::AppHandle, sid: &str, generation: u64, args: Value,
+    activation: &crate::superagent::council_adapter::NativeReviewActivation,
+) -> Result<()> {
+    let library = crate::skills::library(app).ok();
+    let (_, changed) = dispatch_as_inner(
+        &app.state::<AppState>(), sid, generation, None, "pandacode_dispatch_workers",
+        args, &AtomicBool::new(false), &routing::AutoRoutes::default(),
+        library.as_ref(), false, Some(activation),
+    )?;
+    let team = changed.ok_or("Native Council did not activate its exact reviewer seats.")?;
+    emit(app, &team);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn activate_linked_superagent_review_for_test(
+    state: &AppState, sid: &str, generation: u64, args: Value,
+    activation: &crate::superagent::council_adapter::NativeReviewActivation,
+) -> Result<TeamSnapshot> {
+    let (_, changed) = dispatch_as_inner(
+        state, sid, generation, None, "pandacode_dispatch_workers", args,
+        &AtomicBool::new(false), &routing::AutoRoutes::default(), None, true, Some(activation),
+    )?;
+    changed.ok_or("Native Council did not activate its exact reviewer seats.".into())
 }
 
 #[cfg(test)]
@@ -8040,6 +8144,7 @@ fn dispatch_state_runtime_test(
         &routing::AutoRoutes::default(),
         None,
         true,
+        None,
     )
 }
 
@@ -8055,11 +8160,26 @@ fn dispatch_as_inner(
     routes: &routing::AutoRoutes,
     library: Option<&crate::skills::Library>,
     test_reviewer_execution: bool,
+    native_activation: Option<&crate::superagent::council_adapter::NativeReviewActivation>,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
+    if let Some(activation) = native_activation {
+        activation.verify_snapshot_before_dispatch()?;
+    }
     crate::agent_tools::drop_nulls(&mut args);
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let mut team = load(&store, sid)?.ok_or("Team unavailable.")?;
+    if let Some(activation) = native_activation {
+        if caller.is_some() || name != "pandacode_dispatch_workers" || team.generation != generation {
+            return Err("Native Council activation cannot dispatch a generic lead or caller.".into());
+        }
+        activation.validate(&store, &team, false)?;
+        // Do not persist this intermediate state. The existing transaction
+        // below publishes running together with all authorized reviewer seats.
+        team.status = "running".into();
+    } else if team.superagent_review.is_some() && name == "pandacode_dispatch_workers" {
+        return Err("A bound native Council may only dispatch through its exact activation.".into());
+    }
     if stopped.load(Ordering::SeqCst) || !active(&team.status) || team.generation != generation {
         return Err("Team is no longer active.".into());
     }
@@ -8898,7 +9018,13 @@ fn dispatch_as_inner(
         team.dispatch_revision += 1;
         save(&store, &mut team)?;
     }
-    transaction.commit().map_err(|e| e.to_string())?;
+    if let Some(activation) = native_activation {
+        if !changed { return Err("Native Council activation created no reviewer seats.".into()); }
+        activation.validate(&store, &team, true)?;
+        activation.finish(transaction)?;
+    } else {
+        transaction.commit().map_err(|e| e.to_string())?;
+    }
     for sid in overtaken {
         if let Some(agent) = agents.get(&sid) {
             let _ = agent.send(RunInput::Stop);
@@ -9146,11 +9272,44 @@ fn fail_blocked(team: &mut TeamSnapshot, direct: bool) -> bool {
     changed
 }
 fn next_action(app: &tauri::AppHandle) -> Result<Option<Launch>> {
-    next_action_state(&app.state::<AppState>(), &mut |team| emit(app, team))
+    let epoch = crate::tray::open_epoch();
+    let mut native_roots = HashSet::new();
+    let action = next_action_state(&app.state::<AppState>(), &mut |team| {
+        emit(app, team);
+        if team.superagent_review.is_some() && !active(&team.status) {
+            native_roots.insert(team.session_id.clone());
+        }
+    });
+    // The scheduler can settle a composed root without a new provider callback.
+    // Only inspect a persisted root, after Agents and Store have been released.
+    if let Some(epoch) = epoch {
+        for root in native_roots {
+            match crate::superagent::council_adapter::finalize_native_root_from_app(app, &root, epoch) {
+                Ok(true) => crate::superagent::scheduler::wake(),
+                Ok(false) => {},
+                Err(error) => eprintln!("Native Council scheduler finalization failed: {error}"),
+            }
+        }
+    }
+    action
 }
+
+#[cfg(test)]
+pub(crate) fn next_native_reviewer_for_test(state: &AppState) -> Result<Option<(String, Admission)>> {
+    Ok(next_action_state(state, &mut |_| {})?.map(|launch| (launch.sid, launch.admission)))
+}
+
 fn next_action_state(
     state: &AppState,
     notify: &mut impl FnMut(&TeamSnapshot),
+) -> Result<Option<Launch>> {
+    next_action_state_with_checkout(state, notify, council_team_checkout)
+}
+
+fn next_action_state_with_checkout(
+    state: &AppState,
+    notify: &mut impl FnMut(&TeamSnapshot),
+    checkout: impl Fn(&Store, &str) -> Result<std::path::PathBuf>,
 ) -> Result<Option<Launch>> {
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
@@ -9174,7 +9333,7 @@ fn next_action_state(
             continue;
         }
         // One team's bad state or failed save must not stop scheduling for every other team.
-        match team_action(&store, &agents, &teams, &roots, original, notify) {
+        match team_action(&store, &agents, &teams, &roots, original, notify, &checkout) {
             Ok(Some(action)) => return Ok(Some(action)),
             Ok(None) => {}
             Err(error) => eprintln!("Architect scheduler: team {}: {error}", original.session_id),
@@ -9182,17 +9341,25 @@ fn next_action_state(
     }
     Ok(None)
 }
+fn council_team_checkout(store: &Store, team_id: &str) -> Result<std::path::PathBuf> {
+    if let Some(root) = native_review_root_for_team(store, team_id)? {
+        return crate::superagent::council_adapter::native_review_checkout(store, &root, team_id);
+    }
+    let task = store.session(team_id)?;
+    store.workspace_root(&task.project_id, Some(team_id))
+}
+
 fn read_roots<'a>(
     store: &Store,
     teams: &'a [TeamSnapshot],
+    checkout: &impl Fn(&Store, &str) -> Result<std::path::PathBuf>,
 ) -> std::collections::HashMap<&'a str, std::path::PathBuf> {
     teams
         .iter()
         .filter_map(|t| {
-            let p = store.session(&t.session_id).ok()?;
             Some((
                 t.session_id.as_str(),
-                store.workspace_root(&p.project_id, Some(&p.id)).ok()?,
+                checkout(store, &t.session_id).ok()?,
             ))
         })
         .collect()
@@ -9313,6 +9480,7 @@ fn team_action<'a>(
     roots: &std::cell::OnceCell<std::collections::HashMap<&'a str, std::path::PathBuf>>,
     original: &TeamSnapshot,
     notify: &mut impl FnMut(&TeamSnapshot),
+    checkout: &impl Fn(&Store, &str) -> Result<std::path::PathBuf>,
 ) -> Result<Option<Launch>> {
     let mut team = original.clone();
     // A child can remain runnable after its root is paused or settled.
@@ -9337,8 +9505,7 @@ fn team_action<'a>(
             notify(&team);
         }
         folder_step = true;
-        let parent = store.session(&team.session_id)?;
-        store.workspace_root(&parent.project_id, Some(&parent.id))
+        checkout(store, &team.session_id)
     })();
     let root = match prepared {
         Ok(root) => root,
@@ -9408,7 +9575,7 @@ fn team_action<'a>(
                 && !teams.iter().any(|other| {
                     other.session_id != team.session_id
                         && roots
-                            .get_or_init(|| read_roots(store, teams))
+                            .get_or_init(|| read_roots(store, teams, checkout))
                             .get(other.session_id.as_str())
                             == Some(&root)
                         && other.workers.iter().any(|w| {
@@ -9459,6 +9626,31 @@ fn team_action<'a>(
             notify(&team);
             return Ok(Some(action));
         }
+    }
+    // A bound SuperAgent Council has no model lead. Its reviewer slots above
+    // retain the composed Council scheduler and native evidence requirements.
+    if team.superagent_review.is_some() {
+        if running > 0 || team.workers.iter().any(|worker| unsettled(&worker.status)) {
+            return Ok(None);
+        }
+        team.pending_turn = None;
+        refresh_council(store, &mut team);
+        // A verified composed pass requires a live or completed root. Do not
+        // mark it ready and accidentally revoke the evidence on the next save.
+        // The native adapter still owns exact Ticket finalization.
+        if verified_council_pass(store, &team) || verified_council_accept(store, &team) {
+            team.status = "completed".into();
+        } else if superagent_council_human_acceptance_ready(store, &team) {
+            team.status = "ready".into();
+        } else {
+            team.status = "paused".into();
+            if team.error.is_none() {
+                team.error = Some("Native Council review did not produce verified terminal evidence.".into());
+            }
+        }
+        save(store, &mut team)?;
+        notify(&team);
+        return Ok(None);
     }
     if !agents.contains_key(&team.session_id) {
         if let Some(pending) = &mut team.pending_turn {

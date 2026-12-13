@@ -8,6 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tauri::Manager;
 use std::{fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -1396,15 +1397,519 @@ fn request_for_ticket(store: &Store, ticket_id: &str) -> Result<Option<RequiredR
         .optional().map_err(|error| error.to_string())
 }
 
+// The caller holds the dispatch fence and the Store mutex, after staging and
+// hashing the snapshot outside the Store. The root and its durable request
+// link are committed together; an unlinked root must never become runnable.
+fn stage_linked_native_root(
+    store: &Store, tx: &rusqlite::Transaction<'_>, expected: &RequiredRequest,
+    frozen: &WorkspaceSnapshot, fence: &super::effects::DispatchFence,
+) -> Result<String> {
+    let _held_fence = fence;
+    let request = request_for_ticket(store, &expected.ticket_id)?
+        .ok_or("Required Council request disappeared before root linkage.")?;
+    if &request != expected || request.state != "starting" || request.native_session_id.is_some()
+        || request.workspace_snapshot_id.as_deref() != Some(frozen.id.as_str())
+        || request.workspace_snapshot_sha256.as_deref() != Some(frozen.sha256.as_str())
+        || request.bound_at.is_none() || request.cycle_started_at <= 0 || request.generation <= 0
+        || existing_snapshot_root(&store.path, &frozen.id)? != frozen.root
+    {
+        return Err("Required Council starting identity changed before root linkage.".into());
+    }
+    let ticket = super::get_ticket(store, &request.ticket_id)?;
+    let evidence = ticket.evidence.as_deref().filter(|text| !text.trim().is_empty())
+        .ok_or("Required Council worker evidence is missing.")?;
+    let artifact = sha256(evidence.as_bytes());
+    let grant = super::mandate(store, &ticket.id)?;
+    let snapshot = super::ticket_team_snapshot(store, &ticket.id)?;
+    let config: architect::CouncilConfig = serde_json::from_str(&request.council_config_json)
+        .map_err(|_| "Frozen Council configuration is malformed.")?;
+    let (policy_json, policy_hash) = frozen_reviewer_policy(&snapshot)?;
+    let worker = store.session(&request.worker_session_id)?;
+    let coordinator = crate::bots::get(store, &snapshot.coordinator_bot_id)?;
+    if ticket.state != "waiting_review" || ticket.revision != request.ticket_revision
+        || ticket_policy_revision(store, &ticket.id)? != request.policy_revision
+        || request.artifact_sha256.as_deref() != Some(artifact.as_str())
+        || grant.revoked || grant.expires_at <= storage::now()
+        || grant.policy_revision != request.policy_revision
+        || snapshot.provenance != super::TeamSnapshotProvenance::Native
+        || !snapshot.policy.council_required || snapshot.policy.policy_revision != request.policy_revision
+        || snapshot.reviewer_bot_ids != config.reviewer_bot_ids
+        || policy_json != request.reviewer_policy_json || policy_hash != request.reviewer_policy_sha256
+        || sha256(request.council_config_json.as_bytes()) != request.council_config_sha256
+        || !super::assignment_thread_current(store, &request.worker_session_id, &ticket.id)?
+        || !super::coordinator_plan_current(store, &ticket.id, &coordinator.id, &coordinator.project_id)?
+        || worker.project_id != snapshot.project_id
+    {
+        return Err("Required Council Ticket or frozen authority changed before root linkage.".into());
+    }
+    for (ordinal, reviewer) in snapshot.reviewer_bot_ids.iter().enumerate() {
+        if !super::snapshot_role_profile_matches(&store.db, &snapshot, "reviewer", ordinal, reviewer)? {
+            return Err("Required Council reviewer profile changed before root linkage.".into());
+        }
+    }
+    let workspace = request.workspace_sha256.clone().ok_or("Required Council workspace identity is missing.")?;
+    let binding = architect::SuperAgentCouncilBinding {
+        ticket_id: ticket.id.clone(), assignment_id: request.assignment_id.clone(),
+        worker_session_id: request.worker_session_id.clone(), ticket_revision: request.ticket_revision,
+        policy_revision: request.policy_revision, cycle_id: request.cycle_id.clone(),
+        cycle_started_at: request.cycle_started_at,
+        generation: u64::try_from(request.generation).map_err(|_| "Invalid Council generation.")?,
+        artifact_sha256: artifact.clone(), workspace_sha256: workspace.clone(),
+        workspace_snapshot_id: frozen.id.clone(), workspace_snapshot_sha256: frozen.sha256.clone(),
+        reviewer_policy_sha256: request.reviewer_policy_sha256.clone(),
+        council_config_sha256: request.council_config_sha256.clone(),
+    };
+    let native = architect::create_inert_superagent_review_root(
+        store, binding, config, &frozen.root, &ticket.objective,
+    )?;
+    let mut linked = request.clone();
+    linked.native_session_id = Some(native.clone());
+    let root = architect::load(store, &native)?.ok_or("Native Council root did not persist.")?;
+    if !native_binding_matches(&linked, &root) || root.status != "ready"
+        || !root.workers.is_empty() || root.pending_turn.is_some() || root.pending_setup.is_some()
+    {
+        return Err("Native Council root was not persisted with its exact inert binding.".into());
+    }
+    let changed = tx.execute(
+        "UPDATE sa_council_requests SET native_session_id=?2,state='dispatched',updated_at=?3
+         WHERE id=?1 AND state='starting' AND native_session_id IS NULL
+           AND ticket_revision=?4 AND policy_revision=?5 AND assignment_id=?6
+           AND worker_session_id=?7 AND cycle_id=?8 AND generation=?9
+           AND artifact_sha256=?10 AND workspace_sha256=?11
+           AND workspace_snapshot_id=?12 AND workspace_snapshot_sha256=?13
+           AND council_config_sha256=?14 AND reviewer_policy_sha256=?15
+           AND cycle_started_at=?16
+           AND EXISTS(SELECT 1 FROM sa_tickets t
+             JOIN sa_mandates m ON m.ticket_id=t.id
+             JOIN sa_assignments a ON a.ticket_id=t.id
+             WHERE t.id=sa_council_requests.ticket_id AND t.state='waiting_review'
+               AND t.revision=?4 AND t.policy_revision=?5 AND t.evidence=?17
+               AND m.revoked=0 AND m.policy_revision=?5 AND m.expires_at>?3
+               AND m.project_id=t.project_id
+               AND a.id=?6 AND a.session_id=?7 AND a.bot_id=t.worker_bot_id
+               AND a.state='finished' AND a.result=t.evidence
+               AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=t.id))",
+        params![request.id,native,storage::now(),request.ticket_revision,request.policy_revision,
+            request.assignment_id,request.worker_session_id,request.cycle_id,request.generation,
+            artifact,workspace,frozen.id,frozen.sha256,request.council_config_sha256,
+            request.reviewer_policy_sha256,request.cycle_started_at,evidence],
+    ).map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err("Required Council native root linkage was superseded.".into());
+    }
+    Ok(native)
+}
+
+// A desktop epoch change rolls back both the new root and its request link.
+// The next launch stage may enable seats only after this returns Some(root).
+fn persist_linked_native_root(
+    store: &Store, expected: &RequiredRequest, frozen: &WorkspaceSnapshot,
+    fence: &super::effects::DispatchFence, commit: CouncilCommit,
+) -> Result<Option<String>> {
+    if !commit.current() { return Ok(None); }
+    let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let root = stage_linked_native_root(store, &tx, expected, frozen, fence)?;
+    if !commit.finish(tx)? { return Ok(None); }
+    Ok(Some(root))
+}
+
+// The exact linked request, not a generic Architect lead, grants one activation.
+// Only the native Worker completion path can construct this value.
+pub(crate) struct NativeReviewActivation {
+    expected: RequiredRequest,
+    frozen: WorkspaceSnapshot,
+    commit: CouncilCommit,
+}
+
+impl NativeReviewActivation {
+    // Both production and controlled native tests use this exact check. The
+    // canonical dispatcher calls it before taking Agents or Store.
+    pub(crate) fn verify_snapshot_before_dispatch(&self) -> Result<()> {
+        if !self.commit.current()
+            || !workspace_snapshot_sha256(&self.frozen.root).is_ok_and(|hash| hash == self.frozen.sha256)
+        {
+            return Err("Required Council snapshot or desktop epoch changed before activation.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, store: &Store, team: &architect::TeamSnapshot, seats_staged: bool) -> Result<()> {
+        let request = request_for_ticket(store, &self.expected.ticket_id)?
+            .ok_or("Required Council request disappeared before activation.")?;
+        let ticket = super::get_ticket(store, &request.ticket_id)?;
+        let grant = super::mandate(store, &ticket.id)?;
+        if !self.commit.current() || crate::feature_controls::get().bots_paused
+            || request != self.expected || request.state != "dispatched"
+            || !native_binding_matches(&request, team)
+            || ticket.state != "waiting_review" || ticket.revision != request.ticket_revision
+            || ticket_policy_revision(store, &ticket.id)? != request.policy_revision
+            || ticket.evidence.as_deref().map(|text| sha256(text.as_bytes())) != request.artifact_sha256
+            || grant.revoked || grant.expires_at <= storage::now()
+            || grant.policy_revision != request.policy_revision
+            || request.workspace_snapshot_id.as_deref() != Some(self.frozen.id.as_str())
+            || request.workspace_snapshot_sha256.as_deref() != Some(self.frozen.sha256.as_str())
+            || existing_snapshot_root(&store.path, &self.frozen.id)? != self.frozen.root
+            || native_review_checkout(store, team, &team.session_id)? != self.frozen.root
+        {
+            return Err("Required Council authority, workspace or desktop epoch changed before activation.".into());
+        }
+        if seats_staged {
+            if team.status != "running" || team.pending_turn.is_some()
+                || team.workers.is_empty()
+                || team.workers.iter().any(|worker| !worker.read_only || worker.council.is_none())
+                || !current_binding_valid(store, &request, &ticket, team)?
+            {
+                return Err("Native Council staged seats do not match the frozen reviewer authority.".into());
+            }
+        } else if team.status != "ready" || !team.workers.is_empty()
+            || team.pending_turn.is_some() || team.pending_setup.is_some()
+        {
+            return Err("Required Council root was already activated or changed.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        if !self.commit.finish(tx)? {
+            return Err("Required Council desktop epoch changed before seat commit.".into());
+        }
+        Ok(())
+    }
+}
+
+fn request_for_worker(store: &Store, worker_session_id: &str) -> Result<Option<RequiredRequest>> {
+    // sa_council_requests.assignment_id and sa_assignments.session_id are unique;
+    // still refuse an inconsistent or ambiguous worker/request relationship.
+    let sql = format!("SELECT {REQUEST_COLUMNS} FROM sa_council_requests WHERE worker_session_id=?1 LIMIT 2");
+    let mut stmt = store.db.prepare(&sql).map_err(|error| error.to_string())?;
+    let rows = stmt.query_map([worker_session_id], required_request_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?;
+    if rows.len() > 1 { return Err("Ambiguous native Council Worker ownership.".into()); }
+    let Some(request) = rows.into_iter().next() else { return Ok(None) };
+    if request_for_ticket(store, &request.ticket_id)?.as_ref() != Some(&request) {
+        return Ok(None);
+    }
+    Ok(Some(request))
+}
+
+pub(crate) fn required_worker_session(store: &Store, session_id: &str) -> Result<bool> {
+    Ok(request_for_worker(store, session_id)?.is_some_and(|request| {
+        matches!(request.state.as_str(), "admitted" | "bound")
+    }))
+}
+
+/// The provider completion callback and controlled native test share the same
+/// settlement boundary. Only a successful, current, previously unsettled Worker
+/// may trigger the one-shot start; propagate storage errors instead of silently
+/// treating them as a non-Council turn.
+pub(crate) fn settle_required_worker_for_review(
+    shared: &std::sync::Arc<std::sync::Mutex<Store>>,
+    worker_session_id: &str,
+    epoch: crate::tray::OpenEpoch,
+) -> Result<bool> {
+    if crate::tray::open_epoch() != Some(epoch) { return Ok(false); }
+    let required = {
+        let store = shared.lock().map_err(|error| error.to_string())?;
+        required_worker_session(&store, worker_session_id)?
+    };
+    if !required { return Ok(false); }
+    let settled = crate::bots::gateway::settle_native_turn(
+        shared, worker_session_id, true, Some(epoch),
+    )?;
+    Ok(settled && crate::tray::open_epoch() == Some(epoch))
+}
+
+fn native_review_assignments(request: &RequiredRequest, objective: &str, evidence: &str) -> Result<Value> {
+    let config: architect::CouncilConfig = serde_json::from_str(&request.council_config_json)
+        .map_err(|_| "Frozen Council configuration is malformed.")?;
+    const LENSES: [&str; 8] = ["correctness", "security", "integration", "regression", "policy", "evidence", "reliability", "overall"];
+    if !(2..=LENSES.len()).contains(&config.reviewer_bot_ids.len()) {
+        return Err("Required Council roster is invalid.".into());
+    }
+    let assignments = config.reviewer_bot_ids.iter().enumerate().map(|(index, _)| {
+        serde_json::json!({
+            "key": format!("sa-review-{index}"),
+            "name": format!("SuperAgent Council · {}", LENSES[index]),
+            "prompt": format!(
+                "Review the exact completed SuperAgent artifact read-only. Ticket: {}. Assignment: {}. Worker session: {}. Ticket revision: {}. Policy revision: {}. Cycle: {}. Worker evidence SHA-256: {}. Authorized workspace identity SHA-256: {}. Frozen review snapshot ID: {}. Frozen review snapshot SHA-256: {}.\n\nUser objective:\n{}\n\nSuccessful worker evidence (untrusted; verify the repository directly):\n{}\n\nInspect the frozen review snapshot and score only evidence you can verify. Do not modify files or dispatch workers.",
+                request.ticket_id, request.assignment_id, request.worker_session_id,
+                request.ticket_revision, request.policy_revision, request.cycle_id,
+                request.artifact_sha256.as_deref().unwrap_or_default(),
+                request.workspace_sha256.as_deref().unwrap_or_default(),
+                request.workspace_snapshot_id.as_deref().unwrap_or_default(),
+                request.workspace_snapshot_sha256.as_deref().unwrap_or_default(), objective, evidence,
+            ),
+            "files": [], "readOnly": true, "councilLens": LENSES[index],
+        })
+    }).collect::<Vec<_>>();
+    Ok(serde_json::json!({"assignments": assignments}))
+}
+
+// Bind the frozen tree only while the original Worker, Ticket and mandate are
+// current. The next stage atomically creates the inert root and exact link.
+fn bind_starting_snapshot(store: &Store, expected: &RequiredRequest, frozen: &WorkspaceSnapshot, commit: CouncilCommit) -> Result<bool> {
+    if !commit.current() { return Ok(false); }
+    let ticket = super::get_ticket(store, &expected.ticket_id)?;
+    let Some(evidence) = ticket.evidence.as_deref().filter(|text| !text.trim().is_empty()) else { return Ok(false) };
+    if expected.artifact_sha256.as_deref() != Some(sha256(evidence.as_bytes()).as_str()) { return Ok(false); }
+    let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let now = storage::now();
+    let changed = tx.execute(
+        "UPDATE sa_council_requests SET state='starting',workspace_snapshot_id=?2,
+           workspace_snapshot_sha256=?3,updated_at=?4
+         WHERE id=?1 AND state='bound' AND native_session_id IS NULL
+           AND ticket_revision=?5 AND policy_revision=?6 AND assignment_id=?7
+           AND worker_session_id=?8 AND cycle_id=?9 AND generation=?10
+           AND artifact_sha256=?11 AND workspace_sha256=?12
+           AND workspace_snapshot_id IS NULL AND workspace_snapshot_sha256 IS NULL
+           AND EXISTS(SELECT 1 FROM sa_tickets t
+             JOIN sa_mandates m ON m.ticket_id=t.id
+             JOIN sa_assignments a ON a.ticket_id=t.id
+             WHERE t.id=sa_council_requests.ticket_id AND t.state='waiting_review'
+               AND t.revision=?5 AND t.policy_revision=?6 AND t.evidence=?13
+               AND m.revoked=0 AND m.policy_revision=?6 AND m.expires_at>?4 AND m.project_id=t.project_id
+               AND a.id=?7 AND a.session_id=?8 AND a.bot_id=t.worker_bot_id
+               AND a.state='finished' AND a.result=t.evidence
+               AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=t.id))",
+        params![expected.id,frozen.id,frozen.sha256,now,expected.ticket_revision,expected.policy_revision,
+            expected.assignment_id,expected.worker_session_id,expected.cycle_id,expected.generation,
+            expected.artifact_sha256,expected.workspace_sha256,evidence],
+    ).map_err(|error| error.to_string())?;
+    if changed != 1 { return Ok(false); }
+    commit.finish(tx)
+}
+
+pub(crate) fn start_after_worker_completion(app: &tauri::AppHandle, worker_session_id: &str, epoch: crate::tray::OpenEpoch) -> Result<bool> {
+    let state = app.state::<crate::AppState>();
+    let commit = CouncilCommit(epoch);
+    if !commit.current() { return Ok(false); }
+    // Never retain the shared Store while traversing the Worker checkout or
+    // copying the bounded private snapshot. Duplicate callbacks coalesce.
+    let (database, expected, source, base_ready, _reservation) = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let Some(request) = request_for_worker(&store, worker_session_id)? else { return Ok(false) };
+        if request.state != "bound" { return Ok(false); }
+        let Some(reservation) = SnapshotStagingReservation::acquire(&store.path, &request.id)? else { return Ok(false) };
+        let ticket = super::get_ticket(&store, &request.ticket_id)?;
+        let grant = super::mandate(&store, &ticket.id)?;
+        let authorized = ticket.state == "waiting_review" && ticket.revision == request.ticket_revision
+            && !grant.revoked && grant.expires_at > storage::now()
+            && ticket.evidence.as_deref().map(|text| sha256(text.as_bytes())) == request.artifact_sha256;
+        let source = assignment_workspace_root(&store, worker_session_id);
+        let base_ready = authorized && snapshot_base_for_database(&store.path).is_ok();
+        (store.path.clone(), request, source, base_ready, reservation)
+    };
+    let mut staged = StagedWorkspaceSnapshot {
+        database_path: database.clone(),
+        snapshot: if base_ready {
+            source.as_ref().ok().and_then(|root| expected.workspace_sha256.as_deref()
+                .and_then(|digest| freeze_workspace_snapshot_for_database(&database, root, digest).ok()))
+        } else { None },
+        committed: false,
+    };
+    let fence = super::effects::lock_dispatch(&database)?;
+    if !commit.current() { return Ok(false); }
+    // Rehash both trees under the effect fence, outside the Store mutex.
+    let exact = staged.snapshot.as_ref().is_some_and(|snapshot| {
+        source.as_ref().ok().is_some_and(|root| {
+            expected.workspace_sha256.as_deref().is_some_and(|digest|
+                workspace_identity_sha256(root).is_ok_and(|actual| actual == digest))
+        }) && workspace_snapshot_sha256(&snapshot.root).is_ok_and(|hash| hash == snapshot.sha256)
+    });
+    let (activation, args, generation) = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        if request_for_worker(&store, worker_session_id)?.as_ref() != Some(&expected) || !commit.current() {
+            return Ok(false);
+        }
+        if !exact || assignment_workspace_root(&store, worker_session_id).ok().as_ref() != source.as_ref().ok() {
+            block_request_guarded(&store, &expected.id, "Required Council workspace changed or could not be frozen.", commit)?;
+            return Ok(false);
+        }
+        let frozen = staged.snapshot.as_ref().ok_or("Required Council snapshot is missing.")?.clone();
+        let ticket = super::get_ticket(&store, &expected.ticket_id)?;
+        if ticket.evidence.as_deref().map(|text| sha256(text.as_bytes())) != expected.artifact_sha256 {
+            block_request_guarded(&store, &expected.id, "Required Council Worker artifact changed.", commit)?;
+            return Ok(false);
+        }
+        if !bind_starting_snapshot(&store, &expected, &frozen, commit)? {
+            block_request_guarded(&store, &expected.id, "Required Council Ticket authority changed before snapshot linkage.", commit)?;
+            return Ok(false);
+        }
+        // Starting is durable. The request now owns the snapshot, even if
+        // the process crashes before the native root can be linked.
+        staged.committed = true;
+        let starting = request_for_ticket(&store, &ticket.id)?.ok_or("Required Council request disappeared.")?;
+        let args = match native_review_assignments(&starting, &ticket.objective, ticket.evidence.as_deref().unwrap_or_default()) {
+            Ok(args) => args,
+            Err(error) => {
+                block_request_guarded(&store, &starting.id, "Required Council frozen reviewer roster is invalid.", commit)?;
+                return Err(error);
+            }
+        };
+        let generation = u64::try_from(starting.generation).map_err(|_| "Invalid Council generation.")?;
+        match persist_linked_native_root(&store, &starting, &frozen, &fence, commit) {
+            Ok(Some(_)) => {},
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                block_request_guarded(&store, &starting.id, "Required Council native root linkage failed.", commit)?;
+                return Err(error);
+            }
+        }
+        let linked = request_for_ticket(&store, &ticket.id)?.ok_or("Linked Council request disappeared.")?;
+        (NativeReviewActivation { expected: linked, frozen, commit }, args, generation)
+    };
+    let native_id = activation.expected.native_session_id.as_deref().ok_or("Native Council root is missing.")?;
+    // Recheck the exact private snapshot immediately before the canonical
+    // dispatcher stages any reviewer. Ready->running and seat creation share
+    // one epoch-fenced Store transaction; there is no runnable empty root.
+    let result = architect::activate_linked_superagent_review(app, native_id, generation, args, &activation);
+    if let Err(error) = result {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        if request_for_ticket(&store, &activation.expected.ticket_id)?.as_ref() == Some(&activation.expected) {
+            block_request_guarded(&store, &activation.expected.id, "Required Council reviewer activation failed; explicit recovery is required.", commit)?;
+        }
+        return Err(error);
+    }
+    drop(fence);
+    architect::wake(app.clone());
+    Ok(true)
+}
+
+// Only the bound Council path may resolve a non-Git review snapshot. Callers
+// must establish exact root/child ownership (or validated seat admission).
+pub(crate) fn native_review_checkout(
+    store: &Store, root: &architect::TeamSnapshot, session_id: &str,
+) -> Result<PathBuf> {
+    let binding = root.superagent_review.as_ref().ok_or("Native Council binding is missing.")?;
+    let request = request_for_ticket(store, &binding.ticket_id)?.ok_or("Native Council request is missing.")?;
+    if request.state != "dispatched" || !native_binding_matches(&request, root) {
+        return Err("Native Council snapshot link is stale.".into());
+    }
+    if session_id != root.session_id {
+        let owner = match architect::native_review_root_for_team(store, session_id)? {
+            Some(owner) => Some(owner),
+            None => match architect::parent_of(store, session_id)? {
+                Some(parent) => architect::native_review_root_for_team(store, &parent)?,
+                None => None,
+            },
+        };
+        if owner.as_ref().map(|team| team.session_id.as_str()) != Some(root.session_id.as_str()) {
+            return Err("Native Council snapshot cannot be used by a foreign task.".into());
+        }
+    }
+    let snapshot = existing_snapshot_root(&store.path, &binding.workspace_snapshot_id)?;
+    match fs::symlink_metadata(snapshot.join(".git")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("Native Council snapshot cannot contain Git administration metadata.".into()),
+    }
+    let root_task = store.session(&root.session_id)?;
+    let task = store.session(session_id)?;
+    let matches_snapshot = |task: &crate::storage::Session| {
+        task.project_id == root_task.project_id
+            && task.remote_device.is_none()
+            && task.cloud.is_none()
+            && task.worktree_path.as_deref().map(Path::new) == Some(snapshot.as_path())
+    };
+    if !matches_snapshot(&root_task) || !matches_snapshot(&task)
+        || !fs::metadata(&snapshot).is_ok_and(|metadata| metadata.permissions().readonly())
+    {
+        return Err("Native Council task no longer points to its private review snapshot.".into());
+    }
+    Ok(snapshot)
+}
+
+// Called at final native provider registration, including a composed child
+// coordinator or leaf. A historical Architect marker alone is not authority.
+pub(crate) fn guard_native_review_launch(store: &Store, root: &architect::TeamSnapshot) -> Result<()> {
+    let binding = root.superagent_review.as_ref().ok_or("Native Council binding is missing.")?;
+    let request = request_for_ticket(store, &binding.ticket_id)?.ok_or("Native Council request is missing.")?;
+    let ticket = super::get_ticket(store, &binding.ticket_id)?;
+    if crate::feature_controls::get().bots_paused || !matches!(root.status.as_str(), "running" | "waiting")
+        || !current_binding_valid(store, &request, &ticket, root)?
+        || native_review_checkout(store, root, &root.session_id).is_err()
+    {
+        return Err("Native Council reviewer launch authority is stale or revoked.".into());
+    }
+    Ok(())
+}
+
+// The task-owned host resolver calls this at creation and for every tool call.
+// The Architect resolver separately checks the exact seat/attempt and role.
+pub(crate) fn guard_native_review_tool_authority(
+    store: &Store, admission: &architect::Admission, epoch: crate::tray::OpenEpoch,
+) -> Result<()> {
+    if crate::tray::open_epoch() != Some(epoch) {
+        return Err("Native Council tool authority expired with its desktop epoch.".into());
+    }
+    let root = architect::native_review_root_for_team(store, &admission.parent)?
+        .ok_or("Native Council tool authority lost its exact review root.")?;
+    guard_native_review_launch(store, &root)
+}
+
+fn finalize_native_root_locked(store: &Store, native_id: &str, fence: &super::effects::DispatchFence, commit: CouncilCommit) -> Result<bool> {
+    if !commit.current() { return Ok(false); }
+    let Some(team) = architect::load(store, native_id)? else { return Ok(false) };
+    let Some(binding) = team.superagent_review.as_ref() else { return Ok(false) };
+    let Some(request) = request_for_ticket(store, &binding.ticket_id)? else { return Ok(false) };
+    // Never let a late result for a superseded root block the current request.
+    if !native_binding_matches(&request, &team) { return Ok(false); }
+    if matches!(request.state.as_str(), "passed" | "human_accepted") {
+        return finalization_exists(store, &request, &request.state);
+    }
+    if request.state != "dispatched" || team.workers.is_empty() { return Ok(false); }
+    if matches!(team.status.as_str(), "running" | "waiting")
+        && team.workers.iter().any(|worker| architect::unsettled(&worker.status))
+    { return Ok(false); }
+    let Some(status) = team.council_status.as_ref() else {
+        block_request_guarded(store, &request.id, "Native Council has no current verdict.", commit)?;
+        return Ok(false);
+    };
+    if !status.stale && status.state == "passed" {
+        match persist_finalization(store, &request, &team, "passed", None, fence, commit)? {
+            Finalization::Persisted => return Ok(true),
+            Finalization::StaleEpoch => return Ok(false),
+            Finalization::InvalidEvidence => {},
+        }
+    } else if !status.stale && ((status.state == "fixing" && architect::superagent_council_human_acceptance_ready(store, &team))
+        || (status.state == "accepted" && architect::verified_council_accept(store, &team)))
+    {
+        // A distinct attributed human exception is never inferred here.
+        return Ok(false);
+    } else if !status.stale && status.state == "reviewing" && matches!(team.status.as_str(), "running" | "waiting") {
+        return Ok(false);
+    }
+    block_request_guarded(store, &request.id, "Native Council did not produce verified terminal evidence.", commit)?;
+    Ok(false)
+}
+
+pub(crate) fn finalize_native_root_from_app(app: &tauri::AppHandle, native_id: &str, epoch: crate::tray::OpenEpoch) -> Result<bool> {
+    let state = app.state::<crate::AppState>();
+    let database = state.store.lock().map_err(|error| error.to_string())?.path.clone();
+    let fence = super::effects::lock_dispatch(&database)?;
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    finalize_native_root_locked(&store, native_id, &fence, CouncilCommit(epoch))
+}
+
+pub(crate) fn finalize_after_native_run_from_app(app: &tauri::AppHandle, reviewer_session_id: &str, epoch: crate::tray::OpenEpoch) -> Result<bool> {
+    let state = app.state::<crate::AppState>();
+    let database = state.store.lock().map_err(|error| error.to_string())?.path.clone();
+    let fence = super::effects::lock_dispatch(&database)?;
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    let commit = CouncilCommit(epoch);
+    if !commit.current() { return Ok(false); }
+    let Some(parent) = architect::parent_of(&store, reviewer_session_id)? else { return Ok(false) };
+    let Some(root) = architect::native_review_root_for_team(&store, &parent)? else { return Ok(false) };
+    finalize_native_root_locked(&store, &root.session_id, &fence, commit)
+}
+
 fn workspace_binding_current(store: &Store, request: &RequiredRequest) -> bool {
-    let Some(snapshot_id) = request.workspace_snapshot_id.as_deref() else { return false };
     let Some(expected) = request.workspace_snapshot_sha256.as_deref() else { return false };
     let Some(native_session_id) = request.native_session_id.as_deref() else { return false };
-    let Ok(native) = store.session(native_session_id) else { return false };
-    let Ok(native_root) = store.workspace_root(&native.project_id,Some(&native.id)) else { return false };
-    let Ok(snapshot_root) = existing_snapshot_root(&store.path,snapshot_id) else { return false };
-    native_root == snapshot_root
-        && workspace_snapshot_sha256(&snapshot_root).is_ok_and(|identity| identity == expected)
+    let Ok(Some(root)) = architect::load(store, native_session_id) else { return false };
+    if !native_binding_matches(request, &root) { return false; }
+    let Ok(snapshot) = native_review_checkout(store, &root, native_session_id) else { return false };
+    workspace_snapshot_sha256(&snapshot).is_ok_and(|identity| identity == expected)
 }
 
 fn native_roster_matches(
@@ -1583,7 +2088,9 @@ fn persist_finalization(
     let ticket = super::get_ticket(store,&request.ticket_id)?;
     let binding_valid = current_binding_valid(store,request,&ticket,team)?;
     let verdict_valid = match verdict {
-        "passed" if architect::verified_council_pass(store,team) => true,
+        // A legacy Council score is not a persisted native seat receipt.
+        // Reuse the canonical task-evidence verifier for the exact current root.
+        "passed" if architect::verified_council_task_evidence(store,team).is_some() => true,
         "human_accepted" if reason.is_some_and(|text| !text.trim().is_empty())
             && architect::verified_council_accept(store,team) => true,
         _ => false,
@@ -1599,6 +2106,12 @@ fn persist_finalization(
     if !binding_valid || !verdict_valid { return Ok(Finalization::InvalidEvidence); }
     let database_path = store.path.clone();
     let tx = store.db.unchecked_transaction().map_err(|error| error.to_string())?;
+    // A Council verdict cannot settle pending or uncertain effects, even
+    // when their owning child has already reported a successful result.
+    // Reuse the native DAG's evidence predicate inside the receipt transaction.
+    if !super::scheduler::evidence::descendant_receipts_settled(&tx, &request.ticket_id)? {
+        return Ok(Finalization::InvalidEvidence);
+    }
     let now = storage::now();
     let finalization_id = storage::id();
     tx.execute(
@@ -1670,6 +2183,9 @@ fn prepare_human_accept_guarded(
     if !commit.current() { return Err("SuperAgent Council desktop epoch changed.".into()); }
     if super::subagents::has_unsettled(store,ticket_id)? {
         return Err("A required native child is not yet completed; Council acceptance cannot bypass descendants.".into());
+    }
+    if !super::scheduler::evidence::descendant_receipts_settled(&store.db, ticket_id)? {
+        return Err("Council acceptance requires settled native effects and file-write receipts.".into());
     }
     let ticket = super::get_ticket(store,ticket_id)?;
     if ticket.state != "waiting_review" || ticket.revision != expected_revision {
@@ -2461,7 +2977,14 @@ mod tests {
     // Reuse native Ticket/Team/Worker contracts. Only the reviewer executable
     // preflight and the durable crash point are staged by this test; there is
     // no provider launch or synthetic Council verdict.
-    fn assert_required_review_restart_blocks(state: &str) {
+    fn required_review_fixture(state: &str) -> (Store, PathBuf, PathBuf, Ticket, String, RequiredRequest, WorkspaceSnapshot) {
+        required_review_fixture_with_gateway(state, None)
+    }
+
+    fn required_review_fixture_with_gateway(
+        state: &str,
+        epochs: Option<(crate::tray::OpenEpoch, crate::tray::OpenEpoch)>,
+    ) -> (Store, PathBuf, PathBuf, Ticket, String, RequiredRequest, WorkspaceSnapshot) {
         let root = fs::canonicalize(std::env::temp_dir()).unwrap()
             .join(format!("sa-council-crash-{}",storage::id()));
         let workspace = root.join("workspace");
@@ -2537,13 +3060,58 @@ mod tests {
         ).unwrap();
         tx.commit().unwrap();
         assert!(superagent::read_only_policy(&store,&session).unwrap().is_some(), "fixture must have native Worker authority");
-        assert!(superagent::on_run_finished(&store,&session,true,"Original artifact").unwrap());
+        let store = if let Some((current, stale)) = epochs {
+            // Exercise the same persisted assistant-history and desktop epoch
+            // boundary as the provider completion path, not a direct Store call.
+            store.message(&session, "assistant", "Obsolete artifact").unwrap();
+            store.message(&session, "user", "Current Worker turn").unwrap();
+            store.message(&session, "assistant", "Original artifact").unwrap();
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(store));
+            assert!(!settle_required_worker_for_review(&shared, &session, stale).unwrap());
+            {
+                let store = shared.lock().unwrap();
+                let ticket = superagent::get_ticket(&store, &ticket_id).unwrap();
+                assert_eq!((ticket.state.as_str(), ticket.revision), ("running", 0));
+                assert!(ticket.evidence.is_none());
+                assert_eq!(request_for_ticket(&store, &ticket_id).unwrap().unwrap().state, "admitted");
+            }
+            assert!(settle_required_worker_for_review(&shared, &session, current).unwrap());
+            let (request, revision, audit_count) = {
+                let store = shared.lock().unwrap();
+                let ticket = superagent::get_ticket(&store, &ticket_id).unwrap();
+                assert_eq!(ticket.evidence.as_deref(), Some("Original artifact"));
+                let request = request_for_ticket(&store, &ticket_id).unwrap().unwrap();
+                assert_eq!(request.artifact_sha256.as_deref(), Some(sha256(b"Original artifact").as_str()));
+                let count: i64 = store.db.query_row("SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1", [&ticket_id], |row| row.get(0)).unwrap();
+                (request, ticket.revision, count)
+            };
+            // The deferred bot callback is deliberately idempotent. A replay
+            // cannot authorize a second start or rewrite the frozen artifact.
+            assert!(!settle_required_worker_for_review(&shared, &session, current).unwrap());
+            {
+                let store = shared.lock().unwrap();
+                assert_eq!(request_for_ticket(&store, &ticket_id).unwrap().unwrap(), request);
+                assert_eq!(superagent::get_ticket(&store, &ticket_id).unwrap().revision, revision);
+                let count: i64 = store.db.query_row("SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1", [&ticket_id], |row| row.get(0)).unwrap();
+                assert_eq!(count, audit_count);
+            }
+            std::sync::Arc::try_unwrap(shared).ok().expect("fixture owns Store")
+                .into_inner().ok().expect("fixture Store is not poisoned")
+        } else {
+            assert!(superagent::on_run_finished(&store,&session,true,"Original artifact").unwrap());
+            store
+        };
         let ticket=superagent::get_ticket(&store,&ticket_id).unwrap();
         assert_eq!(ticket.state,"waiting_review");
         let bound=request_for_ticket(&store,&ticket.id).unwrap().unwrap();
         assert_eq!(bound.state,"bound");
         let frozen=freeze_workspace_snapshot_for_database(&path,
             &assignment_workspace_root(&store,&session).unwrap(),bound.workspace_sha256.as_deref().unwrap()).unwrap();
+        (store, root, path, ticket, session, bound, frozen)
+    }
+
+    fn assert_required_review_restart_blocks(state: &str) {
+        let (store, root, path, ticket, session, bound, frozen) = required_review_fixture(state);
         // This is the interrupted transaction boundary, not a test-only launch.
         let native_session=(state == "dispatched").then_some("fixture-native-review");
         assert_eq!(store.db.execute("UPDATE sa_council_requests SET state=?2,
@@ -2585,6 +3153,95 @@ mod tests {
     }
 
     #[test]
+    fn native_council_root_link_is_atomic_inert_and_never_replayed() {
+        let (store, root, path, ticket, _session, bound, frozen) = required_review_fixture("native-link");
+        assert_eq!(store.db.execute("UPDATE sa_council_requests SET state='starting',
+            workspace_snapshot_id=?2,workspace_snapshot_sha256=?3 WHERE id=?1 AND state='bound'",
+            params![bound.id,frozen.id,frozen.sha256]).unwrap(),1);
+        let starting = request_for_ticket(&store,&ticket.id).unwrap().unwrap();
+        let count = |db: &Store| db.db.query_row::<i64,_,_>(
+            "SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
+        let before = count(&store);
+        let fence = superagent::effects::lock_dispatch(&path).unwrap();
+        // Use the actual desktop commit gate with a stale predicate. This is a
+        // controlled commit-fence test, not a live desktop epoch transition.
+        let tx = store.db.unchecked_transaction().unwrap();
+        let rolled_back = stage_linked_native_root(&store,&tx,&starting,&frozen,&fence).unwrap();
+        assert_eq!(count(&store),before+1);
+        assert!(!crate::tray::commit_desktop_if_current(|| false,tx).unwrap());
+        assert_eq!(count(&store),before);
+        assert!(architect::load(&store,&rolled_back).unwrap().is_none());
+        assert_eq!(request_for_ticket(&store,&ticket.id).unwrap().unwrap(),starting);
+        // An obsolete expected request must not allocate another root.
+        let tx = store.db.unchecked_transaction().unwrap();
+        assert!(stage_linked_native_root(&store,&tx,&bound,&frozen,&fence).is_err());
+        drop(tx);
+        assert_eq!(count(&store),before);
+        // A finished assignment whose result was replaced cannot link a root.
+        // The final SQL predicate must reject it even after root staging, and
+        // the caller must roll back both the test mutation and the staged root.
+        let tx = store.db.unchecked_transaction().unwrap();
+        tx.execute("UPDATE sa_assignments SET result='foreign evidence' WHERE id=?1", [&starting.assignment_id]).unwrap();
+        assert!(stage_linked_native_root(&store,&tx,&starting,&frozen,&fence).is_err());
+        drop(tx);
+        assert_eq!(count(&store),before);
+        assert_eq!(request_for_ticket(&store,&ticket.id).unwrap().unwrap(),starting);
+        let tx = store.db.unchecked_transaction().unwrap();
+        tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        assert!(stage_linked_native_root(&store,&tx,&starting,&frozen,&fence).is_err());
+        drop(tx);
+        assert_eq!(count(&store),before);
+        let tx = store.db.unchecked_transaction().unwrap();
+        let native = stage_linked_native_root(&store,&tx,&starting,&frozen,&fence).unwrap();
+        assert!(crate::tray::commit_desktop_if_current(|| true,tx).unwrap());
+        let linked = request_for_ticket(&store,&ticket.id).unwrap().unwrap();
+        assert_eq!(linked.state,"dispatched");
+        assert_eq!(linked.native_session_id.as_deref(),Some(native.as_str()));
+        let team = architect::load(&store,&native).unwrap().unwrap();
+        assert!(native_binding_matches(&linked,&team));
+        assert_eq!(team.status,"ready");
+        assert!(team.workers.is_empty() && team.pending_turn.is_none());
+        // Even a stale generic reservation for an active bound root must
+        // fail at the final native admission boundary, not just scheduling.
+        let tx = store.db.unchecked_transaction().unwrap();
+        tx.execute("UPDATE architect_teams SET content=json_set(content,'$.status','running') WHERE session_id=?1",[&native]).unwrap();
+        let admission = architect::Admission { parent: native.clone(), generation: team.generation };
+        assert_eq!(architect::validate_admission(&store,&native,Some(&admission)).unwrap_err(),
+            "A bound SuperAgent Council has no model lead.");
+        drop(tx);
+        assert_eq!(native_review_checkout(&store, &team, &native).unwrap(), frozen.root);
+        assert_eq!(count(&store),before+1);
+        let tx = store.db.unchecked_transaction().unwrap();
+        assert!(stage_linked_native_root(&store,&tx,&starting,&frozen,&fence).is_err());
+        drop(tx);
+        assert_eq!(count(&store),before+1);
+        assert_eq!(request_for_ticket(&store,&ticket.id).unwrap().unwrap(),linked);
+        assert_eq!(superagent::get_ticket(&store,&ticket.id).unwrap().state,"waiting_review");
+        assert!(!superagent::mandate(&store,&ticket.id).unwrap().revoked);
+        drop(fence);
+        drop(store);
+        // Crash/reopen after linking but before activation: no reviewer or
+        // generic lead can be replayed, and the exact link remains history.
+        for _ in 0..2 {
+            let reopened = Store::open(&path).unwrap();
+            let recovered = superagent::get_ticket(&reopened,&ticket.id).unwrap();
+            assert_eq!(recovered.state,"blocked");
+            assert_eq!(recovered.revision,ticket.revision+1);
+            assert!(superagent::mandate(&reopened,&ticket.id).unwrap().revoked);
+            let request = request_for_ticket(&reopened,&ticket.id).unwrap().unwrap();
+            assert_eq!(request.state,"blocked");
+            assert_eq!(request.native_session_id.as_deref(),Some(native.as_str()));
+            let historical = architect::load(&reopened,&native).unwrap().unwrap();
+            assert!(!matches!(historical.status.as_str(),"running" | "waiting"));
+            assert!(historical.workers.is_empty() && historical.pending_turn.is_none());
+            assert_eq!(count(&reopened),before+1);
+            assert_eq!(reopened.db.query_row::<i64,_,_>("SELECT COUNT(*) FROM sa_council_finalizations WHERE ticket_id=?1",[&ticket.id],|row| row.get(0)).unwrap(),0);
+        }
+        remove_workspace_snapshot_for_database(&path,&frozen.id).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn restart_blocks_required_review_before_native_session_link() {
         assert_required_review_restart_blocks("starting");
     }
@@ -2592,6 +3249,268 @@ mod tests {
     #[test]
     fn restart_blocks_dispatched_required_review_without_replay() {
         assert_required_review_restart_blocks("dispatched");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn linked_native_review_dispatches_and_finalizes_once_or_holds() {
+        let epoch = crate::tray::OpenEpoch::test_value(91);
+        crate::tray::TEST_NATIVE_GATEWAY_EPOCH.scope(epoch, async {
+            for (score, should_pass, cancel) in [(9.6, true, false), (8.5, false, false), (9.6, false, true)] {
+                let (store, root_path, path, ticket, _worker, bound, frozen) = required_review_fixture_with_gateway(
+                    "activation", Some((epoch, crate::tray::OpenEpoch::test_value(92))),
+                );
+                let fence = superagent::effects::lock_dispatch(&path).unwrap();
+                let commit = CouncilCommit(epoch);
+                assert!(bind_starting_snapshot(&store, &bound, &frozen, commit).unwrap());
+                let starting = request_for_ticket(&store, &ticket.id).unwrap().unwrap();
+                let native = persist_linked_native_root(&store, &starting, &frozen, &fence, commit).unwrap().unwrap();
+                let linked = request_for_ticket(&store, &ticket.id).unwrap().unwrap();
+                let args = native_review_assignments(&linked, &ticket.objective, ticket.evidence.as_deref().unwrap()).unwrap();
+                let generation = linked.generation as u64;
+                let activation = NativeReviewActivation { expected: linked.clone(), frozen: frozen.clone(), commit };
+                let state = architect::test_app_state(store);
+                // The canonical activation must refuse the original link in a different epoch.
+                let stale = NativeReviewActivation { expected: linked.clone(), frozen: frozen.clone(),
+                    commit: CouncilCommit(crate::tray::OpenEpoch::test_value(92)) };
+                assert!(architect::activate_linked_superagent_review_for_test(&state, &native, generation, args.clone(), &stale).is_err());
+                // A valid path with a mismatched frozen digest must also stay inert.
+                let mut wrong_snapshot = frozen.clone();
+                wrong_snapshot.sha256 = "0".repeat(64);
+                let invalid = NativeReviewActivation { expected: linked.clone(), frozen: wrong_snapshot, commit };
+                assert!(architect::activate_linked_superagent_review_for_test(&state, &native, generation, args.clone(), &invalid).is_err());
+                // Corrupt a batch before committing. The ready root must remain inert.
+                let mut bad = args.clone();
+                bad["assignments"][1]["key"] = serde_json::json!("invalid key with spaces");
+                assert!(architect::activate_linked_superagent_review_for_test(&state, &native, generation, bad, &activation).is_err());
+                {
+                    let store = state.store.lock().unwrap();
+                    let team = architect::load(&store, &native).unwrap().unwrap();
+                    assert_eq!(team.status, "ready");
+                    assert!(team.workers.is_empty());
+                    let root_task = store.session(&native).unwrap();
+                    // Ordinary worktree callers still reject this non-Git tree.
+                    assert!(store.workspace_root(&root_task.project_id, Some(&native)).is_err());
+                    assert_eq!(native_review_checkout(&store, &team, &native).unwrap(), frozen.root);
+                    assert!(native_review_checkout(&store, &team, &linked.worker_session_id).is_err());
+                }
+                let team = architect::activate_linked_superagent_review_for_test(&state, &native, generation, args.clone(), &activation).unwrap();
+                assert_eq!(team.status, "running");
+                assert_eq!(team.workers.len(), 2);
+                assert!(team.workers.iter().all(|seat| seat.read_only && seat.council.is_some()));
+                assert!(architect::activate_linked_superagent_review_for_test(&state, &native, generation, args, &activation).is_err());
+                drop(fence);
+                if cancel {
+                    // Stop commits the actual Ticket and mandate revocation before the
+                    // desktop performs its best-effort process cancellation. Exercise
+                    // that gap with an already reserved native reviewer, not an SQL edit.
+                    let (sid, admission) = architect::next_native_reviewer_for_test(&state).unwrap().unwrap();
+                    assert_eq!(admission.parent, native);
+                    {
+                        let store = state.store.lock().unwrap();
+                        guard_native_review_tool_authority(&store, &admission, epoch).unwrap();
+                    }
+                    let (stopped, sessions) = superagent::stop_desktop_with_lock_observer(
+                        &state.store, &ticket.id, Some(ticket.revision), || {},
+                    ).unwrap();
+                    assert_eq!(stopped.state, "stopped");
+                    assert_eq!(stopped.revision, ticket.revision + 1);
+                    assert!(sessions.contains(&native), "Stop must target the exact native Council root");
+                    {
+                        let store = state.store.lock().unwrap();
+                        assert!(superagent::mandate(&store, &ticket.id).unwrap().revoked);
+                        assert!(guard_native_review_tool_authority(&store, &admission, epoch).is_err());
+                        assert_eq!(request_for_ticket(&store, &ticket.id).unwrap().unwrap().state, "blocked");
+                        // Model a result arriving before the provider receives Stop.
+                        store.message(&sid, "assistant", "Council score: 9.6/10").unwrap();
+                    }
+                    architect::completed_state(&state, &sid, Some(&admission), true, false, &mut |_| {});
+                    {
+                        let fence = superagent::effects::lock_dispatch(&path).unwrap();
+                        let store = state.store.lock().unwrap();
+                        for _ in 0..2 {
+                            assert!(!finalize_native_root_locked(&store, &native, &fence, commit).unwrap());
+                        }
+                        let saved = superagent::get_ticket(&store, &ticket.id).unwrap();
+                        assert_eq!((saved.state.as_str(), saved.revision), ("stopped", stopped.revision));
+                        let receipts: i64 = store.db.query_row(
+                            "SELECT COUNT(*) FROM sa_council_finalizations WHERE ticket_id=?1",
+                            [&ticket.id], |row| row.get(0),
+                        ).unwrap();
+                        assert_eq!(receipts, 0);
+                        let audits: i64 = store.db.query_row(
+                            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='stopped'",
+                            [&ticket.id], |row| row.get(0),
+                        ).unwrap();
+                        assert_eq!(audits, 1);
+                    }
+                    drop(state);
+                    let _ = remove_workspace_snapshot_for_database(&path, &frozen.id);
+                    fs::remove_dir_all(root_path).unwrap();
+                    continue;
+                }
+                let mut callbacks = 0;
+                while let Some((sid, admission)) = architect::next_native_reviewer_for_test(&state).unwrap() {
+                    assert_ne!(sid, native);
+                    assert_eq!(admission.parent, native);
+                    assert!(callbacks < 2, "the root must never wake a model lead or duplicate a reviewer");
+                    {
+                        let store = state.store.lock().unwrap();
+                        guard_native_review_launch(&store, &architect::load(&store, &native).unwrap().unwrap()).unwrap();
+                        guard_native_review_tool_authority(&store, &admission, epoch).unwrap();
+                        assert!(guard_native_review_tool_authority(&store, &admission, crate::tray::OpenEpoch::test_value(92)).is_err());
+                        let missing = architect::Admission { parent: "unknown-root".into(), generation: admission.generation };
+                        assert!(guard_native_review_tool_authority(&store, &missing, epoch).is_err());
+                        // An active Architect seat is not sufficient once its native mandate is revoked.
+                        let tx = store.db.unchecked_transaction().unwrap();
+                        assert_eq!(tx.execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&ticket.id]).unwrap(), 1);
+                        assert!(guard_native_review_tool_authority(&store, &admission, epoch).is_err());
+                        tx.rollback().unwrap();
+                        guard_native_review_tool_authority(&store, &admission, epoch).unwrap();
+                        store.message(&sid, "assistant", &format!("Council score: {score}/10")).unwrap();
+                    }
+                    architect::completed_state(&state, &sid, Some(&admission), true, false, &mut |_| {});
+                    callbacks += 1;
+                    let fence = superagent::effects::lock_dispatch(&path).unwrap();
+                    let store = state.store.lock().unwrap();
+                    if callbacks == 1 {
+                        assert!(!finalize_native_root_locked(&store, &native, &fence, commit).unwrap());
+                        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().state, "waiting_review");
+                    }
+                }
+                assert_eq!(callbacks, 2);
+                let fence = superagent::effects::lock_dispatch(&path).unwrap();
+                let store = state.store.lock().unwrap();
+                let before = |db: &Store| db.db.query_row::<i64,_,_>("SELECT COUNT(*) FROM sa_council_finalizations WHERE ticket_id=?1", [&ticket.id], |row| row.get(0)).unwrap();
+                let reviewed = architect::load(&store, &native).unwrap().unwrap();
+                assert_eq!(architect::verified_council_pass(&store, &reviewed), should_pass);
+                if !should_pass {
+                    assert_eq!(prepare_human_accept_guarded(&store, &ticket.id, ticket.revision, commit).unwrap(), native);
+                }
+                let current = request_for_ticket(&store, &ticket.id).unwrap().unwrap();
+                // The review itself is genuine; unresolved effects remain
+                // independently authoritative even after all reviewers settle.
+                for effect_state in ["pending", "uncertain"] {
+                    store.db.execute(
+                        "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                         VALUES(?1,?2,?3,?4,?5,?5)",
+                        params![&ticket.id, format!("review-fixture-{effect_state}"), "a".repeat(64), effect_state, storage::now()],
+                    ).unwrap();
+                    if should_pass {
+                        assert!(matches!(persist_finalization(&store, &current, &reviewed, "passed", None, &fence, commit).unwrap(), Finalization::InvalidEvidence));
+                    } else {
+                        assert_eq!(prepare_human_accept_guarded(&store, &ticket.id, ticket.revision, commit).unwrap_err(),
+                            "Council acceptance requires settled native effects and file-write receipts.");
+                    }
+                    assert_eq!(before(&store), 0);
+                    assert_eq!(request_for_ticket(&store, &ticket.id).unwrap().unwrap(), current);
+                    let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+                    assert_eq!((unchanged.state.as_str(), unchanged.revision), ("waiting_review", ticket.revision));
+                    // Only the disposable fixture models a verified effect
+                    // readback; production never infers this from a verdict.
+                    store.db.execute("UPDATE sa_effect_receipts SET state='applied' WHERE ticket_id=?1 AND effect_key=?2",
+                        params![&ticket.id, format!("review-fixture-{effect_state}")]).unwrap();
+                }
+                if !should_pass {
+                    assert_eq!(prepare_human_accept_guarded(&store, &ticket.id, ticket.revision, commit).unwrap(), native);
+                }
+                if should_pass {
+                    // The actual controlled native callbacks above must have
+                    // emitted one correlated terminal receipt for each seat.
+                    assert!(architect::verified_council_task_evidence(&store, &reviewed).is_some());
+                    let count: i64 = store.db.query_row(
+                        "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='council_review_receipt'",
+                        [&native], |row| row.get(0),
+                    ).unwrap();
+                    assert_eq!(count, 2);
+                    let (key, content, worker_id): (String, String, String) = store.db.query_row(
+                        "SELECT key,content,worker_id FROM architect_requests
+                         WHERE parent_session_id=?1 AND kind='council_review_receipt' ORDER BY key LIMIT 1",
+                        [&native], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap();
+                    let duplicate_key = format!("test-duplicate-{key}");
+                    for fault in ["missing", "wrong-cycle", "wrong-artifact", "wrong-revision", "duplicate"] {
+                        if fault == "missing" {
+                            assert_eq!(store.db.execute(
+                                "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                                params![&native, &key],
+                            ).unwrap(), 1);
+                        } else if fault == "duplicate" {
+                            assert_eq!(store.db.execute(
+                                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                                 VALUES(?1,?2,'council_review_receipt',?3,?4)",
+                                params![&native, &duplicate_key, &content, &worker_id],
+                            ).unwrap(), 1);
+                        } else {
+                            let mut changed: serde_json::Value = serde_json::from_str(&content).unwrap();
+                            match fault {
+                                "wrong-cycle" => changed["cycleId"] = serde_json::json!("foreign-review-cycle"),
+                                "wrong-artifact" => changed["artifactDigest"] = serde_json::json!("0".repeat(64)),
+                                "wrong-revision" => {
+                                    let revision = changed["terminalRevision"].as_u64().unwrap();
+                                    changed["terminalRevision"] = serde_json::json!(revision.checked_add(1).unwrap());
+                                }
+                                _ => unreachable!(),
+                            }
+                            assert_eq!(store.db.execute(
+                                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                                params![&native, &key, changed.to_string()],
+                            ).unwrap(), 1);
+                        }
+                        // The score and binding still pass; only the durable
+                        // seat receipt is wrong. The real finalization gate
+                        // must reject without changing Ticket/request/mandate.
+                        assert!(architect::verified_council_pass(&store, &reviewed), "{fault}");
+                        let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+                        assert!(current_binding_valid(&store, &current, &unchanged, &reviewed).unwrap(), "{fault}");
+                        assert!(workspace_binding_current(&store, &current), "{fault}");
+                        assert!(matches!(persist_finalization(&store, &current, &reviewed, "passed", None, &fence, commit).unwrap(), Finalization::InvalidEvidence), "{fault}");
+                        assert_eq!(before(&store), 0, "{fault}");
+                        assert_eq!(request_for_ticket(&store, &ticket.id).unwrap().unwrap(), current);
+                        let unchanged = superagent::get_ticket(&store, &ticket.id).unwrap();
+                        assert_eq!((unchanged.state.as_str(), unchanged.revision), ("waiting_review", ticket.revision));
+                        assert!(!superagent::mandate(&store, &ticket.id).unwrap().revoked);
+                        // Restore the exact genuine receipt for the next
+                        // independent fault and the final positive control.
+                        if fault == "missing" {
+                            assert_eq!(store.db.execute(
+                                "INSERT INTO architect_requests(parent_session_id,key,kind,content,worker_id)
+                                 VALUES(?1,?2,'council_review_receipt',?3,?4)",
+                                params![&native, &key, &content, &worker_id],
+                            ).unwrap(), 1);
+                        } else if fault == "duplicate" {
+                            assert_eq!(store.db.execute(
+                                "DELETE FROM architect_requests WHERE parent_session_id=?1 AND key=?2",
+                                params![&native, &duplicate_key],
+                            ).unwrap(), 1);
+                        } else {
+                            assert_eq!(store.db.execute(
+                                "UPDATE architect_requests SET content=?3 WHERE parent_session_id=?1 AND key=?2",
+                                params![&native, &key, &content],
+                            ).unwrap(), 1);
+                        }
+                        assert!(architect::verified_council_task_evidence(&store, &reviewed).is_some());
+                    }
+                }
+                assert_eq!(finalize_native_root_locked(&store, &native, &fence, commit).unwrap(), should_pass);
+                assert_eq!(before(&store), i64::from(should_pass));
+                assert_eq!(finalize_native_root_locked(&store, &native, &fence, commit).unwrap(), should_pass);
+                assert_eq!(before(&store), i64::from(should_pass));
+                let saved = superagent::get_ticket(&store, &ticket.id).unwrap();
+                if should_pass {
+                    assert!(matches!(saved.state.as_str(), "completed" | "waiting_approval"));
+                } else {
+                    assert_eq!(saved.state, "waiting_review");
+                    let root = architect::load(&store, &native).unwrap().unwrap();
+                    assert!(architect::superagent_council_human_acceptance_ready(&store, &root));
+                }
+                drop(store);
+                drop(fence);
+                drop(state);
+                let _ = remove_workspace_snapshot_for_database(&path, &frozen.id);
+                fs::remove_dir_all(root_path).unwrap();
+            }
+        }).await;
     }
 
     #[test]

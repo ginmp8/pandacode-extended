@@ -2079,6 +2079,13 @@ fn bind_superagent_control_fixture(team: &mut TeamSnapshot) {
     let now = storage::now().max(1);
     team.council_since = now;
     team.config.council = Some(council::CouncilConfig::default());
+    mark_superagent_control_fixture(team);
+}
+
+// Preserve the cycle and configuration when native reviewer seats already exist.
+fn mark_superagent_control_fixture(team: &mut TeamSnapshot) {
+    let now = team.council_since;
+    assert!(now > 0);
     team.superagent_review = Some(SuperAgentCouncilBinding {
         ticket_id: "guard-fixture-ticket".into(),
         assignment_id: "guard-fixture-assignment".into(),
@@ -2145,6 +2152,131 @@ fn superagent_bound_guard_preserves_ordinary_architect_resume_and_lead() {
     }
     let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
     assert_eq!(launch.sid, sid);
+}
+
+// Scheduler-only tests use a synthetic control marker, not a durable
+// SuperAgent request. Exercise checkout-independent scheduling here;
+// council_adapter tests the real snapshot binding and production resolver.
+fn synthetic_council_checkout(store: &Store, sid: &str) -> Result<std::path::PathBuf> {
+    assert!(council_team_checkout(store, sid).is_err(),
+        "an unlinked synthetic Council must not resolve in production");
+    let task = store.session(sid)?;
+    store.workspace_root(&task.project_id, Some(sid))
+}
+
+#[test]
+fn superagent_bound_scheduler_never_reserves_pending_model_lead() {
+    for reviewer_status in ["running", "completed"] {
+        let (state, sid) = state_fixture();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            bind_superagent_control_fixture(&mut team);
+            let parent = store.session(&sid).unwrap();
+            let session = store.create_session(&parent.project_id, "codex", "default", "ask").unwrap();
+            let mut review = worker("guard-review", reviewer_status, &[], &[]);
+            review.session_id = session.id;
+            review.created_at = team.council_since;
+            review.read_only = true;
+            review.council = Some(CouncilSeat {
+                round: 1, lens: "guard".into(), score: None,
+                closed_by_selection: false, started_at: team.council_since,
+            });
+            team.workers.push(review);
+            team.pending_turn = Some(PendingTurn {
+                prompt: "An obsolete generic Architect turn".into(),
+                images: None, reserved: false, reserved_at: 0, kind: None,
+            });
+            save(&store, &mut team).unwrap();
+        }
+        assert!(next_action_state_with_checkout(&state, &mut |_| {}, synthetic_council_checkout).unwrap().is_none(),
+            "bound Council must never reserve a model lead while reviewers are {reviewer_status}");
+        let store = state.store.lock().unwrap();
+        let after = load(&store, &sid).unwrap().unwrap();
+        assert_eq!(after.workers[0].status, reviewer_status);
+        if reviewer_status == "running" {
+            assert_eq!(after.status, "running");
+            assert!(!after.pending_turn.as_ref().unwrap().reserved);
+        } else {
+            assert_eq!(after.status, "paused", "an unverified reviewer is not a pass");
+            assert!(after.pending_turn.is_none());
+            assert!(!verified_council_pass(&store, &after));
+            let before = serde_json::to_value(&after).unwrap();
+            drop(store);
+            assert!(next_action_state_with_checkout(&state, &mut |_| {}, synthetic_council_checkout).unwrap().is_none());
+            let store = state.store.lock().unwrap();
+            assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
+        }
+    }
+}
+
+
+#[test]
+fn superagent_bound_composed_scheduler_preserves_pass_and_human_hold() {
+    use council::SelectedReviewerMode as Mode;
+    for (score, expected_status) in [(9.6, "completed"), (8.5, "ready")] {
+        let (state, sid) = state_fixture();
+        install_two_phase_team(&state, &sid, 0, &[("guard-a", Mode::Direct), ("guard-b", Mode::Direct)]);
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.council.as_mut().unwrap().composition.as_mut().unwrap().strategy = council::CouncilStrategy::Parallel;
+            save(&store, &mut team).unwrap();
+        }
+        // Use the canonical dispatch and receipt fixture; the origin marker
+        // only tests the scheduler seam, not SuperAgent Ticket admission.
+        dispatch_council_round(&state, &sid, vec![
+            council_review_assignment("guard-a", None, Some("guard-a"), "security"),
+            council_review_assignment("guard-b", None, Some("guard-b"), "quality"),
+        ]).unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            mark_superagent_control_fixture(&mut team);
+            team.pending_turn = Some(PendingTurn {
+                prompt: "An obsolete generic Architect turn".into(),
+                images: None, reserved: false, reserved_at: 0, kind: None,
+            });
+            save(&store, &mut team).unwrap();
+        }
+        // The guard belongs after reviewer dispatch: never suppress a real
+        // eligible reviewer slot just to prevent the generic model lead.
+        let launch = next_action_state_with_checkout(&state, &mut |_| {}, synthetic_council_checkout).unwrap().unwrap();
+        assert_ne!(launch.sid, sid);
+        {
+            let store = state.store.lock().unwrap();
+            let team = load(&store, &sid).unwrap().unwrap();
+            let reviewer = team.workers.iter().find(|worker| worker.session_id == launch.sid).unwrap();
+            assert!(reviewer.read_only && reviewer.council.is_some());
+            assert_eq!(reviewer.status, "running");
+        }
+        mark_council_round_waiting(&state, &sid, 1);
+        settle_native_council_round(&state, &sid, 1, "completed", Some(score));
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            refresh_council(&store, &mut team);
+            save(&store, &mut team).unwrap();
+            assert_eq!(verified_council_pass(&store, &team), score >= 9.0);
+            assert_eq!(superagent_council_human_acceptance_ready(&store, &team), score < 9.0);
+            assert!(!verified_council_accept(&store, &team));
+        }
+        assert!(next_action_state_with_checkout(&state, &mut |_| {}, synthetic_council_checkout).unwrap().is_none(),
+            "a settled bound round must not reserve a model lead");
+        let before = {
+            let store = state.store.lock().unwrap();
+            let team = load(&store, &sid).unwrap().unwrap();
+            assert_eq!(team.status, expected_status);
+            assert!(team.pending_turn.is_none());
+            assert_eq!(verified_council_pass(&store, &team), score >= 9.0);
+            assert_eq!(superagent_council_human_acceptance_ready(&store, &team), score < 9.0);
+            assert!(!verified_council_accept(&store, &team));
+            serde_json::to_value(&team).unwrap()
+        };
+        assert!(next_action_state_with_checkout(&state, &mut |_| {}, synthetic_council_checkout).unwrap().is_none());
+        let store = state.store.lock().unwrap();
+        assert_eq!(serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap(), before);
+    }
 }
 
 fn call(state: &AppState, sid: &str, name: &str, args: Value) -> Result<Value> {
@@ -8016,7 +8148,7 @@ fn interrupted_native_child_session_revokes_dispatch_policy_and_callbacks() {
     let roots = std::cell::OnceCell::new();
     let launch = team_action(
         &store, &std::collections::HashMap::new(), &candidates, &roots,
-        &candidates[0], &mut |_| {},
+        &candidates[0], &mut |_| {}, &council_team_checkout,
     ).unwrap();
     assert!(launch.is_none(), "interrupted child must not reserve a leaf");
     assert_eq!(
@@ -8104,7 +8236,7 @@ fn nested_child_scheduler_does_not_reserve_leaves_after_root_revocation() {
         let agents = std::collections::HashMap::new();
         let roots = std::cell::OnceCell::new();
         let launch = team_action(
-            &store, &agents, &candidates, &roots, &candidates[0], &mut |_| {},
+            &store, &agents, &candidates, &roots, &candidates[0], &mut |_| {}, &council_team_checkout,
         ).unwrap();
         assert!(launch.is_none(),
             "{root_state}: scheduler must not reserve a native child leaf");
@@ -10249,6 +10381,66 @@ fn native_reviewer_host_identity_freezes_cycle_attempt_and_child_generation() {
     assert_ne!(root, next, "a retried reviewer attempt needs new authority");
 }
 
+// The real role filter and resolver wrapper must reject queued futures before
+// the raw handler can observe them, even when authority was valid at construction.
+#[tokio::test]
+async fn native_reviewer_queued_tools_recheck_authority_when_polled() {
+    use std::sync::atomic::AtomicUsize;
+    for coordinator in [false, true] {
+        let access = NativeReviewerAccess {
+            coordinator, binding: None, attempt: 1, root_generation: Some(10),
+            cycle_id: "test:42".into(),
+        };
+        let revoked = Arc::new(AtomicBool::new(false));
+        let current_attempt = Arc::new(AtomicUsize::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = {
+            let (revoked, current_attempt) = (revoked.clone(), current_attempt.clone());
+            Arc::new(move || -> Result<NativeReviewerAccess> {
+                if revoked.load(Ordering::SeqCst) {
+                    return Err("test authority revoked".into());
+                }
+                let mut current = access.clone();
+                if current_attempt.load(Ordering::SeqCst) != 1 { current.attempt += 1; }
+                Ok(current)
+            })
+        };
+        let mut tools = catalog();
+        tools.push(council_criterion_tool());
+        let raw = ToolHost {
+            tools, approval_tools: HashSet::new(),
+            handler: Arc::new({
+                let calls = calls.clone();
+                move |_name, _args| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"called": true}))
+                    })
+                }
+            }),
+        };
+        let (host, role) = native_reviewer_host_from_resolver(resolver, raw).unwrap();
+        let host = host.unwrap();
+        assert_eq!(role, coordinator);
+        let name = if coordinator { "pandacode_list_workers" } else { "pandacode_council_record_criterion" };
+        assert!(host.tools.iter().any(|spec| spec["name"] == name));
+        assert_eq!((host.handler)(name.into(), json!({})).await.unwrap()["called"], true);
+        let pending = (host.handler)(name.into(), json!({}));
+        revoked.store(true, Ordering::SeqCst);
+        assert_eq!(pending.await.unwrap_err(), "test authority revoked");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "revoked future reached the raw handler");
+        revoked.store(false, Ordering::SeqCst);
+        let stale = (host.handler)(name.into(), json!({}));
+        current_attempt.store(2, Ordering::SeqCst);
+        assert!(stale.await.unwrap_err().contains("reviewer_session_mismatch"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "stale future reached the raw handler");
+        assert!((host.handler)("pandacode_write_file".into(), json!({})).await.unwrap_err()
+            .contains("capability_not_authorized"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
 // Source PR #152 native 7x3 end-to-end Council regression with the same
 // frozen reviewer-host authorization used by production.
 fn native_reviewer_test_host(state: Arc<AppState>, sid: String, admission: Admission) -> Result<ToolHost> {
@@ -10318,6 +10510,7 @@ async fn paused_then_resumed_root_revokes_stale_native_child_coordinator_host() 
         state.clone(), child_id.clone(), admission.clone(),
     ).unwrap();
     assert!((old_host.handler)("pandacode_list_workers".into(), json!({})).await.is_ok());
+    let queued = (old_host.handler)("pandacode_list_workers".into(), json!({}));
     let child_before = {
         let store = state.store.lock().unwrap();
         serde_json::to_value(load(&store, &child_id).unwrap().unwrap()).unwrap()
@@ -10329,6 +10522,7 @@ async fn paused_then_resumed_root_revokes_stale_native_child_coordinator_host() 
         root.status = "paused".into();
         save(&store, &mut root).unwrap();
     }
+    assert!(queued.await.is_err(), "a queued child call must not outlive a root pause");
     assert!((old_host.handler)("pandacode_list_workers".into(), json!({})).await.is_err(),
         "a paused root must revoke previously created coordinator tool hosts");
 
@@ -11663,6 +11857,7 @@ async fn native_reviewer_host_records_pinned_skills_and_file_evidence_and_reject
         json!({"findingId":receipt["findingId"]})).await.unwrap_err();
     assert!(!verify_error.contains("capability_not_authorized"), "{verify_error}");
     assert_eq!(std::fs::read_to_string(&evidence_path).unwrap(), "Frozen review evidence.\n");
+    let queued = (host.handler)("pandacode_council_record_finding".into(), finding.clone());
     {
         let store = state.store.lock().unwrap();
         let team = load(&store, &sid).unwrap().unwrap();
@@ -11678,6 +11873,7 @@ async fn native_reviewer_host_records_pinned_skills_and_file_evidence_and_reject
         changed.workers[0].attempt += 1;
         save(&store, &mut changed).unwrap();
     }
+    assert!(queued.await.unwrap_err().contains("reviewer_session_mismatch"));
     assert!((host.handler)("pandacode_council_record_finding".into(), finding.clone()).await.unwrap_err()
         .contains("reviewer_session_mismatch"));
     std::fs::write(&evidence_path, "Resolved review evidence.\n").unwrap();

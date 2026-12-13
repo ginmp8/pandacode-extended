@@ -134,17 +134,24 @@ async function initializeSamples(host: PreviewBotsHost): Promise<void> {
   // A sample-only test fixture supplies data, not a replacement module or a native verdict.
   const fixture = window as Window & { __previewSampleChannelMessages?: SharedChannelMessage[] };
   const messages = structuredClone(fixture.__previewSampleChannelMessages ?? []);
+  // Seed operations form one sample roster. Intermediate notifications would
+  // all wait for the same seed promise and then redraw the identical roster.
+  const seedHost: PreviewBotsHost = {
+    ...host,
+    emit: (name, event) => { if (name !== 'bots-changed') host.emit(name, event); },
+  };
   const base = { instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0 };
-  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) => invokeBots<Bot>('bot_create', { input: { ...base, name, role, avatar, ...profile } }, host);
+  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) => invokeBots<Bot>('bot_create', { input: { ...base, name, role, avatar, ...profile } }, seedHost);
   const [waiting, working, limited, paused] = await Promise.all([make('Scout', 'Research', 'panda:5'), make('Writer', 'Drafts posts', 'panda:4'), make('Ledger', 'Finance', 'panda:7', { color: '#14b8a6', reasoningEffort: 'high', backupModels: [{ provider: 'codex', model: 'gpt-5' }], fallbackMode: 'auto', notify: false, whileWorking: 'steer', showPlan: true }), make('Dozy', 'Night shift', 'panda:8')]);
   if (!sampleChannelSeeded) {
     sampleChannelSeeded = true;
     const at = Date.now();
     sharedChannels.set('sample-launch', { id: 'sample-launch', name: 'launch', memberIds: [waiting.id, working.id, limited.id, paused.id], leadBotId: waiting.id, archived: false, updatedAt: at, activeBotIds: [], messages });
   }
-  await invokeBots('bot_set_paused', { botId: paused.id, paused: true }, host);
-  const [ask, busy, capped] = await Promise.all([waiting, working, limited].map(bot => invokeBots<string>('bot_desktop_thread', { botId: bot.id }, host)));
+  await invokeBots('bot_set_paused', { botId: paused.id, paused: true }, seedHost);
+  const [ask, busy, capped] = await Promise.all([waiting, working, limited].map(bot => invokeBots<string>('bot_desktop_thread', { botId: bot.id }, seedHost)));
   sampleBusy.add(ask); sampleBusy.add(busy);
+  host.emit('bots-changed', null);
   // Once the window has the new threads, they report live work like real runs do.
   window.setTimeout(() => {
     host.emit('agent-event', { sessionId: ask, kind: 'approval', requestId: 'sample-approval', text: 'Run `curl https://example.com`?' });

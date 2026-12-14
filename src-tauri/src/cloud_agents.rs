@@ -129,11 +129,20 @@ mod tests {
     fn version_27_adds_the_cloud_column_and_the_session_shows_it() {
         let path = std::env::temp_dir().join(format!("pandacode-cloud-{}.sqlite3", uuid::Uuid::new_v4()));
         {
-            let store = Store::open(&path).unwrap();
-            store.db.execute_batch("ALTER TABLE sessions DROP COLUMN cloud; PRAGMA user_version=26;").unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("storage/fixtures/stock-v25.sql")).unwrap();
+            db.execute_batch(include_str!("storage/fixtures/stock-v26-tail.sql")).unwrap();
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 26);
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='cloud'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            db.execute_batch("INSERT INTO projects(id,name,path) VALUES('legacy','Legacy','/legacy-cloud');
+                INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('legacy-task','legacy','Legacy cloud','claude','sonnet','ask','idle',1,1);").unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (crate::storage::SCHEMA_VERSION, crate::storage::SCHEMA_VERSION));
+        let legacy = store.session("legacy-task").unwrap();
+        assert_eq!(legacy.title, "Legacy cloud");
+        assert_eq!(legacy.cloud, None);
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap();
         assert_eq!(task.cloud, None);

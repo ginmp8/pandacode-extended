@@ -2381,13 +2381,22 @@ mod tests {
     fn version_26_adds_the_mirror_columns() {
         let path = std::env::temp_dir().join(format!("pandacode-mirror-{}.sqlite3", uuid::Uuid::new_v4()));
         {
-            let store = Store::open(&path).unwrap();
-            store.db.execute_batch("DROP INDEX IF EXISTS sessions_remote_pending; DROP INDEX sessions_remote; ALTER TABLE sessions DROP COLUMN remote_device; ALTER TABLE sessions DROP COLUMN remote_session; ALTER TABLE sessions DROP COLUMN remote_synced_id; PRAGMA user_version=25;").unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../storage/fixtures/stock-v25.sql")).unwrap();
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 25);
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('remote_device','remote_session','remote_synced_id')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            db.execute_batch("INSERT INTO projects(id,name,path) VALUES('legacy','Legacy','/legacy-mirror');
+                INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('legacy-task','legacy','Legacy mirror','claude','sonnet','ask','idle',1,1);").unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (crate::storage::SCHEMA_VERSION, crate::storage::SCHEMA_VERSION));
         let columns: i64 = store.db.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('remote_device','remote_session','remote_synced_id')", [], |r| r.get(0)).unwrap();
         assert_eq!(columns, 3);
+        let legacy = store.session("legacy-task").unwrap();
+        assert_eq!(legacy.title, "Legacy mirror");
+        assert!(legacy.remote_device.is_none());
+        assert_eq!(store.db.query_row("SELECT remote_synced_id FROM sessions WHERE id='legacy-task'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap();
         let synced: i64 = store.db.query_row("SELECT remote_synced_id FROM sessions WHERE id=?1", [&task.id], |r| r.get(0)).unwrap();

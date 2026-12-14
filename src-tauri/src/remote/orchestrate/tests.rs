@@ -213,31 +213,49 @@ fn a_refused_steer_tells_the_agent_nothing_was_queued() {
 
 #[test]
 fn version_36_adds_machine_threads() {
-    let path = std::env::temp_dir().join(format!("pandacode-orchestrate-{}.sqlite3", uuid::Uuid::new_v4()));
-    {
+    for partial in [false, true] {
+        let path = std::env::temp_dir().join(format!("pandacode-orchestrate-{}.sqlite3", uuid::Uuid::new_v4()));
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../../storage/fixtures/stock-v35.sql")).unwrap();
+            db.execute_batch("INSERT INTO projects(id,name,path) VALUES('legacy','Legacy','/legacy-orchestration');
+                INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('legacy-task','legacy','Legacy machine task','claude','sonnet','ask','idle',1,1);").unwrap();
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name='machine_threads'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            if partial {
+                // Reproduce the historical DDL before its version stamp, not a downgraded v71 Store.
+                db.execute_batch(include_str!("../../storage/fixtures/stock-v36-before-stamp.sql")).unwrap();
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM pragma_table_info('machine_threads') WHERE name='reported_by'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            }
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 35);
+        }
         let store = Store::open(&path).unwrap();
-        store.db.execute_batch("DROP TABLE machine_threads; ALTER TABLE sessions DROP COLUMN restart_interrupted; ALTER TABLE sessions DROP COLUMN stop_requested; PRAGMA user_version=35;").unwrap();
-    }
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
-    let columns: i64 = store.db.query_row("SELECT (SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('restart_interrupted','stop_requested'))+(SELECT COUNT(*) FROM pragma_table_info('machine_threads') WHERE name='reported_by')", [], |r| r.get(0)).unwrap();
-    assert_eq!(columns, 3);
-    // Running the step again (a half-applied upgrade) changes nothing.
-    store.db.execute_batch("PRAGMA user_version=35;").unwrap();
-    drop(store);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
-    let indexed: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='machine_threads_parent')", [], |r| r.get(0)).unwrap();
-    assert!(indexed);
-    let project = store.add_project(&std::env::temp_dir()).unwrap();
-    let parent = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
-    let thread = child(&store, &project.id, &parent, "running");
-    // Deleting the parent removes its rows.
-    store.db.execute("DELETE FROM sessions WHERE id=?1", [&parent]).unwrap();
-    assert_eq!(threads::parent_of(&store, &thread), None);
-    drop(store);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+        let columns: i64 = store.db.query_row("SELECT (SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('restart_interrupted','stop_requested'))+(SELECT COUNT(*) FROM pragma_table_info('machine_threads') WHERE name='reported_by')", [], |r| r.get(0)).unwrap();
+        assert_eq!(columns, 3);
+        let legacy = store.session("legacy-task").unwrap();
+        assert_eq!(legacy.title, "Legacy machine task");
+        let flags: (i64, i64) = store.db.query_row("SELECT restart_interrupted,stop_requested FROM sessions WHERE id='legacy-task'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(flags, (0, 0));
+        // Reopening the migrated database is independently idempotent.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+        let indexed: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='machine_threads_parent')", [], |r| r.get(0)).unwrap();
+        assert!(indexed);
+        assert_eq!(store.session("legacy-task").unwrap().title, "Legacy machine task");
+        assert_eq!(store.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let parent = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+        let thread = child(&store, &project.id, &parent, "running");
+        // Deleting the parent removes its rows.
+        store.db.execute("DELETE FROM sessions WHERE id=?1", [&parent]).unwrap();
+        assert_eq!(threads::parent_of(&store, &thread), None);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
 

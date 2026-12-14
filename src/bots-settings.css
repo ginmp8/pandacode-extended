@@ -184,6 +184,7 @@ dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
 .bs-communication-examples code:not(.markdown *){display:block;overflow-wrap:anywhere;white-space:pre-wrap;font-size:var(--type-meta);color:var(--text);padding:8px;background:var(--ds-fill);border-radius:var(--ds-control-radius)}
 .bs-communication-examples small{display:block;margin-top:12px;line-height:var(--type-body-leading);color:var(--muted)}
 
+/* SuperAgent work uses the bot’s original Conversations tab and native thread IDs. */
 .bots-superagent-threads,.bots-ordinary-threads{display:grid;gap:10px;margin-bottom:18px}
 .bots-conversations-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .bots-conversations-heading h3:not(.markdown *){margin:0;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);color:var(--text)}

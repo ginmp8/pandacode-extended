@@ -117,6 +117,22 @@ async function lastMessage(host: PreviewBotsHost, sessionId: string): Promise<Bo
   return { role: latest.role as 'user' | 'assistant', text: [...line].length > 160 ? [...line].slice(0, 160).join('') + '…' : line, at: latest.createdAt ?? latest.created_at ?? Date.now() };
 }
 
+function createBot(host: PreviewBotsHost, input: BotInput, projectId?: string): Bot {
+  const normalized = validate(input);
+  const id = crypto.randomUUID(), now = Date.now();
+  const bot: Bot = { ...normalized, soul: normalized.soul ?? '', skills: [], mcp: [], id,
+    projectId: projectId ?? host.addProject(normalized.name).id, paused: false, memoryVersion: 0,
+    notifyChannelId: null, notifyThread: null,
+    nextHeartbeatAt: normalized.heartbeatMinutes ? now + normalized.heartbeatMinutes * MINUTE : null,
+    createdAt: now, updatedAt: now };
+  const entry: Store = { bot, memories: [], schedules: [], channels: [], pairings: [], threads: [], rules: [],
+    activity: [], freshContextEachMessage: false, includeSharedChannelHistory: true };
+  log(entry, 'created', `Created ${bot.name}`);
+  bots.set(id, entry);
+  host.emit('bots-changed', null);
+  return structuredClone(bot);
+}
+
 const params = typeof location === 'undefined' ? new URLSearchParams() : new URLSearchParams(location.search);
 let sampleSeed: Promise<void> | undefined;
 let sampleChannelSeeded = false;
@@ -133,8 +149,12 @@ function seedSamples(host: PreviewBotsHost): Promise<void> {
   return sampleSeed ??= Promise.resolve().then(() => seedSampleData(host));
 }
 async function seedSampleData(host: PreviewBotsHost): Promise<void> {
-  const base = { instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0 };
-  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) => invokeBots<Bot>('bot_create', { input: { ...base, name, role, avatar, ...profile } }, host);
+  const base: Pick<BotInput, 'instructions' | 'goals' | 'provider' | 'model' | 'mode' | 'heartbeatMinutes'> = {
+    instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0,
+  };
+  const sampleProjectId = host.addProject('Sample bots').id;
+  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) =>
+    createBot(host, { ...base, name, role, avatar, ...profile }, sampleProjectId);
   const [waiting, working, limited, paused] = await Promise.all([make('Scout', 'Research', 'panda:5'), make('Writer', 'Drafts posts', 'panda:4'), make('Ledger', 'Finance', 'panda:7', { color: '#14b8a6', reasoningEffort: 'high', backupModels: [{ provider: 'codex', model: 'gpt-5' }], fallbackMode: 'auto', notify: false, whileWorking: 'steer', showPlan: true }), make('Dozy', 'Night shift', 'panda:8')]);
   if (!sampleChannelSeeded) {
     sampleChannelSeeded = true;
@@ -312,15 +332,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       result = { visibility, summary }; changed(); break;
     }
     case 'bot_detail': result = detail(store(args.botId)); break;
-    case 'bot_create': {
-      const input = validate(args.input);
-      const id = crypto.randomUUID(), now = Date.now();
-      const project = host.addProject(input.name);
-      const bot: Bot = { ...input, soul: input.soul ?? '', skills: [], mcp: [], id, projectId: project.id, paused: false, memoryVersion: 0, notifyChannelId: null, notifyThread: null, nextHeartbeatAt: input.heartbeatMinutes ? now + input.heartbeatMinutes * MINUTE : null, createdAt: now, updatedAt: now };
-      const entry: Store = { bot, memories: [], schedules: [], channels: [], pairings: [], threads: [], rules: [], activity: [], freshContextEachMessage: false, includeSharedChannelHistory: true };
-      log(entry, 'created', `Created ${bot.name}`);
-      bots.set(id, entry); result = structuredClone(bot); changed(); break;
-    }
+    case 'bot_create': result = createBot(host, args.input); break;
     case 'bot_update': {
       const entry = store(args.botId); const input = validate(args.input);
       entry.bot = { ...entry.bot, ...input, memoryVersion: entry.bot.memoryVersion + 1, updatedAt: Date.now() };
@@ -364,7 +376,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_set_paused': { const entry = store(args.botId); entry.bot = { ...entry.bot, paused: Boolean(args.paused), updatedAt: Date.now() }; log(entry, 'updated', args.paused ? 'Paused' : 'Resumed'); result = structuredClone(entry.bot); changed(); break; }
     case 'bot_reset': { const entry = store(args.botId); entry.memories = []; entry.schedules = []; entry.threads = []; entry.activity = []; log(entry, 'reset', 'Reset: conversations, memories and schedules cleared'); result = structuredClone(entry.bot); changed(); break; }
-    case 'bot_delete': store(args.botId); bots.delete(args.botId); channelHistoryOverrides.delete(String(args.botId)); changed(); break;
+    case 'bot_delete': store(args.botId); capabilityPreferences.delete(String(args.botId)); bots.delete(args.botId); channelHistoryOverrides.delete(String(args.botId)); changed(); break;
     case 'bot_remember': {
       const entry = store(args.botId); const content = String(args.content ?? '').trim().slice(0, 2000);
       if (!content) throw new Error('A memory needs some text.');

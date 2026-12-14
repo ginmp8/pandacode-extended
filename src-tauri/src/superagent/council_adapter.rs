@@ -2747,11 +2747,12 @@ mod tests {
     }
 
     fn attach_native_council(store: &Store, session: &str) {
+        let workspace = store.project("project").unwrap().path;
         let team=json!({
             "sessionId":session,
             "config":{
                 "workers":[],"maxParallel":1,"maxRounds":2,"maxAssignments":2,
-                "workspace":"/tmp/disposable-council-bridge","summaryLimit":3000,
+                "workspace":workspace,"summaryLimit":3000,
                 "council":{"target":9.0,"maxRounds":2,"reviewers":2}
             },
             "status":"ready","round":1,"revision":1,"workers":[],
@@ -3095,8 +3096,8 @@ mod tests {
                 let count: i64 = store.db.query_row("SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1", [&ticket_id], |row| row.get(0)).unwrap();
                 assert_eq!(count, audit_count);
             }
-            std::sync::Arc::try_unwrap(shared).ok().expect("fixture owns Store")
-                .into_inner().ok().expect("fixture Store is not poisoned")
+            std::sync::Arc::try_unwrap(shared).unwrap_or_else(|_| panic!("fixture owns Store"))
+                .into_inner().unwrap_or_else(|_| panic!("fixture Store is not poisoned"))
         } else {
             assert!(superagent::on_run_finished(&store,&session,true,"Original artifact").unwrap());
             store
@@ -3511,6 +3512,60 @@ mod tests {
                 fs::remove_dir_all(root_path).unwrap();
             }
         }).await;
+    }
+
+    #[test]
+    fn council_required_manual_accept_denies_unbound_and_forged_pass_without_changing_ticket() {
+        let mut store = fixture();
+        let (ticket, session) = settled(&mut store, "required-no-gate");
+        attach_native_council(&store, &session);
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        let denied = superagent::accept(&store, &ticket.id, ticket.revision).unwrap_err();
+        assert!(denied.contains("Native Council review is required"));
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().state, "waiting_approval");
+
+        // A status that merely claims pass must never authorize terminal
+        // acceptance, even when there is no frozen Ticket artifact.
+        store.db.execute(
+            "UPDATE architect_teams SET content=json_set(content,
+              '$.councilStatus.state','passed','$.councilStatus.round',1)
+             WHERE session_id=?1", [&session],
+        ).unwrap();
+        assert!(superagent::accept(&store, &ticket.id, ticket.revision).is_err());
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1
+             AND kind='human_accepted'", [&ticket.id], |r| r.get::<_, i64>(0),
+        ).unwrap(), 0);
+    }
+
+    #[test]
+    fn frozen_council_target_never_becomes_council_off_when_team_disappears() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Frozen review must remain required".into(),
+            coordinator_bot_id: "router".into(), worker_bot_id: "worker".into(),
+        }).unwrap();
+        superagent::change_enabled(&store, &cfg.id, cfg.policy_revision, true).unwrap();
+        let (ticket, launched) = superagent::admit(
+            &mut store, &cfg.id, "Review actual artifact", "frozen-review", false,
+        ).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        assert!(superagent::on_run_finished(
+            &store, &session, true, "Worker artifact",
+        ).unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        // Removing the native team must not downgrade the task to legacy
+        // Council-Off approval while the original frozen target remains.
+        store.db.execute(
+            "DELETE FROM architect_teams WHERE session_id=?1", [&session],
+        ).unwrap();
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+        assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().state,
+            "waiting_approval");
     }
 
     #[test]

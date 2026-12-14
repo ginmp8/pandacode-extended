@@ -164,6 +164,19 @@ export async function observeWindowsStartupAndRecovery(executable, env, cwd, obs
   }
 }
 
+// Both launches use one disposable user profile. The first observation
+// terminates the app like an unexpected shutdown; the second catches native
+// startup recovery failures that a first-install-only smoke would miss.
+export async function observeWindowsStartupAndRecovery(executable, env, cwd, observe = observeProcess) {
+  for (const phase of ['initial launch', 'restart after forced termination']) {
+    try {
+      await observe(executable, [], { env, cwd, durationMs: 30_000 });
+    } catch (error) {
+      throw new Error(`Windows packaged ${phase}: ${error.message}`, { cause: error });
+    }
+  }
+}
+
 async function main() {
   const target = process.env.RELEASE_TARGET;
   assertHostedRunner(process.env, target);

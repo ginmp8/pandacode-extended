@@ -4947,3 +4947,83 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod superagent_process_guard_tests {
+    use super::*;
+
+    #[test]
+    fn revoked_process_never_launches() {
+        let command = Command::new("an-intentionally-nonexistent-executable");
+        let error = run_process_guarded(
+            command, "Demand test", 1024, Duration::from_secs(1), || false,
+        ).err().expect("revoked launch must fail");
+        assert!(error.contains("revoked before launch"), "{error}");
+    }
+
+    #[test]
+    fn old_desktop_epoch_waiting_for_launch_lease_cannot_spawn() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        let epoch = Arc::new(AtomicU64::new(1));
+        let worker_epoch = Arc::clone(&epoch);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (worker, entered) = crate::providers::with_desktop_provider_launch_lease(|| {
+            let worker = thread::spawn(move || {
+                let first = std::cell::Cell::new(true);
+                run_process_guarded(
+                    Command::new("an-intentionally-nonexistent-executable"),
+                    "Demand test", 1024, Duration::from_secs(1),
+                    || {
+                        let current = worker_epoch.load(Ordering::SeqCst) == 1;
+                        if first.replace(false) {
+                            entered_tx.send(()).unwrap();
+                        }
+                        current
+                    },
+                ).err().expect("old desktop epoch must be refused")
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            // Close then reopen while the original invocation is waiting to spawn.
+            epoch.store(2, Ordering::SeqCst);
+            (worker, entered)
+        });
+        let error = worker.join().unwrap();
+        assert!(entered, "original invocation did not reach preflight");
+        assert!(error.contains("revoked before launch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_process_does_not_wait_for_desktop_lease() {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let (worker, completed_while_held) = crate::providers::with_desktop_provider_launch_lease(|| {
+            let worker = thread::spawn(move || {
+                let mut command = Command::new("printf");
+                command.arg("ordinary");
+                let result = run_process(command, "Ordinary test", 1024, Duration::from_secs(1));
+                let _ = done_tx.send(());
+                result
+            });
+            (worker, done_rx.recv_timeout(Duration::from_secs(5)).is_ok())
+        });
+        let result = worker.join().unwrap().unwrap();
+        assert!(completed_while_held, "ordinary process waited for desktop admission");
+        assert!(result.status.success());
+        assert_eq!(result.stdout.bytes, b"ordinary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoked_process_group_is_terminated_while_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let checks = AtomicUsize::new(0);
+        let error = run_process_guarded(
+            command, "Demand test", 1024, Duration::from_secs(3),
+            || checks.fetch_add(1, Ordering::SeqCst) < 3,
+        ).err().expect("revoked child must be killed");
+        assert!(error.contains("revoked during execution"), "{error}");
+        assert!(checks.load(Ordering::SeqCst) >= 4);
+    }
+}

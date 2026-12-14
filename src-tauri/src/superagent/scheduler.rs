@@ -1371,7 +1371,7 @@ mod tests {
                 (file_root_text.as_ref(),"changed-manifest")] {
                 let consent=make_consent!(file_path,manifest);
                 let error=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
-                    "Inspect project", "scope-drift",false,&cfg.worker_bot_id,epoch,&consent).err().expect("scope drift must reject admission");
+                    "Inspect project", "scope-drift",false,&cfg.worker_bot_id,epoch,&consent).expect_err("scope drift must reject admission");
                 assert!(error.contains("checkout changed") || error.contains("scope changed"),"unexpected rejection: {error}");
                 assert_eq!(counts(&store),before);
                 assert_eq!(grant_counts(&store),before_grants);
@@ -1381,7 +1381,7 @@ mod tests {
                     WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'scope audit fault'); END;")).unwrap();
                 let consent=make_consent!(file_root_text.as_ref(),hash.as_str());
                 let error=super::super::admit_manual_demand_desktop(&mut store,&cfg.id,
-                    "Inspect project", "scope-audit-fault",false,&cfg.worker_bot_id,epoch,&consent).err().expect("scope audit fault must reject admission");
+                    "Inspect project", "scope-audit-fault",false,&cfg.worker_bot_id,epoch,&consent).expect_err("scope audit fault must reject admission");
                 assert!(error.contains("scope audit fault"),"unexpected rejection: {error}");
                 assert_eq!(counts(&store),before);
                 assert_eq!(grant_counts(&store),before_grants);

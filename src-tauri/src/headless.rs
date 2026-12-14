@@ -136,6 +136,10 @@ pub fn handle() -> bool {
     });
     match admitted {
         Ok((command, import)) => {
+            if let Err(error) = validate_host_command(&command) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
             SERVE.store(true, Ordering::Relaxed);
             // A server has no Secret Service agent: the 0600 file backend is serve's default.
             // Set PANDACODE_SECRETS_FILE=0 to use the OS store anyway.

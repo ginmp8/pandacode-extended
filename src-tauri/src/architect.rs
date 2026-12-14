@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
@@ -8120,7 +8120,7 @@ pub(crate) fn test_app_state(store: Store) -> AppState {
         store: Arc::new(std::sync::Mutex::new(store)),
         agents: Arc::new(std::sync::Mutex::new(HashMap::new())),
         terminals: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        shutdown: AtomicU8::new(0),
+        shutdown: std::sync::atomic::AtomicU8::new(0),
     }
 }
 

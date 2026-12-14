@@ -1555,7 +1555,7 @@ fn live_subagents(state: &AppState, session_id: &str) -> Result<Option<Arc<Mutex
 
 /// A task's children as list rows. Live snapshots are read after the store, so stale disk data
 /// can't beat an in-memory update or the final flush, and neither lock waits on the other.
-fn task_subagents(state: &AppState, session_id: &str) -> Result<Vec<subagent_state::SubagentRow>> {
+pub(crate) fn task_subagents(state: &AppState, session_id: &str) -> Result<Vec<subagent_state::SubagentRow>> {
     Ok(listed_task_subagents(state, session_id)?.into_iter().map(storage::ListedChildRow::into_row).collect())
 }
 
@@ -1816,7 +1816,15 @@ fn save_agent_activity(
                     tool,
                 })
                 .map_err(|error| error.to_string())
-                .and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
+                .and_then(|content| {
+                    db.tool_message(&activity.session_id, &tool.id, &content)?;
+                    // Provider-native tool evidence uses the same session; a
+                    // failed attestation must not alter the agent's permission.
+                    let _ = superagent::scheduler::test_runner::observe_native_tool(
+                        db, &activity.session_id, tool,
+                    );
+                    Ok(())
+                })
             } else {
                 bounded_tail(&mut activity.text, 8192);
                 db.message(&activity.session_id, &activity.kind, &activity.text)
@@ -2498,6 +2506,10 @@ fn prepare_cloud_attach(
     stopped: Arc<AtomicBool>,
 ) -> Result<PreparedRun> {
     let session_id = session.id.clone();
+    // Cloud reattachment is a separate provider entrypoint from normal run
+    // preparation. Never let a task-owned SuperAgent session reattach through
+    // this unrestricted path (reviewer_boundary=false, reviewer_policy=None).
+    superagent::guard_cloud_attach(store, &session_id)?;
     let cloud = cloud_agents::load(store, &session_id)?
         .filter(|cloud| cloud.active())
         .ok_or("This cloud run already ended.")?;
@@ -3373,6 +3385,13 @@ async fn launch_operation_admitted(
         // Match the registry -> store lock order used for Start and Stop. Stop
         // cannot arrive between the final stage decision and registry removal.
         let mut registry = registry_locks::lock_agents(&agents).ok();
+        if native_desktop.is_some() && !registry.as_ref().is_some_and(|entries| {
+            entries.get(&session_id).is_some_and(|run| run.run_id == settle_id)
+        }) {
+            // Cannot persist or remove another run's state after losing the
+            // registry identity. This applies only to the scoped lane.
+            return;
+        }
         if loop_took_stop.load(Ordering::SeqCst) && team_worker {
             worker_approvals::stop_taken(&settle_id);
         }
@@ -3381,7 +3400,7 @@ async fn launch_operation_admitted(
             settled = worker_approvals::Settled { stopped: true, ..Default::default() };
         }
         let unresolved = settled.reason.clone();
-        let was_stopped = settled.stopped && unresolved.is_none();
+        let was_stopped = (settled.stopped && unresolved.is_none()) || native_desktop.is_some_and(|run| !run.is_current());
         show_settled_stop(&app, &store, settled);
         // Provider completion revokes callbacks too; a delayed collaboration/MCP
         // request must not write into the next run while the team remains active.
@@ -4851,12 +4870,18 @@ async fn get_run_script(
 /// clean turn. Bounded; no plan is a result, not an error.
 #[tauri::command]
 async fn run_turn_checks(state: State<'_, AppState>, session_id: String) -> Result<serde_json::Value> {
-    let project_id = state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .session(&session_id)?
-        .project_id;
+    let (project_id, denial) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let project_id = store.session(&session_id)?.project_id;
+        // Ordinary turn checks execute a project-controlled program. A task
+        // session must never inherit this ambient process capability from UI
+        // preferences, including after Stop or a completed Worker attempt.
+        let denial = superagent::ordinary_turn_check_denial(&store, &session_id)?;
+        (project_id, denial)
+    };
+    if let Some(reason) = denial {
+        return Ok(serde_json::json!({"checked": false, "reason": reason}));
+    }
     let root = state.root(&project_id, Some(&session_id))?;
     blocking(move || Ok(checks::turn_report(&root))).await
 }
@@ -5126,6 +5151,11 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Single-writer ownership precedes database migration and restart recovery.
+    let owner = headless::acquire_store_owner(&dir)?;
+    if !app.manage(owner) {
+        return Err("Could not retain ownership of the PandaCode data directory.".into());
+    }
     #[cfg(target_os = "linux")]
     if let Ok(webview_data) = app.path().app_local_data_dir() {
         crash_guard::narrow_webview_data(&webview_data);
@@ -5245,6 +5275,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        tray::mark_main_exiting();
         crash_guard::notify_exit();
         if let Err(error) = app.emit_to("main", "app-quitting", ()) {
             eprintln!("Could not tell the window PandaCode is quitting: {error}");

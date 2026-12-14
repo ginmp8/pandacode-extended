@@ -282,7 +282,8 @@ pub struct ToolActivity {
     /// An empty list denotes a command whose write targets are not reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_paths: Option<Vec<String>>,
-    /// Structured exit status from the native provider, never inferred from stdout.
+    /// Only a structured exit status reported by the native provider. Missing
+    /// statuses must never be interpreted as an executed passing test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
 }
@@ -4210,6 +4211,144 @@ async fn read_stderr(mut stderr: impl tokio::io::AsyncRead + Unpin) -> String {
     String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
+#[cfg(test)]
+mod desktop_provider_lease_tests {
+    use super::*;
+    use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::sync_channel};
+
+    // A model of admission and revocation under the shared short lease.
+    // Physical provider spawn is not integrated with this lease yet.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DesktopStartRejection {
+        Stale,
+        LeaseUnavailable,
+    }
+
+    #[derive(Debug)]
+    enum DesktopStartError<E> {
+        Rejected(DesktopStartRejection),
+        Spawn(E),
+    }
+
+    fn start_under_desktop_lease<T, E>(
+        lease: &Mutex<()>,
+        check: impl FnOnce() -> Result<(), DesktopStartRejection>,
+        spawn_and_register_owned: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, DesktopStartError<E>> {
+        let _lease = lease.lock().map_err(|_| {
+            DesktopStartError::Rejected(DesktopStartRejection::LeaseUnavailable)
+        })?;
+        check().map_err(DesktopStartError::Rejected)?;
+        spawn_and_register_owned().map_err(DesktopStartError::Spawn)
+    }
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn close_before_lease_rejects_the_old_callback_even_after_reopen() {
+        let lease = Mutex::new(());
+        let epoch = AtomicU64::new(7);
+        let spawned = AtomicBool::new(false);
+        let (waiting, before_lease) = sync_channel(0);
+        let (resume, after_close) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let (start_lease, start_epoch, started) = (&lease, &epoch, &spawned);
+            let launch = scope.spawn(move || {
+                waiting.send(()).unwrap();
+                after_close.recv_timeout(TEST_WAIT).unwrap();
+                start_under_desktop_lease(
+                    start_lease,
+                    || if start_epoch.load(Ordering::SeqCst) == 7 {
+                        Ok(())
+                    } else {
+                        Err(DesktopStartRejection::Stale)
+                    },
+                    || {
+                        started.store(true, Ordering::SeqCst);
+                        Ok::<_, ()>(())
+                    },
+                )
+            });
+            before_lease.recv_timeout(TEST_WAIT).unwrap();
+            revoke_under_desktop_lease(&lease, || {
+                epoch.store(0, Ordering::SeqCst);
+                epoch.store(8, Ordering::SeqCst);
+            });
+            resume.send(()).unwrap();
+            assert!(matches!(launch.join().unwrap(),
+                Err(DesktopStartError::Rejected(DesktopStartRejection::Stale))));
+        });
+        assert!(!spawned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_wins_only_until_owned_registration_then_close_stops_exact_child() {
+        let lease = Mutex::new(());
+        let epoch = AtomicU64::new(7);
+        let owned = AtomicU64::new(0);
+        let stopped = AtomicU64::new(0);
+        let ordinary = AtomicBool::new(false);
+        let (spawning, entering) = sync_channel(0);
+        let (resume, release) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let (start_lease, start_epoch, started_owned) = (&lease, &epoch, &owned);
+            let launch = scope.spawn(move || start_under_desktop_lease(
+                start_lease,
+                || if start_epoch.load(Ordering::SeqCst) == 7 { Ok(()) } else {
+                    Err(DesktopStartRejection::Stale)
+                },
+                || {
+                    spawning.send(()).unwrap();
+                    release.recv_timeout(TEST_WAIT).unwrap();
+                    started_owned.store(42, Ordering::SeqCst);
+                    Ok::<_, ()>(42)
+                },
+            ));
+            entering.recv_timeout(TEST_WAIT).unwrap();
+            let busy_through_spawn = lease.try_lock().is_err();
+            let close = scope.spawn(|| {
+                // Retirement happens after the transition has released its
+                // short lease. This models signalling the authorized input.
+                let exact = revoke_under_desktop_lease(&lease, || {
+                    epoch.store(0, Ordering::SeqCst);
+                    owned.load(Ordering::SeqCst)
+                });
+                stopped.store(exact, Ordering::SeqCst);
+            });
+            resume.send(()).unwrap();
+            assert_eq!(launch.join().unwrap().unwrap(), 42);
+            close.join().unwrap();
+            assert!(busy_through_spawn);
+        });
+        assert_eq!(stopped.load(Ordering::SeqCst), 42);
+        assert!(!ordinary.load(Ordering::SeqCst));
+        assert!(lease.try_lock().is_ok(), "do not hold a lease for child lifetime");
+    }
+
+    #[test]
+    fn poisoned_lease_denies_start_but_allows_close() {
+        let lease = Mutex::new(());
+        let closed = AtomicBool::new(false);
+        assert!(std::panic::catch_unwind(|| revoke_under_desktop_lease(&lease, || {
+            panic!("inert poison fixture")
+        })).is_err());
+        assert!(matches!(
+            start_under_desktop_lease::<(), ()>(&lease, || Ok(()), || panic!("must not spawn")),
+            Err(DesktopStartError::Rejected(DesktopStartRejection::LeaseUnavailable))
+        ));
+        revoke_under_desktop_lease(&lease, || closed.store(true, Ordering::SeqCst));
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn synchronous_spawn_failure_releases_lease_for_close() {
+        let lease = Mutex::new(());
+        let result = start_under_desktop_lease::<(), _>(&lease, || Ok(()), || Err("inert spawn"));
+        assert!(matches!(result, Err(DesktopStartError::Spawn("inert spawn"))));
+        assert!(lease.try_lock().is_ok());
+    }
+}
+
 fn process_registry() -> &'static Mutex<HashSet<u32>> {
     static GROUPS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     GROUPS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -4739,6 +4878,9 @@ pub async fn run_with_tools_reporting(
     {
         eprintln!("Warning: could not refresh the skill settings project: {error}");
     }
+    if desktop_provider_run().is_some_and(|run| !run.current()) {
+        return Ok(());
+    }
     let identity = Protocol::new(config.clone());
     if desktop_provider_run().is_some_and(|run| !run.current()) { return Ok(()); }
     sink(identity.event("status", "Starting agent", None));
@@ -5122,6 +5264,9 @@ async fn run_inner(
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
+    if desktop_provider_run().is_some_and(|run| !run.current()) {
+        return Ok(());
+    }
     if ![
         "claude",
         "codex",
@@ -5233,6 +5378,9 @@ async fn run_inner(
         })
         .await?
     };
+    if desktop_provider_run().is_some_and(|run| !run.current()) {
+        return Ok(());
+    }
 
     if config.reviewer_boundary {
         sanitize_reviewer_environment(&mut command, &config.provider);
@@ -5828,6 +5976,10 @@ async fn run_process_with_tools(
     } else {
         drive.await
     };
+    let cancelled = desktop.as_ref().is_some_and(|run| !run.current());
+    if cancelled {
+        stopped = true;
+    }
     if let Some(server) = &mcp {
         server.stop();
     }
@@ -8008,6 +8160,7 @@ mod tests {
         let done=p.receive(json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd1","status":"completed","aggregatedOutput":"test failed: expected 4, got 5","exitCode":1}}})).unwrap();
         let tool = activity(&done);
         assert_eq!(tool["status"], "failed");
+        assert_eq!(tool["exitCode"], 1);
         assert!(tool["input"].as_str().unwrap().contains("/tmp/project"));
         assert!(tool["output"]
             .as_str()

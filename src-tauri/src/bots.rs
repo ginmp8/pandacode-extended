@@ -1799,7 +1799,7 @@ fn defer_run_finished(
             .unwrap_or_default();
         let denied = matches!(gate, ChannelCouncilOutcome::Denied(_));
         // Terminal Council denial is not a provider failure requiring failover.
-        let settled = gateway::run_finished(&app, &session_id, successful || denied).await;
+        let settled = gateway::run_finished(&app, &session_id, successful || denied, desktop_epoch).await;
         // Native assignments only settle through their Ticket. A tagged result
         // does not own ordinary shared-channel delivery or an external callback.
         if settled && desktop_epoch.is_none() {

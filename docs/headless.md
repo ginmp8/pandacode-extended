@@ -16,6 +16,19 @@ When signed in, an explicit `serve` invocation enables Connect and hosting even 
 saved desktop Connect switch was off. Web-only serving without a Connect sign-in remains
 available.
 
+## SuperAgent is desktop-only
+
+SuperAgent runs locally while the PandaCode desktop application is open. Its
+native scheduler, Council start recovery, authenticated Auto polling and
+assignment watchdog are not started by `pandacode serve`. Ordinary PandaCode
+Connect hosting, bot management and generic task execution remain supported.
+
+Existing SuperAgent records are retained, but legacy headless commands are
+rejected before runtime setup. Historical command examples below describe
+earlier releases, not supported server workflows. Inspect and manage Demands
+from the local desktop; a historical queued retry is not a new authorization
+and is never automatically dispatched.
+
 ## What the server runs
 
 `serve` builds the real app — storage, provider credentials, the queue, bots, the
@@ -49,6 +62,119 @@ to answer noninteractive reads). macOS always uses the same 0600 file.
 
 When adding something new that the frontend does after a run or on a timer with real
 effects, give serve mode a native twin in `headless.rs` — see the checklist at the bottom.
+
+### SuperAgent watchdog recovery boundaries
+
+The owning desktop process checks a bounded batch of active native assignments
+every 30 seconds. Besides the absolute attempt budget, it interrupts and revokes
+assignments whose recorded start clock is invalid or whose Team, mandate,
+coordinator, worker, or session is no longer authorized or available. The
+interruption is revision-guarded and audited with a sanitized reason. A
+late provider callback cannot approve the task, and the previous session is
+stopped. This is a **stop-and-investigate** safety mechanism, not automatic
+retry or recovery of unverified external work.
+
+The watchdog also treats a mismatched Ticket/Team policy revision, a moved Team
+project, or a persisted tool/effect grant unsupported by the read-only provider
+as an immediate revocation condition. Provider admission and callback settlement
+repeat the policy and project checks: late model responses cannot repair or
+widen an invalidated mandate.
+
+A coordinator may legitimately have a different project checkout from the
+Ticket's worker. The watchdog validates an admitted coordinator against that
+coordinator bot's current checkout and its exact native session, while Workers
+remain bound to the Ticket's immutable worker project. A moved, missing or
+unadmitted assignment remains interruptible; valid separate coordinator
+checkouts are not falsely revoked. Coordinated Worker dispatch also repeats
+the native session-aware lease check used by initial admission and retry:
+another Team's active coordinator checkout and missing session records cannot
+silently permit an overlapping Worker before the SQLite lease guard runs.
+
+Headless generic usage-limit resets and message-queue drain explicitly skip
+every session recorded in native SuperAgent assignment history, including
+settled and revoked attempts after process restart. Missing assignment-history
+data fails closed. The ordinary non-SuperAgent session paths are unchanged.
+A task-owned provider turn can only run through a new explicit native admission,
+never through unattended generic resume or queue recovery.
+
+An interrupted Ticket remains durable and cannot be restarted by an inferred
+source event. On restart, existing `pending` external-effect receipts become
+`uncertain`; they require independent provider reconciliation before any
+future retry. A paused or revoked Team is not re-enabled by a watchdog tick.
+The read-only `--list-unresolved-effects` command pages pending and uncertain
+external-effect receipts **across all Tickets**, including terminal Tickets
+beyond the recovery inbox's first page. Use its `nextCursor` values to inspect
+older receipt identities:
+
+```sh
+pandacode serve --list-unresolved-effects
+pandacode serve --list-unresolved-effects --before <updated-at-ms> <ticket-id> <effect-key>
+```
+
+The result includes Ticket/Team IDs, receipt keys, SHA-256 payload digests,
+`unresolvedTotal` and `nextCursor`, but not Ticket objectives or private bot
+transcripts. This local diagnostic never queries a remote provider, grants an
+effect or acknowledges/retries a GitHub write. Re-list from the first page
+after concurrent receipt changes; provider reconciliation remains a separate,
+explicitly authorized operation.
+
+The existing `--inspect-ticket` and `--inspect-ticket-effects` commands show
+redacted state without touching live sessions. Per-effect dispatch and full
+headless admission/retry still require explicit user-authorized native grants.
+
+### GitHub source cursor diagnostics
+
+Use the trusted local headless inspector to examine a configured GitHub source
+without polling GitHub, granting tools or interrupting another active server:
+
+```sh
+pandacode serve --inspect-source-health <source-id>
+```
+
+Use `--inspect-source-decisions <source-id>` for the legacy list of up to 50
+immutable receipts. Use `--page` for a bounded page with `decisions` and
+`nextCursor`; follow its `sequence` and `deliveryId` with `--before`:
+
+```sh
+pandacode serve --inspect-source-decisions <source-id> --page
+pandacode serve --inspect-source-decisions <source-id> --before <sequence> <delivery-id>
+```
+
+The source-scoped keyset order is descending by sequence and delivery ID.
+Reads do not poll GitHub, accept work, grant effects or expose event bodies.
+
+The read-only response reports Off/Observe mode, policy revision, receipt count,
+permitted receipt count, stored cursor and highest immutable receipt sequence.
+For GitHub Events the cursor is a verified event-ID high-watermark; for explicit
+Check Runs it is a **local observation counter**, not an upstream event ID.
+Neither value proves a complete provider subscription. When receipt capacity is
+exhausted, operator intervention is necessary. If the cursor is behind durable
+receipts, native Observe fails closed pending reconciliation: it does not reset
+the cursor, delete receipts or reclassify historical observations. The inspector
+redacts event bodies, actor filters and task content, uses no provider credentials
+and never runs startup recovery.
+
+### Operator-staged headless Demands
+
+A trusted local operator can persist a blocked, read-only manual Ticket in the
+existing native Ticket/Mandate store, without launching a provider. Use a private
+UTF-8 objective file (up to 16 KiB) to avoid exposing its content in process
+arguments or stdout:
+
+```sh
+pandacode serve --queue-demand <team-id> <stable-request-key> /private/objective.txt
+```
+
+The Team must be enabled, its selected bots available, and its existing native
+single-Worker policy valid. Repeating the stable key with identical content is
+idempotent; changing the content or reusing a desktop-dispatch key is denied.
+The output is redacted and includes the Ticket ID, blocked state and the
+explicit-dispatch requirement. The objective file should only be readable by
+the dedicated headless service account. **Staging is not provider admission**:
+it creates no Assignment/session, never dispatches a bot, and grants no tools or
+external effects. The live native retry/dispatch path must separately recheck
+mandate expiry, revocation, policy revision, project and checkout lease. Stopped
+Tickets cannot be restarted through key replay.
 
 ## First run
 

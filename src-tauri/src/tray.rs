@@ -455,7 +455,7 @@ pub(crate) fn hide_on_close(window: &WebviewWindow) {
                 tokio::time::sleep(FULLSCREEN_EXIT).await;
                 let handle = main.app_handle().clone();
                 let _ = handle.run_on_main_thread(move || {
-                    // Check and hide in the same UI-thread closure.
+                    // Check and hide in the same UI-thread closure, never on the timer thread.
                     let may_hide = lock(&MAIN_LIFETIME).may_hide(request);
                     if may_hide {
                         let _ = main.hide();

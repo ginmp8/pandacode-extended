@@ -3,6 +3,7 @@ import { escape } from './dom';
 import { botAvatarHtml } from './bot-avatars';
 import { requireNewTeamAck } from './superagent-team-ack';
 import { isLinkedActivityKey, requireLinkedActivityRows } from './superagent-linked-activity';
+import { isEffectReceipt } from './superagent-effect-receipts';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -2219,11 +2220,7 @@ let demandArchived = false;
         typeof page.requiresLiveHostVerification !== 'boolean' ||
         page.requiresIndependentRemoteReconciliation !== (page.totalUnresolved > 0) ||
         !Array.isArray(page.receipts) || page.receipts.length > 100 ||
-        page.receipts.some(item => !['pending','uncertain','applied'].includes(item.state) ||
-          (unresolvedOnly && item.state === 'applied') ||
-          !Number.isSafeInteger(item.createdAt) || item.createdAt <= 0 ||
-          !/^[A-Za-z0-9_.:-]{1,128}$/.test(item.effectKey) ||
-          !/^[a-f0-9]{64}$/.test(item.payloadSha256))) {
+        page.receipts.some(item => !isEffectReceipt(item, unresolvedOnly))) {
       throw new Error('Native effect receipt page changed or is inconsistent; refresh the Demand and inspect again.');
     }
     // The native page uses immutable created_at/effect_key descending order.

@@ -11,7 +11,9 @@ export function validTaskFinding(
     || !Number.isSafeInteger(f.round) || f.round <= 0
     || !(['critical', 'high', 'medium', 'low', 'info'] as string[]).includes(f.severity)
     || typeof f.title !== 'string' || typeof f.category !== 'string'
-    || typeof f.lens !== 'string' || typeof f.explanation !== 'string') return false;
+    || typeof f.lens !== 'string' || typeof f.explanation !== 'string'
+    || f.evidenceVerified !== false || f.locationVerified !== false
+    || !Array.isArray(f.verifiedEvidenceRefs) || f.verifiedEvidenceRefs.length !== 0) return false;
   if (!sessionId) return true; // Legacy projections may omit the native task identity.
   const prefix = sessionId + ':';
   if (!f.cycleId.startsWith(prefix)) return false;
@@ -37,8 +39,7 @@ export function inspectRootFindings(
   }
   const validRootClaim = (f: CouncilReportedFinding, historical: boolean): boolean =>
     validTaskFinding(f, sessionId, cycleStartedAt, historical)
-    && findingIds.get(f.id) === 1 && f.evidenceVerified === false && f.locationVerified === false
-    && Array.isArray(f.verifiedEvidenceRefs) && f.verifiedEvidenceRefs.length === 0;
+    && findingIds.get(f.id) === 1;
   const currentFindings = currentInputs.filter(f => validRootClaim(f, false));
   const historyFindings = historyInputs.filter(f => validRootClaim(f, true));
   const omittedFindingCount = currentInputs.length + historyInputs.length

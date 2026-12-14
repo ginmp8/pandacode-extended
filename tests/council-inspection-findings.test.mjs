@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inspectRootFindings } from '../src/council-inspection-findings.ts';
+import { inspectRootFindings, validTaskFinding } from '../src/council-inspection-findings.ts';
 
 const claim = (id, cycleId = 'task:1000', round = 1) => ({
   schemaVersion: 1, id, cycleId, round, workerId: 'reviewer', reportMessageId: 22,
@@ -56,4 +56,18 @@ test('foreign and malformed claims stay omitted, while old snapshots may omit li
     currentFindings: [good], historyFindings: [], omittedFindingCount: 3,
   });
   assert.deepEqual(inspect(undefined, undefined), { currentFindings: [], historyFindings: [], omittedFindingCount: 0 });
+});
+
+test('child claim validation rejects evidence provenance not emitted by native reviewer reports', () => {
+  const good = claim('child-valid', 'child:1000');
+  assert.equal(validTaskFinding(good, 'child', 1000, false), true);
+  for (const invalid of [
+    { ...good, verifiedEvidenceRefs: ['untrusted-reference'] },
+    { ...good, verifiedEvidenceRefs: null },
+    { ...good, verifiedEvidenceRefs: undefined },
+    { ...good, evidenceVerified: true },
+    { ...good, locationVerified: true },
+  ]) {
+    assert.equal(validTaskFinding(invalid, 'child', 1000, false), false);
+  }
 });

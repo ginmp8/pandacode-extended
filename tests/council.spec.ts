@@ -931,6 +931,13 @@ test('Council inspector does not present a contradictory direct acceptance recor
   await expect(inspector.getByRole('region', { name: 'Direct user acceptance record' })).toHaveCount(0);
 });
 
+const criterionAttempt = (workerId: string, lens: string, score: number) => ({
+  workerId, round: 1, lens, reviewerSource: 'automatic' as const, name: workerId,
+  status: 'completed', score, abandoned: false, provider: 'claude', model: 'sonnet',
+  attempt: 1, createdAt: 1000, startedAt: 1100, lastUpdatedAt: 1200,
+  tokenCount: null, costAmount: null, costCurrency: null, usageProvenance: 'unknown' as const,
+});
+
 test('Council inspector presents native TOML syntax evidence without promoting a Council pass', async ({ page }) => {
   const inspection = {
     mode: 'm3', strategy: 'parallel', criteriaSource: 'user',
@@ -942,7 +949,10 @@ test('Council inspector presents native TOML syntax evidence without promoting a
       nativeEvidence: { kind: 'reviewed_file_toml_valid', path: 'Cargo.toml' } }],
     criterionObservations: [{ id: 'cargo-syntax', round: 1, rootScoredSeats: 2,
       lowestRootScore: 9.9, state: 'reviewed_file_toml_verified' }],
-    attempts: [],
+    attempts: [
+      criterionAttempt('toml-a', 'File valid TOML: Cargo.toml', 9.9),
+      criterionAttempt('toml-b', 'File valid TOML: Cargo.toml', 9.9),
+    ],
   };
   await page.setViewportSize({ width: 360, height: 640 });
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
@@ -974,7 +984,12 @@ test('Council inspector distinguishes an exact native pinned-input check from un
       { id: 'project-security', round: 1, rootScoredSeats: 2,
         lowestRootScore: 9.8, state: 'native_evidence_unverified' },
     ],
-    attempts: [],
+    attempts: [
+      criterionAttempt('integrity-a', 'Required skill integrity', 9.8),
+      criterionAttempt('integrity-b', 'Required skill integrity', 9.8),
+      criterionAttempt('security-a', 'Project security', 9.8),
+      criterionAttempt('security-b', 'Project security', 9.8),
+    ],
   };
   await page.setViewportSize({ width: 360, height: 640 });
   await open(page, '/?council', {}, 0, '', {}, undefined, inspection);

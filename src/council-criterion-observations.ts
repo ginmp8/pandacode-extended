@@ -16,10 +16,35 @@ const otherStates = new Set<Observation['state']>([
 ]);
 const validTarget = (value: number): boolean => Number.isFinite(value) && value >= 1 && value <= 10;
 
+// Match the native same_lens/criterion_observations projection. Scored
+// abandoned seats still count, while abandoned unscored seats do not.
+const normalizeLens = (lens: string): string => lens.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase();
+function matchesRootScores(criterion: CouncilCriterion, row: Observation, attempts: CouncilInspection['attempts']): boolean {
+  if (!Array.isArray(attempts) || typeof criterion.lens !== 'string') return false;
+  const lens = normalizeLens(criterion.lens);
+  const ids = new Set<string>();
+  let count = 0, lowest = Infinity;
+  for (const attempt of attempts) {
+    if (!attempt || !Number.isSafeInteger(attempt.round) || attempt.round <= 0) return false;
+    if (attempt.round !== row.round) continue;
+    if (typeof attempt.workerId !== 'string' || !attempt.workerId.trim() || ids.has(attempt.workerId)
+      || (attempt.reviewerSource !== 'automatic' && attempt.reviewerSource !== 'direct_bot')
+      || typeof attempt.lens !== 'string' || typeof attempt.abandoned !== 'boolean'
+      || (attempt.score !== null && typeof attempt.score !== 'number')) return false;
+    ids.add(attempt.workerId);
+    if (normalizeLens(attempt.lens) !== lens || (attempt.abandoned && attempt.score === null)) continue;
+    if (attempt.status !== 'completed' || attempt.score === null
+      || !Number.isFinite(attempt.score) || attempt.score < 0 || attempt.score > 10) return false;
+    count += 1;
+    lowest = Math.min(lowest, attempt.score);
+  }
+  return count > 0 && count === row.rootScoredSeats && lowest === row.lowestRootScore;
+}
+
 /** Check projection consistency only; native review authority remains on the host. */
 export function inspectCriterionObservations(
   criteria: CouncilCriterion[] | undefined, rows: CouncilInspection['criterionObservations'],
-  round: number, rootTarget: number,
+  round: number, rootTarget: number, rootAttempts: CouncilInspection['attempts'],
 ): { observations: Observation[]; omittedCount: number } {
   if (rows === undefined) return { observations: [], omittedCount: 0 }; // Legacy projection.
   if (!Array.isArray(rows)) return { observations: [], omittedCount: 1 };
@@ -50,7 +75,8 @@ export function inspectCriterionObservations(
     return round > 0 && criterion.required === true && criterion.evidenceRequired === true
       && evidenceStates.get(criterion.nativeEvidence?.kind ?? '') === row.state
       && validTarget(criterion.target) && validTarget(rootTarget)
-      && row.rootScoredSeats > 0 && score !== null && score >= Math.max(criterion.target, rootTarget);
+      && row.rootScoredSeats > 0 && score !== null && score >= Math.max(criterion.target, rootTarget)
+      && matchesRootScores(criterion, row, rootAttempts);
   });
   return { observations, omittedCount: rows.length - observations.length };
 }

@@ -41,7 +41,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     inspection.reportedFindings, inspection.historicalReportedFindings, sessionId, inspection.cycleStartedAt,
   );
   const { observations: nativeCriterionObservations, omittedCount: omittedCriterionObservationCount } = inspectCriterionObservations(
-    inspection.criteria, inspection.criterionObservations, inspection.status.round, inspection.status.target,
+    inspection.criteria, inspection.criterionObservations, inspection.status.round, inspection.status.target, inspection.attempts,
   );
   // Display-only hints are not approval. Require a matching native completion
   // for this exact session/cycle, revision, round and minimum score.

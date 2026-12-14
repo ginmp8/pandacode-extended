@@ -9,8 +9,11 @@ const criterion = (id, kind = 'reviewed_file_toml_valid') => ({
 const observation = (id, state = 'reviewed_file_toml_verified') => ({
   id, state, round: 2, rootScoredSeats: 1, lowestRootScore: 9.7,
 });
+const attempt = (lens, workerId = lens, extra = {}) => ({
+  workerId, round: 2, lens, reviewerSource: 'automatic', status: 'completed', score: 9.7, abandoned: false, ...extra,
+});
 const inspect = (criteria, rows, round = 2, target = 9.6) =>
-  inspectCriterionObservations(criteria, rows, round, target);
+  inspectCriterionObservations(criteria, rows, round, target, criteria.map((item, index) => attempt(item.lens, `worker-${index}`)));
 
 test('current native evidence and explicit non-pass observations remain visible', () => {
   const criteria = [criterion('toml'), criterion('pending')];
@@ -60,4 +63,44 @@ test('all five actual native check kinds preserve their distinct labels', () => 
   const criteria = kinds.map(([kind]) => criterion(kind, kind));
   const rows = kinds.map(([kind, state]) => observation(kind, state));
   assert.deepEqual(inspect(criteria, rows), { observations: rows, omittedCount: 0 });
+});
+
+test('verified criterion requires the complete matching current root roster', () => {
+  const one = observation('one');
+  const check = attempts => inspectCriterionObservations([criterion('one')], [one], 2, 9.6, attempts);
+  const genuine = attempt('  ONE  ', 'first');
+  assert.deepEqual(check([genuine]), { observations: [one], omittedCount: 0 });
+  for (const roster of [
+    [],
+    [attempt('other')],
+    [attempt('one', 'old', { round: 1 })],
+    [attempt('one', 'first', { score: 9.65 })],
+    [genuine, attempt('one', 'second')],
+    [genuine, attempt('one', 'pending', { status: 'running', score: null })],
+    [genuine, attempt('one', 'invalid', { score: 11 })],
+    [genuine, { ...genuine }],
+    [genuine, attempt('one', 'malformed', { abandoned: undefined })],
+  ]) assert.deepEqual(check(roster), { observations: [], omittedCount: 1 }, JSON.stringify(roster));
+});
+
+test('verified criterion includes abandoned scored seats but ignores abandoned unscored seats', () => {
+  const one = observation('one');
+  const genuine = attempt('one', 'first');
+  const check = attempts => inspectCriterionObservations([criterion('one')], [one], 2, 9.6, attempts);
+  assert.deepEqual(check([genuine, attempt('one', 'retired', { abandoned: true, score: null, status: 'stopped' })]), { observations: [one], omittedCount: 0 });
+  assert.deepEqual(check([genuine, attempt('one', 'scored', { abandoned: true, score: 8 })]), { observations: [], omittedCount: 1 });
+});
+
+test('verified criterion uses the exact minimum of distinct matching seats in the current round', () => {
+  const row = { ...observation('one'), rootScoredSeats: 2, lowestRootScore: 9.65 };
+  const roster = [
+    attempt('one', 'a', { score: 9.9 }),
+    attempt('ONE', 'b', { score: 9.65, reviewerSource: 'direct_bot', abandoned: true }),
+    attempt('other', 'c', { score: 8 }),
+    attempt('one', 'a', { round: 1, score: 7 }),
+  ];
+  const check = attempts => inspectCriterionObservations([criterion('one')], [row], 2, 9.6, attempts);
+  assert.deepEqual(check(roster), { observations: [row], omittedCount: 0 });
+  assert.deepEqual(check([{ ...roster[0], reviewerSource: 'nested_child' }, ...roster.slice(1)]), { observations: [], omittedCount: 1 });
+  assert.deepEqual(check(undefined), { observations: [], omittedCount: 1 });
 });

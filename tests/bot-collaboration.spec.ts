@@ -7,9 +7,13 @@ test.describe('bot collaboration', () => {
     const result = await page.evaluate(async () => {
       // Import the isolated mock without mounting the main app or its reload handlers.
       const { invokeBots } = await import('/src/preview-bots.ts');
-      let projects = 0;
+      const projects: { id: string; name: string; path: string }[] = [];
       const host = {
-        addProject: (name: string) => ({ id: `project-${++projects}`, name, path: `/preview/${name}` }),
+        addProject: (name: string) => {
+          const project = { id: `project-${projects.length + 1}`, name, path: `/preview/${name}` };
+          projects.push(project);
+          return project;
+        },
         emit: () => {},
         invoke: async <T,>(command: string, args: Record<string, any>): Promise<T> => {
           if (command === 'create_session') return { id: args.projectId } as T;
@@ -22,10 +26,11 @@ test.describe('bot collaboration', () => {
         invokeBots<any[]>('bot_shared_channels', {}, host),
         invokeBots<any[]>('bot_shared_channels', {}, host),
       ]);
-      return { ids: bots.map(bot => bot.id), channels, concurrent, projects };
+      return { ids: bots.map(bot => bot.id), projectIds: bots.map(bot => bot.projectId), channels, concurrent, projects };
     });
     expect(result.ids).toHaveLength(4);
-    expect(result.projects).toBe(4);
+    expect(result.projects).toEqual([{ id: 'project-1', name: 'Sample bots', path: '/preview/Sample bots' }]);
+    expect(result.projectIds).toEqual(Array(4).fill(result.projects[0].id));
     expect(result.channels).toHaveLength(1);
     expect(result.channels[0].name).toBe('launch');
     expect(result.channels[0].memberIds).toEqual(expect.arrayContaining(result.ids));

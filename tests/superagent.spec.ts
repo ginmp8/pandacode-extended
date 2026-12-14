@@ -4993,9 +4993,11 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
     const seen: {command:string;args?:Record<string,unknown>}[]=[];
     const routes: unknown[]=[];
     let staleChatLink = false, failNextDirectoryRead = false, holdEffectiveRead = false;
-    let remapAttemptActivity = false;
+    let remapAttemptActivity = false, pagedAttemptActivity = false;
     (window as unknown as {saRemapAttemptActivity:()=>void}).saRemapAttemptActivity =
       () => { remapAttemptActivity = true; };
+    (window as unknown as {saPageAttemptActivity:()=>void}).saPageAttemptActivity =
+      () => { pagedAttemptActivity = true; };
     let memberAttentionResolved = false;
     (window as unknown as {saResolveMemberAttention:()=>void}).saResolveMemberAttention =
       () => { memberAttentionResolved = true; };
@@ -5055,13 +5057,22 @@ async function mountMemberActivityFixture(page: import('@playwright/test').Page,
             hasMore:false,nextCursor:null
           } as never;
         }
+        if (args?.demandId==='ticket-old' && pagedAttemptActivity && !args?.before) return {
+          orchestrationId:'team',botId:'worker',items:[{
+            assignmentId:'a-later',ticketId:'ticket-old',orchestrationId:'team',
+            botId:'worker',sessionId:'later-session',role:'worker',attempt:2,
+            assignmentState:'finished',ticketState:'waiting_approval',createdAt:500,updatedAt:500,
+            hasResult:true,chatAvailable:true
+          }],assignmentCount:2,demandCount:1,attentionDemandCount:0,
+          hasMore:true,nextCursor:{createdAt:500,assignmentId:'a-later'}
+        } as never;
         if (args?.demandId==='ticket-old') return {
           orchestrationId:'team',botId:'worker',items:[{
             assignmentId:'a-old',ticketId:'ticket-old',orchestrationId:'team',
             botId:'worker',sessionId:remapAttemptActivity?'remapped-session':'real-session',role:'worker',attempt:1,
             assignmentState:'finished',ticketState:'waiting_approval',createdAt:499,updatedAt:499,
             hasResult:true,chatAvailable:true
-          }],assignmentCount:1,demandCount:1,attentionDemandCount:0,
+          }],assignmentCount:pagedAttemptActivity?2:1,demandCount:1,attentionDemandCount:0,
           hasMore:false,nextCursor:null
         } as never;
         if (args?.botId==='lead') return {
@@ -5429,6 +5440,49 @@ for (const archived of [false,true]) test(`historical member Activity opens ${ar
     Boolean((call.args?.query as {archived?:boolean} | undefined)?.archived)===archived)).toBe(true);
   expect(finalEvidence.seen.some(call=>
     /submit|dispatch|accept|grant|enable|reserve|stop/.test(call.command))).toBe(false);
+});
+
+test('attempt member activity rejects remapped identity during refresh and older-page reads', async ({page}) => {
+  await mountMemberActivityFixture(page);
+  const host=page.locator('#sa-member-activity-test');
+  const roles=host.getByRole('region',{name:'Configured Team roles'});
+  await roles.getByRole('button',{name:'Load native members'}).click();
+  await roles.getByRole('button',{name:'Inspect effective policy and Skills'}).click();
+  await roles.getByRole('button',{name:'View activity for Worker'}).click();
+  await roles.getByRole('region',{name:'Team member activity'})
+    .getByRole('button',{name:'Older activity'}).click();
+  await roles.getByRole('region',{name:'Team member activity'})
+    .getByRole('button',{name:'Open demand for assignment a-old'}).click();
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  await expect(inspector).toContainText('real-session');
+  const activity=host.getByRole('region',{name:'Team member activity'});
+  await inspector.getByRole('button',{name:'View Team activity for this attempt'}).click();
+  await expect(activity.getByRole('button',{name:'Open chat for assignment a-old'})).toBeVisible();
+  await page.evaluate(() => (window as unknown as {saRemapAttemptActivity:()=>void}).saRemapAttemptActivity());
+  await activity.getByRole('button',{name:'Refresh activity'}).click();
+  const mismatch=host.getByText('Native attempt activity no longer matches the selected Assignment.',{exact:true});
+  await expect(mismatch).toBeVisible();
+  await expect(activity).toHaveCount(0);
+  await expect(inspector).toContainText('real-session');
+  // The anchor may legitimately be on a later page. The initial page may
+  // render, but the remapped anchor must never be appended to its history.
+  await page.evaluate(() => (window as unknown as {saPageAttemptActivity:()=>void}).saPageAttemptActivity());
+  await inspector.getByRole('button',{name:'View Team activity for this attempt'}).click();
+  await expect(activity.getByRole('button',{name:'Open demand for assignment a-later'})).toBeVisible();
+  await expect(activity.getByRole('button',{name:'Open chat for assignment a-old'})).toHaveCount(0);
+  await activity.getByRole('button',{name:'Older activity'}).click();
+  await expect(mismatch).toBeVisible();
+  await expect(activity).toHaveCount(0);
+  await expect(inspector).toContainText('real-session');
+  const evidence=await page.evaluate(() =>
+    (window as unknown as {saMemberActivityEvidence:()=>{
+      seen:Array<{command:string;args?:Record<string,unknown>}>;routes:unknown[]
+    }}).saMemberActivityEvidence());
+  expect(evidence.routes).toHaveLength(0);
+  expect(evidence.seen.filter(call=>call.command==='superagent_member_activity_page' &&
+    call.args?.orchestrationId==='team' && call.args?.botId==='worker' &&
+    call.args?.demandId==='ticket-old')).toHaveLength(4);
+  expect(evidence.seen.some(call=>/submit|dispatch|accept|grant|enable|reserve|stop/.test(call.command))).toBe(false);
 });
 
 test('native Team directory counts configured roles and filters without creating tasks', async ({page}) => {

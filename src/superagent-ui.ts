@@ -437,6 +437,20 @@ let demandArchived = false;
     memberActivityHasMore = false; memberActivityCursor = null;
     memberActivityDemandFilter = ''; memberActivityAttentionOnly = false;
   };
+  const assertAttemptActivityIdentity = (
+    anchor: AttemptActivityAnchor | null, items: MemberActivityItem[], hasMore: boolean,
+    demandId: string, attentionOnly: boolean,
+  ): void => {
+    if (!anchor) return;
+    const matching = items.find(item => item.assignmentId === anchor.assignmentId);
+    if ((matching && (matching.ticketId !== anchor.ticketId ||
+        matching.orchestrationId !== anchor.teamId || matching.botId !== anchor.botId ||
+        matching.sessionId !== anchor.sessionId || matching.attempt !== anchor.attempt)) ||
+        (!matching && !hasMore && !attentionOnly && (!demandId || demandId === anchor.ticketId))) {
+      clearMemberActivity();
+      throw new Error('Native attempt activity no longer matches the selected Assignment.');
+    }
+  };
   let sources: EventSource[] = [], sourcesLoaded = false, decisionSourceId = '';
   let decisions: SourceDecision[] = [], threadLinks: ThreadLink[] = [];
   let sourceIntegrity: SourceIntegrity | null = null;
@@ -3579,16 +3593,23 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-member-older')) {
       const teamId = memberActivityTeamId, botId = memberActivityBotId;
       const before = memberActivityCursor;
+      const generation = nativeSnapshotGeneration, anchor = memberActivityAttempt;
       if (!teamId || teamId !== selected || !botId || !memberActivityHasMore || !before) return;
       void work(async () => {
         const page = await fetchMemberActivity(teamId, botId, before,
           memberActivityDemandFilter || undefined, memberActivityAttentionOnly);
-        if (selected !== teamId || memberActivityBotId !== botId) return;
+        if (generation !== nativeSnapshotGeneration || selected !== teamId ||
+            memberActivityTeamId !== teamId || memberActivityBotId !== botId ||
+            memberActivityAttempt !== anchor) return;
+        if (anchor && !memberActivityAnchorCurrent(anchor)) { clearMemberActivity(); return; }
         const seen = new Set(memberActivityItems.map(item => item.assignmentId));
         if (page.items.some(item => seen.has(item.assignmentId))) {
           throw new Error('Native activity page overlaps already inspected Team history.');
         }
-        memberActivityItems = [...memberActivityItems, ...page.items];
+        const items = [...memberActivityItems, ...page.items];
+        assertAttemptActivityIdentity(anchor, items, page.hasMore,
+          memberActivityDemandFilter, memberActivityAttentionOnly);
+        memberActivityItems = items;
         memberActivityCounts = {
           assignmentCount: page.assignmentCount,
           demandCount: page.demandCount,
@@ -3607,13 +3628,16 @@ let demandArchived = false;
       const demandId = filterDemand ? (target.dataset.saMemberFilterDemand || '') : memberActivityDemandFilter;
       const attentionOnly = target.hasAttribute('data-sa-member-attention')
         ? !memberActivityAttentionOnly : memberActivityAttentionOnly;
-      const generation = nativeSnapshotGeneration;
+      const generation = nativeSnapshotGeneration, anchor = memberActivityAttempt;
       if (!teamId || teamId !== selected || !botId ||
           (filterDemand && demandId && !memberActivityItems.some(item => item.ticketId === demandId))) return;
       void work(async () => {
         const page = await fetchMemberActivity(teamId, botId, undefined, demandId || undefined, attentionOnly);
         if (generation !== nativeSnapshotGeneration || selected !== teamId ||
-            memberActivityTeamId !== teamId || memberActivityBotId !== botId) return;
+            memberActivityTeamId !== teamId || memberActivityBotId !== botId ||
+            memberActivityAttempt !== anchor) return;
+        if (anchor && !memberActivityAnchorCurrent(anchor)) { clearMemberActivity(); return; }
+        assertAttemptActivityIdentity(anchor, page.items, page.hasMore, demandId, attentionOnly);
         memberActivityDemandFilter = demandId;
         memberActivityAttentionOnly = attentionOnly;
         memberActivityItems = page.items;
@@ -4294,13 +4318,9 @@ let demandArchived = false;
         // Query the exact original Team, bot and Demand, never ambient bot history.
         const page = await fetchMemberActivity(anchor.teamId, anchor.botId, undefined, anchor.ticketId);
         if (generation !== nativeSnapshotGeneration || !memberActivityAnchorCurrent(anchor)) return;
-        const matching = page.items.find(item => item.assignmentId === anchor.assignmentId);
         // An old attempt may be on a later page; do not substitute another
         // session when the selected assignment is present or history is complete.
-        if ((matching && (matching.sessionId !== anchor.sessionId || matching.attempt !== anchor.attempt)) ||
-            (!matching && !page.hasMore)) {
-          throw new Error('Native attempt activity no longer matches the selected Assignment.');
-        }
+        assertAttemptActivityIdentity(anchor, page.items, page.hasMore, anchor.ticketId, false);
         memberActivityAttempt = anchor;
         memberActivityTeamId = anchor.teamId; memberActivityBotId = anchor.botId;
         memberActivityDemandFilter = anchor.ticketId;

@@ -1329,7 +1329,7 @@ fn native_host_check_is_current(
         } else {
             receipt.review_snapshot_sha256.is_none()
         })
-        && !receipt.observation_id.trim().is_empty()
+        && super::valid_id(&receipt.observation_id)
         && receipt.request_id == request.request_id
         && receipt.session_id == request.session_id
         && receipt.cycle_id == request.cycle_id
@@ -1340,10 +1340,13 @@ fn native_host_check_is_current(
         && receipt.manifest_sha256.len() == 64
         && receipt.manifest_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && receipt.observed_at > 0
-        && (receipt.schema_version == 1 || receipt.source_snapshot_sha256.is_some())
-        && receipt.source_snapshot_sha256.as_ref().is_none_or(|hash|
-            hash.len() == 64 && hash.bytes().all(|b|
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && (if receipt.schema_version == 1 {
+            receipt.source_snapshot_sha256.is_none()
+        } else {
+            receipt.source_snapshot_sha256.as_ref().is_some_and(|hash|
+                hash.len() == 64 && hash.bytes().all(|b|
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        })
 }
 
 /// Observe an already-admitted non-Channel root task before invoking the
@@ -1993,6 +1996,69 @@ fn read_native_terminal_in_snapshot(
 #[cfg(test)]
 mod native_snapshot_tests {
     use super::*;
+
+    fn host_check_receipt_fixture(schema_version: u32) -> (NativeTaskCouncilRequest, NativeTaskHostCheckReceipt) {
+        let request = NativeTaskCouncilRequest {
+            schema_version: 3, request_id: "request".into(), session_id: "session".into(),
+            project_id: "project".into(), assignment_key: "assignment".into(), cycle_id: "session:42".into(),
+            artifact_sha256: "a".repeat(64), objective_sha256: "b".repeat(64),
+            policy_sha256: "c".repeat(64), task_scope_sha256: "d".repeat(64),
+        };
+        let receipt = NativeTaskHostCheckReceipt {
+            schema_version, observation_id: "observation_123-A".into(),
+            request_id: request.request_id.clone(), session_id: request.session_id.clone(),
+            cycle_id: request.cycle_id.clone(), policy_sha256: request.policy_sha256.clone(),
+            task_scope_sha256: request.task_scope_sha256.clone(), artifact_correlation_sha256: request.artifact_sha256.clone(),
+            check_name: "npm test".into(), manifest_sha256: "e".repeat(64),
+            source_snapshot_sha256: (schema_version >= 2).then(|| "f".repeat(64)),
+            review_team_revision: (schema_version >= 3).then_some(0),
+            review_round: (schema_version >= 3).then_some(0),
+            review_snapshot_sha256: (schema_version == 4).then(|| "1".repeat(64)),
+            observed_at: 43, check_passed: false, output_truncated: true,
+        };
+        (request, receipt)
+    }
+
+    #[test]
+    fn native_host_check_accepts_canonical_historical_and_current_receipts() {
+        for version in 1..=4 {
+            let (request, mut receipt) = host_check_receipt_fixture(version);
+            for id in ["a".to_owned(), "x".repeat(80), "observation_123-A".into()] {
+                receipt.observation_id = id;
+                assert!(native_host_check_is_current(&receipt, &request), "v{version}");
+            }
+            receipt.check_passed = true;
+            assert!(native_host_check_is_current(&receipt, &request));
+            receipt.request_id = "foreign".into();
+            assert!(!native_host_check_is_current(&receipt, &request));
+        }
+    }
+
+    #[test]
+    fn native_host_check_rejects_noncanonical_persisted_observation_ids() {
+        for version in 1..=4 {
+            let (request, mut receipt) = host_check_receipt_fixture(version);
+            for id in [String::new(), " observation".into(), "observation ".into(),
+                "observation/other".into(), "observation\nother".into(), "x".repeat(81)] {
+                receipt.observation_id = id;
+                assert!(!native_host_check_is_current(&receipt, &request), "v{version}: {:?}", receipt.observation_id);
+            }
+        }
+    }
+
+    #[test]
+    fn native_host_check_rejects_source_scope_contradicting_schema_version() {
+        let (request, mut legacy) = host_check_receipt_fixture(1);
+        legacy.source_snapshot_sha256 = Some("f".repeat(64));
+        assert!(!native_host_check_is_current(&legacy, &request), "V1 is manifest-only");
+        for version in 2..=4 {
+            let (request, mut receipt) = host_check_receipt_fixture(version);
+            for hash in [None, Some("f".repeat(63)), Some("F".repeat(64))] {
+                receipt.source_snapshot_sha256 = hash;
+                assert!(!native_host_check_is_current(&receipt, &request), "v{version}");
+            }
+        }
+    }
 
     fn assert_report_drift_is_pinned(store: &Store, reviewer: &str, snapshot: &impl Fn() -> Vec<String>) {
         let empty = snapshot();

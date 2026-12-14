@@ -12139,6 +12139,28 @@ fn native_host_checks_remain_durable_task_bound_observations_not_approval() {
     assert!(!old_view.native.verified_pass);
     persist(&original);
 
+    // The durable read must enforce the same identity and schema contract as
+    // admission; malformed rows are neither historical nor current evidence.
+    for (field, value) in [
+        ("observationId", json!(" observation")),
+        ("observationId", json!("observation/other")),
+        ("observationId", json!("x".repeat(81))),
+        ("schemaVersion", json!(1)),
+    ] {
+        let mut corrupt: serde_json::Value = serde_json::from_str(&original).unwrap();
+        corrupt["hostChecks"][0][field] = value;
+        persist(&corrupt.to_string());
+        let error = council_requests::inspect_native_task(
+            &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
+        ).unwrap_err();
+        assert!(error.contains("replayed provenance"), "{field}: {error}");
+        assert!(council_requests::inspect_native_task_with_current_host_checks(
+            &store, &sid, &project, "host-check-task", &artifact, &request.request_id,
+        ).is_err());
+        assert!(council_requests::active_native_task_for_checks(&store, &sid).unwrap().is_none());
+        persist(&original);
+    }
+
     let mut replay: serde_json::Value = serde_json::from_str(&original).unwrap();
     let duplicate = replay["hostChecks"][0].clone();
     replay["hostChecks"].as_array_mut().unwrap().push(duplicate);

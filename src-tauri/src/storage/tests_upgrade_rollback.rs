@@ -288,7 +288,7 @@ fn migration_pragmas_restore_the_sidebar_ranking_trigger() {
 
 #[test]
 fn json5_running_snapshots_are_tracked_and_recovered() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, "INSERT INTO projects(id,name,path) VALUES('project','Migration Lab','/work/pandacode');
         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
         VALUES('task','project','Recover snapshots','codex','gpt-5','auto','running',1,1);");
@@ -410,7 +410,7 @@ fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl
 
 #[test]
 fn subagent_recovery_handles_mixed_empty_null_missing_and_non_array_tools() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, "INSERT INTO projects(id,name,path) VALUES('project','Migration Lab','/work/pandacode');
         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
         VALUES('task','project','Subagent tools edge cases','codex','gpt-5','auto','running',1,1);");
@@ -454,7 +454,7 @@ fn subagent_recovery_handles_mixed_empty_null_missing_and_non_array_tools() {
 
 #[test]
 fn json5_running_team_snapshot_is_tracked_interrupted_and_unblocks_guards() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, "INSERT INTO projects(id,name,path) VALUES('project','Migration Lab','/work/pandacode');
         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES
           ('team-cutoff','project','JSON5 team','codex','gpt-5','auto','running',1,1),
@@ -523,7 +523,7 @@ fn json5_running_team_snapshot_is_tracked_interrupted_and_unblocks_guards() {
 
 #[test]
 fn corrupt_jsonb_rows_do_not_block_open_or_bypass_guards() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     let mut corrupt = scalar::<Vec<u8>>(&db, r#"SELECT jsonb('{"status":"running"}')"#);
     let status = corrupt.windows(b"running".len()).position(|part| part == b"running").unwrap();
     // Damage the status value's header inside the object, leaving its outer header intact.
@@ -597,7 +597,7 @@ fn corrupt_jsonb_rows_do_not_block_open_or_bypass_guards() {
 
 #[test]
 fn recovery_preserves_mixed_worker_entries_and_exact_numeric_tokens() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, "INSERT INTO projects(id,name,path) VALUES('project','Migration Lab','/work/pandacode');");
     let cases = [
         ("empty", Some("[]"), Some("[]")),
@@ -870,7 +870,7 @@ fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
 
 #[test]
 fn released_0_3_164_resync_rejects_preserved_damaged_jsonb() {
-    let (fixture, db) = TestDatabase::v37();
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, CORE_ROWS);
     let mut damaged = scalar::<Vec<u8>>(&db, r#"SELECT jsonb('{"status":"running"}')"#);
     let status = damaged.windows(7).position(|part| part == b"running").unwrap();

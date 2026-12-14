@@ -45,6 +45,24 @@ const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
 struct TestDatabase(PathBuf);
 
 impl TestDatabase {
+    /// A real stock v37 layout, before the additive recovery trackers and
+    /// before either Extended SuperAgent lineage. Never downgrade a v71 Store
+    /// to exercise a historical upgrade.
+    fn stock_v37() -> (Self, Connection) {
+        let fixture = Self(std::env::temp_dir().join(format!("pandacode-upgrade-safety-{}", id())));
+        fs::create_dir(&fixture.0).unwrap();
+        let db = Connection::open(fixture.path()).unwrap();
+        db.execute_batch(include_str!("fixtures/stock-v37.sql")).unwrap();
+        assert_eq!(version(&db), 37);
+        assert!(!contains_unified_superagent_markers(&db).unwrap());
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM sqlite_schema WHERE lower(name) IN
+            ('pandacode_reconciled_schema','running_tools','running_subagents','architect_team_meta','bot_capability_preferences')"), 0);
+        assert!(integrity_and_foreign_keys(&db).is_empty());
+        (fixture, db)
+    }
+
+    // The older synthetic fixture is still used by Extended-specific rollback
+    // cases; those need their own lineage-correct reconstruction.
     fn v37() -> (Self, Connection) {
         let fixture = Self(std::env::temp_dir().join(format!("pandacode-upgrade-safety-{}", id())));
         fs::create_dir(&fixture.0).unwrap();

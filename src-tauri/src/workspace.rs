@@ -4958,7 +4958,7 @@ mod superagent_process_guard_tests {
         let error = run_process_guarded(
             command, "Demand test", 1024, Duration::from_secs(1), || false,
         ).err().expect("revoked launch must fail");
-        assert!(error.contains("revoked before launch"), "{error}");
+        assert_eq!(error, "Demand test authorization revoked.");
     }
 
     #[test]
@@ -4969,17 +4969,11 @@ mod superagent_process_guard_tests {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (worker, entered) = crate::providers::with_desktop_provider_launch_lease(|| {
             let worker = thread::spawn(move || {
-                let first = std::cell::Cell::new(true);
+                crate::providers::observe_next_desktop_launch_contention(entered_tx);
                 run_process_guarded(
                     Command::new("an-intentionally-nonexistent-executable"),
                     "Demand test", 1024, Duration::from_secs(1),
-                    || {
-                        let current = worker_epoch.load(Ordering::SeqCst) == 1;
-                        if first.replace(false) {
-                            entered_tx.send(()).unwrap();
-                        }
-                        current
-                    },
+                    || worker_epoch.load(Ordering::SeqCst) == 1,
                 ).err().expect("old desktop epoch must be refused")
             });
             let entered = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
@@ -4988,8 +4982,8 @@ mod superagent_process_guard_tests {
             (worker, entered)
         });
         let error = worker.join().unwrap();
-        assert!(entered, "original invocation did not reach preflight");
-        assert!(error.contains("revoked before launch"), "{error}");
+        assert!(entered, "original invocation did not encounter the held launch lease");
+        assert_eq!(error, "Demand test authorization revoked.");
     }
 
     #[cfg(unix)]
@@ -5015,15 +5009,27 @@ mod superagent_process_guard_tests {
     #[cfg(unix)]
     #[test]
     fn revoked_process_group_is_terminated_while_running() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let mut command = Command::new("sleep");
-        command.arg("5");
-        let checks = AtomicUsize::new(0);
+        struct ProcessFixture(PathBuf);
+        impl Drop for ProcessFixture {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let fixture = ProcessFixture(std::env::temp_dir().join(format!("pandacode-guard-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&fixture.0).unwrap();
+        let ready = fixture.0.join("ready");
+        let pid = || fs::read_to_string(&ready).ok().and_then(|text| text.trim().parse::<i32>().ok()).filter(|pid| *pid > 0);
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30", "guard-fixture"]).arg(&ready);
         let error = run_process_guarded(
             command, "Demand test", 1024, Duration::from_secs(3),
-            || checks.fetch_add(1, Ordering::SeqCst) < 3,
+            || pid().is_none(),
         ).err().expect("revoked child must be killed");
-        assert!(error.contains("revoked during execution"), "{error}");
-        assert!(checks.load(Ordering::SeqCst) >= 4);
+        // The child itself wrote its PID before the guard denied the running
+        // turn. A pre-launch denial or a timeout cannot satisfy this oracle.
+        let child = pid().expect("child did not reach its running handshake");
+        assert_eq!(error, "Demand test authorization revoked.");
+        let probe = unsafe { libc::kill(child, 0) };
+        let probe_error = std::io::Error::last_os_error();
+        assert_eq!(probe, -1, "child is still alive");
+        assert_eq!(probe_error.raw_os_error(), Some(libc::ESRCH));
     }
 }

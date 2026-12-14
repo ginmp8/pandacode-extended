@@ -4117,9 +4117,30 @@ pub(crate) fn with_desktop_provider_launch_lease<T>(visit: impl FnOnce() -> T) -
     revoke_under_desktop_lease(&DESKTOP_PROVIDER_LAUNCH_LEASE, visit)
 }
 
+// An isolated test may observe a genuine contended acquisition from its own
+// worker thread. The production acquisition and revocation order is unchanged.
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LAUNCH_CONTENTION: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_next_desktop_launch_contention(entered: std::sync::mpsc::SyncSender<()>) {
+    TEST_LAUNCH_CONTENTION.with(|slot| assert!(slot.replace(Some(entered)).is_none()));
+}
+
 /// Admit an actual scoped spawn under the same lease used by Close and Stop.
 /// Poisoned authority fails closed; the caller must release it after launch.
 pub(crate) fn acquire_desktop_provider_launch_lease() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    #[cfg(test)]
+    TEST_LAUNCH_CONTENTION.with(|slot| {
+        if let Some(entered) = slot.borrow_mut().take() {
+            if matches!(DESKTOP_PROVIDER_LAUNCH_LEASE.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                let _ = entered.send(());
+            }
+        }
+    });
     DESKTOP_PROVIDER_LAUNCH_LEASE.lock().map_err(|_| "Desktop launch lease unavailable.".into())
 }
 

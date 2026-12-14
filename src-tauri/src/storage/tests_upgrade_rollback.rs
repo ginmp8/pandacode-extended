@@ -371,7 +371,7 @@ fn read_only_store_accepts_supported_and_future_versions() {
 #[test]
 fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl() {
     for schema in [SCHEMA_VERSION, SCHEMA_VERSION + 1, SCHEMA_VERSION + 2] {
-        let (fixture, db) = TestDatabase::v37();
+        let (fixture, db) = TestDatabase::stock_v37();
         batch(&db, CORE_ROWS);
         drop(db);
         let store = Store::open(&fixture.path()).unwrap();
@@ -807,20 +807,47 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
     }
 }
 
+// Start from the actual stock predecessor or a Store-migrated current layout.
+// The future case is an explicitly synthetic forward schema with no v38 trackers;
+// it is not a downgrade of a reconciled profile to a historical version.
+fn recovery_number_fixture(schema: i64) -> (TestDatabase, Connection) {
+    let (fixture, db) = TestDatabase::stock_v37();
+    if schema == 37 {
+        return (fixture, db);
+    }
+    assert!(schema == SCHEMA_VERSION || schema == SCHEMA_VERSION + 1);
+    drop(db);
+    let db = Store::open(&fixture.path()).unwrap().db;
+    assert!(assert_current(&db).is_empty());
+    if schema > SCHEMA_VERSION {
+        for trigger in V38_TRACKER_TRIGGERS {
+            batch(&db, &format!("DROP TRIGGER {trigger}"));
+        }
+        for table in V38_TRACKER_TABLES {
+            batch(&db, &format!("DROP TABLE {table}"));
+        }
+        db.pragma_update(None, "user_version", schema).unwrap();
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('running_tools','running_subagents','architect_team_meta')"), 0);
+        assert!(integrity_and_foreign_keys(&db).is_empty());
+    }
+    assert_eq!(version(&db), schema);
+    (fixture, db)
+}
+
 #[test]
 fn recovery_preserves_json5_numbers_that_normalize_to_infinity() {
     for schema in [37, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
-        let (fixture, db) = TestDatabase::v37();
+        let (fixture, db) = recovery_number_fixture(schema);
         batch(&db, CORE_ROWS);
         let child = "{status:'running',tools:[0x10000000000000000,{status:'waiting'}]}";
         let team = "{status:'running',workers:[0x10000000000000000,{status:'waiting'}]}";
         assert_eq!(scalar::<String>(&db, "SELECT json('0x10000000000000000')"), "9.0e999");
         db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES('lead','overflow',?1,1)", [child]).unwrap();
         db.execute("INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES('lead',?1)", [team]).unwrap();
-        db.pragma_update(None, "user_version", schema).unwrap();
         drop(db);
         let store = Store::open(&fixture.path()).unwrap();
         assert_eq!(version(&store.db), schema.max(SCHEMA_VERSION));
+        assert_eq!(store.trackers_usable, schema <= SCHEMA_VERSION);
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM architect_teams WHERE session_id='lead'"), team);
         // Exercise both per-session settlement paths too, with and without trackers.
@@ -841,9 +868,8 @@ fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
     };
     for schema in [37, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
         for startup in [true, false] {
-            let (fixture, db) = TestDatabase::v37();
+            let (fixture, db) = recovery_number_fixture(schema);
             batch(&db, CORE_ROWS);
-            db.pragma_update(None, "user_version", schema).unwrap();
             if startup {
                 seed_tools(&db);
             }

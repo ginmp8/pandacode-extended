@@ -1282,10 +1282,11 @@ test('in forced colours a switch shows on and off', async ({ page }) => {
   await page.emulateMedia({ forcedColors: 'active' });
   await open(page, '/?council');
   await button(page).click();
+  await expect(toggle(page)).toBeChecked();
   const on = await toggle(page).evaluate(node => getComputedStyle(node).backgroundColor);
   await toggle(page).click(); await expect(toggle(page)).not.toBeChecked();
-  const off = await toggle(page).evaluate(node => getComputedStyle(node).backgroundColor);
-  expect(on).not.toBe(off);
+  // WebKit can still paint the checked color while the background transition starts.
+  await expect.poll(() => toggle(page).evaluate(node => getComputedStyle(node).backgroundColor)).not.toBe(on);
   if (process.env.COUNCIL_SHOTS) { await page.waitForTimeout(250); await panel(page).screenshot({ path: '/tmp/pandacode-council/forced-switches.png' }); }
 });
 

@@ -37,15 +37,38 @@ fn latest_schema_migration_preserves_schedule_tables() {
     assert_eq!(settings(&store).unwrap(), SchedulerSettings::default());
 }
 
+// Open a frozen stock schema directly. Current Store initialization creates
+// incompatible lineage markers even if its user_version is later reduced.
+fn historical_schedule_db(path: &std::path::Path, version: i64) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let schema = match version {
+        36 => include_str!("../storage/fixtures/stock-v36.sql"),
+        37 => include_str!("../storage/fixtures/stock-v37.sql"),
+        _ => panic!("unsupported stock schedule fixture v{version}"),
+    };
+    db.execute_batch(schema).unwrap();
+    assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), version);
+    db.execute_batch("INSERT INTO projects(id,name,path) VALUES('p1','One','/tmp/one');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,draft)
+        VALUES('a','p1','a','claude','default','ask','idle',0,0,0);").unwrap();
+    db
+}
+
+fn historical_schedule(db: &rusqlite::Connection, id: &str, created_by: &str) -> String {
+    db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,next_run_at,created_by,created_at,updated_at)
+        VALUES(?1,'a','Check the deploy','Check the deploy','once',?2,?3,?4,?4)",
+        params![id, NOW + MINUTE, created_by, NOW]).unwrap();
+    id.to_owned()
+}
+
 #[test]
 fn version_37_survives_malformed_settings_json() {
     let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
     let id = {
-        let store = store_at(&path);
-        let id = once(&store).id;
-        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
+        let db = historical_schedule_db(&path, 36);
+        let id = historical_schedule(&db, "user", "user");
         // The CHECK keeps this out today; a damaged or hand-edited file can still carry it.
-        store.db.execute_batch("PRAGMA ignore_check_constraints=1; INSERT INTO scheduler_settings(id,content) VALUES(1,'{not json'); PRAGMA ignore_check_constraints=0;").unwrap();
+        db.execute_batch("PRAGMA ignore_check_constraints=1; INSERT INTO scheduler_settings(id,content) VALUES(1,'{not json'); PRAGMA ignore_check_constraints=0;").unwrap();
         id
     };
     let store = Store::open(&path).unwrap();
@@ -60,11 +83,10 @@ fn version_37_survives_malformed_settings_json() {
 fn version_37_moves_remotely_saved_ids_into_a_column() {
     let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
     let id = {
-        let store = store_at(&path);
-        let id = once(&store).id;
+        let db = historical_schedule_db(&path, 36);
+        let id = historical_schedule(&db, "user", "user");
         // What version 36 shipped: no column, ids listed in the settings row beside the settings.
-        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
-        store.db.execute("INSERT INTO scheduler_settings(id,content) VALUES(1,?1)", [json!({"paused": true, "remoteSaved": [id]}).to_string()]).unwrap();
+        db.execute("INSERT INTO scheduler_settings(id,content) VALUES(1,?1)", [json!({"paused": true, "remoteSaved": [id]}).to_string()]).unwrap();
         id
     };
     let store = Store::open(&path).unwrap();
@@ -81,10 +103,9 @@ fn version_37_moves_remotely_saved_ids_into_a_column() {
 fn version_37_marks_user_schedules_but_not_agent_wakeups() {
     let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
     let (user, agent) = {
-        let store = store_at(&path);
-        let user = once(&store).id;
-        let agent = create(&store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "agent", None, NOW).unwrap().id;
-        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=36;").unwrap();
+        let db = historical_schedule_db(&path, 36);
+        let user = historical_schedule(&db, "user", "user");
+        let agent = historical_schedule(&db, "agent", "agent");
         (user, agent)
     };
     let store = Store::open(&path).unwrap();
@@ -97,42 +118,47 @@ fn version_37_marks_user_schedules_but_not_agent_wakeups() {
 
 #[test]
 fn extended_37_database_is_upgraded_to_38_without_skipping_remote_schedule_migration() {
-    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
-    let id = {
-        let store = store_at(&path);
-        let id = once(&store).id;
-        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN saved_remotely; PRAGMA user_version=37;").unwrap();
-        id
-    };
-    let store = Store::open(&path).unwrap();
-    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
-    assert!(saved_remotely(&store, &id).unwrap(), "Extended v37 must not skip the upstream schedule provenance migration");
-    drop(store);
-    let _ = std::fs::remove_file(&path);
+    for mode in ["DELETE", "WAL"] {
+        let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+        let (user, agent) = {
+            // Extended v37 used the common v36 schema plus its own bot sidecars,
+            // not the stock v37 schedule-provenance column.
+            let db = historical_schedule_db(&path, 36);
+            db.execute_batch(include_str!("../storage/fixtures/extended-v37-tail.sql")).unwrap();
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
+            let actual: String = db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(actual, mode.to_ascii_lowercase());
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name='saved_remotely')", [], |r| r.get::<_, bool>(0)).unwrap());
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pandacode_reconciled_schema' OR name='sa_tickets')", [], |r| r.get::<_, bool>(0)).unwrap());
+            db.execute_batch("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('historical-bot','Legacy','p1','claude','default','ask',1,1);
+                INSERT INTO extended_bot_context(bot_id,fresh_each_message) VALUES('historical-bot',1);
+                INSERT INTO extended_bot_channel_history(bot_id,include_history) VALUES('historical-bot',0);").unwrap();
+            (historical_schedule(&db, "user", "user"), historical_schedule(&db, "agent", "agent"))
+        };
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+            assert!(saved_remotely(&store, &user).unwrap(), "Extended v37 must not skip the upstream schedule provenance migration");
+            assert!(!saved_remotely(&store, &agent).unwrap(), "agent wakeups must remain local");
+            assert_eq!(store.db.query_row("SELECT fresh_each_message FROM extended_bot_context WHERE bot_id='historical-bot'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(store.db.query_row("SELECT include_history FROM extended_bot_channel_history WHERE bot_id='historical-bot'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(store.db.query_row("SELECT COUNT(*) FROM task_schedules WHERE session_id='a' AND prompt='Check the deploy'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+            assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(store.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[test]
 fn upstream_v37_upgrade_preserves_existing_schedule_provenance() {
     let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
     let (local, remote, agent) = {
-        let store = store_at(&path);
-        let local = once(&store).id;
-        let remote = once(&store).id;
-        mark_saved_remotely(&store, &remote, true).unwrap();
-        let agent = create(&store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "agent", None, NOW).unwrap().id;
-        // Reconstruct a stock v37 database rather than a mixed Extended layout.
-        // The latter did not maintain remote provenance and must fail closed.
-        let tables: Vec<String> = {
-            let mut statement = store.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'sa_*'").unwrap();
-            let names = statement.query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            names
-        };
-        assert!(!tables.is_empty());
-        store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-        for table in tables {
-            store.db.execute_batch(&format!("DROP TABLE \"{}\";", table.replace('"', "\"\""))).unwrap();
-        }
-        store.db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA user_version=37;").unwrap();
+        let db = historical_schedule_db(&path, 37);
+        let local = historical_schedule(&db, "local", "user");
+        let remote = historical_schedule(&db, "remote", "user");
+        db.execute("UPDATE task_schedules SET saved_remotely=1 WHERE id=?1", [&remote]).unwrap();
+        let agent = historical_schedule(&db, "agent", "agent");
         (local, remote, agent)
     };
     let store = Store::open(&path).unwrap();

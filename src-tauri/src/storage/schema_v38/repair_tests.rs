@@ -797,12 +797,56 @@ fn opening_removes_legacy_team_status_only_on_supported_schemas() {
     }
 }
 
+fn lineage_test_catalog(db: &Connection) -> Vec<(String, String, Option<String>)> {
+    let mut stmt = db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    rows
+}
+
 #[test]
-fn same_version_incompatible_lineage_cannot_enter_v38_repair() {
+fn historical_v37_marker_collisions_are_rejected_before_repair() {
     for mode in ["DELETE", "WAL"] {
         for ddl in [
             "CREATE TABLE sa_team_versions(id TEXT PRIMARY KEY)",
             "CREATE VIEW SA_COUNCIL_REQUESTS AS SELECT 1 AS id",
+        ] {
+            let directory = TempDir::new("historical-lineage-collision");
+            let path = directory.0.join("store.db");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(V37_SCHEMA).unwrap();
+            db.execute_batch("INSERT INTO projects(id,name,path) VALUES('project','Legacy','legacy-path');
+                INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('running-task','project','Running task','claude','sonnet','auto','running',1,1);").unwrap();
+            seed_running_rows(&db, "running-task");
+            let actual: String = db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(actual, mode.to_ascii_lowercase());
+            super::super::require_reconciled_superagent_lineage(&db).unwrap();
+            db.execute_batch(ddl).unwrap();
+            let before = lineage_test_catalog(&db);
+            let counts = v38_counts(&db);
+            let messages: i64 = db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+            let error = match Store::open(&path) {
+                Ok(_) => panic!("historical collision unexpectedly opened: {ddl}"),
+                Err(error) => error,
+            };
+            assert!(error.contains("unified SuperAgent schema"), "{error}");
+            assert_eq!(lineage_test_catalog(&db), before);
+            assert_eq!(v38_counts(&db), counts);
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), messages);
+            assert_eq!(db.query_row("SELECT status FROM sessions WHERE id='running-task'", [], |r| r.get::<_, String>(0)).unwrap(), "running");
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 37);
+            assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), actual);
+        }
+    }
+}
+
+#[test]
+fn same_version_incompatible_lineage_cannot_enter_v38_repair() {
+    for mode in ["DELETE", "WAL"] {
+        for ddl in [
+            "UPDATE pandacode_reconciled_schema SET family='unexpected-family'",
+            "ALTER TABLE sa_team_versions RENAME COLUMN snapshot_sha256 TO unexpected_snapshot_sha256",
         ] {
             let (_directory, path, sid) = database_without_trackers(SCHEMA_VERSION);
             let db = Connection::open(&path).unwrap();
@@ -813,17 +857,14 @@ fn same_version_incompatible_lineage_cannot_enter_v38_repair() {
             super::super::require_reconciled_superagent_lineage(&db).unwrap();
             let other = Connection::open(&path).unwrap();
             other.execute_batch(ddl).unwrap();
-            let catalog = || -> Vec<(String, String, Option<String>)> {
-                let mut stmt = db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").unwrap();
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-                rows
-            };
-            let before = catalog();
+            let before = lineage_test_catalog(&db);
+            let family: String = db.query_row("SELECT family FROM pandacode_reconciled_schema", [], |r| r.get(0)).unwrap();
             let counts = v38_counts(&db);
             let result = repair_v38_objects_in_transaction(&db, SCHEMA_VERSION, false, repair_optional_indexes);
             assert!(matches!(result, Err(ref error) if error.contains("unified SuperAgent schema")));
-            assert_eq!(catalog(), before);
+            assert_eq!(lineage_test_catalog(&db), before);
+            assert_eq!(db.query_row("SELECT family FROM pandacode_reconciled_schema", [], |r| r.get::<_, String>(0)).unwrap(), family);
+            assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), actual);
             assert_eq!(v38_counts(&db), counts);
             assert_eq!(db.query_row("SELECT status FROM sessions WHERE id=?1", [&sid], |r| r.get::<_, String>(0)).unwrap(), "running");
             assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
@@ -846,11 +887,24 @@ fn late_startup_recovery_rechecks_schema_and_rolls_back_failed_settlement() {
             store.db.execute_batch("DELETE FROM architect_library; UPDATE sessions SET archived=1,task_stage='pending',completed_at=NULL;").unwrap();
             let other = Connection::open(&path).unwrap();
             match drift {
-                "marker" => other.execute_batch("CREATE VIEW SA_COUNCIL_REQUESTS AS SELECT 1 AS id").unwrap(),
+                "marker" => other.execute_batch("UPDATE pandacode_reconciled_schema SET family='unexpected-family'").unwrap(),
                 "version" => other.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap(),
                 _ => other.execute_batch("CREATE TRIGGER reject_late_settle BEFORE UPDATE OF archived ON sessions BEGIN SELECT RAISE(ABORT,'injected settlement failure'); END;").unwrap(),
             }
-            assert!(store.finish_startup_recovery(SCHEMA_VERSION).is_err());
+            let before = lineage_test_catalog(&other);
+            let version: i64 = other.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            let family: String = other.query_row("SELECT family FROM pandacode_reconciled_schema", [], |r| r.get(0)).unwrap();
+            let error = store.finish_startup_recovery(SCHEMA_VERSION).unwrap_err();
+            let expected = match drift {
+                "marker" => "unified SuperAgent schema",
+                "version" => "schema changed during startup recovery",
+                _ => "injected settlement failure",
+            };
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(lineage_test_catalog(&other), before);
+            assert_eq!(other.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), version);
+            assert_eq!(other.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), actual);
+            assert_eq!(other.query_row("SELECT family FROM pandacode_reconciled_schema", [], |r| r.get::<_, String>(0)).unwrap(), family);
             assert_eq!(other.query_row("SELECT COUNT(*) FROM architect_library", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             let archived: (i64, String, Option<i64>) = other.query_row("SELECT archived,task_stage,completed_at FROM sessions WHERE id=?1", [&task.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
             assert_eq!(archived, (1, "pending".into(), None));

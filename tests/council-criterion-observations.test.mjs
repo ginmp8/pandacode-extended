@@ -127,3 +127,24 @@ test('abandoned scored reviewers cannot attest any native criterion evidence kin
     assert.deepEqual(inspect(row, [...live, attempt('one', 'old', { round: 1, abandoned: true }), attempt('other', 'unrelated', { abandoned: true })]), { observations: [row], omittedCount: 0 }, kind);
   }
 });
+
+test('a supplied native observation array must cover every configured criterion', () => {
+  const criteria = [criterion('required'), { ...criterion('optional'), required: false }];
+  const required = observation('required');
+  const optional = { ...observation('optional', 'optional'), rootScoredSeats: 0, lowestRootScore: null };
+  assert.deepEqual(inspect(criteria, []), { observations: [], omittedCount: 2 });
+  assert.deepEqual(inspect(criteria, [required]), { observations: [required], omittedCount: 1 });
+  assert.deepEqual(inspect(criteria, [optional]), { observations: [optional], omittedCount: 1 });
+  assert.deepEqual(inspect(criteria, [required, optional]), { observations: [required, optional], omittedCount: 0 });
+  assert.deepEqual(inspect([], []), { observations: [], omittedCount: 0 });
+  assert.deepEqual(inspect(criteria, undefined), { observations: [], omittedCount: 0 });
+});
+
+test('missing criteria and invalid supplied rows are counted independently without double counting', () => {
+  const criteria = [criterion('present'), criterion('missing')];
+  const valid = observation('present');
+  const malformed = { ...valid, state: null };
+  assert.deepEqual(inspect(criteria, [malformed]), { observations: [], omittedCount: 2 });
+  assert.deepEqual(inspect(criteria, [valid, malformed]), { observations: [], omittedCount: 3 });
+  assert.deepEqual(inspect(criteria, [valid, observation('unknown')]), { observations: [valid], omittedCount: 2 });
+});

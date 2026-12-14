@@ -79,5 +79,9 @@ export function inspectCriterionObservations(
       && row.rootScoredSeats > 0 && score !== null && score >= Math.max(criterion.target, rootTarget)
       && matchesRootScores(criterion, row, rootAttempts);
   });
-  return { observations, omittedCount: rows.length - observations.length };
+  // The current native projection emits one row per configured criterion.
+  // A missing row cannot disappear from the display-consistency gate. Count
+  // absent IDs separately from malformed rows that have already been rejected.
+  const missingCount = [...configured.keys()].filter(id => !counts.has(id)).length;
+  return { observations, omittedCount: rows.length - observations.length + missingCount };
 }

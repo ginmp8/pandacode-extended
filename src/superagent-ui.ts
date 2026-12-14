@@ -1,6 +1,7 @@
 import './superagent.css';
 import { escape } from './dom';
 import { botAvatarHtml } from './bot-avatars';
+import { requireNewTeamAck } from './superagent-team-ack';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -2934,9 +2935,12 @@ let demandArchived = false;
         ' with its existing role roster? Tickets, source subscriptions, permissions and approvals are not copied.', async () => {
         // Native transaction freezes the source revision and ordered roles;
         // no renderer-side read/create gap can silently change the copied Team.
+        const existingIds = new Set(presets.map(item => item.id));
         const created = await call<Config>('superagent_duplicate', {
           sourceId:source.id, expectedRevision:source.policyRevision, name,
         });
+        requireNewTeamAck(created, {name, coordinatorBotId:source.coordinatorBotId,
+          workerBotId:source.workerBotId}, existingIds);
         workspaceView = 'teams';
         selectedDemandWorkerId = ''; demandPreflight = null;
         roleRoster = null; workerOrder = []; reviewerDraft = []; sourcesLoaded = false; sources = [];
@@ -5153,9 +5157,11 @@ let demandArchived = false;
         const roster=workerBotIds.length>1 || reviewerBotIds.length
           ? {workerBotIds,reviewerBotIds}
           : undefined;
+        const existingIds = new Set(presets.map(item => item.id));
         const created = await call<Config>('superagent_create',{
           input,roster,maxWorkerAttempts,purpose,strategy,
         });
+        requireNewTeamAck(created,input,existingIds);
         draftPresetName = ''; draftPresetTemplate = ''; draftWorkerAttemptLimit = 2;
         draftPresetPurpose = ''; draftPresetStrategy = 'balanced';
         draftCoordinatorBotId = '';

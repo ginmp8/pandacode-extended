@@ -6489,6 +6489,65 @@ test('missing native Team after a successful ACK exposes an error without retryi
   expect(commands.filter(command=>command==='superagent_list')).toHaveLength(3);
 });
 
+for (const scenario of ['create-name', 'duplicate-id'] as const) {
+  test('Team creation rejects an unrelated native ACK: ' + scenario, async ({page}) => {
+    await page.route('**/__superagent_unrelated_team_ack__', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_unrelated_team_ack__');
+    await page.evaluate(async scenario => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');host.id='sa-unrelated-team-ack';document.body.appendChild(host);
+      const source={id:'source',name:'Existing Team',coordinatorBotId:'lead',
+        workerBotId:'worker',enabled:false,policyRevision:7};
+      const teams=scenario==='duplicate-id'?[source]:[];
+      const calls:string[]=[];
+      (window as unknown as {saUnrelatedAckCalls:string[]}).saUnrelatedAckCalls=calls;
+      mountSuperagent(host,async(command,args)=>{
+        calls.push(command);
+        if(command==='bots_list')return [
+          {id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false},
+        ] as never;
+        if(command==='superagent_list')return teams as never;
+        if(command==='superagent_tickets')return [] as never;
+        if(command==='superagent_create'&&scenario==='create-name') {
+          const input=args?.input as typeof source;
+          const unrelated={...input,id:'unrelated-team',name:'Other Team',enabled:false,policyRevision:1};
+          teams.push(unrelated);
+          return unrelated as never;
+        }
+        if(command==='superagent_duplicate'&&scenario==='duplicate-id') {
+          if(args?.sourceId!=='source'||args?.expectedRevision!==7||
+              args?.name!=='Existing Team copy') throw Error('Incorrect native CAS input');
+          return source as never;
+        }
+        throw Error('Unexpected native command '+command);
+      });
+    },scenario);
+    const host=page.locator('#sa-unrelated-team-ack');
+    await expect(host).toHaveAttribute('aria-busy','false');
+    if(scenario==='create-name') {
+      await host.getByRole('textbox',{name:'Name',exact:true}).fill('Requested Team');
+      await host.getByRole('combobox',{name:'Coordinator'}).selectOption('lead');
+      await host.getByRole('group',{name:'Workers'}).getByRole('checkbox',{name:'Worker'}).check();
+      await host.getByRole('button',{name:'Create disabled preset'}).click();
+    }else{
+      await host.getByRole('button',{name:'Duplicate as new Team'}).click();
+      await host.getByRole('alertdialog',{name:'Confirm orchestration action'})
+        .getByRole('button',{name:'Confirm',exact:true}).click();
+    }
+    await expect(host.getByRole('alert')).toContainText('does not match the requested new disabled Team');
+    await expect(host.getByRole('status').filter({hasText:'Disabled Team duplicated.'})).toHaveCount(0);
+    await expect(host.locator('.sa-list .sa-item')).toHaveCount(scenario==='duplicate-id'?1:0);
+    const calls=await page.evaluate(()=>(window as unknown as {saUnrelatedAckCalls:string[]}).saUnrelatedAckCalls);
+    expect(calls.filter(command=>command==='superagent_create'||command==='superagent_duplicate'))
+      .toEqual([scenario==='duplicate-id'?'superagent_duplicate':'superagent_create']);
+    expect(calls.filter(command=>command==='superagent_list')).toHaveLength(1);
+    expect(calls.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_create','superagent_duplicate'].includes(command))).toBe(true);
+  });
+}
+
 for (const scenario of ['transient-revision', 'revision', 'name', 'project', 'missing-enabled'] as const) {
   test('native Team creation verifies the acknowledged policy: ' + scenario, async ({page}) => {
     await page.goto('/?bots=sample');

@@ -812,3 +812,44 @@ fn auto_team_default_keeps_the_new_tasks_own_model_as_lead() {
     assert!(team.config.auto);
     assert_eq!(team.config.workers, auto.config.workers);
 }
+
+#[test]
+fn classic_saved_profile_applies_while_council_is_active() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let task = task(&store);
+    let state = state(store);
+    let classic = setup();
+    let profile_id = {
+        let store = state.store.lock().unwrap();
+        save_profile(&store, None, "Classic team".into(), classic.clone())
+            .unwrap()
+            .profiles[0]
+            .id
+            .clone()
+    };
+
+    // Applying the Classic saved profile while Council is active must succeed
+    // without a spurious mismatch, preserve per-task modes on the task, and strip them from defaults.
+    let mut with_modes = classic.clone();
+    with_modes.config.council = Some(Default::default());
+    let applied = apply(&state, &task.id, &with_modes, Some(&profile_id))
+        .unwrap()
+        .unwrap();
+    assert!(applied.config.council.is_some());
+
+    {
+        let store = state.store.lock().unwrap();
+        let library = read(&store).unwrap();
+        assert_eq!(library.active_profile_id.as_deref(), Some(profile_id.as_str()));
+        assert!(library.enabled);
+        let default_setup = library.last_setup.as_ref().unwrap();
+        assert!(default_setup.config.council.is_none());
+        assert_eq!(default_setup, &classic);
+    }
+
+    // A genuine setup difference still fails the profile identity check.
+    let mut mismatched = with_modes;
+    mismatched.config.max_rounds += 1;
+    let err = apply(&state, &task.id, &mismatched, Some(&profile_id)).unwrap_err();
+    assert!(err.contains("does not match"), "{err}");
+}

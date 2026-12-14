@@ -25,34 +25,7 @@ impl ModelSelection {
         }
     }
     fn validate(&self) -> Result<()> {
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&self.provider.as_str())
+        if !super::HARNESSES.contains(&self.provider.as_str())
             || self.model.len() > 200
             || self.model.contains('\0')
         {
@@ -168,13 +141,16 @@ pub(crate) fn read(store: &Store) -> Result<TeamLibrary> {
 fn strip_catalog(setup: &mut TeamSetup) {
     setup.config.catalog = Vec::new();
 }
-/// Whether a profile is this setup: a catalog is no part of a profile's identity.
+/// Whether a profile is this setup: a catalog and Council are per-task / rebuilt
+/// and are no part of a profile's identity.
 fn same_setup(profile: &TeamSetup, setup: Option<&TeamSetup>) -> bool {
     setup.is_some_and(|setup| {
         let mut setup = setup.clone();
         strip_catalog(&mut setup);
+        setup.config.council = None;
         let mut profile = profile.clone();
         strip_catalog(&mut profile);
+        profile.config.council = None;
         profile == setup
     })
 }
@@ -439,6 +415,47 @@ pub async fn architect_delete_profile(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod validation_tests {
+    use super::ModelSelection;
+
+    #[test]
+    fn model_selection_validates_zcode_and_every_supported_harness() {
+        let zcode = ModelSelection {
+            provider: "zcode".into(),
+            model: "default".into(),
+            reasoning_effort: None,
+        };
+        assert!(zcode.validate().is_ok());
+
+        let zcode_effort = ModelSelection {
+            provider: "zcode".into(),
+            model: "glm-5".into(),
+            reasoning_effort: Some("high".into()),
+        };
+        assert!(zcode_effort.validate().is_ok());
+
+        for harness in super::super::HARNESSES {
+            let selection = ModelSelection {
+                provider: harness.into(),
+                model: "default".into(),
+                reasoning_effort: None,
+            };
+            assert!(
+                selection.validate().is_ok(),
+                "expected harness {harness:?} to validate in ModelSelection::validate"
+            );
+        }
+
+        let unsupported = ModelSelection {
+            provider: "unknown-harness".into(),
+            model: "default".into(),
+            reasoning_effort: None,
+        };
+        assert!(unsupported.validate().is_err());
+    }
+}
 
 #[cfg(test)]
 struct TestDatabase(std::path::PathBuf);

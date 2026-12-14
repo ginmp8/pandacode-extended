@@ -16,8 +16,9 @@ const otherStates = new Set<Observation['state']>([
 ]);
 const validTarget = (value: number): boolean => Number.isFinite(value) && value >= 1 && value <= 10;
 
-// Match the native same_lens/criterion_observations projection. Scored
-// abandoned seats still count, while abandoned unscored seats do not.
+// Match the native same_lens/criterion_observations projection. Abandoned
+// unscored seats do not count. Retained scores remain observations, but
+// native criterion evidence checks reject every counted abandoned reviewer.
 const normalizeLens = (lens: string): string => lens.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '').toLowerCase();
 function matchesRootScores(criterion: CouncilCriterion, row: Observation, attempts: CouncilInspection['attempts']): boolean {
   if (!Array.isArray(attempts) || typeof criterion.lens !== 'string') return false;
@@ -33,7 +34,7 @@ function matchesRootScores(criterion: CouncilCriterion, row: Observation, attemp
       || (attempt.score !== null && typeof attempt.score !== 'number')) return false;
     ids.add(attempt.workerId);
     if (normalizeLens(attempt.lens) !== lens || (attempt.abandoned && attempt.score === null)) continue;
-    if (attempt.status !== 'completed' || attempt.score === null
+    if (attempt.abandoned || attempt.status !== 'completed' || attempt.score === null
       || !Number.isFinite(attempt.score) || attempt.score < 0 || attempt.score > 10) return false;
     count += 1;
     lowest = Math.min(lowest, attempt.score);

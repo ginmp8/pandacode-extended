@@ -83,7 +83,7 @@ test('verified criterion requires the complete matching current root roster', ()
   ]) assert.deepEqual(check(roster), { observations: [], omittedCount: 1 }, JSON.stringify(roster));
 });
 
-test('verified criterion includes abandoned scored seats but ignores abandoned unscored seats', () => {
+test('verified criterion rejects a counted abandoned seat but ignores abandoned unscored seats', () => {
   const one = observation('one');
   const genuine = attempt('one', 'first');
   const check = attempts => inspectCriterionObservations([criterion('one')], [one], 2, 9.6, attempts);
@@ -95,7 +95,7 @@ test('verified criterion uses the exact minimum of distinct matching seats in th
   const row = { ...observation('one'), rootScoredSeats: 2, lowestRootScore: 9.65 };
   const roster = [
     attempt('one', 'a', { score: 9.9 }),
-    attempt('ONE', 'b', { score: 9.65, reviewerSource: 'direct_bot', abandoned: true }),
+    attempt('ONE', 'b', { score: 9.65, reviewerSource: 'direct_bot' }),
     attempt('other', 'c', { score: 8 }),
     attempt('one', 'a', { round: 1, score: 7 }),
   ];
@@ -103,4 +103,27 @@ test('verified criterion uses the exact minimum of distinct matching seats in th
   assert.deepEqual(check(roster), { observations: [row], omittedCount: 0 });
   assert.deepEqual(check([{ ...roster[0], reviewerSource: 'nested_child' }, ...roster.slice(1)]), { observations: [], omittedCount: 1 });
   assert.deepEqual(check(undefined), { observations: [], omittedCount: 1 });
+});
+
+
+test('abandoned scored reviewers cannot attest any native criterion evidence kind', () => {
+  const kinds = [
+    ['pinned_input_integrity', 'pinned_input_integrity_verified'],
+    ['reviewed_file_sha256', 'reviewed_file_sha256_verified'],
+    ['reviewed_file_text_contains', 'reviewed_file_text_contains_verified'],
+    ['reviewed_file_json_valid', 'reviewed_file_json_verified'],
+    ['reviewed_file_toml_valid', 'reviewed_file_toml_verified'],
+  ];
+  for (const [kind, state] of kinds) {
+    const row = { ...observation('one', state), rootScoredSeats: 2, lowestRootScore: 9.65 };
+    const config = [criterion('one', kind)];
+    const live = [attempt('one', 'a'), attempt('ONE', 'b', { score: 9.65 })];
+    const inspect = (row, roster) => inspectCriterionObservations(config, [row], 2, 9.6, roster);
+    assert.deepEqual(inspect(row, live), { observations: [row], omittedCount: 0 }, kind);
+    const retired = [live[0], { ...live[1], abandoned: true }];
+    assert.deepEqual(inspect(row, retired), { observations: [], omittedCount: 1 }, kind);
+    const unverified = { ...row, state: 'native_evidence_unverified' };
+    assert.deepEqual(inspect(unverified, retired), { observations: [unverified], omittedCount: 0 }, kind);
+    assert.deepEqual(inspect(row, [...live, attempt('one', 'old', { round: 1, abandoned: true }), attempt('other', 'unrelated', { abandoned: true })]), { observations: [row], omittedCount: 0 }, kind);
+  }
 });

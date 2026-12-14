@@ -11026,6 +11026,30 @@ mod tests {
         assert!(scoped_write::apply_fixture(&store,&worker,"native file evidence").is_err());
         let waiting=get_ticket(&store,&ticket.id).unwrap();
         assert_eq!(waiting.state,"waiting_approval");
+        assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+        // Even identical checkout bytes cannot certify a remapped native
+        // provider or thread. Restore only the disposable fixture identity.
+        let original_provider:String=store.db.query_row(
+            "SELECT provider FROM sessions WHERE id=?1",[&worker],|r|r.get(0)).unwrap();
+        assert_eq!(original_provider,"codex");
+        store.db.execute("UPDATE sessions SET provider='claude' WHERE id=?1",[&worker]).unwrap();
+        assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+        assert!(accept(&store,&ticket.id,waiting.revision).is_err());
+        store.db.execute("UPDATE sessions SET provider=?2 WHERE id=?1",
+            params![worker,original_provider]).unwrap();
+        assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+        let original_thread:String=store.db.query_row(
+            "SELECT external_id FROM bot_threads WHERE session_id=?1 AND channel_id=?2",
+            params![worker,CHANNEL],|r|r.get(0)).unwrap();
+        store.db.execute("UPDATE bot_threads SET external_id='foreign-task' WHERE session_id=?1 AND channel_id=?2",
+            params![worker,CHANNEL]).unwrap();
+        assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+        assert!(accept(&store,&ticket.id,waiting.revision).is_err());
+        store.db.execute("UPDATE bot_threads SET external_id=?3 WHERE session_id=?1 AND channel_id=?2",
+            params![worker,CHANNEL,original_thread]).unwrap();
+        assert!(scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
+        assert_eq!(get_ticket(&store,&ticket.id).unwrap().revision,waiting.revision);
+        assert_eq!(std::fs::read_to_string(root.join("evidence.txt")).unwrap(),"native file evidence");
         std::fs::write(root.join("evidence.txt"),"changed externally").unwrap();
         assert!(!scoped_write::settlement_ready(&store,&ticket.id,&worker).unwrap());
         assert!(accept(&store,&ticket.id,waiting.revision).is_err());

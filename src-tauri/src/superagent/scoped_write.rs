@@ -100,22 +100,30 @@ fn load(store: &Store, ticket: &str) -> Result<Option<Grant>> {
     ).optional().map_err(|e| e.to_string())
 }
 
-// Observe only the original Ticket/Worker/session/checkout. Do not follow
-// remapped threads or reuse the active execution grant to inspect a new path.
-fn observe_current_file(store: &Store, grant: &Grant) -> Result<&'static str> {
-    let assignment=grant.assignment.as_deref().ok_or("Missing scoped assignment.")?;
-    let session=grant.session.as_deref().ok_or("Missing scoped session.")?;
-    let digest=grant.digest.as_deref().ok_or("Missing reserved content digest.")?;
+// File bytes alone do not prove the original scoped Worker produced the
+// artifact. Share the persisted identity fence for observation and settlement.
+fn original_assignment_current(store: &Store, grant: &Grant) -> Result<bool> {
+    let (Some(assignment), Some(session)) =
+        (grant.assignment.as_deref(), grant.session.as_deref()) else { return Ok(false); };
     let correlated:bool=store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_assignments a
          JOIN sa_tickets t ON t.id=a.ticket_id
+         JOIN sa_mandates m ON m.ticket_id=t.id AND m.project_id=t.project_id
          JOIN sessions s ON s.id=a.session_id
          JOIN sa_assignment_worker_authority wa ON wa.assignment_id=a.id AND wa.worker_bot_id=a.bot_id
          WHERE a.id=?1 AND a.ticket_id=?2 AND a.session_id=?3 AND a.bot_id=?4
-         AND s.project_id=t.project_id AND s.provider='codex')",
+         AND s.project_id=m.project_id AND s.provider='codex')",
         params![assignment,grant.ticket,session,grant.scope.worker],|r|r.get(0)
     ).map_err(|e|e.to_string())?;
-    if !correlated || !super::assignment_thread_current(store,session,&grant.ticket)? {
+    Ok(correlated && super::assignment_thread_current(store,session,&grant.ticket)?)
+}
+
+// Observe only the original Ticket/Worker/session/checkout. Do not follow
+// remapped threads or reuse the active execution grant to inspect a new path.
+fn observe_current_file(store: &Store, grant: &Grant) -> Result<&'static str> {
+    let session=grant.session.as_deref().ok_or("Missing scoped session.")?;
+    let digest=grant.digest.as_deref().ok_or("Missing reserved content digest.")?;
+    if !original_assignment_current(store,grant)? {
         return Err("Original scoped file identity is unavailable.".into());
     }
     let native=store.session(session)?;
@@ -265,7 +273,8 @@ pub(crate) fn settlement_ready(store: &Store, ticket: &str, session: &str) -> Re
 
 fn creation_ready(store: &Store, ticket: &str, session: &str) -> Result<bool> {
     let Some(grant)=load(store,ticket)? else {return Ok(true);};
-    if grant.session.as_deref()!=Some(session) || grant.state!="applied" {return Ok(false);}
+    if grant.session.as_deref()!=Some(session) || grant.state!="applied"
+        || !original_assignment_current(store,&grant)? {return Ok(false);}
     let Some(digest)=grant.digest.as_deref() else {return Ok(false);};
     let Ok(native)=store.session(session) else {return Ok(false);};
     if store.workspace_root(&native.project_id,Some(session)).ok().as_deref()!=Some(Path::new(&grant.scope.root)) {

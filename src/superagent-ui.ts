@@ -525,12 +525,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           'aria-label="Configured team members">' +
           members.slice(0,4).map(botPortrait).join('') + '</span>' +
           nativeBadge(item.enabled?'enabled':'off') + '</div>' +
-        '<div class="sa-team-card-body"><strong>' + safe(item.name) + '</strong>' +
+        '<div class="sa-team-card-body"><strong class="sa-team-card-name">' + safe(item.name) + '</strong>' +
           '<small>Coordinator · ' + safe(botName(item.coordinatorBotId)) + '</small>' +
           '<small class="sa-role-counts" aria-label="Configured member counts">' +
           safe(roleSummary(item)) + '</small></div>' +
         '<div class="sa-team-card-foot"><span class="sa-team-card-count">' +
-          '<strong>' + count + '</strong> Demands</span>' +
+          '<strong class="sa-team-card-number">' + count + '</strong> Demands</span>' +
           '<span>' + workers + ' Workers' +
           (typeof item.runningCount==='number' ? ' · ' + item.runningCount + ' running' : '') +
           '</span></div>' +
@@ -1029,7 +1029,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         safe(demand.orchestrationId) + '"><div class="sa-demand-main">' +
         '<div class="sa-demand-meta"><span>Ticket ' + safe(demand.id.slice(0,8)) +
         '</span>' + (archived?nativeBadge('off','Archived'):'') + '</div>' +
-        '<strong>' + safe(demand.objective) + '</strong>' +
+        '<strong class="sa-demand-card-title">' + safe(demand.objective) + '</strong>' +
         nativeBadge(demand.state) +
         '<small>' + safe(presets.find(item => item.id===demand.orchestrationId)?.name ??
           'Unknown Team') + ' · Revision ' + demand.revision +
@@ -1071,7 +1071,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                (group.label==='Awaiting decision'?'warning':group.label==='Needs attention'?'danger':
                  group.label==='Finished or stopped'?'success':'info') +
                '" aria-label="' + safe(group.label) + ' Demands">' +
-              '<h4>' + safe(group.label) + ' <span class="sa-demand-count">' +
+              '<h4 class="sa-demand-column-title">' + safe(group.label) + ' <span class="sa-demand-count">' +
               entries.length + '</span></h4><ul class="sa-tickets">' +
               (entries.map(item=>demandCard(item,scope)).join('') ||
                 '<li class="sa-empty">No Demands in this state.</li>') +
@@ -1324,7 +1324,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         '<div class="sa-ux-accordion-body">' +
         (ticketDetails?.ticket.id===inspectedTicket && ticketDetails.assignments.length
           ? ticketDetails.assignments.map(item=>
-            '<div class="sa-activity-row"><div><strong>' +
+            '<div class="sa-activity-row"><div><strong class="sa-activity-row-title">' +
             safe(botName(item.botId)) + '</strong><small>Attempt ' + item.attempt +
             ' · Updated ' + safe(activityTime(item.updatedAt)) + '</small></div>' +
             nativeBadge(item.state) + '</div>').join('')
@@ -1529,11 +1529,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       'Inspect Worker activity</button><button type="button" data-sa-team-tab="demands">' +
       'Open team board</button></div></header>' +
       (recentBotActivityTeamId===chosen.id && recentBotActivityLoaded
-        ? '<div class="sa-team-activity-list"><h4>Last recorded bot assignments</h4>' +
+        ? '<div class="sa-team-activity-list"><h4 class="sa-activity-section-title">Last recorded bot assignments</h4>' +
           [chosen.coordinatorBotId,...memberWorkers,...memberReviewers].map(id=>{
             const entry=recentBotActivity.get(id);
             return '<div class="sa-activity-row">' + botPortrait(id) +
-              '<div><strong>' + safe(botName(id)) + '</strong><small>' +
+              '<div><strong class="sa-activity-row-title">' + safe(botName(id)) + '</strong><small>' +
               (entry ? 'Ticket ' + safe(entry.ticketId.slice(0,8)) +
                 ' · Attempt ' + entry.attempt + ' · ' + safe(activityTime(entry.at)) :
                 'No assignment found in the latest 8 native Tickets') +
@@ -1543,10 +1543,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           }).join('') + '</div>'
         : '<p>Inspect native activity to see the most recently recorded attempt for ' +
           'each configured bot. No automatic polling or execution is started.</p>') +
-      '<h4>Recent Team Demands</h4>' +
+      '<h4 class="sa-activity-section-title">Recent Team Demands</h4>' +
       (!teamDemandsLoaded ? '<p role="status">Load native Team Demands to see activity.</p>' :
         (scopedTeamDemands.slice(0,5).map(item=>
-          '<div class="sa-activity-row"><div><strong>' + safe(item.objective) +
+          '<div class="sa-activity-row"><div><strong class="sa-activity-row-title">' + safe(item.objective) +
           '</strong><small>Ticket ' + safe(item.id.slice(0,8)) + ' · ' +
           safe(activityTime(item.updatedAt)) + '</small></div>' +
           nativeBadge(item.state) +
@@ -1642,8 +1642,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           '<article class="sa-review-card"><div class="sa-review-main">' +
           '<div class="sa-demand-meta">' + nativeBadge(item.state) +
           '<span>Ticket ' + safe(item.id.slice(0,8)) + '</span></div>' +
-          '<h4>' + safe(item.objective) + '</h4>' +
-          '<p>' + (item.state==='waiting_approval'
+          '<h4 class="sa-review-card-title">' + safe(item.objective) + '</h4>' +
+          '<p class="sa-review-card-note">' + (item.state==='waiting_approval'
             ? 'Human decision required · review native evidence before accepting or rejecting.'
             : 'Awaiting native Council (not approved) · no manual Council pass.') + '</p>' +
           '<small>' +

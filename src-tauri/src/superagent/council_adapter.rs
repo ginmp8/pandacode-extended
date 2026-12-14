@@ -346,9 +346,14 @@ pub(super) fn bind_finished(
 pub(super) fn requires_task_review(
     store: &Store, ticket_id: &str, worker_session_id: &str,
 ) -> Result<bool> {
+    // Native settlement records waiting_review even when no Council cycle
+    // can be bound. Preserve that durable obligation across removal of the
+    // native team or later attempts; this receipt grants no review authority.
     let frozen: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sa_council_targets WHERE ticket_id=?1)
-           OR EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='council_evidence_rejected')",
+           OR EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='council_evidence_rejected')
+           OR EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1
+                     AND kind='turn_settled' AND detail='waiting_review')",
         [ticket_id], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if frozen { return Ok(true); }
@@ -981,6 +986,63 @@ mod tests {
         let (stopped, _) = superagent::stop(&store, &ticket.id).unwrap();
         assert_eq!(stopped.state, "stopped");
         assert!(!superagent::on_run_finished(&store, &session, true, "Late result").unwrap());
+    }
+
+    #[test]
+    fn settled_review_requirement_survives_missing_cycle_and_removed_native_team() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Unbound review obligation".into(),
+            coordinator_bot_id: "router".into(), worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let (ticket, launched) = superagent::admit(
+            &mut store, &cfg.id, "Review exact artifact", "unbound-review-obligation", false,
+        ).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        // A saved Council configuration can exist before its first native
+        // cycle starts. Settlement requires review, but cannot bind a cycle.
+        store.db.execute(
+            "UPDATE architect_teams SET content=json_remove(content,'$.councilSince') WHERE session_id=?1",
+            [&session],
+        ).unwrap();
+        assert_eq!(architect::load(&store, &session).unwrap().unwrap().council_since, 0);
+        assert!(superagent::on_run_finished(&store, &session, true, "Artifact").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        assert_eq!(waiting.state, "waiting_review");
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_council_targets WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='turn_settled' AND detail='waiting_review'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
+        store.db.execute("DELETE FROM architect_teams WHERE session_id=?1", [&session]).unwrap();
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+        let reopened = Store::open(&store.path).unwrap();
+        assert!(requires_task_review(&reopened, &ticket.id, &session).unwrap());
+        assert!(superagent::reject(&reopened, &ticket.id, waiting.revision - 1, "Correct artifact").is_err());
+        superagent::reject(&reopened, &ticket.id, waiting.revision, "Correct artifact").unwrap();
+        let blocked = superagent::get_ticket(&reopened, &ticket.id).unwrap();
+        assert_eq!(blocked.state, "blocked");
+        assert_eq!(blocked.revision, waiting.revision + 1);
+        assert_eq!(blocked.evidence, waiting.evidence);
+        assert!(requires_task_review(&reopened, &ticket.id, "future-session").unwrap());
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='human_accepted'",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+        assert_eq!(reopened.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get::<_, i64>(0),
+        ).unwrap(), 1);
     }
 
     #[test]

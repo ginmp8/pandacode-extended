@@ -2045,7 +2045,19 @@ test('child S2 inspector distinguishes a native second-wave receipt from termina
     }],
   };
   await page.setViewportSize({ width: 360, height: 640 });
-  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  // Keep both fresh document loads without intercepting Vite's preview module.
+  await page.addInitScript(snapshot => {
+    const result = structuredClone(snapshot);
+    if (new URLSearchParams(location.search).has('child-s2-foreign-reviewer')) {
+      result.reservedChildren[0].verifiedEscalationReceipt.leafWorkerIds[0] = 'first-a';
+    }
+    (window as any).__previewCouncilInspect = () => result;
+  }, inspection);
+  const openReceipt = async (url: string) => {
+    await page.goto(url);
+    await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeVisible({ timeout: 30_000 });
+  };
+  await openReceipt('/?council');
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   const child = panel(page).getByRole('region', { name: 'Task-owned child Councils' });
@@ -2058,8 +2070,7 @@ test('child S2 inspector distinguishes a native second-wave receipt from termina
   await expect(panel(page)).toContainText('Native pass not verified');
   await expect(panel(page).locator('.council-verified-completion')).toHaveCount(0);
 
-  inspection.reservedChildren[0].verifiedEscalationReceipt.leafWorkerIds[0] = 'first-a';
-  await open(page, '/?council', {}, 0, '', {}, undefined, inspection);
+  await openReceipt('/?council&child-s2-foreign-reviewer');
   await button(page).click();
   await panel(page).getByText('Review evidence and usage').click();
   const altered = panel(page).getByRole('region', { name: 'Task-owned child Councils' });

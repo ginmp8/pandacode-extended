@@ -1473,6 +1473,7 @@ type PreviewChannelFixtures = Window & {
   __previewChannelTrace?: (event: Record<string, unknown>) => void;
   __previewChannelPostTrace?: (args: Record<string, unknown>) => void;
   __previewChannelDetailGate?: (args: Record<string, unknown>) => void;
+  __previewCouncilInspect?: (args: Record<string, unknown>) => unknown;
   __previewChannelCouncilInspect?: (args: Record<string, unknown>) => unknown;
   __previewBootQueueGate?: (args: Record<string, unknown>) => Promise<void>;
   __previewBootQueueTrace?: (event: Record<string, unknown>) => void;
@@ -1483,6 +1484,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   const bootCommand = command === 'queue_list' || command === 'list_projects'
     || command === 'list_sessions' || command === 'list_providers';
   if (bootCommand) tracePreviewBoot('boot-preview-ingress', command, args);
+  // Browser-only inspection fixtures need not rewrite the Vite module during startup.
+  if (command === 'architect_council_inspect' && fixture.__previewCouncilInspect) {
+    const result = fixture.__previewCouncilInspect(structuredClone(args));
+    return structuredClone(result instanceof Promise ? await result : result) as T;
+  }
   if (command === 'bot_shared_channel_council_inspect' && fixture.__previewChannelCouncilInspect) {
     const result = fixture.__previewChannelCouncilInspect(structuredClone(args));
     return structuredClone(result instanceof Promise ? await result : result) as T;

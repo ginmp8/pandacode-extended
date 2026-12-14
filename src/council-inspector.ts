@@ -2,6 +2,7 @@ import { escape } from './dom';
 import { apiEstimate, inspectUsageGroups, localLogCoverage } from './council-usage-coverage';
 import { inspectRootAttempts } from './council-inspection-attempts';
 import { inspectRootFindings, validTaskFinding } from './council-inspection-findings';
+import { inspectCriterionObservations } from './council-criterion-observations';
 import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
@@ -38,6 +39,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     ? inspection.sessionId : null;
   const { currentFindings, historyFindings, omittedFindingCount } = inspectRootFindings(
     inspection.reportedFindings, inspection.historicalReportedFindings, sessionId, inspection.cycleStartedAt,
+  );
+  const { observations: nativeCriterionObservations, omittedCount: omittedCriterionObservationCount } = inspectCriterionObservations(
+    inspection.criteria, inspection.criterionObservations, inspection.status.round, inspection.status.target,
   );
   // Display-only hints are not approval. Require a matching native completion
   // for this exact session/cycle, revision, round and minimum score.
@@ -248,7 +252,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     && proof.round === inspection.status.round
     && Number.isFinite(inspection.status.target) && inspection.status.target >= 1 && inspection.status.target <= 10
     && Number.isFinite(proof.lowest) && proof.lowest >= 0 && proof.lowest <= 10 && proof.lowest === inspection.status.lowest
-    && proof.lowest >= inspection.status.target && malformedAttemptCount === 0 && omittedFindingCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
+    && proof.lowest >= inspection.status.target && malformedAttemptCount === 0 && omittedFindingCount === 0 && omittedCriterionObservationCount === 0 && omittedChildren === 0 && !conflictingChildEvidence && !pendingChildPhase;
   // A historical user exception is not authorization for a newer revision.
   // Native legacy and Channel acceptances may omit the direct-task record;
   // when supplied, a contradictory record must not support current acceptance.
@@ -367,7 +371,6 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     reviewed_file_toml_verified: 'Native checkout TOML syntax was valid when the host checked the task-scoped file; this does not prove Cargo checks, project tests, builds or Council approval',
     root_scores_observed: 'Root reviewer scores observed; not independently verified artifact evidence',
   };
-  const nativeCriterionObservations = inspection.criterionObservations ?? [];
   const observedCriteriaHtml = nativeCriterionObservations.length
     ? '<section aria-label="Native criterion observations" class="council-criterion-observations">' +
       '<h4>Native criterion observations (not approvals)</h4>' +
@@ -380,6 +383,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
         escape(criterionObservationLabels[item.state] ?? 'Unrecognized native observation; no approval') + '</li>').join('') +
       '</ul></section>'
     : '';
+  const criterionScopeWarning = omittedCriterionObservationCount > 0
+    ? '<p role="alert">' + escape(String(omittedCriterionObservationCount)) +
+      ' malformed or inconsistent native criterion observation(s) omitted; native evidence display is not verified.</p>' : '';
   const attempts = rounds.map(round => {
     const entries = shown.filter(a => a.round === round).map(a => {
       // Malformed or legacy provider data must never look like a valid
@@ -730,7 +736,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   return '<div class="council-inspection-detail"><p><strong>' + escape(verdict) +
     '</strong> · ' + (inspection.status.stale ? 'Stale revision' : 'Status at last native inspection') +
     ': ' + escape(inspection.status.state) + ' · Revision ' + escape(String(inspection.teamRevision)) +
-    '</p>' + exceptionHtml + acceptanceWarning + criteriaHtml + observedCriteriaHtml +
+    '</p>' + exceptionHtml + acceptanceWarning + criteriaHtml + observedCriteriaHtml + criterionScopeWarning +
     passWarning + conflictWarning + pendingPhaseWarning + completion + sourceBreakdown + strategyHtml + usageHtml + composedHtml + localUsageHtml + groupHtml + allGroupsHtml + (hidden ? '<p>' + hidden + ' older attempts are not shown.</p>' : '') +
     (attempts || '<p>No valid-round reviewer attempts are available.</p>') + malformedAttemptsHtml + childScopeWarning + childHtml + findingScopeWarning + findingTriageHtml + findingsHtml + historicalHtml + '</div>';
 }

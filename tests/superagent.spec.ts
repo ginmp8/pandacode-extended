@@ -1872,6 +1872,86 @@ test('SuperAgent links explicit GitHub source threads to the selected Ticket wit
     ()=>(window as unknown as {saDispatchCount:()=>number}).saDispatchCount())).toBe(0);
 });
 
+test('SuperAgent linked history rejects unrelated and denied receipts without losing valid pagination', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.route('**/__superagent_linked_activity_scope__',route=>route.fulfill({
+    contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+  }));
+  await page.goto('/__superagent_linked_activity_scope__');
+  await page.evaluate(async () => {
+    const {mountSuperagent}=await import('/src/superagent-ui.ts');
+    const host=document.createElement('div');host.id='sa-linked-scope';document.body.appendChild(host);
+    const ticket={id:'ticket',orchestrationId:'team',objective:'Keep linked history scoped',
+      state:'queued',revision:1,evidence:null};
+    const calls:string[]=[];
+    let stage='foreign';
+    const rows=Array.from({length:52},(_,index)=>({sourceId:'source',
+      deliveryId:'receipt-'+String(52-index).padStart(3,'0'),eventKind:'issues.opened',
+      subjectKey:'issue:42',decision:'observed_permitted',sequence:52-index,
+      policyRevision:1,at:1700000000000}));
+    mountSuperagent(host,async(command,args)=>{
+      calls.push(command);
+      if(command==='bots_list')return [{id:'a',name:'Coordinator',paused:false},
+        {id:'b',name:'Worker',paused:false}] as never;
+      if(command==='superagent_list')return [{id:'team',name:'Team',coordinatorBotId:'a',
+        workerBotId:'b',enabled:true,policyRevision:1}] as never;
+      if(command==='superagent_tickets')return [ticket] as never;
+      if(command==='superagent_snapshot')return {ticket,
+        mandate:{actor:'local-user',authorizationId:'manual',policyRevision:1,projectId:'fixture',
+          expiresAt:1800000000000,revoked:false,allowedTools:[],allowedSideEffects:false},
+        assignments:[],activity:[],timeline:[]} as never;
+      if(command==='superagent_source_thread_links')return [{sourceId:'source',ticketId:'ticket',
+        repository:'test/fixture',subjectKey:'issue:42',createdAt:1700000000000}] as never;
+      if(command==='superagent_source_thread_activity'){
+        if(args?.ticketId!=='ticket'||args?.limit!==50)throw Error('Wrong Ticket scope');
+        return (stage==='foreign'?[{...rows[0],deliveryId:'foreign-receipt',subjectKey:'issue:43'}]:rows.slice(0,50)) as never;
+      }
+      if(command==='superagent_source_thread_activity_page'){
+        const before=args?.before as {at:number;sourceId:string;deliveryId:string};
+        if(args?.ticketId!=='ticket'||before?.deliveryId!=='receipt-003'||
+            before?.sourceId!=='source'||before?.at!==1700000000000)throw Error('Wrong native cursor');
+        return {decisions:stage==='denied'?[{...rows[50],deliveryId:'denied-receipt',decision:'denied'}]:rows.slice(50),
+          nextCursor:null} as never;
+      }
+      throw Error('Unexpected command: '+command);
+    });
+    (window as unknown as {saLinkedScope:unknown}).saLinkedScope={
+      setStage:(value:string)=>{stage=value;},calls:()=>calls,
+    };
+  });
+  const host=page.locator('#sa-linked-scope');
+  const setStage=(value:string)=>page.evaluate(value=>
+    (window as unknown as {saLinkedScope:{setStage:(value:string)=>void}}).saLinkedScope.setStage(value),value);
+  await host.getByRole('button',{name:'Demands / Runs'}).click();
+  await host.getByRole('button',{name:'View evidence'}).click();
+  const region=host.getByRole('region',{name:'Observed linked GitHub activity'});
+  await region.getByRole('button',{name:'Load linked source decisions'}).click();
+  await expect(host.getByRole('alert')).toContainText('Invalid native linked activity page');
+  await expect(region).not.toContainText('foreign-receipt');
+  await setStage('denied');
+  await region.getByRole('button',{name:'Load linked source decisions'}).click();
+  await expect(region).toContainText('receipt-052');
+  await region.getByRole('button',{name:'Load older linked activity'}).click();
+  await expect(host.getByRole('alert')).toContainText('Invalid native linked activity page');
+  await expect(region).not.toContainText('denied-receipt');
+  await expect(region.locator('ol li')).toHaveCount(50);
+  await setStage('valid');
+  await region.getByRole('button',{name:'Load older linked activity'}).click();
+  await expect(region.locator('ol li')).toHaveCount(52);
+  await expect(region).toContainText('receipt-001');
+  await setStage('foreign');
+  await region.getByRole('button',{name:'Load linked source decisions'}).click();
+  await expect(host.getByRole('alert')).toContainText('Invalid native linked activity page');
+  await expect(region).not.toContainText('receipt-052');
+  await expect(region).not.toContainText('foreign-receipt');
+  await expect(region.getByRole('button',{name:'Load older linked activity'})).toHaveCount(0);
+  const calls=await page.evaluate(()=>(window as unknown as {saLinkedScope:{calls:()=>string[]}}).saLinkedScope.calls());
+  expect(calls.filter(command=>command==='superagent_source_thread_activity')).toHaveLength(3);
+  expect(calls.filter(command=>command==='superagent_source_thread_activity_page')).toHaveLength(2);
+  expect(calls.every(command=>['bots_list','superagent_list','superagent_tickets','superagent_snapshot',
+    'superagent_source_thread_links','superagent_source_thread_activity','superagent_source_thread_activity_page'].includes(command))).toBe(true);
+});
+
 test('SuperAgent inspector pages verified linked history without duplicate tasks or repeated receipts', async ({page}) => {
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');

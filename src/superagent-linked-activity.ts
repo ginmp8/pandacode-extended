@@ -1,0 +1,39 @@
+interface LinkedActivityRow {
+  sourceId: string;
+  deliveryId: string;
+  at: number;
+  subjectKey: string;
+  decision: string;
+}
+
+// Match the native events.rs token_ok grammar, including GitHub bot brackets.
+export function isLinkedActivityKey(key: unknown): key is string {
+  return typeof key === 'string' && /^[A-Za-z0-9_\[\]-]{1,128}$/.test(key);
+}
+
+// Native SQL owns cross-source repository attestation. The UI checks the
+// linked subject, permitted decision and immutable receipt ordering without
+// requiring the observed source ID to equal the explicitly linked source ID.
+export function requireLinkedActivityRows<T extends LinkedActivityRow>(
+  rows: T[] | null, subjects: readonly string[], previous: readonly T[] = [],
+): T[] {
+  const invalid = () => new Error('Invalid native linked activity page; reload the inspector.');
+  if (!Array.isArray(rows) || rows.length > 50) throw invalid();
+  const allowed = new Set(subjects);
+  const key = (row: LinkedActivityRow) => row.sourceId + ':' + row.deliveryId;
+  const seen = new Set(previous.map(key));
+  let last: LinkedActivityRow | undefined = previous[previous.length - 1];
+  for (const row of rows) {
+    if (!row || !Number.isSafeInteger(row.at) || row.at <= 0 ||
+        !isLinkedActivityKey(row.sourceId) || !isLinkedActivityKey(row.deliveryId) ||
+        !allowed.has(row.subjectKey) || row.decision !== 'observed_permitted' ||
+        seen.has(key(row)) || (last && !(row.at < last.at ||
+          (row.at === last.at && (row.sourceId < last.sourceId ||
+            (row.sourceId === last.sourceId && row.deliveryId < last.deliveryId)))))) {
+      throw invalid();
+    }
+    seen.add(key(row));
+    last = row;
+  }
+  return rows;
+}

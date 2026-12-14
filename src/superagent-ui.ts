@@ -2,6 +2,7 @@ import './superagent.css';
 import { escape } from './dom';
 import { botAvatarHtml } from './bot-avatars';
 import { requireNewTeamAck } from './superagent-team-ack';
+import { isLinkedActivityKey, requireLinkedActivityRows } from './superagent-linked-activity';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -463,7 +464,8 @@ let demandArchived = false;
     const detail = ticketDetails, ticketId = inspectedTicket, teamId = selected;
     const generation = nativeSnapshotGeneration, links = threadLinks;
     if (!detail || detail.ticket.id !== ticketId || detail.ticket.orchestrationId !== teamId) return null;
-    return { ticketId, current: () => nativeSnapshotGeneration === generation &&
+    return { ticketId, subjects: links.filter(link => link.ticketId === ticketId).map(link => link.subjectKey),
+      current: () => nativeSnapshotGeneration === generation &&
       ticketDetails === detail && threadLinks === links &&
       inspectedTicket === ticketId && selected === teamId };
   };
@@ -3170,17 +3172,16 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-load-linked-activity')) {
       const observation = linkedActivityObservation();
       if (observation) void work(async () => {
+        linkedDecisions = []; linkedDecisionsLoaded = false; linkedDecisionsHasMore = false;
         const receipts = await call<SourceDecision[]>('superagent_source_thread_activity',
           {ticketId:observation.ticketId, limit:50}).catch(cause => {
             if (observation.current()) throw cause;
             return null;
           });
         if (!observation.current()) return;
-        if (!Array.isArray(receipts) || receipts.length > 50) {
-          throw new Error('Invalid native linked source receipt page.');
-        }
-        linkedDecisions = receipts; linkedDecisionsLoaded = true;
-        linkedDecisionsHasMore = receipts.length === 50;
+        linkedDecisions = requireLinkedActivityRows(receipts, observation.subjects);
+        linkedDecisionsLoaded = true;
+        linkedDecisionsHasMore = linkedDecisions.length === 50;
       }, false, true);
       return;
     }
@@ -3188,9 +3189,8 @@ let demandArchived = false;
       const observation = linkedActivityObservation();
       const last = linkedDecisions[linkedDecisions.length - 1];
       if (!observation || busy || !linkedDecisionsLoaded || !linkedDecisionsHasMore || !last) return;
-      const validKey = (key:string) => /^[A-Za-z0-9_-]{1,128}$/.test(key);
       if (!Number.isSafeInteger(last.at) || last.at <= 0 ||
-          !validKey(last.sourceId) || !validKey(last.deliveryId)) {
+          !isLinkedActivityKey(last.sourceId) || !isLinkedActivityKey(last.deliveryId)) {
         error = 'Invalid native linked activity cursor; reload the inspector.';
         render();
         return;
@@ -3206,26 +3206,16 @@ let demandArchived = false;
           return null;
         });
         if (!observation.current()) return;
-        const older = (a:SourceDecision, b:SourceDecision) =>
-          b.at < a.at || (b.at === a.at && (b.sourceId < a.sourceId ||
-            (b.sourceId === a.sourceId && b.deliveryId < a.deliveryId)));
-        const known = new Set(linkedDecisions.map(row => row.sourceId + ':' + row.deliveryId));
-        if (!page || !Array.isArray(page.decisions) || page.decisions.length > 50 ||
-            page.decisions.some((row,index) =>
-              !row || !Number.isSafeInteger(row.at) || row.at <= 0 ||
-              !validKey(row.sourceId) || !validKey(row.deliveryId) ||
-              known.has(row.sourceId + ':' + row.deliveryId) ||
-              !older(index ? page.decisions[index-1] : last,row))) {
-          throw new Error('Native linked activity page overlaps or is out of order.');
-        }
+        if (!page) throw new Error('Invalid native linked activity page; reload the inspector.');
+        const rows = requireLinkedActivityRows(page.decisions, observation.subjects, linkedDecisions);
         const continuation = page.nextCursor;
-        const end = page.decisions[page.decisions.length-1];
+        const end = rows[rows.length-1];
         if (continuation && (!end || continuation.at !== end.at ||
             continuation.sourceId !== end.sourceId ||
             continuation.deliveryId !== end.deliveryId)) {
           throw new Error('Native linked activity continuation is inconsistent.');
         }
-        linkedDecisions = [...linkedDecisions,...page.decisions];
+        linkedDecisions = [...linkedDecisions,...rows];
         linkedDecisionsHasMore = Boolean(continuation);
       }, false, true);
       return;

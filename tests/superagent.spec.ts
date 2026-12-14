@@ -6508,7 +6508,9 @@ for (const scenario of ['create-name', 'duplicate-id'] as const) {
         if(command==='bots_list')return [
           {id:'lead',name:'Lead',paused:false},{id:'worker',name:'Worker',paused:false},
         ] as never;
-        if(command==='superagent_list')return teams as never;
+        // Native IPC returns a detached snapshot, not a live reference to the
+        // backing store mutated by the following creation request.
+        if(command==='superagent_list')return structuredClone(teams) as never;
         if(command==='superagent_tickets')return [] as never;
         if(command==='superagent_create'&&scenario==='create-name') {
           const input=args?.input as typeof source;

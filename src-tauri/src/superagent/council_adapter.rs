@@ -273,6 +273,7 @@ pub(super) fn bind_finished(
          JOIN sa_tickets t ON t.id=a.ticket_id
          JOIN sa_mandates m ON m.ticket_id=t.id AND m.project_id=t.project_id
          JOIN sessions original ON original.id=a.session_id AND original.project_id=m.project_id
+           AND original.worktree_path IS NULL AND original.worktree_branch IS NULL
          WHERE a.id=?1 AND a.ticket_id=?2 AND a.session_id=?3
            AND a.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=a.id) AND a.state='finished'
            AND a.result=t.evidence
@@ -381,6 +382,7 @@ pub(super) fn inspect(store: &Store, ticket: &Ticket) -> Result<Option<CouncilOb
          JOIN sa_tickets t ON t.id=a.ticket_id
          JOIN sa_mandates m ON m.ticket_id=t.id AND m.project_id=t.project_id
          JOIN sessions original ON original.id=a.session_id AND original.project_id=m.project_id
+           AND original.worktree_path IS NULL AND original.worktree_branch IS NULL
          WHERE t.id=?1 AND a.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=a.id)
            AND a.state='finished' AND a.result=t.evidence
            AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments
@@ -651,6 +653,62 @@ mod tests {
         ).unwrap();
         assert_eq!(pins, 0);
         assert!(inspect(&store, &waiting).unwrap().is_none());
+        assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+        assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+    }
+
+    #[test]
+    fn council_review_rejects_unadmitted_session_worktree_identity() {
+        let mut store = fixture();
+        let cfg = superagent::create_configuration(&store, NewOrchestration {
+            name: "Council original checkout".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        store.db.execute(
+            "UPDATE sa_orchestrations SET enabled=1,policy_revision=policy_revision+1 WHERE id=?1",
+            [&cfg.id],
+        ).unwrap();
+        let root = store.workspace_root("project", None).unwrap();
+        let (ticket, launched) = superagent::admit(&mut store, &cfg.id,
+            "Review the original project", "worktree-scope", false).unwrap();
+        assert!(launched);
+        let session = superagent::assignment_session(&store, &ticket.id).unwrap().unwrap();
+        attach_native_council(&store, &session);
+        assert!(superagent::on_run_finished(&store, &session, true, "Exact evidence").unwrap());
+        let waiting = superagent::get_ticket(&store, &ticket.id).unwrap();
+        let observed = inspect(&store, &waiting).unwrap().unwrap();
+        assert!(observed.ticket_artifact_bound);
+        let assignment = observed.frozen_assignment_id.unwrap();
+        // The generic workspace resolver accepts a task-owned worktree with
+        // a .git file. The review must reject that identity even if it points
+        // to the same bytes and canonical root as the original project.
+        std::fs::write(root.join(".git"), "gitdir: disposable").unwrap();
+        for (path, branch) in [
+            (None, Some("unadmitted")),
+            (Some(root.to_str().unwrap()), None),
+            (Some(root.to_str().unwrap()), Some("unadmitted")),
+        ] {
+            store.db.execute("UPDATE sessions SET worktree_path=?2,worktree_branch=?3 WHERE id=?1",
+                params![session,path,branch]).unwrap();
+            assert_eq!(store.workspace_root("project", Some(&session)).unwrap(), root);
+            assert!(inspect(&store, &waiting).unwrap().is_none());
+            assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
+            assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
+            store.db.execute("UPDATE sessions SET worktree_path=NULL,worktree_branch=NULL WHERE id=?1",
+                [&session]).unwrap();
+            let restored = inspect(&store, &waiting).unwrap().unwrap();
+            assert!(restored.ticket_artifact_bound);
+            assert_eq!(restored.frozen_assignment_id.as_deref(), Some(assignment.as_str()));
+            assert!(!restored.native_pass_verified);
+            assert_eq!(superagent::get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+        }
+        // Exercise initial binding independently of the existing-target CAS.
+        store.db.execute("DELETE FROM sa_council_targets WHERE ticket_id=?1", [&ticket.id]).unwrap();
+        store.db.execute("UPDATE sessions SET worktree_branch='unadmitted' WHERE id=?1", [&session]).unwrap();
+        bind_finished(&store, &ticket.id, &assignment, &session).unwrap();
+        let pins: i64 = store.db.query_row("SELECT COUNT(*) FROM sa_council_targets WHERE ticket_id=?1",
+            [&ticket.id], |row| row.get(0)).unwrap();
+        assert_eq!(pins, 0);
         assert!(requires_task_review(&store, &ticket.id, &session).unwrap());
         assert!(superagent::accept(&store, &ticket.id, waiting.revision).is_err());
     }

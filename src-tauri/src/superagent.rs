@@ -8347,10 +8347,21 @@ fn structured_coordinator_advice(advice: &str) -> bool {
     if advice.starts_with('[') || advice.starts_with('{') {
         return true;
     }
+    // A JSON-shaped object embedded in prose, inline code, a block quote or
+    // a serialized string is still unreviewed. Do not decode or extract it.
+    // Splitting at opening braces also bounds the scan to disjoint slices.
+    if advice.split('{').skip(1).any(|body| {
+        let body = body.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        body.starts_with('"') || body.starts_with('\'') || body.starts_with("\\\"")
+            || body.strip_prefix("requestKey")
+                .is_some_and(|tail| tail.trim_start().starts_with(':'))
+    }) {
+        return true;
+    }
     let has_plan_key = advice.contains("\"requestKey\"");
     let mut bare_fence = false;
     for line in advice.lines() {
-        let line = line.trim();
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>').trim_end();
         if line.is_empty() {
             continue;
         }
@@ -8360,7 +8371,11 @@ fn structured_coordinator_advice(advice: &str) -> bool {
         bare_fence = false;
         if let Some(info) = line.strip_prefix("```").or_else(|| line.strip_prefix("~~~")) {
             let info = info.trim_start_matches(['`', '~']).trim();
-            if info.eq_ignore_ascii_case("json") || info.eq_ignore_ascii_case("jsonc") {
+            // Markdown info strings can include language attributes and metadata.
+            let language = info.trim_start_matches(['{', '.'])
+                .split(|c: char| c.is_whitespace() || matches!(c, '}' | ':' | ','))
+                .next().unwrap_or_default();
+            if ["json", "jsonc", "json5"].iter().any(|name| language.eq_ignore_ascii_case(name)) {
                 return true;
             }
             bare_fence = info.is_empty();
@@ -11456,7 +11471,22 @@ console.log("scoped file verified");
 
     #[test]
     fn native_coordinator_continuation_never_dispatches_structured_or_legacy_advice() {
-        for (opt_in, advice) in [(false, "Inspect the tests"), (true, "[{\"requestKey\":\"review\"}]")] {
+        for (opt_in, advice) in [
+            (false, "Inspect the tests"),
+            (true, "[{\"requestKey\":\"review\"}]"),
+            (true, r#"Plan: [{"requestKey":"review","summary":"Inspect"}]"#),
+            (true, r#"Plan: `[{"requestKey":"review"}]`"#),
+            (true, r#"> [{"requestKey":"review"}]"#),
+            (true, "> {\n> \"requestKey\":\"review\"\n> }"),
+            (true, r#"Plan: [{"\u0072equestKey":"review"}]"#),
+            (true, r#"Plan: "[{\"requestKey\":\"review\"}]""#),
+            (true, "```json title=plan\n[{broken"),
+            (true, "~~~JSONC:example\n[{broken"),
+            (true, "> ```{.json}\n> [{broken"),
+            (true, "```json5\n[{requestKey: 'review'}]"),
+            (true, r#"Plan: {"requestKey""#),
+            (true, "Plan: [{requestKey: 'review'}]"),
+        ] {
             let mut store = fixture();
             let cfg = enabled(&store);
             let input = QueuedManualDemandInput {
@@ -11470,8 +11500,29 @@ console.log("scoped file verified");
             prepare_initial_coordinator(&mut store, &initial, false).unwrap();
             let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
             assert!(on_run_finished(&store, &session, true, advice).unwrap());
-            assert_eq!(get_ticket(&store, &ticket.id).unwrap().state, "queued");
+            let waiting = get_ticket(&store, &ticket.id).unwrap();
+            assert_eq!(waiting.state, "queued");
+            assert_eq!(waiting.evidence.as_deref(), Some(advice));
             assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            assert!(headless_dispatch::pending_for_host(&store, false).unwrap().is_empty());
+            let snapshot = ticket_snapshot(&store, &ticket.id, 50).unwrap();
+            assert_eq!(snapshot.coordinator_plan_review_required, Some(opt_in));
+            assert_eq!(snapshot.assignments.len(), 1);
+            assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
+            if opt_in {
+                assert!(prepare_coordinated_worker_at_revision(
+                    &mut store, &ticket.id, waiting.revision, false,
+                ).is_err());
+            }
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+            let path = store.path.clone();
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            assert!(headless_dispatch::pending_for_host(&store, true).unwrap().is_empty());
+            assert!(headless_dispatch::pending_for_host(&store, false).unwrap().is_empty());
+            assert_eq!(assignments(&store, &ticket.id, 10).unwrap().len(), 1);
+            assert_eq!(get_ticket(&store, &ticket.id).unwrap().revision, waiting.revision);
+            assert!(!mandate(&store, &ticket.id).unwrap().allowed_side_effects);
         }
     }
 

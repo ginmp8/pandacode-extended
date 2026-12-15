@@ -26,7 +26,9 @@ test('filtering an ordered thread leaves its open pin numbers and source comment
   const comments = [make('resolved', 'resolved', 1), make('open', 'open', 2)];
   const thread = threadOrder(comments, 'home.html');
   const visible = thread.filter(c => c.status === 'open');
-  assert.deepEqual(visible.map(c => [c.id, c.number]), [['open', 1]]);
+  assert.deepEqual(visible.map(c => [c.id, c.number]), [['open', 2]]);
+  const reopened = threadOrder(comments.map(c => ({ ...c, status: 'open' as const })), 'home.html');
+  assert.deepEqual(reopened.map(c => [c.id, c.number]), [['resolved', 1], ['open', 2]]);
   assert.deepEqual(pinnedComments(visible), pinnedComments(thread));
   assert.equal(thread.length, 2);
   assert.deepEqual(comments.map(c => c.status), ['resolved', 'open']);

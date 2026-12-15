@@ -6,7 +6,7 @@ import type { DesignComment } from '../src/connect/api/design.ts';
 import type { Method } from '../src/connect/rpc.ts';
 import type { DemoHost } from '../src/demo-host.ts';
 import type { ConnectState } from '../src/store/index.ts';
-import { androidPreviewHeight, artboardSubtitle, artboardTitle, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
+import { androidPreviewHeight, artboardSubtitle, artboardTitle, commentNumbers, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
 
 const NOW = new Date(2026, 10, 9, 14, 0).getTime();
 // A 1024×2048 PNG rendered at 2 pixels per CSS pixel (a 512×1024 artboard), shown 256 points wide.
@@ -48,9 +48,30 @@ test('the thread lists one artboard, open first then oldest, numbered', () => {
     comment({ id: 'a', createdAt: 2 }),
   ];
   const before = JSON.stringify(list);
-  assert.deepEqual(threadOrder(list, 'home.html').map(c => [c.id, c.number]), [['a', 1], ['b', 2], ['r', 3]]);
+  assert.deepEqual(threadOrder(list, 'home.html').map(c => [c.id, c.number]), [['a', 3], ['b', 4], ['r', 2]]);
+  assert.deepEqual([...commentNumbers(list)], [['x', 1], ['r', 2], ['a', 3], ['b', 4]]);
+  const reopened = list.map(c => ({ ...c, status: 'open' as const }));
+  assert.deepEqual([...commentNumbers(reopened)], [...commentNumbers(list)]);
   assert.equal(JSON.stringify(list), before, 'threadOrder leaves its input alone');
   assert.deepEqual(threadOrder(list, 'none.html'), []);
+});
+
+test('sparse host indexes remain authoritative in a filtered list', () => {
+  const list = [comment({ id: 'newest', createdAt: 9, index: 99 }), comment({ id: 'earlier', createdAt: 1, index: 89 })];
+  assert.deepEqual([...commentNumbers(list)], [['earlier', 90], ['newest', 100]]);
+});
+
+test('fallback numbers do not collide with indexed comments', () => {
+  const list = [comment({ id: 'n', createdAt: 1 }), comment({ id: 'i', createdAt: 5, index: 1 })];
+  assert.deepEqual([...commentNumbers(list)], [['i', 2], ['n', 3]]);
+  assert.deepEqual([...commentNumbers([list[0], { ...list[1], index: 4 }])], [['i', 5], ['n', 2]]);
+  assert.deepEqual([...commentNumbers([comment({ id: 'a', createdAt: 1, index: 1 }), comment({ id: 'b', createdAt: 2, index: 1 })])], [['a', 2], ['b', 3]]);
+});
+
+test('invalid host indexes fall back and ties do not depend on response order', () => {
+  const list = [comment({ id: 'b', index: -1 }), comment({ id: 'a', index: NaN }), comment({ id: 'c', index: 1.5 })];
+  assert.deepEqual([...commentNumbers(list)], [['a', 1], ['b', 2], ['c', 3]]);
+  assert.deepEqual([...commentNumbers([...list].reverse())], [...commentNumbers(list)]);
 });
 
 test('titles, subtitles and where a pin is read plainly', () => {
@@ -97,6 +118,9 @@ test('the demo answers every design method', async () => {
   await assert.rejects(call('design.comment', { ...at, artboard: 'home', x: 1, y: 1, text: ' ' }), /Write a comment/);
   const home = (await call('design.comments', { ...at, artboard: 'home.html' })).comments;
   assert.ok(home.some((c: DesignComment) => c.id === made.id) && home.every((c: DesignComment) => c.artboard === 'home.html'));
+  const all = (await call('design.comments', at)).comments as DesignComment[];
+  assert.deepEqual(all.map(c => c.index), all.map((_, i) => i));
+  assert.deepEqual(home.map((c: DesignComment) => c.index), all.filter(c => c.artboard === 'home.html').map(c => c.index));
 
   assert.equal((await call('design.resolve', { ...at, commentId: made.id })).comment.status, 'resolved');
   assert.equal((await call('design.list', at)).open['home.html'], 2);

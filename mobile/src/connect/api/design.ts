@@ -37,6 +37,8 @@ export interface Bbox { x: number; y: number; width: number; height: number }
 export interface DesignComment {
   id: string; artboard: string; selector: string; bbox: Bbox; text: string;
   status: 'open' | 'resolved'; createdAt: number; note?: string;
+  /** Position in comments.json, sent by newer hosts on list entries. */
+  index?: number;
 }
 /** A rendered artboard: a `data:` PNG and its pixels per CSS pixel. */
 export interface DesignPreview { uri: string; scale: number; width?: number; height?: number }

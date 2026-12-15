@@ -36,12 +36,45 @@ export function onBoard(artboard: string, route: string): boolean {
   return !route.endsWith('.html') && artboard.toLowerCase() === `${route}.html`.toLowerCase();
 }
 
-/** One artboard's comments as the viewer lists them: open first, then oldest first, numbered. */
+/** Valid host positions can be converted to safe, positive pin numbers. */
+function commentIndex(comment: DesignComment): number | undefined {
+  const index = comment.index;
+  return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < Number.MAX_SAFE_INTEGER ? index : undefined;
+}
+
+/** comments.json order: indexed first, then oldest first for older hosts. */
+function fileOrder(a: DesignComment, b: DesignComment): number {
+  const ai = commentIndex(a), bi = commentIndex(b);
+  if (ai !== undefined && bi !== undefined && ai !== bi) return ai - bi;
+  if (ai !== undefined && bi === undefined) return -1;
+  if (ai === undefined && bi !== undefined) return 1;
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+}
+
+/** Keep host file positions; fallback labels cover only loaded comments and never reuse a reserved number. */
+export function commentNumbers(comments: readonly DesignComment[]): Map<string, number> {
+  const ordered = [...comments].sort(fileOrder);
+  const reserved = new Set(ordered.flatMap(c => { const index = commentIndex(c); return index === undefined ? [] : [index + 1]; }));
+  const used = new Set<number>();
+  return new Map(ordered.map((c, i) => {
+    const index = commentIndex(c);
+    let number = index === undefined ? i + 1 : index + 1;
+    if (index === undefined || used.has(number)) {
+      number = i + 1;
+      while (reserved.has(number) || used.has(number)) number++;
+    }
+    used.add(number);
+    return [c.id, number];
+  }));
+}
+
+/** One artboard's comments as the viewer lists them, open first then oldest, with stable numbers. */
 export function threadOrder(comments: readonly DesignComment[], artboard: string): (DesignComment & { number: number })[] {
+  const numbers = commentNumbers(comments);
   return comments
     .filter(c => onBoard(c.artboard, artboard))
     .sort((a, b) => Number(a.status === 'resolved') - Number(b.status === 'resolved') || a.createdAt - b.createdAt)
-    .map((c, i) => ({ ...c, number: i + 1 }));
+    .map(c => ({ ...c, number: numbers.get(c.id) ?? 0 }));
 }
 
 /** Whether "Hide resolved" is on per board, for this app session only (default: show). */

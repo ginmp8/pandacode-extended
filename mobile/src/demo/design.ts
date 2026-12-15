@@ -81,7 +81,7 @@ export const handlers: DemoHandlers = {
   'design.comments': (ctx, p) => {
     checkTarget(ctx, p);
     const only = p.artboard ? artboard(p.artboard) : null;
-    return { comments: comments(ctx).filter(c => !only || c.artboard === only), truncated: false };
+    return { comments: comments(ctx).map((c, index) => ({ ...c, index })).filter(c => !only || c.artboard === only), truncated: false };
   },
   'design.comment': (ctx, p) => {
     checkTarget(ctx, p);

@@ -14,7 +14,7 @@ test('changing the Android preview zoom keeps the comment draft and its artboard
   assert.match(source, /const zoom = PINCH_ZOOM \? 1 : stepZoom;/);
   assert.match(source, /const drawnWidth = shownWidth \* zoom;/);
   assert.deepEqual([nextZoom(1), nextZoom(2), nextZoom(3)], [2, 3, 1]);
-  assert.match(source, /const draftPin = draft && size \? pinPoint\(\{ \.\.\.draft\.at, width: 0, height: 0 \}, size, drawnWidth\) : null;/);
+  assert.match(source, /const draftPin = draft && size \? pinPoint\(\{ \.\.\.draft\.at, width: 0, height: 0 \}, size, drawnWidth, PIN_SIZE \/ 2\) : null;/);
   assert.match(source, /\{draftPin && <Pin at=\{draftPin\}/);
   const at = tapToArtboard({ x: 50, y: 100 }, SIZE, SHOWN);
   const anchor = { ...at, width: 0, height: 0 };

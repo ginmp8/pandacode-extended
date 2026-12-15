@@ -18,16 +18,20 @@ export function tapToArtboard(tap: Point, size: PreviewSize, shownWidth: number)
   return { x: clamp(tap.x * ratio, size.width / size.scale), y: clamp(tap.y * ratio, size.height / size.scale) };
 }
 
-/** Where a comment's pin sits on the shown preview (its box's centre), or null when the preview doesn't reach it. */
-export function pinPoint(bbox: Bbox, size: PreviewSize, shownWidth: number): Point | null {
+/** Preserve the older host's centre anchor; inset the disc within the preview when space permits. */
+export function pinPoint(bbox: Bbox, size: PreviewSize, shownWidth: number, inset = 0): Point | null {
   if (!(shownWidth > 0) || !(size.width > 0) || !(size.scale > 0)) return null;
   const ratio = cssPerPoint(size, shownWidth);
   const x = (bbox.x + bbox.width / 2) / ratio;
   const y = (bbox.y + bbox.height / 2) / ratio;
   const shownHeight = (size.height / size.width) * shownWidth;
   if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > shownWidth || y > shownHeight) return null;
-  return { x, y };
+  const clamp = (n: number, max: number) => Math.min(Math.max(n, Math.min(inset, max / 2)), Math.max(max - inset, max / 2));
+  return { x: clamp(x, shownWidth), y: clamp(y, shownHeight) };
 }
+
+/** The row's label for a comment whose box the rendered preview doesn't reach. */
+export const OUTSIDE_PREVIEW = 'Outside preview';
 
 /** True when a comment's stored `artboard` is the board the screen was opened on. A route naming `home.html` matches
  *  only that spelling; a bare stem (`home`, `Home`) matches its `.html` file ignoring case, as the host resolves it. */

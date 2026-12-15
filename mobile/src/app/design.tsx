@@ -11,7 +11,7 @@ import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
 import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, Toggle, type } from '../ui/ds/index.ts';
-import { androidPreviewHeight, artboardTitle, nextZoom, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { androidPreviewHeight, artboardTitle, nextZoom, OUTSIDE_PREVIEW, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
 import { pinLook, type PinKind } from '../ui/design/pins.ts';
 import { CommentRow } from '../ui/design/CommentRow.tsx';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
@@ -85,7 +85,8 @@ export default function DesignScreen() {
   const drawnWidth = shownWidth * zoom;
   const drawnHeight = shownHeight * zoom;
   const viewportHeight = PINCH_ZOOM ? shownHeight : androidPreviewHeight(shownHeight, windowHeight);
-  const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth) : null;
+  const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth, PIN_SIZE / 2) : null;
+  const pinAt = (c: DesignComment) => size ? pinPoint(c.bbox, size, drawnWidth, PIN_SIZE / 2) : null;
   const allThread = threadOrder(comments.value?.comments ?? [], name);
   const resolvedCount = allThread.filter(c => c.status === 'resolved').length;
   const thread = hideResolved ? allThread.filter(c => c.status === 'open') : allThread;
@@ -170,7 +171,7 @@ export default function DesignScreen() {
             rememberAspect(aspectScope, aspectBoard, e.source.height / e.source.width);
           }} />
       {size && pinnedComments(thread).map(c => {
-        const at = pinPoint(c.bbox, size, drawnWidth);
+        const at = pinAt(c);
         return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} kind={c.status} /> : null;
       })}
       {draftPin && <Pin at={draftPin} number="+" kind="draft" selected />}
@@ -223,8 +224,8 @@ export default function DesignScreen() {
         {resolvedCount > 0 && <Row title="Hide resolved" subtitle={`${resolvedCount} resolved`}
           trailing={<Toggle value={hideResolved} onValueChange={toggleResolved} accessibilityLabel="Hide resolved comments" />} />}
         {thread.map(c => (
-          <CommentRow key={c.id} comment={c} subtitle={[whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
-            pinned={c.status === 'open' && !!(size && pinPoint(c.bbox, size, drawnWidth))}
+          <CommentRow key={c.id} comment={c} subtitle={[size && !pinAt(c) ? OUTSIDE_PREVIEW : '', whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
+            pinned={c.status === 'open' && !!pinAt(c)}
             onPress={() => setSelected(c.id === selected ? null : c.id)}
             status={canResolve ? { loading: busy === c.id, disabled: busy !== null, onPress: () => void toggle(c) } : undefined} />
         ))}

@@ -5045,7 +5045,11 @@ fn assignment_thread_current(store: &Store, session_id: &str, ticket_id: &str) -
                 OR (assignment.attempt>1 AND
                     thread.external_id=?3 || ':attempt:' || assignment.attempt)
                 OR (assignment.attempt>1 AND
-                    thread.external_id=?3 || ':worker:' || assignment.attempt)
+                    thread.external_id=?3 || ':worker:' || assignment.attempt
+                    AND NOT EXISTS (SELECT 1 FROM sa_audit retry
+                      WHERE retry.ticket_id=assignment.ticket_id
+                        AND retry.kind='coordinator_retry_admitted'
+                        AND retry.detail=assignment.id))
               )
         )",
         params![session_id, CHANNEL, ticket_id], |r| r.get(0),
@@ -11977,9 +11981,33 @@ console.log("scoped file verified");
         assert!(coordinator_plan_current(&store,id,"router",&cfg.project_id).unwrap());
         assert_eq!(original_coordinator_advice(&store,id,"router",&cfg.project_id)
             .unwrap().as_deref(),Some("Inspect the checkout"));
+        // A settled Coordinator retry retains its original attempt namespace.
+        // A Worker namespace is not an alias for this exact native receipt.
+        store.db.execute(
+            "UPDATE bot_threads SET external_id=?2 WHERE session_id=?1",
+            params![retry_session,format!("{id}:worker:2")],
+        ).unwrap();
+        assert!(!assignment_thread_current(&store,&retry_session,id).unwrap());
+        assert!(!coordinator_plan_current(&store,id,"router",&cfg.project_id).unwrap());
         let path=store.path.clone();
         drop(store);
         let mut reopened=Store::open(&path).unwrap();
+        assert!(!assignment_thread_current(&reopened,&retry_session,id).unwrap());
+        let before: i64 = reopened.db.query_row(
+            "SELECT COUNT(*) FROM sessions",[],|r|r.get(0),
+        ).unwrap();
+        assert!(prepare_coordinated_worker_at_revision(
+            &mut reopened,id,queued.revision,false).is_err());
+        let after: i64 = reopened.db.query_row(
+            "SELECT COUNT(*) FROM sessions",[],|r|r.get(0),
+        ).unwrap();
+        assert_eq!(before,after,"remapped Coordinator must not allocate a Worker session");
+        assert_eq!(get_ticket(&reopened,id).unwrap().revision,queued.revision);
+        reopened.db.execute(
+            "UPDATE bot_threads SET external_id=?2 WHERE session_id=?1",
+            params![retry_session,thread],
+        ).unwrap();
+        assert!(coordinator_plan_current(&reopened,id,"router",&cfg.project_id).unwrap());
         let (_,_,worker,_) = prepare_coordinated_worker_at_revision(
             &mut reopened,id,queued.revision,false).unwrap();
         assert_eq!(worker,"worker");

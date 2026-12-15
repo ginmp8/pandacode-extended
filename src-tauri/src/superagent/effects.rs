@@ -19,20 +19,28 @@ CREATE INDEX IF NOT EXISTS sa_effect_unresolved ON sa_effect_receipts(ticket_id,
  WHERE state!='applied';
 "#;
 /// Called inside Store::open's native restart transaction. Write one
-/// attribution event per Ticket *before* quarantining pending effects, so
-/// failed audit insertion rolls back the quarantine and retry remains safe.
-/// Distinct receipt identities and payload digests stay in sa_effect_receipts;
-/// never persist raw payload or imply a remote failure/success here.
-pub(crate) const RECOVER: &str = r#"
-INSERT INTO sa_audit(ticket_id,kind,detail,at)
- SELECT DISTINCT ticket_id,'restart_effect_uncertain',
-   'Pending external effects quarantined on restart; verify remotely before reconciliation',
-   CAST(strftime('%s','now') AS INTEGER)*1000
- FROM sa_effect_receipts WHERE state='pending';
-UPDATE sa_effect_receipts SET state='uncertain',
- updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
- WHERE state='pending';
-"#;
+/// attribution event per Ticket before quarantining pending effects, so
+/// failed writes roll back both changes. Use one millisecond observation,
+/// clamped to each receipt's existing timestamps if the wall clock regresses.
+/// The Ticket audit reflects the latest quarantine timestamp among its receipts.
+/// No raw payload is stored and no remote outcome is inferred.
+pub(crate) fn recover_pending_receipts(tx: &rusqlite::Transaction<'_>, at: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+         SELECT ticket_id,'restart_effect_uncertain',
+           'Pending external effects quarantined on restart; verify remotely before reconciliation',
+           MAX(MAX(?1,created_at,updated_at))
+         FROM sa_effect_receipts WHERE state='pending' GROUP BY ticket_id",
+        [at],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE sa_effect_receipts SET state='uncertain',
+         updated_at=MAX(?1,created_at,updated_at)
+         WHERE state='pending'",
+        [at],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "Reserved for authenticated external effects; native production grants remain read-only."))]
@@ -167,17 +175,17 @@ pub fn mark_uncertain(store:&Store,ticket_id:&str,key:&str)->Result<()>{
     let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     let now=storage::now();
     let n=tx.execute(
-        "UPDATE sa_effect_receipts SET state='uncertain',updated_at=?3
+        "UPDATE sa_effect_receipts SET state='uncertain',updated_at=MAX(?3,created_at,updated_at)
          WHERE ticket_id=?1 AND effect_key=?2 AND state='pending'",
         params![ticket_id,key,now],
     ).map_err(|e|e.to_string())?;
     if n==1 {
         tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-             VALUES(?1,'effect_uncertain',?2,?3)",
-            params![ticket_id,
-                format!("Effect {key} outcome uncertain; independent remote reconciliation required"),
-                now],
+             SELECT ticket_id,'effect_uncertain',?3,updated_at
+             FROM sa_effect_receipts WHERE ticket_id=?1 AND effect_key=?2",
+            params![ticket_id,key,
+                format!("Effect {key} outcome uncertain; independent remote reconciliation required")],
         ).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e|e.to_string())?;
         return Ok(());
@@ -203,7 +211,7 @@ pub fn acknowledge_applied(store:&Store,ticket_id:&str,key:&str,payload:&[u8])->
     let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     let now=storage::now();
     let n=tx.execute(
-        "UPDATE sa_effect_receipts SET state='applied',updated_at=?4
+        "UPDATE sa_effect_receipts SET state='applied',updated_at=MAX(?4,created_at,updated_at)
          WHERE ticket_id=?1 AND effect_key=?2 AND payload_sha256=?3
            AND state IN ('pending','uncertain')",
         params![ticket_id,key,digest,now],
@@ -214,10 +222,10 @@ pub fn acknowledge_applied(store:&Store,ticket_id:&str,key:&str,payload:&[u8])->
         // that a provider check actually took place.
         tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
-             VALUES(?1,'effect_applied',?2,?3)",
-            params![ticket_id,
-                format!("Effect {key} marked applied by reconciliation caller; provider verification is caller responsibility"),
-                now],
+             SELECT ticket_id,'effect_applied',?3,updated_at
+             FROM sa_effect_receipts WHERE ticket_id=?1 AND effect_key=?2",
+            params![ticket_id,key,
+                format!("Effect {key} marked applied by reconciliation caller; provider verification is caller responsibility")],
         ).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e|e.to_string())?;
         return Ok(());
@@ -1435,6 +1443,77 @@ mod tests{
             params![&id,key], |r| Ok((r.get(0)?,r.get(1)?)),
         ).unwrap();
         assert_eq!(persisted, applied);
+    }
+
+    #[test]
+    fn live_effect_transitions_preserve_receipt_clock_and_audit_identity() {
+        let (store, id) = fixture();
+        let key = "github:comment:clock";
+        let payload = b"approved immutable bytes";
+        let digest = format!("{:x}", Sha256::digest(payload));
+        let future = storage::now() + 3_600_000;
+        store.db.execute(
+            "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+             VALUES(?1,?2,?3,'pending',?4,?5)",
+            params![&id,key,&digest,future-1,future],
+        ).unwrap();
+        mark_uncertain(&store,&id,key).unwrap();
+        mark_uncertain(&store,&id,key).unwrap();
+        let uncertain = receipt_history(&store,&id,10).unwrap();
+        assert_eq!(uncertain[0].state,"uncertain");
+        assert_eq!(uncertain[0].updated_at,future);
+        assert!(acknowledge_applied(&store,&id,key,b"different bytes").is_err());
+        acknowledge_applied(&store,&id,key,payload).unwrap();
+        acknowledge_applied(&store,&id,key,payload).unwrap();
+        assert!(mark_uncertain(&store,&id,key).is_err());
+        let applied = receipt_history(&store,&id,10).unwrap();
+        assert_eq!(applied[0].state,"applied");
+        assert_eq!(applied[0].updated_at,future);
+        assert_eq!(applied[0].payload_sha256,digest);
+        let audit = store.db.prepare(
+            "SELECT kind,at FROM sa_audit WHERE ticket_id=?1
+             AND kind IN ('effect_uncertain','effect_applied') ORDER BY id",
+        ).unwrap().query_map([&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(audit,vec![("effect_uncertain".to_string(),future),
+                              ("effect_applied".to_string(),future)]);
+    }
+
+    #[test]
+    fn restart_quarantine_preserves_receipt_order_when_clock_moves_backwards() {
+        let (store, id) = fixture();
+        let now = 1_797_261_120_789_i64;
+        for (key, created, updated) in [("clock-one", now - 300, now - 300),
+                                        ("clock-two", now + 400, now + 500)] {
+            store.db.execute(
+                "INSERT INTO sa_effect_receipts(ticket_id,effect_key,payload_sha256,state,created_at,updated_at)
+                 VALUES(?1,?2,?3,'pending',?4,?5)",
+                params![&id, key, "a".repeat(64), created, updated],
+            ).unwrap();
+        }
+        let tx = store.db.unchecked_transaction().unwrap();
+        recover_pending_receipts(&tx, now).unwrap();
+        tx.commit().unwrap();
+        let rows = receipt_history(&store, &id, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].effect_key, "clock-two");
+        assert_eq!(rows[0].updated_at, now + 500);
+        assert_eq!(rows[1].updated_at, now);
+        assert!(rows.iter().all(|r| r.state == "uncertain" && r.updated_at >= r.created_at));
+        let audit_at: i64 = store.db.query_row(
+            "SELECT at FROM sa_audit WHERE ticket_id=?1 AND kind='restart_effect_uncertain'",
+            [&id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(audit_at, now + 500);
+        let tx = store.db.unchecked_transaction().unwrap();
+        recover_pending_receipts(&tx, now + 1000).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(receipt_history(&store, &id, 10).unwrap(), rows);
+        let count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_audit WHERE ticket_id=?1 AND kind='restart_effect_uncertain'",
+            [&id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

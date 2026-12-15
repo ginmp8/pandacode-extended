@@ -1037,7 +1037,7 @@ impl Store {
             WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END IN ('running','waiting');").map_err(|e|e.to_string())?;
         // Reconcile SuperAgent-owned running assignments without replaying effects.
         recovery.execute_batch(crate::superagent::RECOVER).map_err(|e| e.to_string())?;
-        recovery.execute_batch(crate::superagent::effects::RECOVER).map_err(|e| e.to_string())?;
+        crate::superagent::effects::recover_pending_receipts(&recovery, now())?;
         recovery.execute_batch(crate::superagent::scoped_write::RECOVER).map_err(|e| e.to_string())?;
         recovery.execute_batch(crate::superagent::scoped_write::test_gate::RECOVER).map_err(|e| e.to_string())?;
         crate::superagent::headless_dispatch::recover_pending_after_restart(&recovery)?;

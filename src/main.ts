@@ -4086,13 +4086,14 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
 /** Runs the optional turn-end project check (Settings → Agents) for a clean finish, queueing one repair on failure. */
 async function maybeTurnChecks(id: string): Promise<void> {
   await ensureBotProjects();
+  if (!botDispatchProjects) return;
   const current = () => state.sessions.find(item => item.id === id);
   const task = current();
   await turnChecksAfterRun(id, {
     call,
     task,
     isTeam: teams.has(id),
-    isBot: botProjects.has(task?.projectId ?? ''),
+    isBot: botDispatchProjects.has(task?.projectId ?? ''),
     isRunning: () => isRunning(id),
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
@@ -4104,10 +4105,11 @@ async function maybeTurnChecks(id: string): Promise<void> {
 async function dispatchQueue(id: string): Promise<void> {
   if (!queueOf(id).length) return;
   await ensureBotProjects();
+  if (!botDispatchProjects) return;
   const task = state.sessions.find(item => item.id === id);
   const first = sendFirst.get(id), next = queueOf(id).find(item => item.id === first?.id) ?? queueOf(id)[0];
   if (first && next?.id !== first.id) sendFirst.delete(id);
-  if (!task || !next || botProjects.has(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || isRunning(id) || finishingStreams.has(id) || configuringSessions.has(id) || task.archived) return;
+  if (!task || !next || botDispatchProjects.has(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || isRunning(id) || finishingStreams.has(id) || configuringSessions.has(id) || task.archived) return;
   if (limitActive(task)) { state.queueHolds.set(id, 'limited'); if (id === state.sessionId) renderComposer(); return; }
   state.queueBusy.add(id);
   if (id === state.sessionId) renderComposer();
@@ -6490,6 +6492,8 @@ async function showBotSettings(botId: string, tab?: import('./bots').Section): P
 let sidebarBots: import('./bots').Bot[] = [];
 let sidebarChannels: SharedChannelSummary[] = [];
 let botProjects = new Set<string>();
+// Dispatch authority is independent of the last coherent sidebar pair.
+let botDispatchProjects: Set<string> | undefined;
 let botProjectsLoad: Promise<void> | undefined;
 const botSwitches = new Map<string, BotActivity[]>();
 const botMessages = new Map<string, botThread.BotMessageMarker[]>();
@@ -6497,7 +6501,13 @@ const botFailovers = new Map<string, FailoverAsk>();
 const botFailoverErrors = new Map<string, string>();
 const botThreadMetaLoaded = new Set<string>();
 const botThreadMetaRequests = new Map<string, number>();
-function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadBotProjects(false); }
+async function ensureBotProjects(): Promise<void> {
+  const pending = botProjectsLoad ?? reloadBotProjects(false);
+  await pending;
+  const latest = botProjectsLoad;
+  if (latest && latest !== pending) await latest;
+  if (!botDispatchProjects && botProjectsLoad === latest) botProjectsLoad = undefined;
+}
 const refreshBotChannelRoster = createBotChannelRosterRefresh(
   () => call<import('./bots').Bot[]>('bots_list'),
   () => call<SharedChannelSummary[]>('bot_shared_channels'),
@@ -6519,9 +6529,12 @@ const refreshBotChannelRoster = createBotChannelRosterRefresh(
       renderComposer();
     }
   },
+  nextBots => { botDispatchProjects = nextBots === undefined ? undefined : new Set(nextBots.map(bot => bot.projectId)); },
 );
 async function reloadBotProjects(withProjects = true): Promise<void> {
-  await refreshBotChannelRoster();
+  const roster = refreshBotChannelRoster();
+  botProjectsLoad = roster;
+  await roster;
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));
   await taskBots.refresh();
@@ -8056,7 +8069,7 @@ async function boot(): Promise<void> {
   })())).then(() => undefined));
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
   run(subscribe('simulator-changed', event => { if (event?.show) openSimulator(); void simulatorPanel?.refresh(); }).then(() => undefined));
-  run(subscribe('bots-changed', () => run((async () => { botProjectsLoad = reloadBotProjects(); await botProjectsLoad; botsView?.refresh(); })())).then(() => undefined));
+  run(subscribe('bots-changed', () => run((async () => { await reloadBotProjects(); botsView?.refresh(); })())).then(() => undefined));
   run(subscribe('bot-shared-channel-changed', event => {
     run(reloadBotProjects(false));
     // The read-only inspector remains bound to its original authenticated
@@ -8096,7 +8109,7 @@ async function boot(): Promise<void> {
     void refreshBotThreadMeta(bot, sessionId, true);
   }).then(() => undefined));
   // Bots appear in the sidebar once loaded; startup does not wait for them.
-  botProjectsLoad = reloadBotProjects(false); run(botProjectsLoad);
+  run(reloadBotProjects(false));
   run(subscribe('bot-pairing', event => { if (event?.code) notify(`${event.senderName || 'Someone'} wants to talk to a bot. Approve code ${event.code} in Bots.`); }).then(() => undefined));
   // Wake-ups for the open thread and the sidebar's clocks; refreshed on schedules-changed.
   // Motion only when the user opens these: a remembered thread or a redraw restores them still.

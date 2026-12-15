@@ -6,12 +6,14 @@ function fixture() {
   const pendingBots = [], pendingChannels = [];
   let bots = ['removed-bot'], channels = ['old-channel'];
   const applied = [];
+  let ownership;
   const pending = list => new Promise((resolve, reject) => list.push({ resolve, reject }));
   const refresh = createBotChannelRosterRefresh(
     () => pending(pendingBots), () => pending(pendingChannels),
     (nextBots, nextChannels) => { bots = nextBots; channels = nextChannels; applied.push([bots, channels]); },
+    next => { ownership = next; },
   );
-  return { refresh, pendingBots, pendingChannels, applied, current: () => [bots, channels] };
+  return { refresh, pendingBots, pendingChannels, applied, current: () => [bots, channels], ownership: () => ownership };
 }
 
 test('a later partial roster read cannot restore a removed Council reviewer', async () => {
@@ -79,4 +81,53 @@ test('a failed pair still waits for both reads before a refresh completes', asyn
   h.pendingChannels[0].resolve(['unpaired-channel']);
   await pending;
   assert.equal(h.applied.length, 0);
+});
+
+
+test('a failed Channel read does not hide an authoritative bot roster from dispatch guards', async () => {
+  const h = fixture();
+  const refresh = h.refresh();
+  h.pendingBots[0].resolve(['native-owned-bot']);
+  h.pendingChannels[0].reject(new Error('Channel unavailable'));
+  await refresh;
+  assert.deepEqual(h.ownership(), ['native-owned-bot']);
+  assert.deepEqual(h.current(), [['removed-bot'], ['old-channel']]);
+  assert.equal(h.applied.length, 0);
+});
+
+test('a newer pending or failed bot read does not authorize dispatch from an older roster', async () => {
+  const h = fixture();
+  const initial = h.refresh();
+  h.pendingBots[0].resolve([]);
+  h.pendingChannels[0].resolve([]);
+  await initial;
+  assert.deepEqual(h.ownership(), []);
+  const older = h.refresh(), latest = h.refresh();
+  assert.equal(h.ownership(), undefined);
+  h.pendingBots[2].reject(new Error('Bot roster unavailable'));
+  h.pendingChannels[2].resolve([]);
+  await latest;
+  h.pendingBots[1].resolve(['stale-bot']);
+  h.pendingChannels[1].resolve(['older-channel']);
+  await older;
+  assert.equal(h.ownership(), undefined);
+  assert.deepEqual(h.current(), [['stale-bot'], ['older-channel']]);
+  const recovery = h.refresh();
+  h.pendingBots[3].resolve(['recovered-bot']);
+  h.pendingChannels[3].reject(new Error('Channel unavailable'));
+  await recovery;
+  assert.deepEqual(h.ownership(), ['recovered-bot']);
+});
+
+test('an authoritative empty bot roster cannot be replaced by a late older pair', async () => {
+  const h = fixture();
+  const older = h.refresh(), latest = h.refresh();
+  h.pendingBots[1].resolve([]);
+  h.pendingChannels[1].reject(new Error('Channel unavailable'));
+  await latest;
+  h.pendingBots[0].resolve(['stale-bot']);
+  h.pendingChannels[0].resolve(['older-channel']);
+  await older;
+  assert.deepEqual(h.ownership(), []);
+  assert.deepEqual(h.current(), [['stale-bot'], ['older-channel']]);
 });

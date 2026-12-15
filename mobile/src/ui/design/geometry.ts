@@ -47,10 +47,21 @@ export function threadOrder(comments: readonly DesignComment[], artboard: string
 /** "home.html" → "home". */
 export const artboardTitle = (name: string) => name.replace(/\.html$/, '');
 
-/** The artboard row's subtitle: open comments, else its size. */
-export function artboardSubtitle(open: number, size: number): string {
-  if (open > 0) return open === 1 ? '1 open comment' : `${open} open comments`;
-  return size < 1024 ? `${size} bytes` : `${Math.round(size / 1024)} KB`;
+/** "just now", "4 min ago", "2 h ago", "3 d ago", as desktop's `relativeTime` (design-canvas-rail.ts). */
+export function relativeTime(at: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - at) / 1000));
+  if (seconds < 45) return 'just now';
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 24 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
+}
+
+/** The artboard row's subtitle: when it was last edited (hosts that send `editedAt`) and its open comments. */
+export function artboardSubtitle(open: number, editedAt: number | undefined, now = Date.now()): string {
+  const edited = editedAt !== undefined && Number.isFinite(editedAt) && editedAt > 0 ? `Edited ${relativeTime(editedAt, now)}` : '';
+  const comments = open > 0 ? `${open} open` : edited ? '' : 'No open comments';
+  return [edited, comments].filter(Boolean).join(' · ');
 }
 
 /** What a phone pin names to the agent, said plainly in the thread list. */

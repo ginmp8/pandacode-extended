@@ -55,10 +55,13 @@ test('the thread lists one artboard, open first then oldest, numbered', () => {
 test('titles, subtitles and where a pin is read plainly', () => {
   assert.equal(artboardTitle('home.html'), 'home');
   assert.equal(artboardTitle('home.html.bak'), 'home.html.bak');
-  assert.equal(artboardSubtitle(1, 10), '1 open comment');
-  assert.equal(artboardSubtitle(3, 10), '3 open comments');
-  assert.equal(artboardSubtitle(0, 512), '512 bytes');
-  assert.equal(artboardSubtitle(0, 4096), '4 KB');
+  assert.equal(artboardSubtitle(2, NOW - 2 * 60_000, NOW), 'Edited 2 min ago · 2 open');
+  assert.equal(artboardSubtitle(0, NOW - 3 * 3_600_000, NOW), 'Edited 3 h ago');
+  assert.equal(artboardSubtitle(0, NOW - 10_000, NOW), 'Edited just now');
+  // Hosts that don't send editedAt (their `modified` is a revision, not a time) show the open count alone.
+  assert.equal(artboardSubtitle(1, undefined, NOW), '1 open');
+  assert.equal(artboardSubtitle(0, undefined, NOW), 'No open comments');
+  assert.equal(artboardSubtitle(0, Number.NaN, NOW), 'No open comments');
   assert.equal(whereLabel(comment()), 'x 100, y 200');
   assert.equal(whereLabel(comment({ selector: 'header > button' })), 'header > button · x 100, y 200');
 });

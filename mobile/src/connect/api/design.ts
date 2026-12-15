@@ -8,13 +8,30 @@ import type { FileTarget } from './files.ts';
 
 export const DESIGN_METHODS = registerMethods(['design.list', 'design.read', 'design.preview', 'design.comments', 'design.comment', 'design.resolve'] as const);
 
-export interface Artboard { name: string; size: number; modified: number }
-export interface DesignList {
+export interface Artboard {
+  name: string;
+  size: number;
+  /** The artboard's revision token (a fingerprint, not a time). */
+  modified: number;
+  /** When the file last changed, in ms since the epoch. Hosts that don't send it get no "Edited …" line. */
+  editedAt?: number;
+  /** Present when the computer could not read this artboard. */
+  error?: string;
+}
+interface DesignTargetState {
+  /** True when the target is an archived task. Older hosts do not send this. */
+  archived?: boolean;
+}
+export interface DesignList extends DesignTargetState {
   artboards: Artboard[];
   /** Open comments per artboard name. */
   open: Record<string, number>;
-  /** Whether the computer can render previews (a Mac). */
+  /** Whether the computer supports rendering previews (Chrome or Chromium headless). */
   preview: boolean;
+  /** True when the design folder holds more artboards than the listing returns. */
+  truncated?: boolean;
+  /** Host notice explaining truncation or partial listing issues. */
+  warning?: string;
 }
 export interface Bbox { x: number; y: number; width: number; height: number }
 export interface DesignComment {
@@ -27,7 +44,11 @@ type PreviewPage = DataPage & { scale?: number };
 
 const target = (t: FileTarget) => (t.sessionId ? { sessionId: t.sessionId } : { projectId: t.projectId });
 
-export const listDesigns = (deviceId: string, t: FileTarget) => hostCall<DesignList>(deviceId, 'design.list', target(t));
+const cleanArtboard = ({ editedAt, ...rest }: Artboard): Artboard =>
+  ({ ...rest, ...(typeof editedAt === 'number' && Number.isFinite(editedAt) && editedAt > 0 ? { editedAt } : {}) });
+
+export const listDesigns = (deviceId: string, t: FileTarget) => hostCall<DesignList>(deviceId, 'design.list', target(t))
+  .then(list => ({ ...list, artboards: Array.isArray(list.artboards) ? list.artboards.map(cleanArtboard) : [] }));
 
 export const listComments = (deviceId: string, t: FileTarget, artboard?: string) =>
   hostCall<{ comments: DesignComment[]; truncated: boolean }>(deviceId, 'design.comments', { ...target(t), ...(artboard ? { artboard } : {}) });

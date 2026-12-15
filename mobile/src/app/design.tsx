@@ -36,9 +36,10 @@ function Pin({ at, number, tone, selected }: { at: Point; number: number | strin
 }
 
 export default function DesignScreen() {
-  const params = useLocalSearchParams<{ device: string; project?: string; session?: string; name: string }>();
+  const params = useLocalSearchParams<{ device: string; project?: string; session?: string; name: string; boardError?: string }>();
   const device = params.device ?? '';
   const name = params.name ?? '';
+  const boardError = params.boardError?.trim();
   const t = { projectId: params.project || undefined, sessionId: params.session || undefined };
   const scroll = usePushedScroll();
   const colors = useColors();
@@ -167,6 +168,8 @@ export default function DesignScreen() {
     </Card>
   ) : preview.error ? (
     <Banner visible tone="info" title="No preview" body={preview.error} action={{ label: 'Retry', onPress: () => void preview.reload() }} />
+  ) : boardError ? (
+    <Banner visible tone="warning" title="Artboard unreadable" body={boardError} />
   ) : <Loading rows={5} />;
 
   const composer = draft && (

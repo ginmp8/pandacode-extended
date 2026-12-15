@@ -319,8 +319,9 @@ fn apply(store: &Store, session: &str, content: &str, live: impl Fn() -> Result<
     if current.ticket!=grant.ticket || current.state!="reserved" || current.digest.as_deref()!=Some(digest.as_str()) {
         return Err("Scoped creation reservation changed; inspect native evidence.".into());
     }
-    live()?;
-    let effect=scoped_create::create(Path::new(&current.scope.root),&current.scope.path,&current.scope.anchor,content);
+    let effect=crate::providers::with_desktop_effect_lease(live, || {
+        scoped_create::create(Path::new(&current.scope.root),&current.scope.path,&current.scope.anchor,content)
+    })?;
     let state=if effect.is_ok() {"applied"} else {"uncertain"};
     let n=tx.execute("UPDATE sa_scoped_file_creations SET state=?2,updated_at=?3 WHERE ticket_id=?1 AND state='reserved'",
         params![current.ticket,state,storage::now()]).map_err(|e|e.to_string())?;

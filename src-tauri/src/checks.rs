@@ -199,7 +199,16 @@ pub(crate) struct Plan {
 /// The npm `test` script when package.json declares one, otherwise `cargo
 /// check` for a Rust checkout. Nothing is invented beyond the manifests.
 pub(crate) fn plan(root: &Path) -> Option<Plan> {
-    if let Ok(package) = std::fs::read_to_string(root.join("package.json")) {
+    plan_with_package(root, std::fs::read_to_string(root.join("package.json")).ok())
+}
+
+fn native_plan(root: &Path) -> Option<Plan> {
+    plan_with_package(root, native_manifest_bytes(&root.join("package.json"))
+        .and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+fn plan_with_package(root: &Path, package: Option<String>) -> Option<Plan> {
+    if let Some(package) = package {
         let declares_test = serde_json::from_str::<Value>(&package)
             .ok()
             .is_some_and(|package| {
@@ -218,19 +227,44 @@ pub(crate) fn plan(root: &Path) -> Option<Plan> {
     None
 }
 
+// A source snapshot is only a pre/post observation. The manifest may have
+// become a FIFO, a link or an oversized file since that snapshot (including
+// during the check itself). Bound native manifest reads independently; on Unix
+// do not follow a replaced final symlink or block opening a replaced FIFO.
+fn native_manifest_bytes(path: &Path) -> Option<Vec<u8>> {
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !before.is_file() || before.len() > MAX_SOURCE_BYTES { return None; }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() != before.len() { return None; }
+    let mut bytes = Vec::new();
+    (&file).take(before.len().checked_add(1)?).read_to_end(&mut bytes).ok()?;
+    let after = file.metadata().ok()?;
+    if bytes.len() as u64 != before.len() || after.len() != before.len() { return None; }
+    Some(bytes)
+}
+
 /// Runs the checkout's declared check and reports the outcome as data for the
 /// composer queue. A missing plan is a result, not an error.
 /// A host-executed observation only: never a reviewer score, Council pass,
 /// or proof that the whole source tree was reviewed. The SHA-256 covers
 /// just the manifest declaring this bounded, user-enabled check.
-fn manifest_sha256(root: &Path, plan: &Plan) -> Option<String> {
+fn manifest_sha256(root: &Path, plan: &Plan, native_scope: bool) -> Option<String> {
     let name = match plan.name.as_str() {
         "npm test" => "package.json",
         "cargo check" => "Cargo.toml",
         _ => return None,
     };
-    std::fs::read(root.join(name))
-        .ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+    let path = root.join(name);
+    let bytes = if native_scope { native_manifest_bytes(&path) } else { std::fs::read(path).ok() }?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// Read-only identity of the currently declared native check and bounded source.
@@ -243,8 +277,8 @@ pub(crate) struct NativeCheckIdentity {
 
 pub(crate) fn current_native_check_identity(root: &Path) -> Option<NativeCheckIdentity> {
     let source_snapshot_sha256 = source_snapshot_sha256(root)?;
-    let declared = plan(root)?;
-    let manifest_sha256 = manifest_sha256(root, &declared)?;
+    let declared = native_plan(root)?;
+    let manifest_sha256 = manifest_sha256(root, &declared, true)?;
     Some(NativeCheckIdentity {
         name: declared.name,
         manifest_sha256,
@@ -260,9 +294,9 @@ pub(crate) fn validate_native_check_observation(
     root: &Path, check_name: &str, manifest_hash: &str, source_hash: &str,
 ) -> crate::Result<()> {
     let matches = source_snapshot_sha256(root).as_deref() == Some(source_hash)
-        && plan(root).is_some_and(|current| {
+        && native_plan(root).is_some_and(|current| {
             current.name == check_name
-                && manifest_sha256(root, &current).as_deref() == Some(manifest_hash)
+                && manifest_sha256(root, &current, true).as_deref() == Some(manifest_hash)
         });
     if !matches {
         return Err("council_task_stale: host check source or manifest changed before receipt persistence.".into());
@@ -310,7 +344,7 @@ pub(crate) fn turn_report_for_native_task(
     {
         json!({"checked": false, "reason": "council_task_stale: host check workspace changed before execution."})
     } else {
-        native_task_report(root, plan)
+        native_task_report(root, native_plan)
     };
     if let Some(observation) = report.get_mut("hostObservation") {
         observation["nativeRequestId"] = json!(binding.request_id);
@@ -340,7 +374,7 @@ fn native_task_report(root: &Path, select_plan: impl FnOnce(&Path) -> Option<Pla
 
 fn report_for_plan_inner(root: &Path, plan: &Plan, source_before: Option<String>) -> Value {
     let snapshot_sources = source_before.is_some();
-    let before = manifest_sha256(root, plan);
+    let before = manifest_sha256(root, plan, snapshot_sources);
     if snapshot_sources && before.is_none() {
         return json!({"checked": false, "reason": "council_task_stale: native check manifest is unavailable before execution."});
     }
@@ -354,7 +388,7 @@ fn report_for_plan_inner(root: &Path, plan: &Plan, source_before: Option<String>
     }
     match run(root, plan) {
         Ok(mut report) => {
-            if let (Some(a), Some(b)) = (before, manifest_sha256(root, plan)) {
+            if let (Some(a), Some(b)) = (before, manifest_sha256(root, plan, snapshot_sources)) {
                 if a == b {
                     // A missing, oversized, linked or concurrently mutated source
                     // snapshot is explicitly NOT a verified native task receipt.
@@ -464,6 +498,113 @@ mod tests {
     fn fake(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Unblock a regressed blocking manifest read without sleeping in the
+    // assertion or hanging the test suite. Opening a FIFO writer succeeds
+    // only when a reader has actually attempted to open that same FIFO.
+    fn observe_manifest_fifo_read(path: &Path, operation: impl FnOnce() -> Value) -> (Value, bool) {
+        use std::{io::Write, os::unix::fs::{FileTypeExt, OpenOptionsExt}, sync::mpsc};
+        std::thread::scope(|scope| {
+            let (done, stop) = mpsc::channel::<()>();
+            let reader = scope.spawn(move || loop {
+                if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) { return false; }
+                if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
+                    match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
+                        Ok(mut writer) => {
+                            let _ = writer.write_all(br#"{"scripts":{"test":"exit 0"}}"#);
+                            return true;
+                        }
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                        Err(error) => panic!("unexpected FIFO probe error: {error}"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            });
+            let report = operation();
+            drop(done);
+            (report, reader.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn native_task_check_does_not_read_a_fifo_substituted_after_plan_selection() {
+        let temp = Scratch::new("native-prelaunch-manifest-fifo");
+        let root = temp.path();
+        let manifest = root.join("package.json");
+        fs::write(&manifest, r#"{"scripts":{"test":"exit 0"}}"#).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        let marker = root.join("target/launched");
+        let runner = root.join("runner.sh");
+        fake(&runner, "printf launched > target/launched\nexit 0");
+        let plan = Plan { name: "npm test".into(), program: runner.to_string_lossy().into_owned(), args: vec![] };
+        let (report, read_fifo) = observe_manifest_fifo_read(&manifest, || native_task_report(root, |_| {
+            fs::remove_file(&manifest).unwrap();
+            assert!(Command::new("mkfifo").arg(&manifest).status().unwrap().success());
+            Some(plan.clone())
+        }));
+        assert!(!marker.exists(), "an invalid manifest must not launch a check");
+        assert_eq!(report["checked"], false, "{report}");
+        assert!(report.get("hostObservation").is_none());
+        assert!(!read_fifo, "native prelaunch verification must not open a FIFO for reading");
+    }
+
+    #[test]
+    fn native_task_check_does_not_read_a_fifo_substituted_by_the_completed_check() {
+        let temp = Scratch::new("native-postlaunch-manifest-fifo");
+        let root = temp.path();
+        let manifest = root.join("package.json");
+        fs::write(&manifest, r#"{"scripts":{"test":"exit 0"}}"#).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        let marker = root.join("target/launched");
+        let runner = root.join("runner.sh");
+        fake(&runner, "set -e\nprintf launched > target/launched\nrm package.json\nmkfifo package.json");
+        let plan = Plan { name: "npm test".into(), program: runner.to_string_lossy().into_owned(), args: vec![] };
+        let (report, read_fifo) = observe_manifest_fifo_read(&manifest, || native_task_report(root, |_| Some(plan.clone())));
+        assert!(marker.exists(), "the declared check must actually execute");
+        assert_eq!(report["checked"], true, "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(report.get("hostObservation").is_none());
+        assert!(!read_fifo, "native postlaunch verification must not open a FIFO for reading");
+    }
+
+    #[test]
+    fn native_and_ordinary_regular_manifests_still_observe_real_checks() {
+        let temp = Scratch::new("native-regular-manifest-control");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"exit 0"}}"#).unwrap();
+        let runner = root.join("runner.sh");
+        fake(&runner, "exit 0");
+        let plan = Plan { name: "npm test".into(), program: runner.to_string_lossy().into_owned(), args: vec![] };
+        let native = native_task_report(root, |_| Some(plan.clone()));
+        let ordinary = report_for_plan(root, &plan);
+        assert_eq!(native["hostObservation"]["scope"], "bounded_source_snapshot_not_full_artifact_verification");
+        assert_eq!(ordinary["hostObservation"]["scope"], "manifest_only_not_artifact_verification");
+        assert_eq!(native["hostObservation"]["passed"], true);
+        assert_eq!(ordinary["hostObservation"]["passed"], true);
+        assert_eq!(native["hostObservation"]["manifestSha256"], ordinary["hostObservation"]["manifestSha256"]);
+        let identity = current_native_check_identity(root).unwrap();
+        assert_eq!(identity.name, "npm test");
+        validate_native_check_observation(root, &identity.name, &identity.manifest_sha256, &identity.source_snapshot_sha256).unwrap();
+    }
+
+    #[test]
+    fn native_manifest_reads_reject_links_and_oversized_files() {
+        let temp = Scratch::new("native-manifest-scope");
+        let root = temp.path();
+        let manifest = root.join("package.json");
+        let regular = root.join("regular.json");
+        let bytes = br#"{"scripts":{"test":"exit 0"}}"#;
+        fs::write(&regular, bytes).unwrap();
+        std::os::unix::fs::symlink(&regular, &manifest).unwrap();
+        assert!(native_plan(root).is_none());
+        assert!(plan(root).is_some(), "ordinary manifest selection stays compatible");
+        fs::remove_file(&manifest).unwrap();
+        fs::File::create(&manifest).unwrap().set_len(MAX_SOURCE_BYTES + 1).unwrap();
+        assert!(native_manifest_bytes(&manifest).is_none());
+        fs::write(&manifest, bytes).unwrap();
+        assert_eq!(native_manifest_bytes(&manifest).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(native_plan(root).unwrap().name, "npm test");
     }
 
     #[test]

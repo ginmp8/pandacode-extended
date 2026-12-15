@@ -795,6 +795,18 @@ pub(crate) fn run_process(
     run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, None)
 }
 
+/// Run an OS helper with its own minimal environment, never the parent AppImage environment.
+pub(crate) fn run_system_helper(
+    mut command: Command,
+    tool: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    crate::child_env::system_helper_env(&mut command);
+    run_bounded_keeping(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, None)
+        .map_err(String::from)
+}
+
 /// `run_process_graceful_until` that is only stopped by its timeout (tests).
 #[cfg(all(test, unix))]
 pub(crate) fn run_process_graceful(
@@ -841,13 +853,14 @@ pub(crate) fn run_process_with_input(
 /// and while the child runs. A guard failure stops and reaps the process group;
 /// the error keeps what the process printed before it was stopped.
 pub(crate) fn run_process_with_input_until(
-    command: Command,
+    mut command: Command,
     tool: &str,
     limit: usize,
     deadline: Instant,
     input: Option<&[u8]>,
     running: &dyn Fn() -> Result<(), String>,
 ) -> Result<GitOutput, Stopped> {
+    crate::child_env::sanitize(&mut command);
     run_bounded_keeping(command, tool, limit, limit, ProcessDeadline::Guarded { deadline, running }, input, None)
 }
 
@@ -858,7 +871,7 @@ enum ProcessDeadline<'a> {
 }
 
 fn run_bounded(
-    command: Command,
+    mut command: Command,
     tool: &str,
     limit: usize,
     stderr_limit: usize,
@@ -866,12 +879,14 @@ fn run_bounded(
     input: Option<&[u8]>,
     graceful: Option<Graceful>,
 ) -> Result<GitOutput, String> {
+    crate::child_env::sanitize(&mut command);
     run_bounded_keeping(command, tool, limit, stderr_limit, budget, input, graceful).map_err(String::from)
 }
 
 /// How long a stopped process's streams get to deliver what it printed.
 const STOPPED_DRAIN: Duration = Duration::from_secs(1);
 
+// All callers must prepare the command environment before entering the bounded runner.
 fn run_bounded_keeping(
     mut command: Command,
     tool: &str,
@@ -881,7 +896,6 @@ fn run_bounded_keeping(
     input: Option<&[u8]>,
     graceful: Option<Graceful>,
 ) -> Result<GitOutput, Stopped> {
-    crate::child_env::sanitize(&mut command);
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]

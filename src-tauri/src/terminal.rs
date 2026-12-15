@@ -1086,10 +1086,8 @@ fn activity_from_processes(
 fn process_snapshot() -> Result<Vec<TerminalProcess>, String> {
     let mut command = std::process::Command::new("/bin/ps");
     // `comm` supplies executable names only: arguments may contain credentials.
-    command
-        .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
-        .env("LC_ALL", "C");
-    let output = crate::workspace::run_process(
+    command.args(["-A", "-o", "pid=,ppid=,stat=,comm="]);
+    let output = crate::workspace::run_system_helper(
         command,
         "Terminal activity",
         2 * 1024 * 1024,
@@ -1145,7 +1143,7 @@ fn process_snapshot() -> Result<Vec<TerminalProcess>, String> {
         std::process::Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name)"]);
-    let output = crate::workspace::run_process(
+    let output = crate::workspace::run_system_helper(
         command,
         "Terminal activity",
         2 * 1024 * 1024,

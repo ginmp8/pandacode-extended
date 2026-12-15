@@ -40,6 +40,29 @@ fn source_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+// Revalidate the opened file after the path metadata check. On Unix, a final
+// symlink or FIFO substituted between inspection and open must not be followed
+// or block the host. This is not an immutable workspace or an ancestor fence.
+fn read_source_snapshot_file(path: &Path, original_size: u64, mode: u32) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() != original_size
+        || source_mode(&opened) != mode { return None; }
+    let mut data = Vec::new();
+    (&file).take(original_size.checked_add(1)?).read_to_end(&mut data).ok()?;
+    let after = file.metadata().ok()?;
+    if data.len() as u64 != original_size || after.len() != original_size
+        || source_mode(&after) != mode { return None; }
+    Some(data)
+}
+
 struct SourceEntry {
     path: PathBuf,
     size: Option<u64>, // None is a directory, including an empty directory.
@@ -128,15 +151,7 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
         };
         // A file that grows after collection must not defeat the byte budget.
         if !metadata.is_file() || metadata.len() != original_size { return None; }
-        let file = std::fs::File::open(&entry.path).ok()?;
-        let opened = file.metadata().ok()?;
-        if !opened.is_file() || opened.len() != original_size
-            || source_mode(&opened) != entry.mode { return None; }
-        let mut data = Vec::new();
-        (&file).take(original_size.checked_add(1)?).read_to_end(&mut data).ok()?;
-        let after = file.metadata().ok()?;
-        if data.len() as u64 != original_size || after.len() != original_size
-            || source_mode(&after) != entry.mode { return None; }
+        let data = read_source_snapshot_file(&entry.path, original_size, entry.mode)?;
         sha.update(b"F");
         sha.update(original_size.to_le_bytes());
         sha.update(&data);
@@ -475,7 +490,7 @@ fn tail(text: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, os::unix::fs::{PermissionsExt, OpenOptionsExt}, path::PathBuf, sync::mpsc};
 
     struct Scratch(PathBuf);
     impl Scratch {
@@ -525,6 +540,63 @@ mod tests {
             drop(done);
             (report, reader.join().unwrap())
         })
+    }
+
+    #[test]
+    fn source_snapshot_read_rejects_final_symlink_replacement() {
+        let temp = Scratch::new("native-snapshot-replaced-symlink");
+        let source = temp.path().join("source.txt");
+        let target = temp.path().join("other.txt");
+        fs::write(&source, b"original").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        fs::rename(&source, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        assert!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).is_none(),
+            "a replaced final symlink must not attest its target's bytes");
+    }
+    #[test]
+    fn source_snapshot_read_does_not_block_on_final_fifo_replacement() {
+        let temp = Scratch::new("native-snapshot-replaced-fifo");
+        let source = temp.path().join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        fs::remove_file(&source).unwrap();
+        assert!(Command::new("mkfifo").arg(&source).status().unwrap().success());
+        let (result, rescued) = std::thread::scope(|scope| {
+            let (done, stop) = mpsc::channel::<()>();
+            let source_path = &source;
+            let rescue = scope.spawn(move || {
+                if !matches!(stop.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    return false;
+                }
+                loop {
+                    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) { return false; }
+                    match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(source_path) {
+                        Ok(_writer) => return true,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {},
+                        Err(error) => panic!("unexpected FIFO rescue error: {error}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let result = read_source_snapshot_file(&source, before.len(), source_mode(&before));
+            drop(done);
+            (result, rescue.join().unwrap())
+        });
+        assert!(result.is_none());
+        assert!(!rescued, "native source verification must not wait for a FIFO writer");
+    }
+    #[test]
+    fn source_snapshot_read_preserves_regular_bytes_and_mode_guard() {
+        let temp = Scratch::new("native-snapshot-regular-control");
+        let source = temp.path().join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        assert_eq!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).is_none());
     }
 
     #[test]

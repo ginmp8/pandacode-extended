@@ -11,6 +11,16 @@ name = "pandacode_lib"
 # Desktop only links the rlib; add "staticlib", "cdylib" back for mobile targets.
 crate-type = ["rlib"]
 
+[features]
+default = []
+# Windows packaging stages this binary as externalBin, so keep Cargo's app-bin discovery from also bundling it.
+mcp-adapter = []
+
+[[bin]]
+name = "pandacode-mcp"
+path = "src/bin/pandacode-mcp.rs"
+required-features = ["mcp-adapter"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

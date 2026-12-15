@@ -22,10 +22,12 @@ test('Cargo selects the desktop main while Windows bundles one MCP adapter', () 
   const app = metadata.packages.find(pkg => pkg.name === 'pandacode');
   assert.ok(app, 'Cargo metadata includes the desktop package');
   assert.equal(app.default_run, 'pandacode');
-  assert.deepEqual(
-    app.targets.filter(target => target.kind.includes('bin')).map(target => target.name).sort(),
-    ['pandacode', 'pandacode-mcp'],
-  );
+  assert.deepEqual(app.features.default, [], 'the adapter feature is opt-in');
+  const bins = app.targets.filter(target => target.kind.includes('bin'));
+  assert.deepEqual(bins.map(target => target.name).sort(), ['pandacode', 'pandacode-mcp']);
+  const adapter = bins.find(target => target.name === 'pandacode-mcp');
+  assert.deepEqual(adapter['required-features'], ['mcp-adapter']);
+  assert.deepEqual(bins.find(target => target.name === 'pandacode')['required-features'] ?? [], []);
 
   for (const [target, arch, triple] of [
     ['windows-x86_64', 'x64', 'x86_64-pc-windows-msvc'],
@@ -34,6 +36,9 @@ test('Cargo selects the desktop main while Windows bundles one MCP adapter', () 
     const externalBin = config(buildPlan(target, {}, 'win32', arch)).bundle.externalBin;
     assert.equal(externalBin.length, 1, `${target} bundles exactly one adapter`);
     assert.deepEqual(externalBin, [`target/${triple}/release/pandacode-mcp`]);
+    const tauriArgs = buildPlan(target, {}, 'win32', arch).args;
+    assert.equal(tauriArgs.includes('--features'), false, 'Tauri desktop builds do not enable the adapter');
+    assert.equal(tauriArgs.some(value => value.includes('mcp-adapter')), false);
   }
 });
 
@@ -117,6 +122,7 @@ test('Windows builds the frontend, then the locked adapter, then the installer',
     } else {
       assert.equal(command, 'cargo');
       assert.ok(args.includes('--locked'));
+      assert.deepEqual(args.slice(args.indexOf('--features'), args.indexOf('--features') + 2), ['--features', 'mcp-adapter']);
       assert.deepEqual(args.slice(-4), ['--target', triple, '--bin', 'pandacode-mcp']);
       assert.match(args[args.indexOf('--manifest-path') + 1], /src-tauri[/\\]Cargo\.toml$/);
       await mkdir(target, { recursive: true });

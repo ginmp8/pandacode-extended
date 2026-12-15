@@ -88,7 +88,7 @@ export async function buildWindowsWithMcp(config, env, bundle, execute = run) {
   // The adapter links the desktop library, whose release context embeds dist.
   // Run the existing type-check and frontend build before compiling the adapter.
   await execute('npm', ['run', 'build'], { env, shell: true });
-  await execute('cargo', ['build', '--locked', '--release', '--manifest-path', resolve(root, 'src-tauri/Cargo.toml'), '--target', config.triple, '--bin', 'pandacode-mcp'], { env });
+  await execute('cargo', ['build', '--locked', '--release', '--features', 'mcp-adapter', '--manifest-path', resolve(root, 'src-tauri/Cargo.toml'), '--target', config.triple, '--bin', 'pandacode-mcp'], { env });
   const targetDir = resolve(env.CARGO_TARGET_DIR, config.triple, 'release');
   return withStagedMcpSidecar(
     resolve(targetDir, 'pandacode-mcp.exe'),

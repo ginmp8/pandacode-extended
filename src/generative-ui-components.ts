@@ -197,13 +197,69 @@ export function parseSpec(source: string): View {
 }
 
 /** CSS for a custom view: nothing that loads a resource (remote or local) or escapes the style element. */
+const isCssIdentChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 95 || code >= 128;
+
+const CSS_STRING_ESCAPE = /(?:[0-9a-f]{1,6}(?:\r\n|[ \t\r\n\f])?|\r\n|[\s\S])/iy;
+
+/** A CSS string stops before a raw newline. An escape consumes its delimiter or line continuation. */
+function cssStringEnd(css: string, start: number): number {
+  const quote = css[start];
+  let i = start + 1;
+  while (i < css.length && !/[\n\r\f]/.test(css[i])) {
+    const ch = css[i++];
+    if (ch === quote) break;
+    if (ch === '\\') {
+      CSS_STRING_ESCAPE.lastIndex = i;
+      if (CSS_STRING_ESCAPE.test(css)) i = CSS_STRING_ESCAPE.lastIndex;
+    }
+  }
+  return i;
+}
+
+/** Neutralizes literal :host / :host(...) / :host-context(...) selectors; escaped identifiers still require the upstream CSS tokenizer. */
+export function stripHostSelectors(css: string): string {
+  let out = '';
+  for (let i = 0; i < css.length;) {
+    const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const end = cssStringEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === ':') {
+      const tail = css.slice(i + 1, i + 13).toLowerCase();
+      const kw = tail.startsWith('host-context') ? 'host-context' : tail.startsWith('host') ? 'host' : '';
+      if (kw && !isCssIdentChar(css.charCodeAt(i + 1 + kw.length))) {
+        i += 1 + kw.length;
+        if (css[i] === '(') {
+          let depth = 1;
+          i++;
+          while (i < css.length && depth > 0) {
+            const c = css[i++];
+            if (c === '"' || c === "'") i = cssStringEnd(css, i - 1);
+            else if (c === '(') depth++;
+            else if (c === ')') depth--;
+          }
+        }
+        out += ':not(*)';
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 export function scrubCss(css: string): string {
-  return css.slice(0, LIMITS.css)
+  return stripHostSelectors(css.slice(0, LIMITS.css)
     .replace(/<\/?style/gi, '')
     .replace(/@import[^;]*;?/gi, '')
     .replace(/@font-face\s*\{[^}]*\}/gi, '')
     .replace(/url\(\s*(['"]?)(?!data:image\/(?:png|jpe?g|gif|webp);)[^)]*\)/gi, 'none')
-    .replace(/image-set\([^)]*\)|expression\([^)]*\)|-moz-binding[^;]*/gi, 'none');
+    .replace(/image-set\([^)]*\)|expression\([^)]*\)|-moz-binding[^;]*/gi, 'none'));
 }
 
 /** A form's prompt: `{name}` placeholders filled from the values, or one line per field. */

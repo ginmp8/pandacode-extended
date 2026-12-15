@@ -79,3 +79,16 @@ test('custom interpolation uses only own state properties', () => {
   assert.equal(interpolate('{constructor} {empty}', { constructor: 'explicit', empty: '' }), 'explicit ');
   assert.equal(interpolate('{picked} {missing}', Object.assign(Object.create(null), { picked: 'calm' })), 'calm {missing}');
 });
+
+test('custom CSS neutralizes literal host selectors and preserves ordinary CSS', () => {
+  assert.equal(scrubCss(':host { color: red } :HOST(.x) { color: blue } :host-context(.theme) .x { color: green }'), ':not(*) { color: red } :not(*) { color: blue } :not(*) .x { color: green }');
+  assert.equal(scrubCss('.host { color: red } [title=":host"] { color: blue } .x::before { content: ":host" }'), '.host { color: red } [title=":host"] { color: blue } .x::before { content: ":host" }');
+  assert.equal(scrubCss(':host(:is(.a,.b)) { color: red }'), ':not(*) { color: red }');
+});
+test('an unterminated string does not hide a later literal host selector', () => {
+  assert.equal(scrubCss(".x { content: 'bad\n } :host { color: red }"), ".x { content: 'bad\n } :not(*) { color: red }");
+});
+test('existing resource restrictions stay intact', () => {
+  assert.equal(scrubCss('.x{background:url(/local.png)}'), '.x{background:none}');
+  assert.equal(scrubCss('.x{background:url(data:image/png;base64,AAAA)}'), '.x{background:url(data:image/png;base64,AAAA)}');
+});

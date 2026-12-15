@@ -1,4 +1,5 @@
 import { revealSetting } from './settings-reveal';
+import { readLatest } from './queued-backstop';
 import { copyToClipboard } from './clipboard.ts';
 import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning } from './launch-restore';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
@@ -242,6 +243,15 @@ let inspectorChosen = true;
 type ThreadPanel = { workspace: string; open: boolean; tab: typeof state.inspectorTab; folders: string[]; file: string; kind: typeof state.selectedKind; staged: boolean; context?: FileLinkContext; browserUrl: string };
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
+const teamReads = new Map<string, symbol>();
+/** A missed queued-worker snapshot must not roll back a newer Council or team event. */
+function rereadTeam(sessionId: string): void {
+  if (deletedSessions.has(sessionId) || !teams.get(sessionId)) return;
+  const command = state.sessions.find(task => task.id === sessionId)?.remoteDevice ? 'remote_team' : 'architect_get';
+  void readLatest(teamReads, sessionId, () => teams.get(sessionId), () => call<TeamSnapshot | null>(command, { sessionId }), team => {
+    if (team?.sessionId === sessionId && !deletedSessions.has(sessionId)) onArchitect(team);
+  });
+}
 const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
@@ -259,7 +269,7 @@ void call<import('./jev').JevConfiguration>('jev_configuration').then(config => 
 window.addEventListener('pandacode:jev-settings', event => setJevAvailability(Boolean((event as CustomEvent<import('./jev').JevConfiguration>).detail.decisionsEnabled)));
 async function ensureArchitectView(): Promise<ArchitectView> {
   return architectLoading ??= import('./architect').then(({ ArchitectView }) => {
-    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(state.sessions.find(task => task.id === sessionId)?.remoteDevice), leadMode: sessionId => state.sessions.find(task => task.id === sessionId)?.mode ?? null });
+    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(state.sessions.find(task => task.id === sessionId)?.remoteDevice), leadMode: sessionId => state.sessions.find(task => task.id === sessionId)?.mode ?? null, refetchTeam: rereadTeam });
     architectView.setAssistEnabled(jevDecisionsEnabled);
     $('#subagents-host').before(architectView.host);
     architectView.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);

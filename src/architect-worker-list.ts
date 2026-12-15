@@ -1,5 +1,6 @@
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
+import { QueuedBackstop } from './queued-backstop';
 import { teamActive, type TeamSnapshot, type TeamWorker } from './architect-types';
 import { workerQueueReason } from './worker-scheduling';
 import { formatScore, seatVerdict } from './council';
@@ -13,6 +14,8 @@ import { formatScore, seatVerdict } from './council';
 
 /** What the list asks of the panel that owns it. */
 export interface WorkerListHost {
+  /** A rendered queued row went stale with no further snapshot events: refetch the team snapshot once. */
+  refetchTeam?: () => void;
   /** A worker waits on the user: a question or an approval. Current hosts auto-answer worker questions and auto-grant
    *  (or clear) their approvals; an older or unusual host can still forward one. */
   needsInput(sessionId: string): boolean;
@@ -224,6 +227,8 @@ export class WorkerList {
   /** Workers whose assignment and summary the reader unfolded in the list. */
   private expanded = new Set<string>();
   private elapsedTimer = 0;
+  private backstop = new QueuedBackstop();
+  private backstopTimer = 0;
   /** Each settled worker's finish time, as first seen. */
   private settled = new Map<string, number>();
   /** A new order waits while the reader is on the list. */
@@ -259,7 +264,7 @@ export class WorkerList {
     this.list.addEventListener('pointerleave', () => this.releaseList());
     this.list.addEventListener('focusout', event => { if (!this.list.contains(event.relatedTarget as Node | null)) queueMicrotask(() => this.releaseList()); });
   }
-  dispose(): void { this.tallyResize.disconnect(); clearInterval(this.elapsedTimer); this.elapsedTimer = 0; this.rows.clear(); }
+  dispose(): void { this.tallyResize.disconnect(); clearInterval(this.elapsedTimer); this.elapsedTimer = 0; clearTimeout(this.backstopTimer); this.backstopTimer = 0; this.rows.clear(); }
   /** Counts the team and, only when what needs the user changes (needs you, failed), says so in the panel's live
    *  region, which stays outside anything that hides (a transcript can be open). Opening the panel says nothing. */
   announce(team: TeamSnapshot): ReturnType<typeof teamTally> {
@@ -279,6 +284,9 @@ export class WorkerList {
   /** `elsewhere`: some of the team's workers are shown outside the list (Council reviewers), so an empty list says nothing. */
   paint(team: TeamSnapshot, unfreeze = false, elsewhere = false): void {
     this.team = team; this.elsewhere = elsewhere;
+    // Disarm on empty snapshots too, before paint's early return.
+    this.backstop.noteSnapshot(team.workers);
+    this.armBackstop();
     const list = this.list, tallyHost = this.tallyHost;
     tallyHost.hidden = !team.workers.length;
     if (!team.workers.length) { this.hiddenCounts = ''; this.showHidden = false; this.syncHidden(); }
@@ -322,6 +330,18 @@ export class WorkerList {
     else if (!running && this.elapsedTimer) { clearInterval(this.elapsedTimer); this.elapsedTimer = 0; }
     const scroll = this.panel.querySelector<HTMLElement>('.architect-panel-scroll')!;
     scroll.classList.toggle('is-overflowing', scroll.scrollHeight > scroll.clientHeight + 1);
+  }
+  /** One refetch when a rendered queued row goes stale with no further events; each paint re-arms it. */
+  private armBackstop(): void {
+    if (this.backstopTimer) { clearTimeout(this.backstopTimer); this.backstopTimer = 0; }
+    const team = this.team; if (!team) return;
+    const wait = this.backstop.msUntilDue(team.workers);
+    if (wait === null) return;
+    this.backstopTimer = window.setTimeout(() => {
+      this.backstopTimer = 0;
+      const current = this.team;
+      if (current && this.backstop.due(current.workers)) this.host.refetchTeam?.();
+    }, wait);
   }
   /** Where a row arriving while the order is held goes: a sub-worker after its parent's group, others at the end. */
   private heldSlot(list: HTMLElement, worker: TeamWorker): Element | null {

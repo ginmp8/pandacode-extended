@@ -74,3 +74,7 @@ export function whereLabel(comment: DesignComment): string {
  *  comments stay in the list (unless hidden there) but leave the preview. */
 export const pinnedComments = <T extends Pick<DesignComment, 'status'>>(thread: readonly T[]): T[] =>
   thread.filter(c => c.status === 'open');
+
+/** A pin's and row's accessible name, e.g. "Comment 2: Make the button bigger" or "Comment 3, resolved: …". */
+export const commentLabel = (comment: { number: number; text: string; status?: DesignComment['status'] }) =>
+  `Comment ${comment.number}${comment.status === 'resolved' ? ', resolved' : ''}: ${comment.text}`;

@@ -10,9 +10,10 @@ import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
-import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, type } from '../ui/ds/index.ts';
+import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, type } from '../ui/ds/index.ts';
 import { artboardTitle, pinPoint, pinnedComments, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
 import { pinLook, type PinKind } from '../ui/design/pins.ts';
+import { CommentRow } from '../ui/design/CommentRow.tsx';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
 import { HeaderActions } from '../ui/HeaderActions.tsx';
 import { PUSHED_HEADER, PushedScroll, usePushedScroll } from '../ui/PushedScroll.tsx';
@@ -190,9 +191,10 @@ export default function DesignScreen() {
     thread.length ? (
       <CardTitled title="Comments" footer={comments.value.truncated ? <Text style={[type.footnote, { color: colors.muted }]}>Showing the newest comments.</Text> : undefined}>
         {thread.map(c => (
-          <Row key={c.id} title={`${c.number}. ${c.text}`} subtitle={[whereLabel(c), c.note].filter(Boolean).join(' · ')} onPress={() => setSelected(c.id === selected ? null : c.id)}
-            accessibilityState={{ selected: c.id === selected }}
-            trailing={canResolve ? <Button label={c.status === 'open' ? 'Resolve' : 'Reopen'} size="small" variant="raised" loading={busy === c.id} onPress={() => void toggle(c)} /> : undefined} />
+          <CommentRow key={c.id} comment={c} subtitle={[whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
+            pinned={c.status === 'open' && !!(size && pinPoint(c.bbox, size, drawnWidth))}
+            onPress={() => setSelected(c.id === selected ? null : c.id)}
+            status={canResolve ? { loading: busy === c.id, disabled: busy !== null, onPress: () => void toggle(c) } : undefined} />
         ))}
       </CardTitled>
     ) : <Text style={[type.footnote, styles.hint, { color: colors.muted }]}>{preview.value && canComment ? 'No comments yet. Tap the preview to add one.' : 'No comments yet.'}</Text>

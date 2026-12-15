@@ -50,7 +50,9 @@ export function handleMcpTokenSaverRequest(host: Host, operation: string, id: st
   if (operation === 'token_saver.context') {
     // Fresh workers and restarted harness contexts must receive the full block,
     // even when the coordinator already consumed its reminder.
-    return `\n\n${host.guidance(activePacks, saver.level, available)}`;
+    const guidance = host.guidance(activePacks, saver.level, available);
+    const level = activePacks.includes('caveman') ? saver.level : 'off';
+    return `\n\n${guidance}\nPandaCode Caveman level: ${level}`;
   }
   return { packs: saver.packs, level: saver.level, activePacks, rtkAvailable: available.rtk };
 }

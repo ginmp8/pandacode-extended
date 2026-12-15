@@ -113,6 +113,14 @@ pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<
     } else {
         task_id.to_owned()
     };
+    let run_id = args.get("run_id").map(|v| v.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or("invalid_arguments: invalid run ID.")).transpose()?;
+    if let Some(run) = run_id {
+        let owned: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs
+            WHERE task_id=?1 AND session_id=?2 AND worker_id IS ?3 AND run_id=?4)",
+            params![task_id,session_id,worker_id,run], |row| row.get(0)).map_err(|e|e.to_string())?;
+        if !owned { return Err("task_not_owned: run does not belong to this result stream.".into()); }
+    }
     let (after, within) = parse_cursor(args.get("cursor").and_then(Value::as_str))?;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64);
     if !(1..=MAX_PAGE as u64).contains(&limit) {
@@ -123,9 +131,10 @@ pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<
     let mut statement = db.prepare(
         "SELECT id,CASE WHEN length(CAST(content AS BLOB))<=?3 THEN content ELSE NULL END,created_at
          FROM messages WHERE session_id=?1 AND role='assistant'
+         AND (?6 IS NULL OR id IN (SELECT message_id FROM local_mcp_run_results WHERE run_id=?6))
          AND (id>?2 OR (?5 AND id=?2)) ORDER BY id LIMIT ?4"
     ).map_err(|error| error.to_string())?;
-    let rows = statement.query_map(params![session_id, after, MAX_MESSAGE_BYTES as i64, limit as i64 + 1, within.is_some()], |row| {
+    let rows = statement.query_map(params![session_id, after, MAX_MESSAGE_BYTES as i64, limit as i64 + 1, within.is_some(), run_id], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?))
     }).map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     if within.is_some() && rows.first().map(|row| row.0) != Some(after) {
@@ -160,8 +169,10 @@ pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<
             break;
         }
     }
-    Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,"hasMore":has_more,
-        "nextCursor":has_more.then(|| last.clone()),"afterCursor":last}))
+    let mut page = json!({"taskId":task_id,"workerId":worker_id,"items":items,"hasMore":has_more,
+        "nextCursor":has_more.then(|| last.clone()),"afterCursor":last});
+    if let Some(run) = run_id { page["runId"] = json!(run); }
+    Ok(page)
 }
 
 fn observed_string(value: &Value, key: &str, max: usize) -> Value {

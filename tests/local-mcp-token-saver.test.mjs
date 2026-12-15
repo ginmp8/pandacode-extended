@@ -31,7 +31,7 @@ test('each native launch receives complete effective guidance without consuming 
   bridge.handleMcpTokenSaverRequest(host, 'token_saver.set', 'task', { packs: ['caveman', 'rtk'], level: 'ultra' });
   const before = structuredClone(read('task'));
   for (let i = 0; i < 3; i++) {
-    assert.equal(bridge.handleMcpTokenSaverRequest(host, 'token_saver.context', 'task', null), '\n\ncaveman:ultra');
+    assert.equal(bridge.handleMcpTokenSaverRequest(host, 'token_saver.context', 'task', null), '\n\ncaveman:ultra\nPandaCode Caveman level: ultra');
   }
   assert.deepEqual(read('task'), before);
   assert.deepEqual(bridge.handleMcpTokenSaverRequest(host, 'token_saver.get', 'task', null).activePacks, ['caveman']);

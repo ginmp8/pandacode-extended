@@ -99,21 +99,25 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn prepare(store: &Store, config: &RunConfig, run_id: &str, turn_id: i64) -> Result<()> {
-    let root: Option<(String, Option<String>)> = store.db.query_row(
-        "SELECT t.session_id,w.worker_id FROM local_mcp_tasks t
+    let root: Option<(String, Option<String>, String)> = store.db.query_row(
+        "SELECT t.session_id,w.worker_id,root.mode FROM local_mcp_tasks t
          LEFT JOIN architect_workers w ON w.parent_session_id=t.session_id AND w.session_id=?1
          JOIN sessions root ON root.id=t.session_id JOIN sessions current ON current.id=?1
          WHERE (t.session_id=?1 OR w.session_id=?1) AND root.project_id=current.project_id",
-        [&config.session_id], |r| Ok((r.get(0)?,r.get(1)?))
+        [&config.session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).optional().map_err(|e|e.to_string())?;
-    let Some((task_id,worker_id)) = root else { return Ok(()); };
+    let Some((task_id,worker_id,requested_mode)) = root else { return Ok(()); };
     #[cfg(any(target_os = "windows", test))]
     let direct = super::turn_claim::saver_context_for(&config.session_id);
     #[cfg(not(any(target_os = "windows", test)))]
     let direct: Option<String> = None;
-    let expected = if direct.is_some() { direct } else {
-        crate::architect::load(store,&task_id)?.and_then(|team|team.mcp_saver_context)
-    };
+    let team = crate::architect::load(store, &task_id)?;
+    // Compare a known profile name without exposing user-defined text.
+    let team_name = team.as_ref().and_then(|t| t.config.name.as_deref()).map(sha256);
+    let expected = direct.or_else(|| team.as_ref().and_then(|t| t.mcp_saver_context.clone()));
+    let saver_level = expected.as_deref().and_then(|block| block.lines().last())
+        .and_then(|line| line.strip_prefix("PandaCode Caveman level: "))
+        .filter(|level| matches!(*level, "lite" | "full" | "ultra" | "off"));
     let present = expected.as_ref().is_some_and(|context| !context.is_empty() && config.prompt.contains(context.as_str()));
     let tx = store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     tx.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,worker_id,turn_id,
@@ -124,6 +128,8 @@ pub(crate) fn prepare(store: &Store, config: &RunConfig, run_id: &str, turn_id: 
     ).map_err(|e|e.to_string())?;
     tx.execute("INSERT INTO local_mcp_run_handoff(run_id,expected_saver_sha256) VALUES(?1,?2)",
         params![run_id,expected.as_deref().filter(|context|!context.is_empty()).map(sha256)]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO local_mcp_run_options(run_id,team_name,saver_level,requested_mode) VALUES(?1,?2,?3,?4)",
+        params![run_id,team_name,saver_level,requested_mode]).map_err(|e|e.to_string())?;
     progress(&tx,run_id,Some(&config.session_id),"prepared",false)?;
     tx.commit().map_err(|e|e.to_string())
 }
@@ -216,8 +222,9 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     let mut stmt = db.prepare("SELECT id,run_id,session_id,worker_id,turn_id,provider,model,reasoning_effort,mode,
         saver_context_bytes,saver_context_present,prepared_at,dispatched_at,native_session_at,native_turn_at,
         reported_model,reported_effort,reported_sandbox,reported_approval,finished_at,outcome,
-        handoff_provider,handoff_model,handoff_effort,handoff_mode,handoff_saver_present,handoff_recorded_at
+        handoff_provider,handoff_model,handoff_effort,handoff_mode,handoff_saver_present,handoff_recorded_at,team_name,saver_level,requested_mode
         FROM local_mcp_runs LEFT JOIN local_mcp_run_handoff USING(run_id)
+        LEFT JOIN local_mcp_run_options USING(run_id)
         WHERE task_id=?1 AND id>?2 AND (?4 IS NULL OR local_mcp_runs.run_id=?4)
         ORDER BY id LIMIT ?3").map_err(|e|e.to_string())?;
     let rows = stmt.query_map(params![task_id,after,limit as i64+1,run_id], |r| {
@@ -228,6 +235,14 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
             "saverGuidancePresent":r.get::<_,Option<bool>>(25)?,"recordedAt":handoff_at})} else {Value::Null};
         Ok((id,json!({"runId":r.get::<_,String>(1)?,"sessionId":r.get::<_,String>(2)?,
             "workerId":r.get::<_,Option<String>>(3)?,"turnId":r.get::<_,i64>(4)?.to_string(),
+            "requested":{"mode":r.get::<_,Option<String>>(29)?,"teamNameSha256":r.get::<_,Option<String>>(27)?,
+                "cavemanLevel":r.get::<_,Option<String>>(28)?},
+            "effective":{"reportedSandbox":r.get::<_,Option<String>>(17)?,
+                "reportedApprovalPolicy":r.get::<_,Option<String>>(18)?,
+                "workerId":r.get::<_,Option<String>>(3)?,
+                "cavemanLevelAtHandoff":if r.get::<_,Option<bool>>(25)? == Some(true) {
+                    r.get::<_,Option<String>>(28)?
+                } else { None }},
             "nativeLaunchConfiguration":{"provider":r.get::<_,String>(5)?,"model":r.get::<_,String>(6)?,
                 "reasoningEffort":r.get::<_,Option<String>>(7)?,"mode":r.get::<_,String>(8)?},
             "saverContextBytes":r.get::<_,i64>(9)?,"saverGuidancePresentAtPreparation":r.get::<_,bool>(10)?,
@@ -416,6 +431,94 @@ mod tests {
         let unknown = page(&store.db,&client,&json!({"task_id":task.id,"run_id":"unknown"})).unwrap();
         assert_eq!(unknown["items"],json!([]));
         assert!(page(&store.db,&client,&json!({"task_id":task.id,"run_id":"later","cursor":"1"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn accepted_turn_replays_and_returns_only_its_own_codex_output() {
+        use super::super::{protocol, receipt_store::{claim_in, ReceiptClaim}, task_observation,
+            turn_claim::{TurnClaim, MCP_TURN_CLAIM}};
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "fixture", 1).unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')", []).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [&client]).unwrap();
+        for cap in ["submitTurns", "fullAccess"] {
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,?2)", params![client,cap]).unwrap();
+        }
+        let task = store.create_session("p","codex","fixture-model","full").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)", params![task.id,client]).unwrap();
+        let mut first = None;
+        for (run, key, reply) in [
+            ("run-a", "first", "fixture reply A"),
+            ("run-b", "second", "fixture reply B"),
+        ] {
+            let submit = json!({"task_id":task.id,"prompt":"request","idempotency_key":key});
+            protocol::validate_arguments("submit_turn", &submit).unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            assert_eq!(claim_in(&tx,&client,"submit_turn",key,"hash").unwrap(), ReceiptClaim::New);
+            tx.commit().unwrap();
+            let guidance = "\n\nResponse style (PandaCode token saver): fixture\nPandaCode Caveman level: ultra";
+            let claim = TurnClaim { client_id:client.clone(), task_id:task.id.clone(), project_id:"p".into(),
+                receipt_key:key.into(),payload_hash:"hash".into(),previous_turn_id:super::super::turn_claim::latest_turn(db,&task.id).unwrap(),
+                saver_context:guidance.into(),attachment_images_supplied:0 };
+            let config = RunConfig {session_id:task.id.clone(),provider:"codex".into(),model:"fixture-model".into(),
+                reasoning_effort:None,mode:"full".into(),reviewer_boundary:false,reviewer_policy:None,
+                cwd:"fixture".into(),resume_id:None,prompt:format!("{}{guidance}",submit["prompt"].as_str().unwrap()),instructions:String::new(),
+                skill:None,goal:None,codex_settings:None,images:vec![]};
+            let turn = MCP_TURN_CLAIM
+                .scope(claim.clone(), async {
+                    let turn = store.begin_task_turn(&task.id, &config.prompt).unwrap();
+                    prepare(&store, &config, run, turn).unwrap();
+                    turn
+                })
+                .await;
+            let tx = db.unchecked_transaction().unwrap();
+            let ReceiptClaim::Replay(saved) = claim_in(&tx,&client,"submit_turn",key,"hash").unwrap() else { panic!() };
+            assert_eq!(saved["turnId"], turn.to_string());
+            assert_eq!(claim_in(&tx,&client,"submit_turn",key,"changed").unwrap(), ReceiptClaim::Conflict);
+            tx.commit().unwrap();
+            dispatched(&store,run,&config).unwrap();
+            let buffer = std::sync::Mutex::new(String::new());
+            for mut e in crate::providers::fixture_codex_turn(config, reply) {
+                event(&store,run,&e).unwrap();
+                if e.kind == "text" { buffer.lock().unwrap().push_str(&e.text); }
+                else { crate::save_run_activity(&store,&buffer,&mut e,None,run).unwrap(); }
+            }
+            crate::flush_run_assistant(&store,&task.id,&buffer,run).unwrap();
+            store.finish_task_turn(&task.id,true,false).unwrap();
+            finish(&store,run,true,false).unwrap();
+            let args = json!({"task_id":task.id,"run_id":run});
+            protocol::validate_arguments("get_task_results",&args).unwrap();
+            let status = &page(db,&client,&args).unwrap()["items"][0];
+            assert_eq!(status["turnId"], saved["turnId"]);
+            assert!(status["nativeTurnAt"].is_number());
+            assert_eq!(status["outcome"], "completed");
+            assert_eq!(status["effective"]["reportedSandbox"], "dangerFullAccess");
+            assert_eq!(status["effective"]["reportedApprovalPolicy"], "never");
+            assert_eq!(status["effective"]["cavemanLevelAtHandoff"], "ultra");
+            let results = task_observation::results(db,&client,&args).unwrap();
+            assert_eq!(results["items"].as_array().unwrap().len(), 1);
+            assert_eq!(results["items"][0]["content"], reply);
+            let id = results["items"][0]["messageId"].clone();
+            if let Some(previous) = first.replace(id.clone()) { assert_ne!(id,previous); }
+
+            // Match the current turn so only the consumed receipt blocks admission.
+            let replay = TurnClaim {
+                previous_turn_id: turn,
+                ..claim
+            };
+            let error = MCP_TURN_CLAIM
+                .scope(replay, async { store.begin_task_turn(&task.id, "request") })
+                .await
+                .unwrap_err();
+            assert!(error.starts_with("receipt_pending:"), "{error}");
+        }
+        let session = task_observation::results(db, &client, &json!({"task_id":task.id})).unwrap();
+        let items = session["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["content"], "fixture reply A");
+        assert_eq!(items[1]["content"], "fixture reply B");
+        assert_eq!(page(db,&client,&json!({"task_id":task.id})).unwrap()["items"].as_array().unwrap().len(),2);
     }
 
     #[test]

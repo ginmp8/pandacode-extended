@@ -1215,10 +1215,23 @@ fn bounded_tail(text: &mut String, limit: usize) {
     }
 }
 
+#[cfg(test)]
 fn flush_assistant(db: &Store, sid: &str, assistant: &Mutex<String>) -> Result<()> {
+    flush_run_assistant(db, sid, assistant, "")
+}
+
+fn flush_run_assistant(db: &Store, sid: &str, assistant: &Mutex<String>, run_id: &str) -> Result<()> {
     let mut text = assistant.lock().map_err(|error| error.to_string())?;
     if !text.is_empty() {
+        // Bind the exact inserted row before releasing the buffer. Never infer
+        // run ownership from timestamps, message order or the latest session.
+        let tx = db.db.unchecked_transaction().map_err(|e| e.to_string())?;
         db.message(sid, "assistant", &text)?;
+        tx.execute("INSERT INTO local_mcp_run_results(message_id,run_id)
+            SELECT last_insert_rowid(),run_id FROM local_mcp_runs
+            WHERE run_id=?1 AND session_id=?2 AND dispatched_at IS NOT NULL AND outcome IS NULL",
+            rusqlite::params![run_id,sid]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
         text.clear();
     }
     Ok(())
@@ -1256,11 +1269,22 @@ fn flush_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<providers::Coal
     }
 }
 
+#[cfg(test)]
 fn save_agent_activity(
     db: &Store,
     assistant: &Mutex<String>,
     activity: &mut AgentEvent,
     usage: Option<&ContextUsage>,
+) -> Result<()> {
+    save_run_activity(db, assistant, activity, usage, "")
+}
+
+fn save_run_activity(
+    db: &Store,
+    assistant: &Mutex<String>,
+    activity: &mut AgentEvent,
+    usage: Option<&ContextUsage>,
+    run_id: &str,
 ) -> Result<()> {
     match activity.kind.as_str() {
         "goal" => {
@@ -1300,7 +1324,7 @@ fn save_agent_activity(
             Ok(())
         }
         "goal_input" => {
-            flush_assistant(db, &activity.session_id, assistant)?;
+            flush_run_assistant(db, &activity.session_id, assistant, run_id)?;
             db.message(&activity.session_id, "user", &activity.text)
                 .map(|_| ())
         }
@@ -1314,12 +1338,12 @@ fn save_agent_activity(
         // Provider message boundaries separate commentary from subsequent
         // replies even when no tool call appears between them. Persist the
         // previous text before forwarding the boundary; the marker is not a row.
-        "message_start" | "turn_complete" => flush_assistant(db, &activity.session_id, assistant),
+        "message_start" | "turn_complete" => flush_run_assistant(db, &activity.session_id, assistant, run_id),
         // PandaCode's own line about the run, never the agent's reply: readers of a worker's
         // report and of a thread's last reply take `assistant` rows only.
         "note" => {
             bounded_tail(&mut activity.text, 8192);
-            let flushed = flush_assistant(db, &activity.session_id, assistant);
+            let flushed = flush_run_assistant(db, &activity.session_id, assistant, run_id);
             flushed.and(db.message(&activity.session_id, "system", &activity.text))
         }
         "tool" | "error" => {
@@ -1336,7 +1360,7 @@ fn save_agent_activity(
                 None => true,
             };
             let flushed = if activity.kind == "error" || starts_tool {
-                flush_assistant(db, &activity.session_id, assistant)
+                flush_run_assistant(db, &activity.session_id, assistant, run_id)
             } else {
                 Ok(())
             };
@@ -2542,7 +2566,7 @@ async fn launch_operation_admitted(
                         .lock()
                         .map_err(|error| error.to_string())
                         .and_then(|db| {
-                            save_agent_activity(&db, &assistant_sink, &mut e, usage.as_ref())
+                            save_run_activity(&db, &assistant_sink, &mut e, usage.as_ref(), &run_id)
                         })
                 };
                 if let Err(error) = saved {
@@ -2738,7 +2762,7 @@ async fn launch_operation_admitted(
         if let Err(error) = store
             .lock()
             .map_err(|e| e.to_string())
-            .and_then(|db| flush_assistant(&db, &session_id, &assistant))
+            .and_then(|db| flush_run_assistant(&db, &session_id, &assistant, &registered_run_id))
         {
             if let Ok(mut slot) = persistence_error.lock() {
                 *slot = Some(error);
@@ -2841,7 +2865,7 @@ async fn launch_operation_admitted(
                     *slot = Some(error);
                 }
             }
-            if let Err(error) = flush_assistant(&db, &session_id, &assistant) {
+            if let Err(error) = flush_run_assistant(&db, &session_id, &assistant, &registered_run_id) {
                 if let Ok(mut slot) = persistence_error.lock() {
                     *slot = Some(error);
                 }

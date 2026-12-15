@@ -161,7 +161,7 @@ pub struct Store {
 type Result<T> = std::result::Result<T, String>;
 /// The newest `PRAGMA user_version`. Every migration step below must run for any
 /// database older than this, so the guard reads this constant, never a literal.
-pub const SCHEMA_VERSION: i64 = 77;
+pub const SCHEMA_VERSION: i64 = 78;
 pub(crate) const COUNCIL_REVIEW_SNAPSHOT_DIRECTORY: &str = "council-review-snapshots";
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
@@ -1174,6 +1174,18 @@ impl Store {
             if version < 77 {
                 crate::local_mcp::run_observation::install_progress_schema(&migration)?;
                 migration.execute_batch("PRAGMA user_version=77;").map_err(|e|e.to_string())?;
+            }
+            if version < 78 {
+                migration.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_run_results(
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL REFERENCES local_mcp_runs(run_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS local_mcp_results_run ON local_mcp_run_results(run_id,message_id);
+                CREATE TABLE IF NOT EXISTS local_mcp_run_options(
+                    run_id TEXT PRIMARY KEY REFERENCES local_mcp_runs(run_id) ON DELETE CASCADE,
+                    team_name TEXT, saver_level TEXT, requested_mode TEXT NOT NULL
+                );
+                PRAGMA user_version=78;").map_err(|e|e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
         }

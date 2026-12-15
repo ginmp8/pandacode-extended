@@ -1295,6 +1295,29 @@ fn coordinator_plan_proposal(
     }))
 }
 
+/// Exact finished Worker evidence, shared by the read projection and the
+/// native acceptance transaction. This lookup does not authorize completion.
+fn current_worker_evidence(
+    db: &rusqlite::Connection, ticket: &Ticket, project_id: &str,
+) -> Result<Option<(String, String, i64)>> {
+    db.query_row(
+        "SELECT assignment.session_id,assignment.bot_id,assignment.attempt
+         FROM sa_assignments assignment
+         JOIN sessions original ON original.id=assignment.session_id
+         WHERE assignment.ticket_id=?1
+           AND assignment.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=assignment.id)
+           AND assignment.state='finished'
+           AND assignment.attempt=(
+               SELECT MAX(newest.attempt) FROM sa_assignments newest
+               WHERE newest.ticket_id=?1
+           )
+           AND original.project_id=?2 AND assignment.result=?3",
+        params![&ticket.id,project_id,
+            ticket.evidence.as_deref().unwrap_or_default()],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional().map_err(|e| e.to_string())
+}
+
 fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSnapshot> {
     if !(1..=200).contains(&limit) {
         return Err("Snapshot page size must be between 1 and 200.".into());
@@ -1322,10 +1345,13 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         }
     }).collect();
     let unresolved_external_effects = effects::unresolved_count(store, ticket_id)?;
-    let candidate_session = native_assignments.iter()
-        .find(|attempt| attempt.state == "finished"
-            && attempt.result == ticket.evidence)
-        .map(|attempt| attempt.session_id.as_str()).unwrap_or_default();
+    let candidate = if matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review")
+        && ticket.evidence.as_deref().is_some_and(|value| !value.is_empty())
+    {
+        current_worker_evidence(&tx, &ticket, &native_mandate.project_id)?
+    } else { None };
+    let candidate_session = candidate.as_ref()
+        .map(|(session, _, _)| session.as_str()).unwrap_or_default();
     let finalization_gate = if has_native_read_only_changes(store, ticket_id)? {
         "read_only_change_observed"
     } else if !matches!(ticket.state.as_str(), "waiting_approval" | "waiting_review") {
@@ -1337,6 +1363,8 @@ fn ticket_snapshot(store: &Store, ticket_id: &str, limit: i64) -> Result<TaskSna
         "council_required"
     } else if unresolved_external_effects > 0 {
         "effects_unresolved"
+    } else if candidate.is_none() || !assignment_thread_current(store, candidate_session, ticket_id)? {
+        "assignment_inconsistent"
     } else if !scoped_write::settlement_ready(store,ticket_id,candidate_session)? {
         "scoped_creation_unverified"
     } else {
@@ -6170,22 +6198,9 @@ fn accept_with_pause(
     // native session and project are still attributable. A bot move, session
     // deletion, or replacement of stored result text must not turn an old
     // model reply into a new, human-approved task completion.
-    let worker_evidence: Option<(String, String, i64)> = tx.query_row(
-        "SELECT assignment.session_id,assignment.bot_id,assignment.attempt
-         FROM sa_assignments assignment
-         JOIN sessions original ON original.id=assignment.session_id
-         WHERE assignment.ticket_id=?1
-           AND assignment.bot_id=(SELECT authority.worker_bot_id FROM sa_assignment_worker_authority authority WHERE authority.assignment_id=assignment.id)
-           AND assignment.state='finished'
-           AND assignment.attempt=(
-               SELECT MAX(newest.attempt) FROM sa_assignments newest
-               WHERE newest.ticket_id=?1
-           )
-           AND original.project_id=?2 AND assignment.result=?3",
-        params![ticket_id,mandate(store, ticket_id)?.project_id,
-            ticket.evidence.as_deref().unwrap_or_default()],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).optional().map_err(|e| e.to_string())?;
+    let worker_evidence = current_worker_evidence(
+        &tx, &ticket, &mandate(store, ticket_id)?.project_id,
+    )?;
     let Some((worker_evidence_session, evidence_bot, evidence_attempt)) = worker_evidence else {
         return Err("Original worker evidence session is missing or outside its mandate.".into());
     };
@@ -21481,6 +21496,39 @@ console.log("scoped file verified");
         let waiting = ticket_snapshot(&store, &task.id, 20).unwrap();
         assert_eq!(waiting.finalization_gate, "native_recheck_required");
         assert_eq!(waiting.unresolved_external_effects, 0);
+        let original_thread: String = store.db.query_row(
+            "SELECT external_id FROM bot_threads WHERE session_id=?1 AND channel_id=?2",
+            params![&sid, CHANNEL], |r| r.get(0),
+        ).unwrap();
+        for limit in [1, 20] {
+            assert_eq!(store.db.execute(
+                "UPDATE sa_assignments SET result='Other result' WHERE session_id=?1",
+                [&sid],
+            ).unwrap(), 1);
+            let inconsistent = ticket_snapshot(&store, &task.id, limit).unwrap();
+            assert_eq!(inconsistent.finalization_gate, "assignment_inconsistent");
+            assert!(accept(&store, &task.id, waiting.ticket.revision).is_err());
+            assert_eq!(get_ticket(&store, &task.id).unwrap().revision, waiting.ticket.revision);
+            assert_eq!(store.db.execute(
+                "UPDATE sa_assignments SET result='Recorded result' WHERE session_id=?1",
+                [&sid],
+            ).unwrap(), 1);
+            assert_eq!(store.db.execute(
+                "UPDATE bot_threads SET external_id='foreign-ticket' WHERE session_id=?1 AND channel_id=?2",
+                params![&sid, CHANNEL],
+            ).unwrap(), 1);
+            let detached = ticket_snapshot(&store, &task.id, limit).unwrap();
+            assert_eq!(detached.finalization_gate, "assignment_inconsistent");
+            assert!(accept(&store, &task.id, waiting.ticket.revision).is_err());
+            assert_eq!(get_ticket(&store, &task.id).unwrap().revision, waiting.ticket.revision);
+            assert_eq!(store.db.execute(
+                "UPDATE bot_threads SET external_id=?3 WHERE session_id=?1 AND channel_id=?2",
+                params![&sid, CHANNEL, &original_thread],
+            ).unwrap(), 1);
+            let restored = ticket_snapshot(&store, &task.id, limit).unwrap();
+            assert_eq!(restored.finalization_gate, "native_recheck_required");
+            assert_eq!(restored.ticket.revision, waiting.ticket.revision);
+        }
         let now = storage::now();
         store.db.execute(
             "INSERT INTO sa_effect_receipts

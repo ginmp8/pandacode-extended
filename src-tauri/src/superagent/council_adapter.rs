@@ -3136,6 +3136,18 @@ mod tests {
             let mut expected=before.clone();
             expected.state="blocked".into();
             assert_eq!(after,expected,"only request state may change; no invented native link");
+            if state == "starting" {
+                // A delayed continuation still holds the exact pre-crash snapshot.
+                // Check for a duplicate root before rollback could hide it.
+                let fence = superagent::effects::lock_dispatch(&path).unwrap();
+                let tx = reopened.db.unchecked_transaction().unwrap();
+                assert_eq!(
+                    stage_linked_native_root(&reopened, &tx, &before, &frozen, &fence).unwrap_err(),
+                    "Required Council starting identity changed before root linkage."
+                );
+                assert_eq!(count_sessions(&reopened), sessions_before);
+                assert_eq!(request_for_ticket(&reopened, &ticket.id).unwrap().unwrap(), after);
+            }
             assert!(!superagent::on_run_finished(&reopened,&session,true,"late worker result").unwrap());
             assert!(superagent::accept(&reopened,&ticket.id,recovered.revision).is_err());
             assert_eq!(count_sessions(&reopened),sessions_before);

@@ -435,6 +435,9 @@ impl Protocol {
                         self.muse.session_mcp = Some(json!({"mcpServers":servers}));
                     } else if self.mcp_server.is_some() && self.mcp_required {
                         return Err("This Muse Code version cannot attach PandaCode's agent tools. Update Muse Code and retry.".into());
+                    } else {
+                        self.mcp_server = None;
+                        self.mcp_tool_names.clear();
                     }
                 }
                 // The live catalog is read on this same host before the session
@@ -1438,6 +1441,38 @@ mod tests {
         let without = start(Some(bridge.clone()), Vec::new());
         assert_eq!(without["params"]["config"], json!({"mcpServers":mcp_servers(&bridge)}));
         assert!(start(None, Vec::new())["params"].get("config").is_none());
+    }
+
+    #[test]
+    fn optional_unattached_mcp_tools_do_not_hide_provider_activity() {
+        let mut p = Protocol::new(super::super::tests::config("muse"));
+        p.mcp_server = Some(json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:9/mcp","headers":[]}));
+        p.mcp_required = false;
+        p.mcp_tool_names.insert(crate::session_titles::TOOL.into());
+        let mut init = initialized();
+        init["result"]["grantedCapabilities"] = json!([]);
+        p.receive(init).unwrap();
+        assert!(p.mcp_server.is_none());
+        assert!(p.mcp_tool_names.is_empty());
+        let start = p.receive(model_list()).unwrap().write.remove(0);
+        assert_eq!(start["method"], "session/start");
+        assert!(start["params"].get("config").is_none());
+        p.receive(session_result()).unwrap();
+        p.receive(turn_result()).unwrap();
+        let item = json!({"itemId":"unattached","kind":"toolCall","turnId":TURN_ID,"revision":1,"status":"inProgress","tool":crate::session_titles::TOOL,"callId":"call_unattached","args":"{}"});
+        let step = p.receive(frame("item/started", json!({"item":item}))).unwrap();
+        assert!(step.events.iter().any(|event| event.tool.as_ref().is_some_and(|tool| tool.name == crate::session_titles::TOOL)),
+            "provider activity must stay visible when no host bridge was attached");
+    }
+
+    #[test]
+    fn required_mcp_still_refuses_missing_capability() {
+        let mut p = Protocol::new(super::super::tests::config("muse"));
+        p.mcp_server = Some(json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:9/mcp","headers":[]}));
+        p.mcp_required = true;
+        let mut init = initialized();
+        init["result"]["grantedCapabilities"] = json!([]);
+        assert!(matches!(p.receive(init), Err(error) if error.contains("cannot attach PandaCode's agent tools")));
     }
 
     #[test]

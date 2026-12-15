@@ -45,6 +45,7 @@ import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
 import { createTeamReadFence } from './team-read-fence';
+import { createTaskBotLinks } from './task-bot-links';
 import { installedCatalog, setTeamRecency } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
@@ -6526,7 +6527,7 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
   }
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));
-  taskBots = new Map(Object.entries(await call<Record<string, string>>('bot_task_links').catch(() => Object.fromEntries(taskBots))));
+  await taskBots.refresh();
   // An earlier build could leave the filter on a bot's workspace; send it back to All projects.
   if (botProjects.has(state.projectFilter)) setProjectFilter('');
   // A new bot brings a workspace project; a renamed bot renames it.
@@ -6535,7 +6536,7 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
 }
 /* A project task can start with a bot (#114): its first message carries the bot's brief and
  * skills, and it uses the bot's harness and model. The task keeps its own project and checkout. */
-let taskBots = new Map<string, string>();
+const taskBots = createTaskBotLinks(() => call<Record<string, string>>('bot_task_links'));
 const NO_BOT = 'none';
 function botTaskControl(task: Session, fresh: boolean): string {
   const bot = sidebarBots.find(item => item.id === taskBots.get(task.id));

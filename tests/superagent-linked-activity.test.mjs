@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { requireLinkedActivityRows, isLinkedActivityKey } from '../src/superagent-linked-activity.ts';
 
 const subjects = ['issue:42'];
+const pullSubjects = ['pull:42'];
 const row = {sourceId:'source', deliveryId:'receipt-002', at:1700000000000,
-  subjectKey:'issue:42', decision:'observed_permitted'};
+  subjectKey:'issue:42', decision:'observed_permitted', eventKind:'issues.opened'};
 const older = {...row, deliveryId:'receipt-001'};
 const reject = (rows, previous = []) => assert.throws(
   () => requireLinkedActivityRows(rows, subjects, previous), /Invalid native linked activity page/);
@@ -46,4 +47,27 @@ test('continuation validates identity, ordering and linked subject against the e
 test('native key grammar accepts bracket IDs but rejects path and whitespace', () => {
   for (const value of ['a','x[bot]','source_01','a-b']) assert.equal(isLinkedActivityKey(value),true);
   for (const value of ['', 'a/b','a b',null,17,'a'.repeat(129)]) assert.equal(isLinkedActivityKey(value),false);
+});
+
+test('linked receipt event kind must be renderable before the page is committed', () => {
+  for (const eventKind of [undefined,null,17,{},'']) reject([{...row,eventKind}]);
+});
+test('linked receipt rejects malformed commit sidecars on initial and continuation pages', () => {
+  for (const sha of [17,{},['abc'],'invalid','a'.repeat(39),'g'.repeat(40)]) {
+    assert.throws(() => requireLinkedActivityRows([{...row,subjectKey:'pull:42',
+      eventKind:'pull_request_review.submitted',reviewCommitSha:sha}],pullSubjects),
+      /Invalid native linked activity page/);
+    assert.throws(() => requireLinkedActivityRows([{...older,subjectKey:'pull:42',
+      eventKind:'check_run.completed',checkHeadSha:sha}],pullSubjects,
+      [{...row,subjectKey:'pull:42',eventKind:'pull_request.opened'}]),
+      /Invalid native linked activity page/);
+  }
+});
+test('linked receipt permits legacy absent sidecars and valid native commit identities', () => {
+  const sha = '0123456789012345678901234567890123456789';
+  const review = {...row,subjectKey:'pull:42',eventKind:'pull_request_review.submitted',reviewCommitSha:sha};
+  const check = {...older,subjectKey:'pull:42',eventKind:'check_run.completed',checkHeadSha:sha};
+  assert.deepEqual(requireLinkedActivityRows([review,check],pullSubjects),[review,check]);
+  const legacy = {...row,subjectKey:'pull:42',eventKind:'check_run.completed'};
+  assert.deepEqual(requireLinkedActivityRows([legacy],pullSubjects),[legacy]);
 });

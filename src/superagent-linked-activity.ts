@@ -4,11 +4,20 @@ interface LinkedActivityRow {
   at: number;
   subjectKey: string;
   decision: string;
+  eventKind: string;
+  reviewCommitSha?: string | null;
+  checkHeadSha?: string | null;
 }
 
 // Match the native events.rs token_ok grammar, including GitHub bot brackets.
 export function isLinkedActivityKey(key: unknown): key is string {
   return typeof key === 'string' && /^[A-Za-z0-9_\[\]-]{1,128}$/.test(key);
+}
+
+// Legacy receipts may omit commit sidecars. Present identities must be valid
+// before the renderer dereferences or displays them.
+function isOptionalCommitSha(value: unknown): boolean {
+  return value == null || (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value));
 }
 
 // Native SQL owns cross-source repository attestation. The UI checks the
@@ -27,6 +36,8 @@ export function requireLinkedActivityRows<T extends LinkedActivityRow>(
     if (!row || !Number.isSafeInteger(row.at) || row.at <= 0 ||
         !isLinkedActivityKey(row.sourceId) || !isLinkedActivityKey(row.deliveryId) ||
         !allowed.has(row.subjectKey) || row.decision !== 'observed_permitted' ||
+        typeof row.eventKind !== 'string' || !row.eventKind.trim() ||
+        !isOptionalCommitSha(row.reviewCommitSha) || !isOptionalCommitSha(row.checkHeadSha) ||
         seen.has(key(row)) || (last && !(row.at < last.at ||
           (row.at === last.at && (row.sourceId < last.sourceId ||
             (row.sourceId === last.sourceId && row.deliveryId < last.deliveryId)))))) {

@@ -6918,7 +6918,8 @@ mod tests {
         };
         assert_eq!(executable_with("claude", None, find), None);
         assert_eq!(executable_with("hermes", None, find), None);
-        assert_eq!(*asked.borrow(), ["claude", "hermes", "hermes-acp"]);
+        assert_eq!(executable_with("alibaba", None, find), None);
+        assert_eq!(*asked.borrow(), ["claude", "hermes", "hermes-acp", "claude"]);
     }
 
     pub(super) fn config(provider: &str) -> RunConfig {

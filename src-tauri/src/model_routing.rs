@@ -992,6 +992,25 @@ mod tests {
     }
 
     #[test]
+    fn cursor_and_alibaba_are_valid_routing_harnesses_with_distinct_exclusions() {
+        let entry = |provider: &str, model: &str| PoolEntry {
+            provider: provider.into(), model: model.into(), name: model.into(),
+        };
+        let pool = [entry("cursor", "grok-4.7"), entry("alibaba", "qwen3.8-max"), entry("codex", "gpt-6-luna")];
+        assert!(validate_pool(&pool).is_ok());
+        assert!(validate_pool(&[entry("agent", "grok-4.7")]).is_err());
+        let exclusions = Exclusions {
+            providers: vec!["alibaba".into()],
+            models: vec![ExcludedModel { provider: "cursor".into(), model: "grok-4.7".into() }],
+        }.validated().unwrap();
+        assert!(!exclusions.allowed("cursor", "grok-4.7"));
+        assert!(exclusions.allowed("grok", "grok-4.7"));
+        assert!(!exclusions.allowed("alibaba", "qwen3.8-max"));
+        assert!(exclusions.allowed("claude", "qwen3.8-max"));
+        assert!(exclusions.allowed("codex", "gpt-6-luna"));
+    }
+
+    #[test]
     fn exclusions_round_trip_and_validation() {
         let dir = std::env::temp_dir().join(format!("pandacode-exclusions-{}", crate::storage::id()));
         std::fs::create_dir_all(&dir).unwrap();

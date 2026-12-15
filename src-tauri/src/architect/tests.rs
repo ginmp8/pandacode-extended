@@ -4277,6 +4277,35 @@ fn auto_team_lead_chooses_worker_models() {
     assert_eq!(team.workers[0].name, "direct");
 }
 #[test]
+fn architect_roster_matches_registered_native_harnesses() {
+    let native: std::collections::HashSet<_> =
+        crate::providers::PROVIDERS.iter().map(|(id, _)| *id).collect();
+    let architect: std::collections::HashSet<_> = HARNESSES.into_iter().collect();
+    assert_eq!(native.len(), crate::providers::PROVIDERS.len());
+    assert_eq!(architect.len(), HARNESSES.len());
+    assert_eq!(native, architect);
+}
+
+#[test]
+fn auto_team_preserves_native_provider_identity_in_worker_sessions() {
+    let (state, sid) = auto_state();
+    let result = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[
+        auto_assignment("cursor", json!({"provider":"cursor","model":"grok-4.7"})),
+        auto_assignment("alibaba", json!({"provider":"alibaba","model":"qwen3.8-max"})),
+        auto_assignment("codex", json!({"provider":"codex","model":"gpt-6-luna","reasoningEffort":"max"})),
+    ]})).unwrap();
+    assert_eq!(result["workerIds"].as_array().unwrap().len(), 3);
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    let expected = [("cursor", "grok-4.7"), ("alibaba", "qwen3.8-max"), ("codex", "gpt-6-luna")];
+    for (worker, (provider, model)) in team.workers.iter().zip(expected) {
+        assert_eq!((worker.provider.as_str(), worker.model.as_str()), (provider, model));
+        let session = store.session(&worker.session_id).unwrap();
+        assert_eq!((session.provider.as_str(), session.model.as_str()), (provider, model));
+    }
+}
+
+#[test]
 fn auto_team_rejects_ambiguous_or_unknown_models() {
     let (state, sid) = auto_state();
     let bad = |extra: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[auto_assignment("x", extra)]})).unwrap_err();

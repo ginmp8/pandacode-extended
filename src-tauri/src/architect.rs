@@ -139,7 +139,7 @@ const FAILED_PREFIX: &str =
 const FAILED_BODY: &str = "\n\nRead the failed worker's error and result. Retry it with followup_worker, dispatch a replacement (set replaces to its ID; with profileId \"auto\" Panda Router escalates past the models that failed it, at most 2 retries per assignment, then report the failure to the user; a replacement starts from the old worker's changes in the shared checkout, so revert them or say what to keep), or leave it for the final review. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after you act; settled work will trigger review.\n\n";
 // ZCode supports read-only Council reviewer seats. It cannot perform ordinary
 // Architect worker assignments until its native host-tool bridge exists.
-pub(crate) const HARNESSES: [&str; 19] = [
+pub(crate) const HARNESSES: [&str; 21] = [
     "claude",
     "codex",
     "kimi",
@@ -148,6 +148,7 @@ pub(crate) const HARNESSES: [&str; 19] = [
     "antigravity",
     "grok",
     "mimo",
+    "alibaba",
     "pi",
     "deepseek",
     "commandcode",
@@ -158,6 +159,7 @@ pub(crate) const HARNESSES: [&str; 19] = [
     "muse",
     "devin",
     "hermes",
+    "cursor",
     "zcode",
 ];
 

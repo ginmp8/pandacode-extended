@@ -31,7 +31,7 @@
 .sa-ui .sa-multi-avatar img,.sa-ui .sa-multi-avatar svg{width:100%;height:100%;object-fit:cover;display:block}
 .sa-ui .sa-multi-faces .sa-multi-avatar{width:23px;height:23px;border-radius:50%}
 .sa-ui .sa-multi-option-text{display:grid;gap:2px;flex:1;min-width:0}
-.sa-ui .sa-multi-option-text strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sa-ui .sa-multi-option-text strong:not(:where(.markdown *)){font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sa-ui .sa-multi-option-text small{font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sa-ui .sa-multi-reason{font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);flex:0 1 auto;max-width:98px;text-align:right}
 .sa-ui .sa-multi-empty{padding:12px;margin:0;font-size:var(--type-meta);color:var(--muted)}

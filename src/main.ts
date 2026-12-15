@@ -46,6 +46,7 @@ import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, i
 import { teamSignature, updateTeamProgress } from './team-progress';
 import { createTeamReadFence } from './team-read-fence';
 import { createTaskBotLinks } from './task-bot-links';
+import { createBotChannelRosterRefresh } from './bot-channel-roster-refresh';
 import { installedCatalog, setTeamRecency } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
@@ -6488,8 +6489,6 @@ async function showBotSettings(botId: string, tab?: import('./bots').Section): P
  * conversations deliver queued messages natively, so the window never sends them twice. */
 let sidebarBots: import('./bots').Bot[] = [];
 let sidebarChannels: SharedChannelSummary[] = [];
-let channelListRequest = 0;
-let channelListApplied = 0;
 let botProjects = new Set<string>();
 let botProjectsLoad: Promise<void> | undefined;
 const botSwitches = new Map<string, BotActivity[]>();
@@ -6499,15 +6498,11 @@ const botFailoverErrors = new Map<string, string>();
 const botThreadMetaLoaded = new Set<string>();
 const botThreadMetaRequests = new Map<string, number>();
 function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadBotProjects(false); }
-async function reloadBotProjects(withProjects = true): Promise<void> {
-  const channelRequest = ++channelListRequest;
-  const [nextBots, nextChannels] = await Promise.all([
-    call<import('./bots').Bot[]>('bots_list').catch(() => sidebarBots),
-    call<SharedChannelSummary[]>('bot_shared_channels').catch(() => sidebarChannels),
-  ]);
-  // Apply bot identities and Channel membership from the same refresh.
-  // A delayed response must not restore an older reviewer roster or archive state.
-  if (channelRequest > channelListApplied) {
+const refreshBotChannelRoster = createBotChannelRosterRefresh(
+  () => call<import('./bots').Bot[]>('bots_list'),
+  () => call<SharedChannelSummary[]>('bot_shared_channels'),
+  (nextBots, nextChannels) => {
+    // Apply bot identities and Channel membership from the same successful refresh.
     // Channel detail and roster reads run independently. If detail wins the
     // race, it may have rendered against the previous reviewer identities.
     const channel = state.sharedChannelDetail;
@@ -6515,7 +6510,6 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
     const previousActions = channel ? sharedChannelActionsHtml(channel, sidebarBots) : '';
     sidebarBots = nextBots;
     sidebarChannels = nextChannels;
-    channelListApplied = channelRequest;
     // Reconcile only the active Channel and only when its controls changed.
     // The existing composer restoration requires explicit confirmation for
     // removed reviewers and retains the unsent criteria and message.
@@ -6524,7 +6518,10 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
         || previousActions !== sharedChannelActionsHtml(channel, sidebarBots))) {
       renderComposer();
     }
-  }
+  },
+);
+async function reloadBotProjects(withProjects = true): Promise<void> {
+  await refreshBotChannelRoster();
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));
   await taskBots.refresh();

@@ -4972,7 +4972,7 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
   await expect(plan).toContainText('Native attempt asgn · Attempt state: running');
   const graph=host.getByRole('region',{name:'Native run graph'});
   await expect(graph).toContainText('Graph not loaded.');
-  await graph.getByRole('button',{name:'Inspect graph'}).click();
+  await graph.getByRole('button',{name:'Inspect graph',exact:true}).click();
   await expect(graph).toContainText('Ticket owns attempt');
   await expect(graph).toContainText('Active native assignment');
   await expect(graph.getByRole('listitem')).toHaveCount(3);
@@ -4994,13 +4994,13 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
   for (const fault of ['ipc','foreign','stale']) {
     await page.evaluate(value=>
       (window as unknown as {saGraphFault:(value:string)=>void}).saGraphFault(value),fault);
-    await graph.getByRole('button',{name:'Inspect graph'}).click();
+    await graph.getByRole('button',{name:'Inspect graph',exact:true}).click();
     await expect(graph).toContainText('Graph not loaded.');
     await expect(graph.getByRole('listitem')).toHaveCount(0);
     await expect(graph.getByRole('button',{name:'Inspect graph attempt 1'})).toHaveCount(0);
     await expect(host.locator('[data-sa-accept]')).toHaveCount(0);
     await page.evaluate(()=>(window as unknown as {saGraphFault:(value:string)=>void}).saGraphFault(''));
-    await graph.getByRole('button',{name:'Inspect graph'}).click();
+    await graph.getByRole('button',{name:'Inspect graph',exact:true}).click();
     await expect(graph).toContainText('Ticket owns attempt');
     await expect(graph.getByRole('listitem')).toHaveCount(3);
   }

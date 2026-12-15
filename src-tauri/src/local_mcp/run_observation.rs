@@ -115,15 +115,17 @@ pub(crate) fn prepare(store: &Store, config: &RunConfig, run_id: &str, turn_id: 
         crate::architect::load(store,&task_id)?.and_then(|team|team.mcp_saver_context)
     };
     let present = expected.as_ref().is_some_and(|context| !context.is_empty() && config.prompt.contains(context.as_str()));
-    store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,worker_id,turn_id,
+    let tx = store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,worker_id,turn_id,
         provider,model,reasoning_effort,mode,saver_context_bytes,saver_context_present,prepared_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![run_id,task_id,config.session_id,worker_id,turn_id,config.provider,config.model,
             config.reasoning_effort,config.mode,expected.as_ref().map_or(0,|c|c.len()) as i64,present,storage::now()]
     ).map_err(|e|e.to_string())?;
-    store.db.execute("INSERT INTO local_mcp_run_handoff(run_id,expected_saver_sha256) VALUES(?1,?2)",
+    tx.execute("INSERT INTO local_mcp_run_handoff(run_id,expected_saver_sha256) VALUES(?1,?2)",
         params![run_id,expected.as_deref().filter(|context|!context.is_empty()).map(sha256)]).map_err(|e|e.to_string())?;
-    progress(&store.db,run_id,Some(&config.session_id),"prepared",false)
+    progress(&tx,run_id,Some(&config.session_id),"prepared",false)?;
+    tx.commit().map_err(|e|e.to_string())
 }
 
 pub(crate) fn dispatched(store: &Store, run_id: &str, config: &RunConfig) -> Result<()> {
@@ -276,6 +278,36 @@ pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn prepare_rolls_back_metadata_on_event_failure_and_retries_cleanly() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_) = super::super::pairing::store::issue_pending(&mut store.db,"client",1).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        let task = store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        let config = RunConfig {session_id:task.id.clone(),provider:"codex".into(),model:"fixture-model".into(),
+            reasoning_effort:Some("max".into()),mode:"full".into(),reviewer_boundary:false,reviewer_policy:None,
+            cwd:"fixture".into(),resume_id:None,prompt:"private-prompt".into(),instructions:String::new(),
+            skill:None,goal:None,codex_settings:None,images:vec![]};
+        let counts = || -> (i64,i64,i64,i64) {
+            store.db.query_row("SELECT
+                (SELECT COUNT(*) FROM local_mcp_runs WHERE run_id=?1),
+                (SELECT COUNT(*) FROM local_mcp_run_handoff WHERE run_id=?1),
+                (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=?1),
+                (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=?1 AND kind='prepared')",
+                ["run"],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+        };
+        store.db.execute_batch("CREATE TEMP TRIGGER fail_prepared_event
+            BEFORE INSERT ON local_mcp_run_events
+            WHEN NEW.run_id='run' AND NEW.kind='prepared'
+            BEGIN SELECT RAISE(ABORT,'fixture prepared event failure'); END;").unwrap();
+        let err = prepare(&store,&config,"run",42).unwrap_err();
+        assert!(err.contains("fixture prepared event failure"));
+        assert_eq!(counts(),(0,0,0,0));
+        store.db.execute_batch("DROP TRIGGER temp.fail_prepared_event;").unwrap();
+        prepare(&store,&config,"run",42).unwrap();
+        assert_eq!(counts(),(1,1,1,1));
+    }
     #[test]
     fn run_receipt_separates_config_from_provider_ack_and_denies_other_client() {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();

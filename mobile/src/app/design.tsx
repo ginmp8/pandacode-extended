@@ -10,8 +10,8 @@ import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
-import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, type } from '../ui/ds/index.ts';
-import { androidPreviewHeight, artboardTitle, nextZoom, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, Toggle, type } from '../ui/ds/index.ts';
+import { androidPreviewHeight, artboardTitle, nextZoom, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
 import { pinLook, type PinKind } from '../ui/design/pins.ts';
 import { CommentRow } from '../ui/design/CommentRow.tsx';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
@@ -55,6 +55,7 @@ export default function DesignScreen() {
   const key = `${device}/${t.projectId}/${t.sessionId}/${name}`;
   const aspectScope = { device, ...t };
   const aspectBoard = name;
+  const resolvedKey = JSON.stringify([device, t.projectId ?? '', t.sessionId ?? '', name]);
 
   const loadPreview = useCallback(() => previewArtboard(device, t, name), [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const loadComments = useCallback(() => listComments(device, t, name), [key]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -66,6 +67,8 @@ export default function DesignScreen() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
+  const [resolvedChoice, setResolvedChoice] = useState<{ key: string; hide: boolean } | null>(null);
+  const hideResolved = resolvedChoice?.key === resolvedKey ? resolvedChoice.hide : resolvedHidden(resolvedKey);
   const [refreshing, setRefreshing] = useState(false);
   const [stepZoom, setStepZoom] = useState(1);
   const release = useDiscardGuard(!!draft && !!text.trim(), { message: 'Your comment isn’t posted.' });
@@ -83,7 +86,14 @@ export default function DesignScreen() {
   const drawnHeight = shownHeight * zoom;
   const viewportHeight = PINCH_ZOOM ? shownHeight : androidPreviewHeight(shownHeight, windowHeight);
   const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth) : null;
-  const thread = threadOrder(comments.value?.comments ?? [], name);
+  const allThread = threadOrder(comments.value?.comments ?? [], name);
+  const resolvedCount = allThread.filter(c => c.status === 'resolved').length;
+  const thread = hideResolved ? allThread.filter(c => c.status === 'open') : allThread;
+  const toggleResolved = (hide: boolean) => {
+    setResolvedHidden(resolvedKey, hide);
+    setResolvedChoice({ key: resolvedKey, hide });
+    if (hide) setSelected(current => allThread.some(c => c.id === current && c.status === 'resolved') ? null : current);
+  };
 
   const refresh = async () => {
     setRefreshing(true);
@@ -208,8 +218,10 @@ export default function DesignScreen() {
   );
 
   const list = comments.value ? (
-    thread.length ? (
+    thread.length || resolvedCount > 0 ? (
       <CardTitled title="Comments" footer={comments.value.truncated ? <Text style={[type.footnote, { color: colors.muted }]}>Showing the newest comments.</Text> : undefined}>
+        {resolvedCount > 0 && <Row title="Hide resolved" subtitle={`${resolvedCount} resolved`}
+          trailing={<Toggle value={hideResolved} onValueChange={toggleResolved} accessibilityLabel="Hide resolved comments" />} />}
         {thread.map(c => (
           <CommentRow key={c.id} comment={c} subtitle={[whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
             pinned={c.status === 'open' && !!(size && pinPoint(c.bbox, size, drawnWidth))}

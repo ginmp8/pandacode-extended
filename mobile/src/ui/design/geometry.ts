@@ -44,6 +44,13 @@ export function threadOrder(comments: readonly DesignComment[], artboard: string
     .map((c, i) => ({ ...c, number: i + 1 }));
 }
 
+/** Whether "Hide resolved" is on per board, for this app session only (default: show). */
+const hiddenResolved = new Set<string>();
+export const resolvedHidden = (board: string) => hiddenResolved.has(board);
+export function setResolvedHidden(board: string, hide: boolean): void {
+  if (hide) hiddenResolved.add(board); else hiddenResolved.delete(board);
+}
+
 /** "home.html" → "home". */
 export const artboardTitle = (name: string) => name.replace(/\.html$/, '');
 

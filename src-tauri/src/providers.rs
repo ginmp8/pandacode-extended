@@ -53,6 +53,8 @@ mod deepseek;
 mod kimi_models;
 mod kilo;
 mod launch;
+mod desktop_launch;
+pub(crate) use desktop_launch::{begin_desktop_shutdown, spawn_desktop_provider_if_current};
 mod pi;
 mod zcode;
 mod diagnostics;

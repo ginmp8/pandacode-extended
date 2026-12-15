@@ -2667,11 +2667,12 @@ async fn launch_operation_admitted(
                 // reservation through the synchronous spawn. Detached
                 // revocation must linearize before admission or after spawn.
                 superagent::with_prepared_provider_launch(&db, &actual, || {
-                    if launch_stopped.load(Ordering::SeqCst)
-                        || launch_app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
-                        return Err("policy_unsupported: native SuperAgent launch was stopped or the desktop is shutting down.".into());
-                    }
-                    providers::spawn_provider_process(command, &actual.provider)
+                    let launch_state = launch_app.state::<AppState>();
+                    providers::spawn_desktop_provider_if_current(
+                        || !launch_stopped.load(Ordering::SeqCst)
+                            && launch_state.shutdown.load(Ordering::SeqCst) == 0,
+                        || providers::spawn_provider_process(command, &actual.provider),
+                    )
                 })
             });
             providers::run_with_tools_guarded(
@@ -4320,7 +4321,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             return;
         }
         api.prevent_exit();
-        if state.shutdown.swap(1, Ordering::SeqCst) == 1 {
+        if !providers::begin_desktop_shutdown(&state.shutdown) {
             return;
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }

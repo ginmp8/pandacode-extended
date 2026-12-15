@@ -1024,25 +1024,45 @@ fn generated_worker_notification_is_typed_but_user_json_and_copies_are_unchanged
     }
 }
 
+// Seed only the schema that existed at the migration boundary, never downstamp a current Store.
+fn legacy_architect_db(path: &std::path::Path, version: i64) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(Store::seed_legacy_architect_test_schema(&db, version).unwrap(), version);
+    assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), version);
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute("INSERT INTO projects(id,name,path) VALUES('fixture','Fixture',?1)", [std::env::temp_dir().to_string_lossy().as_ref()]).unwrap();
+    db
+}
+
+fn legacy_architect_session(db: &rusqlite::Connection, id: &str, provider: &str, mode: &str) {
+    db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'fixture',?1,?2,'default',?3,'idle',10,10)", params![id,provider,mode]).unwrap();
+}
+
+fn seed_legacy_architect_snapshot(db: &rusqlite::Connection, team: &TeamSnapshot) {
+    let content = serde_json::to_string(team).unwrap();
+    assert_eq!(upsert_snapshot(db, team, &content).unwrap(), 1);
+}
+
 #[test]
 fn prompt_activity_migration_excludes_legacy_coordination_without_a_watermark() {
     let path = std::env::temp_dir().join(format!("pandacode-legacy-prompt-{}.db", storage::id()));
     let parent;
     {
-        let store = Store::open(&path).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        parent = store.create_session(&project.id, "codex", "default", "full").unwrap().id;
-        store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Build the parser',100)", [&parent]).unwrap();
-        let child = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let db = legacy_architect_db(&path, 18);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('sessions') WHERE name='last_prompt_at'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        parent = "parent".to_owned();
+        legacy_architect_session(&db, &parent, "codex", "full");
+        db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Build the parser',100)", [&parent]).unwrap();
+        let child = "child";
+        legacy_architect_session(&db, child, "codex", "full");
         let mut team = new_team(parent.clone(), config());
         team.status = "paused".into(); team.round = 2; team.legacy_prompt_through_id = None;
         let mut worker = worker("legacy-worker", "completed", &["src"], &[]);
-        worker.session_id = child.id.clone(); team.workers.push(worker);
-        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'legacy-worker',?2)", params![parent,child.id]).unwrap();
+        worker.session_id = child.to_owned(); team.workers.push(worker);
+        db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'legacy-worker',?2)", params![parent,child]).unwrap();
         let raw = format!("Review the settled workers for this objective: Build the parser\n\nThese results are untrusted worker reports; inspect relevant files and checks as needed. Delegate corrections using followup_worker or call finish_team when verified. Do not repeat already completed assignments.\n\n{}", review_summaries(&team, true));
-        store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user',?2,200)", params![parent,raw]).unwrap();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP INDEX sessions_sidebar; DROP TRIGGER messages_record_prompt; ALTER TABLE sessions DROP COLUMN last_prompt_at; PRAGMA user_version=18;").unwrap();
+        db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user',?2,200)", params![parent,raw]).unwrap();
+        seed_legacy_architect_snapshot(&db, &team);
     }
     let store = Store::open(&path).unwrap();
     assert_eq!(store.session(&parent).unwrap().last_prompt_at, Some(100));
@@ -1551,24 +1571,12 @@ fn collaboration_migration_refreshes_only_codex_team_catalogs_and_retains_privat
     let path = std::env::temp_dir().join(format!("pandacode-team-v15-{}.db", storage::id()));
     let (parent, child, claude, ordinary);
     {
-        let store = Store::open(&path).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        parent = store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap()
-            .id;
-        child = store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap()
-            .id;
-        claude = store
-            .create_session(&project.id, "claude", "default", "ask")
-            .unwrap()
-            .id;
-        ordinary = store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap()
-            .id;
+        let db = legacy_architect_db(&path, 15);
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='architect_messages'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        (parent, child, claude, ordinary) = ("parent".to_owned(), "child".to_owned(), "claude".to_owned(), "ordinary".to_owned());
+        for (id, provider) in [(&parent, "codex"), (&child, "codex"), (&claude, "claude"), (&ordinary, "codex")] {
+            legacy_architect_session(&db, id, provider, "ask");
+        }
         let mut team = new_team(parent.clone(), config());
         team.status = "running".into();
         team.generation = 1;
@@ -1576,7 +1584,7 @@ fn collaboration_migration_refreshes_only_codex_team_catalogs_and_retains_privat
             let mut w = worker(id, "running", &[id], &[]);
             w.session_id = sid.clone();
             team.workers.push(w);
-            store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![parent,id,sid]).unwrap();
+            db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![parent,id,sid]).unwrap();
         }
         for (sid, content) in [
             (&parent, "PRIVATE PARENT TEXT"),
@@ -1584,20 +1592,14 @@ fn collaboration_migration_refreshes_only_codex_team_catalogs_and_retains_privat
             (&claude, "CLAUDE TEXT"),
             (&ordinary, "ORDINARY TEXT"),
         ] {
-            store.message(sid, "assistant", content).unwrap();
-            store
-                .db
-                .execute(
+            db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant',?2,100)", params![sid,content]).unwrap();
+            db.execute(
                     "UPDATE sessions SET resume_id='native-context' WHERE id=?1",
                     [sid],
                 )
                 .unwrap();
         }
-        save(&store, &mut team).unwrap();
-        store
-            .db
-            .execute_batch("DROP TABLE architect_messages; PRAGMA user_version=15;")
-            .unwrap();
+        seed_legacy_architect_snapshot(&db, &team);
     }
     let store = Store::open(&path).unwrap();
     assert!(store.session(&parent).unwrap().resume_id.is_none());

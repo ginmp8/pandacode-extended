@@ -478,6 +478,12 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn seed_legacy_architect_test_schema(db: &Connection, version: i64) -> Result<i64> {
+        assert!(matches!(version, 15 | 18));
+        Self::migrate_inner(db, Some((version, "")))
+    }
+
+    #[cfg(test)]
     fn migrate(db: &Connection) -> Result<i64> { Self::migrate_inner(db, None) }
 
     #[cfg(not(test))]
@@ -595,6 +601,12 @@ impl Store {
             if version < 15 {
                 migration.execute_batch("CREATE TABLE IF NOT EXISTS moodboards(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,name TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS moodboards_project ON moodboards(project_id,updated_at); CREATE TABLE IF NOT EXISTS moodboard_images(id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES moodboards(id) ON DELETE CASCADE,name TEXT NOT NULL,caption TEXT NOT NULL DEFAULT '',mime_type TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,original BLOB NOT NULL,thumbnail BLOB NOT NULL,agent_image BLOB NOT NULL,created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS moodboard_images_board ON moodboard_images(board_id,created_at); PRAGMA user_version=15;").map_err(|e|e.to_string())?;
             }
+            #[cfg(test)]
+            if matches!(fixture, Some((15, ""))) {
+                assert_eq!(version, 0);
+                migration.commit().map_err(|error| error.to_string())?;
+                return Ok(15);
+            }
             if version < 16 {
                 migration.execute_batch("CREATE TABLE IF NOT EXISTS architect_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,parent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,sender TEXT NOT NULL,recipient TEXT NOT NULL,request_key TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER NOT NULL,UNIQUE(parent_session_id,sender,request_key)); CREATE INDEX IF NOT EXISTS architect_messages_mailbox ON architect_messages(parent_session_id,recipient,id); CREATE INDEX IF NOT EXISTS architect_messages_team ON architect_messages(parent_session_id,id); PRAGMA user_version=16;").map_err(|e|e.to_string())?;
                 // Codex saves its dynamic-tool catalog in its native context. Start a
@@ -613,6 +625,12 @@ impl Store {
                     migration.execute_batch("ALTER TABLE sessions ADD COLUMN worktree_branch TEXT;").map_err(|e| e.to_string())?;
                 }
                 migration.execute_batch("CREATE TABLE IF NOT EXISTS task_links(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,kind TEXT NOT NULL CHECK(kind IN ('issue','pull')),number INTEGER NOT NULL,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT '',checked_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,kind)); CREATE INDEX IF NOT EXISTS task_links_number ON task_links(kind,number); PRAGMA user_version=18;").map_err(|e|e.to_string())?;
+            }
+            #[cfg(test)]
+            if matches!(fixture, Some((18, ""))) {
+                assert_eq!(version, 0);
+                migration.commit().map_err(|error| error.to_string())?;
+                return Ok(18);
             }
             if version < 19 {
                 // Guard the column because migration fixtures selectively rebuild older schemas.

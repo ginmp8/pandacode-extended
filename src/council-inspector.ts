@@ -3,6 +3,7 @@ import { apiEstimate, inspectUsageGroups, localLogCoverage } from './council-usa
 import { inspectRootAttempts } from './council-inspection-attempts';
 import { inspectRootFindings, validTaskFinding } from './council-inspection-findings';
 import { inspectCriterionObservations } from './council-criterion-observations';
+import { inspectChildEscalationTriggers } from './council-child-triggers';
 import type { CouncilCriteriaSource, CouncilExecutionStrategy, CouncilInspection, CouncilReportedFinding } from './architect-types';
 
 /** Native durations describe app-observed lifecycle only, not token or provider billing time. */
@@ -70,6 +71,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
   // Correlate displayed receipts once, before showing any root verdict.
   // This is display consistency only; it never grants native approval.
   const childEvidence = childReservations.map(child => {
+    const { triggers, malformed: malformedTriggers } = inspectChildEscalationTriggers(
+      child.automaticEscalationTriggers, inspection.strategy, inspection.forceEscalation,
+    );
     const projectedAttempts = child.leafAttempts;
     const firstWaveIds = Array.isArray(projectedAttempts)
       ? projectedAttempts.filter(attempt => attempt?.round === 1).map(attempt => attempt.workerId) : [];
@@ -108,11 +112,10 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     const triggeredWithoutPassingFirst = !receipt
       && inspection.strategy === 'escalated' && !inspection.forceEscalation
       && child.status === 'child_escalation_evidence_ready_root_pending'
-      && (child.automaticEscalationTriggers ?? []).some(reason =>
-        ['below_target', 'high_severity_finding', 'required_criterion', 'conflicting_verdict', 'required_evidence'].includes(reason));
+      && triggers.length > 0;
     // A failed first wave has no passing receipt, but its native attempt
     // roster still identifies reviewers that cannot be reused in round two.
-    const escalationCorrelated = escalationReceipt && (correlated || triggeredWithoutPassingFirst)
+    const escalationCorrelated = escalationReceipt && !malformedTriggers && (correlated || triggeredWithoutPassingFirst)
       && escalationReceipt.rootCycleId === child.rootCycleId
       && escalationReceipt.childSessionId === child.childSessionId
       && escalationReceipt.botId === child.botId
@@ -179,6 +182,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
       || (inspection.strategy === 'escalated' && challengeReceipt != null)
       || (inspection.strategy === 'two_phase' && escalationReceipt != null);
     return { child, receipt, ids, correlated, escalationReceipt, freshIds, unreceiptedFirstWaveIds,
+      triggers, malformedTriggers,
       unexpectedProjectedWave, unexpectedStrategyReceipt, hasSecondWave: secondWaveIds.length > 0,
       escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
       composite, compositeCorrelated };
@@ -212,7 +216,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     }
   }
   const conflictingChildEvidence = duplicateParentSeat || duplicateLeafSeat || childEvidence.some(evidence =>
-    evidence.unexpectedProjectedWave || evidence.unexpectedStrategyReceipt
+    evidence.malformedTriggers || evidence.unexpectedProjectedWave || evidence.unexpectedStrategyReceipt
     || (evidence.receipt != null && !evidence.correlated)
     || (evidence.escalationReceipt != null && !evidence.escalationCorrelated)
     || (evidence.challengeReceipt != null && !evidence.challengeCorrelated)
@@ -230,7 +234,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     if (inspection.strategy !== 'escalated') return evidence.receipt == null;
     const child = evidence.child;
     const needsSecondWave = evidence.hasSecondWave || inspection.forceEscalation === true
-      || (child.automaticEscalationTriggers ?? []).length > 0
+      || evidence.triggers.length > 0
       || child.status === 'child_escalation_required'
       || child.status === 'child_escalation_reviewing'
       || child.status === 'child_escalation_evidence_ready_root_pending';
@@ -428,7 +432,7 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
     ? '<section aria-label="Task-owned child Councils" class="council-child-reservations">' +
       '<h4>Task-owned child Councils (not approvals)</h4>' +
       '<p>Reservations are not executed reviews or parent Council votes.</p><ul>' +
-      children.map(({ child, receipt, ids, correlated, escalationReceipt, freshIds,
+      children.map(({ child, receipt, ids, correlated, escalationReceipt, freshIds, triggers, malformedTriggers,
         escalationCorrelated, challengeReceipt, challenge, challengeIds, challengeCorrelated,
         composite, compositeCorrelated }) => {
         const measured = child.observedLeafUsage;
@@ -471,11 +475,9 @@ export function councilInspectionHtml(inspection: CouncilInspection | null): str
           (omittedChildFindings > 0 ? '<p role="alert">' + escape(String(omittedChildFindings)) +
             ' malformed or unlinked child reviewer finding(s) omitted; no approval inferred.</p>' : '');
         const s3 = inspection.strategy === 'two_phase';
-        const validTriggers = new Set(['below_target', 'high_severity_finding', 'conflicting_verdict',
-          'required_criterion', 'required_evidence']);
-        const triggers = (child.automaticEscalationTriggers ?? [])
-          .filter(reason => validTriggers.has(reason));
-        const automaticTriggerHtml = !s3 && inspection.strategy === 'escalated'
+        const automaticTriggerHtml = malformedTriggers
+          ? '<p role="alert">Malformed or inconsistent native child escalation triggers omitted; no approval.</p>'
+          : !s3 && inspection.strategy === 'escalated'
           && inspection.forceEscalation !== true && triggers.length > 0
           ? '<p role="status">Authenticated S2 first-wave trigger: ' +
             escape(triggers.join(', ').replaceAll('_', ' ')) +

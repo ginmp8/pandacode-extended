@@ -1362,6 +1362,20 @@ test('triggered S2 inspector correlates the second-wave receipt with the project
     const cases = [
       { name: 'independent roster', expected: true, child },
       { name: 'legacy receipt-only projection', expected: true, child: { ...child, leafAttempts: undefined } },
+      { name: 'multiple native triggers', expected: true, child: { ...child,
+        automaticEscalationTriggers: ['below_target', 'required_evidence'] } },
+      { name: 'malformed trigger list: scalar', expected: false, child: { ...child,
+        automaticEscalationTriggers: 'below_target' } },
+      { name: 'malformed trigger list: null', expected: false, child: { ...child,
+        automaticEscalationTriggers: null } },
+      { name: 'malformed trigger list: object', expected: false, child: { ...child,
+        automaticEscalationTriggers: { 0: 'below_target', length: 1 } } },
+      { name: 'malformed trigger list: mixed unknown', expected: false, child: { ...child,
+        automaticEscalationTriggers: ['below_target', 'unknown'] } },
+      { name: 'malformed trigger list: duplicate', expected: false, child: { ...child,
+        automaticEscalationTriggers: ['below_target', 'below_target'] } },
+      { name: 'malformed trigger list: unknown only', expected: false, child: { ...child,
+        automaticEscalationTriggers: ['unknown'] } },
       { name: 'receipt reuses first-wave worker', expected: false, child: { ...child,
         verifiedEscalationReceipt: { ...receipt, leafWorkerIds: ['first-a', 'fresh-b'] } } },
       { name: 'receipt claims absent worker', expected: false, child: { ...child,
@@ -1378,15 +1392,20 @@ test('triggered S2 inspector correlates the second-wave receipt with the project
       return { name, expected, verified: html.includes('Verified native pass'),
         completion: html.includes('council-verified-completion'),
         composite: html.includes('council-composite-parent-seat'),
-        conflict: html.includes('Conflicting child receipts in this inspection') };
+        conflict: html.includes('Conflicting child receipts in this inspection'),
+        malformedTriggers: html.includes('Malformed or inconsistent native child escalation triggers omitted'),
+        authenticatedTrigger: html.includes('Authenticated S2 first-wave trigger:') };
     });
   });
-  expect(results).toHaveLength(8);
+  expect(results).toHaveLength(15);
   for (const result of results) {
     expect(result.verified, result.name).toBe(result.expected);
     expect(result.completion, result.name).toBe(result.expected);
     expect(result.composite, result.name).toBe(result.expected);
     expect(result.conflict, result.name).toBe(!result.expected);
+    const malformed = result.name.startsWith('malformed trigger list:');
+    expect(result.malformedTriggers, result.name).toBe(malformed);
+    if (malformed) expect(result.authenticatedTrigger, result.name).toBe(false);
   }
 });
 

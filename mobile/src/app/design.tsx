@@ -11,7 +11,8 @@ import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
 import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, type } from '../ui/ds/index.ts';
-import { artboardTitle, pinPoint, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { artboardTitle, pinPoint, pinnedComments, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { pinLook, type PinKind } from '../ui/design/pins.ts';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
 import { HeaderActions } from '../ui/HeaderActions.tsx';
 import { PUSHED_HEADER, PushedScroll, usePushedScroll } from '../ui/PushedScroll.tsx';
@@ -26,11 +27,12 @@ const TOGGLE_ZOOM = 2;
 const PINCH_ZOOM = Platform.OS === 'ios';
 const MAX_COMMENT = 4000;
 
-function Pin({ at, number, tone, selected }: { at: Point; number: number | string; tone: string; selected?: boolean }) {
+function Pin({ at, number, kind, selected }: { at: Point; number: number | string; kind: PinKind; selected?: boolean }) {
   const colors = useColors();
+  const tone = pinLook(colors, kind, selected);
   return (
-    <View pointerEvents="none" style={[styles.pin, { left: at.x - PIN_SIZE / 2, top: at.y - PIN_SIZE / 2, backgroundColor: tone, borderColor: selected ? colors.text : colors.page }]}>
-      <Text style={[type.caption, styles.pinText, { color: colors.onTint }]}>{number}</Text>
+    <View pointerEvents="none" style={[styles.pin, { left: at.x - PIN_SIZE / 2, top: at.y - PIN_SIZE / 2, backgroundColor: tone.fill, borderColor: tone.ring }]}>
+      <Text style={[type.caption, styles.pinText, { color: tone.text }]}>{number}</Text>
     </View>
   );
 }
@@ -151,11 +153,11 @@ export default function DesignScreen() {
             accessibilityLabel={`Preview of ${artboardTitle(name)}`} accessibilityHint="Tap a spot to comment on it">
             <Image source={{ uri: preview.value.uri }} style={{ width: drawnWidth, height: drawnHeight }} contentFit="contain"
               onLoad={e => setPixels({ width: e.source.width, height: e.source.height })} />
-            {size && thread.map(c => {
+            {size && pinnedComments(thread).map(c => {
               const at = pinPoint(c.bbox, size, drawnWidth);
-              return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} tone={c.status === 'open' ? colors.orange : colors.faint} /> : null;
+              return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} kind={c.status} /> : null;
             })}
-            {draftPin && <Pin at={draftPin} number="+" tone={colors.info} selected />}
+            {draftPin && <Pin at={draftPin} number="+" kind="draft" selected />}
           </Pressable>
         </ScrollView>
       </InnerCard>

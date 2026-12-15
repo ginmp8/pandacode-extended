@@ -69,3 +69,8 @@ export function whereLabel(comment: DesignComment): string {
   const at = `x ${Math.round(comment.bbox.x + comment.bbox.width / 2)}, y ${Math.round(comment.bbox.y + comment.bbox.height / 2)}`;
   return comment.selector === 'body' ? at : `${comment.selector} · ${at}`;
 }
+
+/** The comments drawn as pins on the preview: only open ones, as desktop's `commentMarksHtml` draws them. Resolved
+ *  comments stay in the list (unless hidden there) but leave the preview. */
+export const pinnedComments = <T extends Pick<DesignComment, 'status'>>(thread: readonly T[]): T[] =>
+  thread.filter(c => c.status === 'open');

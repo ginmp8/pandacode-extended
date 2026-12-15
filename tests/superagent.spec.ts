@@ -4918,6 +4918,8 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
     const host=document.createElement('div');
     host.id='sa-run-graph-test'; document.body.appendChild(host);
     const seen:string[]=[];
+    let graphFault = "";
+    (window as unknown as {saGraphFault:(value:string)=>void}).saGraphFault=value=>{graphFault=value;};
     mountSuperagent(host, async command => {
       seen.push(command);
       if(command==='bots_list') return [
@@ -4943,8 +4945,10 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
         workItems:[{id:'planned-root',ticketId:'ticket',requestKey:'root',parentId:null,
           summary:'Inspect component',state:'planned',createdAt:1,cancelledAt:null,assignmentId:'asgn',assignmentState:'running'}]
       } as never;
+      if(command==='superagent_graph' && graphFault==='ipc') throw Error('Graph unavailable');
       if(command==='superagent_graph') return {
-        ticketId:'ticket',ticketRevision:4,truncatedAttempts:false,
+        ticketId:graphFault==='foreign'?'foreign':'ticket',
+        ticketRevision:graphFault==='stale'?3:4,truncatedAttempts:false,
         nodes:[
           {id:'ticket:ticket',kind:'ticket',state:'running',label:'Demand / Ticket',botId:null,attempt:null,active:false},
           {id:'assignment:asgn',kind:'assignment',state:'running',label:'Attempt 1',botId:'worker',attempt:1,active:true},
@@ -4987,6 +4991,23 @@ test('native Run graph is lazy, revision-bound and read-only', async ({page}) =>
     (window as unknown as {saGraphCalls:()=>string[]}).saGraphCalls());
   expect(calls.filter(c=>c==='superagent_graph')).toHaveLength(1);
   expect(calls.some(c=>/submit|dispatch|accept|reserve/.test(c))).toBe(false);
+  for (const fault of ['ipc','foreign','stale']) {
+    await page.evaluate(value=>
+      (window as unknown as {saGraphFault:(value:string)=>void}).saGraphFault(value),fault);
+    await graph.getByRole('button',{name:'Inspect graph'}).click();
+    await expect(graph).toContainText('Graph not loaded.');
+    await expect(graph.getByRole('listitem')).toHaveCount(0);
+    await expect(graph.getByRole('button',{name:'Inspect graph attempt 1'})).toHaveCount(0);
+    await expect(host.locator('[data-sa-accept]')).toHaveCount(0);
+    await page.evaluate(()=>(window as unknown as {saGraphFault:(value:string)=>void}).saGraphFault(''));
+    await graph.getByRole('button',{name:'Inspect graph'}).click();
+    await expect(graph).toContainText('Ticket owns attempt');
+    await expect(graph.getByRole('listitem')).toHaveCount(3);
+  }
+  const finalCalls=await page.evaluate(()=>
+    (window as unknown as {saGraphCalls:()=>string[]}).saGraphCalls());
+  expect(finalCalls.filter(c=>c==='superagent_graph')).toHaveLength(7);
+  expect(finalCalls.some(c=>/submit|dispatch|accept|reserve|grant/.test(c))).toBe(false);
 });
 
 

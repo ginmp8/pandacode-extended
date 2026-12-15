@@ -3155,15 +3155,28 @@ let demandArchived = false;
       return;
     }
     if (target.hasAttribute('data-sa-load-run-graph')) {
-      const ticketId = inspectedTicket;
-      if (ticketId && ticketDetails) void work(async () => {
-        const graph = await call<RunGraph>('superagent_graph',{ticketId});
-        if (inspectedTicket !== ticketId) return;
-        if (graph.ticketRevision !== ticketDetails?.ticket.revision) {
-          throw new Error('Native Ticket revision changed; refresh the Inspector before viewing its graph.');
-        }
-        runGraph = graph; runGraphLoaded = true;
-      });
+      const ticketId = inspectedTicket, teamId = selected;
+      if (ticketId && ticketDetails?.ticket.id === ticketId &&
+          ticketDetails.ticket.orchestrationId === teamId) {
+        const generation = nativeSnapshotGeneration, revision = ticketDetails.ticket.revision;
+        const currentRead = () => generation === nativeSnapshotGeneration &&
+          selected === teamId && inspectedTicket === ticketId &&
+          ticketDetails?.ticket.id === ticketId && ticketDetails.ticket.orchestrationId === teamId &&
+          ticketDetails.ticket.revision === revision;
+        void work(async () => {
+          runGraph = null; runGraphLoaded = false;
+          const graph = await call<RunGraph>('superagent_graph',{ticketId}).catch(cause => {
+            if (currentRead()) throw cause;
+            return null;
+          });
+          if (!currentRead()) return;
+          if (!graph || graph.ticketId !== ticketId || graph.ticketRevision !== revision ||
+              !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
+            throw new Error('Invalid or stale native Run graph; refresh the Inspector before viewing its graph.');
+          }
+          runGraph = graph; runGraphLoaded = true;
+        }, false, true);
+      }
       return;
     }
     if (target.hasAttribute('data-sa-load-linked-activity')) {

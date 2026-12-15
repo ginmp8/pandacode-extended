@@ -78,3 +78,44 @@ export const pinnedComments = <T extends Pick<DesignComment, 'status'>>(thread: 
 /** A pin's and row's accessible name, e.g. "Comment 2: Make the button bigger" or "Comment 3, resolved: …". */
 export const commentLabel = (comment: { number: number; text: string; status?: DesignComment['status'] }) =>
   `Comment ${comment.number}${comment.status === 'resolved' ? ', resolved' : ''}: ${comment.text}`;
+
+/** Where a board lives: its computer, project and task checkout. Same-named boards elsewhere keep their own shape. */
+export interface AspectScope { device: string; projectId?: string; sessionId?: string }
+/** The aspect (height / width) last drawn for each board, so a revisit reserves the right shape at once. */
+const lastAspect = new Map<string, number>();
+/** The most boards whose aspect is remembered. */
+const MAX_REMEMBERED = 200;
+const validAspect = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+// JSON, so a slash in a project or board name can't make two places share a key.
+const aspectKey = (scope: AspectScope, board: string) => JSON.stringify([scope.device, scope.projectId ?? '', scope.sessionId ?? '', board]);
+
+export function rememberAspect(scope: AspectScope, board: string, aspect: number): void {
+  if (!validAspect(aspect)) return;
+  const key = aspectKey(scope, board);
+  lastAspect.delete(key);
+  lastAspect.set(key, aspect);
+  if (lastAspect.size > MAX_REMEMBERED) lastAspect.delete(lastAspect.keys().next().value as string);
+}
+export const rememberedAspect = (scope: AspectScope, board: string) => lastAspect.get(aspectKey(scope, board));
+
+/**
+ * The preview's aspect (height / width): the loaded image's, else the size the host reported for the render, else the
+ * last one drawn for this board, else square.
+ */
+export function previewAspect(
+  pixels: { width: number; height: number } | null | undefined,
+  reported: { width?: number; height?: number } | null | undefined,
+  remembered: number | undefined,
+): number {
+  if (pixels && validAspect(pixels.width) && validAspect(pixels.height)) return pixels.height / pixels.width;
+  if (reported && validAspect(reported.width) && validAspect(reported.height)) return reported.height / reported.width;
+  return validAspect(remembered) ? remembered : 1;
+}
+
+/** Android's zoom steps, where the preview can't pinch. */
+export const ZOOM_STEPS = [1, 2, 3] as const;
+/** The step after `zoom`, wrapping back to fit. */
+export const nextZoom = (zoom: number) => ZOOM_STEPS[(ZOOM_STEPS.indexOf(zoom as 1 | 2 | 3) + 1) % ZOOM_STEPS.length];
+
+/** Leave room for the Zoom button and page scrolling, even for a tall board at 1×. */
+export const androidPreviewHeight = (fittedHeight: number, windowHeight: number) => Math.min(fittedHeight, windowHeight / 2);

@@ -39,8 +39,8 @@ export interface DesignComment {
   status: 'open' | 'resolved'; createdAt: number; note?: string;
 }
 /** A rendered artboard: a `data:` PNG and its pixels per CSS pixel. */
-export interface DesignPreview { uri: string; scale: number }
-type PreviewPage = DataPage & { scale?: number };
+export interface DesignPreview { uri: string; scale: number; width?: number; height?: number }
+type PreviewPage = DataPage & { scale?: number; width?: number; height?: number };
 
 const target = (t: FileTarget) => (t.sessionId ? { sessionId: t.sessionId } : { projectId: t.projectId });
 
@@ -56,12 +56,20 @@ export const listComments = (deviceId: string, t: FileTarget, artboard?: string)
 /** The artboard rendered on the computer, fetched in pages. */
 export async function previewArtboard(deviceId: string, t: FileTarget, name: string): Promise<DesignPreview> {
   let scale = 1;
+  const metadata: Pick<DesignPreview, 'width' | 'height'> = {};
   const uri = await assembleData(async offset => {
     const page = await hostCall<PreviewPage>(deviceId, 'design.preview', { ...target(t), name, offset }, { background: true, timeoutMs: 40_000 });
-    if (offset === 0 && typeof page.scale === 'number' && page.scale > 0) scale = page.scale;
+    if (offset === 0) {
+      if (typeof page.scale === 'number' && page.scale > 0) scale = page.scale;
+      if (typeof page.width === 'number' && Number.isFinite(page.width) && page.width > 0
+        && typeof page.height === 'number' && Number.isFinite(page.height) && page.height > 0) {
+        metadata.width = page.width;
+        metadata.height = page.height;
+      }
+    }
     return page;
   });
-  return { uri, scale };
+  return { uri, scale, ...metadata };
 }
 
 /** A pin at (`x`, `y`) in the artboard's CSS pixels. */

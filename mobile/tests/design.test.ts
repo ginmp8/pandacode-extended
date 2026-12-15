@@ -1,11 +1,12 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import type { DesignComment } from '../src/connect/api/design.ts';
 import type { Method } from '../src/connect/rpc.ts';
 import type { DemoHost } from '../src/demo-host.ts';
 import type { ConnectState } from '../src/store/index.ts';
-import { artboardSubtitle, artboardTitle, pinPoint, tapToArtboard, threadOrder, whereLabel } from '../src/ui/design/geometry.ts';
+import { androidPreviewHeight, artboardSubtitle, artboardTitle, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
 
 const NOW = new Date(2026, 10, 9, 14, 0).getTime();
 // A 1024×2048 PNG rendered at 2 pixels per CSS pixel (a 512×1024 artboard), shown 256 points wide.
@@ -101,4 +102,62 @@ test('the demo answers every design method', async () => {
   assert.equal((await call('design.list', at)).open['home.html'], 2);
   assert.equal((await call('design.resolve', { ...at, commentId: made.id, status: 'open' })).comment.status, 'open');
   await assert.rejects(call('design.resolve', { ...at, commentId: 'gone' }), /no longer exists/);
+});
+
+test('the preview reserves its final shape before the image loads', () => {
+  assert.equal(previewAspect({ width: 1024, height: 2048 }, { width: 390, height: 640 }, 3), 2);
+  assert.equal(previewAspect(null, { width: 1280, height: 720 }, 3), 720 / 1280);
+  assert.equal(previewAspect(null, { width: 1280 }, 3), 3);
+  assert.equal(previewAspect(undefined, undefined, undefined), 1);
+  assert.equal(previewAspect({ width: 0, height: 10 }, { width: NaN, height: 1 }, -1), 1);
+  const here = { device: 'dev', projectId: 'p', sessionId: 's' };
+  rememberAspect(here, 'home.html', 1.5);
+  rememberAspect(here, 'bad.html', NaN);
+  assert.equal(rememberedAspect(here, 'home.html'), 1.5);
+  assert.equal(rememberedAspect(here, 'bad.html'), undefined);
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  assert.match(source, /const aspectScope = \{ device, \.\.\.t \};/);
+  assert.match(source, /previewAspect\(loadedPixels, activePreview, rememberedAspect\(aspectScope, aspectBoard\)\) \* shownWidth/);
+  assert.match(source, /rememberAspect\(aspectScope, aspectBoard, e\.source\.height \/ e\.source\.width\)/);
+});
+
+test('same-named boards in other projects, checkouts or computers keep their own shape', () => {
+  rememberAspect({ device: 'dev', projectId: 'alpha' }, 'home.html', 2);
+  rememberAspect({ device: 'dev', projectId: 'beta' }, 'home.html', 0.5);
+  assert.equal(rememberedAspect({ device: 'dev', projectId: 'alpha' }, 'home.html'), 2);
+  assert.equal(rememberedAspect({ device: 'dev', projectId: 'beta' }, 'home.html'), 0.5);
+  assert.equal(rememberedAspect({ device: 'dev', projectId: 'gamma' }, 'home.html'), undefined);
+  assert.equal(rememberedAspect({ device: 'dev', projectId: 'alpha', sessionId: 'task' }, 'home.html'), undefined);
+  assert.equal(rememberedAspect({ device: 'other', projectId: 'alpha' }, 'home.html'), undefined);
+  // A slash can't splice one place's key into another's.
+  rememberAspect({ device: 'dev', projectId: 'a/b' }, 'home.html', 3);
+  assert.equal(rememberedAspect({ device: 'dev', projectId: 'a' }, 'b/home.html'), undefined);
+});
+
+test('Android zoom cycles 1×, 2×, 3× and taps still land on the same artboard spot', () => {
+  assert.deepEqual([nextZoom(1), nextZoom(2), nextZoom(3), nextZoom(7)], [2, 3, 1, 1]);
+  for (const step of ZOOM_STEPS) assert.deepEqual(tapToArtboard({ x: 50 * step, y: 100 * step }, SIZE, SHOWN * step), { x: 100, y: 200 });
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  assert.match(source, /const zoom = PINCH_ZOOM \? 1 : stepZoom;/);
+  assert.match(source, /setStepZoom\(nextZoom\)/);
+  assert.doesNotMatch(source, /TOGGLE_ZOOM/);
+});
+
+test('Android preview height is bounded by the fitted image and half the window', () => {
+  assert.equal(androidPreviewHeight(200, 800), 200, 'a short board fits at 1×');
+  assert.equal(androidPreviewHeight(600, 800), 400, 'a tall board scrolls inside the preview');
+  assert.equal(androidPreviewHeight(600, 400), 200, 'landscape leaves room for the zoom control');
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  assert.match(source, /androidPreviewHeight\(shownHeight, windowHeight\)/, 'only the fitted height determines the viewport, even at 3×');
+  assert.match(source, /scrollEnabled=\{drawnHeight > viewportHeight\}/);
+});
+
+test('remembered board shapes are bounded and recent entries survive', () => {
+  const scope = { device: 'bounded' };
+  for (let i = 0; i < 200; i++) rememberAspect(scope, String(i), 2);
+  rememberAspect(scope, '0', 3);
+  rememberAspect(scope, '200', 4);
+  assert.equal(rememberedAspect(scope, '0'), 3);
+  assert.equal(rememberedAspect(scope, '1'), undefined);
+  assert.equal(rememberedAspect(scope, '200'), 4);
 });

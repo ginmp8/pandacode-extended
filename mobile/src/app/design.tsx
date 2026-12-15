@@ -1,5 +1,5 @@
 // One artboard (?device=&project= or &session=, &name=): the computer's rendered preview, which
-// pinches to zoom on iOS (Android, whose ScrollView can't zoom, has a 2× toggle that scrolls sideways), with the comments pinned on it; a tap drops a new pin and opens a field
+// pinches to zoom on iOS (Android has a 1×/2×/3× zoom button and scrolls inside the preview), with the comments pinned on it; a tap drops a new pin and opens a field
 // for the comment (design.comment). Below, the artboard's comments, open first, each with Resolve
 // or Reopen (design.resolve). The desktop's Design canvas and the agent see the same comments.
 import { Image } from 'expo-image';
@@ -11,7 +11,7 @@ import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
 import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, type } from '../ui/ds/index.ts';
-import { artboardTitle, pinPoint, pinnedComments, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { androidPreviewHeight, artboardTitle, nextZoom, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
 import { pinLook, type PinKind } from '../ui/design/pins.ts';
 import { CommentRow } from '../ui/design/CommentRow.tsx';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
@@ -23,8 +23,6 @@ import { DISCARD_TITLE, useDiscardGuard } from '../ui/useDiscardGuard.ts';
 const DESIGN_ICON = glyph({ ios: 'paintbrush.pointed', android: 'brush' });
 const PIN_SIZE = 22;
 const MAX_ZOOM = 4;
-/** The toggle's zoom where pinching isn't available. */
-const TOGGLE_ZOOM = 2;
 const PINCH_ZOOM = Platform.OS === 'ios';
 const MAX_COMMENT = 4000;
 
@@ -46,7 +44,7 @@ export default function DesignScreen() {
   const t = { projectId: params.project || undefined, sessionId: params.session || undefined };
   const scroll = usePushedScroll();
   const colors = useColors();
-  const { width } = useWindowDimensions();
+  const { width, height: windowHeight } = useWindowDimensions();
   // The preview's shown width: measured, with the screen's margins as the first guess.
   const [measured, setMeasured] = useState(0);
   const shownWidth = measured || width - geometry.screenMargin * 4;
@@ -55,27 +53,35 @@ export default function DesignScreen() {
   const canComment = useHostAllows(device, 'design.comment');
   const canResolve = useHostAllows(device, 'design.resolve');
   const key = `${device}/${t.projectId}/${t.sessionId}/${name}`;
+  const aspectScope = { device, ...t };
+  const aspectBoard = name;
 
   const loadPreview = useCallback(() => previewArtboard(device, t, name), [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const loadComments = useCallback(() => listComments(device, t, name), [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const preview = useLoad(supported ? loadPreview : null, key);
   const comments = useLoad(supported ? loadComments : null, key);
-  const [pixels, setPixels] = useState<{ width: number; height: number } | null>(null);
+  const [pixels, setPixels] = useState<{ uri: string; width: number; height: number } | null>(null);
   const [draft, setDraft] = useState<{ at: Point } | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [zoomed, setZoomed] = useState(false);
+  const [stepZoom, setStepZoom] = useState(1);
   const release = useDiscardGuard(!!draft && !!text.trim(), { message: 'Your comment isn’t posted.' });
 
-  const size: PreviewSize | null = preview.value && pixels ? { ...pixels, scale: preview.value.scale } : null;
-  const shownHeight = pixels ? (pixels.height / pixels.width) * shownWidth : shownWidth;
-  // The drawn size: the shown one, doubled while Android's zoom toggle is on.
-  const zoom = !PINCH_ZOOM && zoomed ? TOGGLE_ZOOM : 1;
+  const activePreview = preview.value;
+  const loadedPixels = activePreview && pixels?.uri === activePreview.uri ? pixels : null;
+  const size: PreviewSize | null = activePreview && loadedPixels
+    ? { width: loadedPixels.width, height: loadedPixels.height, scale: activePreview.scale }
+    : null;
+  // Reserve the final shape before the image loads: the host's reported size, else the last shape drawn for this board.
+  const shownHeight = previewAspect(loadedPixels, activePreview, rememberedAspect(aspectScope, aspectBoard)) * shownWidth;
+  // The drawn size: the shown one, times Android's zoom step.
+  const zoom = PINCH_ZOOM ? 1 : stepZoom;
   const drawnWidth = shownWidth * zoom;
   const drawnHeight = shownHeight * zoom;
+  const viewportHeight = PINCH_ZOOM ? shownHeight : androidPreviewHeight(shownHeight, windowHeight);
   const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth) : null;
   const thread = threadOrder(comments.value?.comments ?? [], name);
 
@@ -145,27 +151,41 @@ export default function DesignScreen() {
   );
   if (!supported) return page(<EmptyState icon={DESIGN_ICON} title={outdated(computer)} style={hub.empty} />);
 
-  const previewCard = preview.value ? (
+  const previewContent = activePreview && (
+    <Pressable onPress={e => tap({ x: e.nativeEvent.locationX, y: e.nativeEvent.locationY })} accessibilityRole="image"
+      accessibilityLabel={`Preview of ${artboardTitle(name)}`} accessibilityHint="Tap a spot to comment on it">
+      <Image source={{ uri: activePreview.uri }} style={{ width: drawnWidth, height: drawnHeight }} contentFit="contain"
+        onLoad={e => {
+            setPixels({ uri: activePreview.uri, width: e.source.width, height: e.source.height });
+            rememberAspect(aspectScope, aspectBoard, e.source.height / e.source.width);
+          }} />
+      {size && pinnedComments(thread).map(c => {
+        const at = pinPoint(c.bbox, size, drawnWidth);
+        return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} kind={c.status} /> : null;
+      })}
+      {draftPin && <Pin at={draftPin} number="+" kind="draft" selected />}
+    </Pressable>
+  );
+  const previewCard = activePreview ? (
     <Card>
       <InnerCard style={styles.previewCard} onLayout={e => setMeasured(Math.round(e.nativeEvent.layout.width))}>
-        <ScrollView {...(PINCH_ZOOM ? { maximumZoomScale: MAX_ZOOM, minimumZoomScale: 1, pinchGestureEnabled: true, bouncesZoom: true, centerContent: true } : { horizontal: zoomed, nestedScrollEnabled: true })}
-          showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} style={{ height: drawnHeight }}>
-          <Pressable onPress={e => tap({ x: e.nativeEvent.locationX, y: e.nativeEvent.locationY })} accessibilityRole="image"
-            accessibilityLabel={`Preview of ${artboardTitle(name)}`} accessibilityHint="Tap a spot to comment on it">
-            <Image source={{ uri: preview.value.uri }} style={{ width: drawnWidth, height: drawnHeight }} contentFit="contain"
-              onLoad={e => setPixels({ width: e.source.width, height: e.source.height })} />
-            {size && pinnedComments(thread).map(c => {
-              const at = pinPoint(c.bbox, size, drawnWidth);
-              return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} kind={c.status} /> : null;
-            })}
-            {draftPin && <Pin at={draftPin} number="+" kind="draft" selected />}
-          </Pressable>
-        </ScrollView>
+        {PINCH_ZOOM ? (
+          <ScrollView maximumZoomScale={MAX_ZOOM} minimumZoomScale={1} pinchGestureEnabled bouncesZoom centerContent
+            showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} style={{ height: viewportHeight }}>
+            {previewContent}
+          </ScrollView>
+        ) : (
+          <ScrollView nestedScrollEnabled scrollEnabled={drawnHeight > viewportHeight} style={{ height: viewportHeight }}>
+            <ScrollView horizontal scrollEnabled={drawnWidth > shownWidth} style={{ height: drawnHeight }}>
+              {previewContent}
+            </ScrollView>
+          </ScrollView>
+        )}
       </InnerCard>
       {!PINCH_ZOOM && (
         <View style={styles.zoomBar}>
-          <Button label={zoomed ? 'Fit' : `Zoom ${TOGGLE_ZOOM}×`} size="small" variant="raised" accessibilityState={{ selected: zoomed }}
-            onPress={() => { haptic('selection'); setZoomed(z => !z); }} />
+          <Button label={`Zoom ${stepZoom}×`} size="small" variant="raised" accessibilityLabel={`Zoom ${stepZoom}×`}
+            accessibilityHint={`Changes the zoom to ${nextZoom(stepZoom)}×`} onPress={() => { haptic('selection'); setStepZoom(nextZoom); }} />
         </View>
       )}
     </Card>

@@ -161,14 +161,17 @@ export function createFileTabs(deps: Deps) {
     try {
       const stamp = await deps.call<string>('workspace_file_stamp', { ...tab.context, path: tab.path });
       if (read !== tab.reads || dirty(tab)) return;
-      tab.stamp = stamp;
       const content = officeKind(tab.path) && !tab.source
         ? await deps.call<ArrayBuffer>('read_document_file', { ...tab.context, path: tab.path })
         : await deps.call<string>('read_file', { ...tab.context, path: tab.path });
       // An older reply arriving after a newer one must not put stale text back.
       if (read !== tab.reads || dirty(tab)) return;
+      const hadError = tab.error !== undefined;
       tab.stamp = stamp; tab.error = undefined;
-      if (sameContent(content, tab.content)) return;
+      if (sameContent(content, tab.content)) {
+        if (hadError && current() === tab) render();
+        return;
+      }
       tab.editorKey = crypto.randomUUID();
       if (typeof content === 'string') tab.editing ??= true;
       tab.content = content;
@@ -340,7 +343,7 @@ export function createFileTabs(deps: Deps) {
       const entry = thread(), tab = current(); if (!entry || !tab || tab.saving || dirty(tab)) return;
       const path = tab.path;
       void deps.call<string>('workspace_file_stamp', { ...tab.context, path: tab.path }).then(stamp => {
-        if (entry.tabs.includes(tab) && tab.path === path && stamp !== tab.stamp) void load(tab);
+        if (entry.tabs.includes(tab) && tab.path === path && (stamp !== tab.stamp || tab.error !== undefined)) void load(tab);
       }, () => { if (entry.tabs.includes(tab) && tab.path === path && tab.stamp) close(tab.path, entry); });
     },
     hasChanges(context: Context, path: string): boolean { return [...threads.values()].some(entry => entry.tabs.some(tab => matches(tab, context, path) && (dirty(tab) || tab.saving))); },
@@ -348,9 +351,10 @@ export function createFileTabs(deps: Deps) {
       for (const entry of threads.values()) for (const tab of [...entry.tabs]) {
         if (!matches(tab, context, path)) continue;
         if (next === undefined) close(tab.path, entry);
-        else { const renamed = next + tab.path.slice(path.length); if (entry.active === tab.path) entry.active = renamed; tab.path = renamed; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1; }
+        else { const renamed = next + tab.path.slice(path.length); if (entry.active === tab.path) entry.active = renamed; tab.path = renamed; tab.stamp = undefined; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1; }
       }
       render();
+      const tab = current(); if (tab && tab.stamp === undefined) void load(tab);
     },
     forget(id: string): void { threads.delete(id); if (id === key) render(); },
     toggle(): void { const entry = thread(); if (entry?.tabs.length) { entry.visible = !entry.visible; render(); } },

@@ -120,6 +120,38 @@ test('file explorer: auto-refreshes new, changed and deleted files on disk', asy
   await expect(page.locator('#file-tabs .file-tab')).toHaveCount(0);
 });
 
+test('file explorer: retries failed reads at the same or a changed file stamp', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /switch\s*\(command\)\s*\{/;
+    expect(source).toMatch(marker);
+    const body = source.replace(marker, `if (command === 'read_file' && args.path === 'README.md' && window.__failFileRead) throw new Error('Temporary file read failure');
+      switch (command) {`);
+    await route.fulfill({ response, body });
+  });
+  await page.reload();
+  await showExplorer(page);
+  await item(page, 'README.md').click();
+  const editor = page.locator('#file-panel').getByRole('textbox', { name: 'README.md', exact: true });
+  await expect(editor).toBeVisible();
+  const original = await disk(page, 'read_file', { path: 'README.md' });
+  await page.evaluate(() => { (window as any).__failFileRead = true; });
+  await disk(page, 'write_workspace_file', { path: 'README.md', expected: original, content: '# Recovered file content' });
+  const alert = page.locator('#file-panel').getByRole('alert');
+  await expect(alert).toContainText('Temporary file read failure');
+  await page.evaluate(() => { (window as any).__failFileRead = false; dispatchEvent(new Event('focus')); });
+  await expect(editor).toContainText('Recovered file content');
+
+  // Reopening with the same stamp and identical bytes must also clear a transient error.
+  await item(page, 'package.json').click();
+  await page.evaluate(() => { (window as any).__failFileRead = true; });
+  await page.locator('#file-tabs').getByRole('tab', { name: /README.md/ }).click();
+  await expect(alert).toContainText('Temporary file read failure');
+  await page.evaluate(() => { (window as any).__failFileRead = false; dispatchEvent(new Event('focus')); });
+  await expect(editor).toContainText('Recovered file content');
+  await expect(alert).toHaveCount(0);
+});
+
 test('file explorer: dirty files cannot be renamed or deleted from their folder', async ({ page }) => {
   await item(page, 'src').click();
   await item(page, 'main.ts').click();

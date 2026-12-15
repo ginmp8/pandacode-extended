@@ -479,7 +479,7 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn seed_legacy_architect_test_schema(db: &Connection, version: i64) -> Result<i64> {
-        assert!(matches!(version, 15 | 18));
+        assert!(matches!(version, 15 | 16 | 18));
         Self::migrate_inner(db, Some((version, "")))
     }
 
@@ -613,6 +613,12 @@ impl Store {
                 // fresh context once for team tasks so existing teams receive the new
                 // role-specific coordination tools, retaining only their own history.
                 migration.execute_batch("INSERT INTO context_recovery(session_id,through_message_id) SELECT s.id,MAX(m.id) FROM sessions s JOIN messages m ON m.session_id=s.id WHERE s.provider='codex' AND s.resume_id IS NOT NULL AND (s.id IN (SELECT session_id FROM architect_teams) OR s.id IN (SELECT session_id FROM architect_workers)) GROUP BY s.id ON CONFLICT(session_id) DO UPDATE SET through_message_id=MAX(through_message_id,excluded.through_message_id); UPDATE sessions SET resume_id=NULL,context_used_tokens=NULL,context_window=NULL WHERE provider='codex' AND (id IN (SELECT session_id FROM architect_teams) OR id IN (SELECT session_id FROM architect_workers));").map_err(|e|e.to_string())?;
+            }
+            #[cfg(test)]
+            if matches!(fixture, Some((16, ""))) {
+                assert_eq!(version, 0);
+                migration.commit().map_err(|error| error.to_string())?;
+                return Ok(16);
             }
             if version < 17 {
                 migration.execute_batch("CREATE TABLE IF NOT EXISTS jev_assessments(id TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,created_at INTEGER NOT NULL,report TEXT NOT NULL CHECK(json_valid(report))); CREATE INDEX IF NOT EXISTS jev_assessments_task ON jev_assessments(session_id,created_at DESC,id); CREATE INDEX IF NOT EXISTS jev_assessments_retention ON jev_assessments(created_at DESC,id); CREATE TABLE IF NOT EXISTS jev_project_rules(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,rules TEXT NOT NULL CHECK(json_valid(rules))); PRAGMA user_version=17;").map_err(|e|e.to_string())?;

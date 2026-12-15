@@ -1563,18 +1563,43 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("pandacode-jev-schema-{}", storage::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("test.sqlite");
-        let sid;
+        let sid = storage::id();
         {
-            let store = Store::open(&path).unwrap();
-            let project = store.add_project(&directory).unwrap();
-            let task = store
-                .create_session(&project.id, "codex", "test", "ask")
-                .unwrap();
-            sid = task.id;
-            store
-                .message(&sid, "user", "Original task remains")
-                .unwrap();
-            store.db.execute_batch("DROP TABLE jev_assessments;DROP TABLE jev_project_rules;PRAGMA user_version=16;").unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(Store::seed_legacy_architect_test_schema(&db, 16).unwrap(), 16);
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            db.execute(
+                "INSERT INTO projects(id,name,path) VALUES('fixture','Fixture',?1)",
+                [directory.to_string_lossy().as_ref()],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'fixture','Original task','codex','test','ask','idle',10,10)",
+                [&sid],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Original task remains',10)",
+                [&sid],
+            ).unwrap();
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+                16
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT m.content FROM messages m JOIN sessions s ON s.id=m.session_id JOIN projects p ON p.id=s.project_id WHERE s.id=?1 AND m.role='user'",
+                    [&sid],
+                    |row| row.get::<_, String>(0),
+                ).unwrap(),
+                "Original task remains"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('jev_assessments','jev_project_rules')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                ).unwrap(),
+                0
+            );
         }
         {
             let store = Store::open(&path).unwrap();

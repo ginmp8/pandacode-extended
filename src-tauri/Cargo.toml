@@ -4,6 +4,7 @@ version = "0.3.108"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
+default-run = "pandacode"
 
 [lib]
 name = "pandacode_lib"

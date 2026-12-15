@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as release from './build.mjs';
 import { appImageBundleOptions } from './common.mjs';
 
@@ -10,6 +12,30 @@ const { buildPlan, builtArtifact, checksumLine, macosSigning } = release;
 
 const env = { PANDACODE_LICENSE_PUBLIC_KEY: 'stale', PANDACODE_UPDATE_PUBLIC_KEY: 'stale', TAURI_SIGNING_PRIVATE_KEY: 'stale', APPLE_ID: 'someone', APPLE_SIGNING_IDENTITY: 'Developer ID Application: Someone', PATH: 'test-path' };
 const config = plan => JSON.parse(plan.args.at(-1));
+
+test('Cargo selects the desktop main while Windows bundles one MCP adapter', () => {
+  const root = fileURLToPath(new URL('../..', import.meta.url));
+  const metadata = JSON.parse(execFileSync('cargo', [
+    'metadata', '--locked', '--no-deps', '--format-version', '1',
+    '--manifest-path', join(root, 'src-tauri', 'Cargo.toml'),
+  ], { cwd: root, encoding: 'utf8' }));
+  const app = metadata.packages.find(pkg => pkg.name === 'pandacode');
+  assert.ok(app, 'Cargo metadata includes the desktop package');
+  assert.equal(app.default_run, 'pandacode');
+  assert.deepEqual(
+    app.targets.filter(target => target.kind.includes('bin')).map(target => target.name).sort(),
+    ['pandacode', 'pandacode-mcp'],
+  );
+
+  for (const [target, arch, triple] of [
+    ['windows-x86_64', 'x64', 'x86_64-pc-windows-msvc'],
+    ['windows-aarch64', 'arm64', 'aarch64-pc-windows-msvc'],
+  ]) {
+    const externalBin = config(buildPlan(target, {}, 'win32', arch)).bundle.externalBin;
+    assert.equal(externalBin.length, 1, `${target} bundles exactly one adapter`);
+    assert.deepEqual(externalBin, [`target/${triple}/release/pandacode-mcp`]);
+  }
+});
 
 test('builds require the native host and never forward old license keys or Apple variables to Windows and Linux', () => {
   for (const [target, platform] of [['windows-x86_64', 'win32'], ['windows-aarch64', 'win32'], ['linux-x86_64', 'linux']]) {

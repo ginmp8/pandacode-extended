@@ -186,12 +186,13 @@ pub(crate) fn event(store: &Store, run_id: &str, event: &AgentEvent) -> Result<(
     Ok(())
 }
 pub(crate) fn finish(store: &Store, run_id: &str, success: bool, stopped: bool) -> Result<()> {
-    super::test_observation::settle(&store.db,run_id)?;
+    let tx = store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    super::test_observation::settle(&tx,run_id)?;
     let outcome = if stopped {"cancelled"} else if success {"completed"} else {"failed"};
-    progress(&store.db,run_id,None,outcome,true)?;
-    store.db.execute("UPDATE local_mcp_runs SET finished_at=?2,outcome=?3 WHERE run_id=?1 AND outcome IS NULL",
+    progress(&tx,run_id,None,outcome,true)?;
+    tx.execute("UPDATE local_mcp_runs SET finished_at=?2,outcome=?3 WHERE run_id=?1 AND outcome IS NULL",
         params![run_id,storage::now(),outcome]).map_err(|e|e.to_string())?;
-    Ok(())
+    tx.commit().map_err(|e|e.to_string())
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -307,6 +308,49 @@ mod tests {
         store.db.execute_batch("DROP TRIGGER temp.fail_prepared_event;").unwrap();
         prepare(&store,&config,"run",42).unwrap();
         assert_eq!(counts(),(1,1,1,1));
+    }
+    #[test]
+    fn finish_rolls_back_on_outcome_failure_and_retries_exactly_once() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_) = super::super::pairing::store::issue_pending(&mut store.db,"client",1).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        let task = store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        let config = RunConfig {session_id:task.id.clone(),provider:"codex".into(),model:"fixture-model".into(),
+            reasoning_effort:Some("max".into()),mode:"full".into(),reviewer_boundary:false,reviewer_policy:None,
+            cwd:"fixture".into(),resume_id:None,prompt:"fixture".into(),instructions:String::new(),
+            skill:None,goal:None,codex_settings:None,images:vec![]};
+        prepare(&store,&config,"run",42).unwrap();
+        store.db.execute("INSERT INTO local_mcp_tests(run_id,tool_sha256,command,started_at,state)
+            VALUES('run',?1,'cargo test',42,'running')",["a".repeat(64)]).unwrap();
+        let snapshot = || -> (Option<String>,Option<i64>,String,Option<i64>,i64,i64,i64) {
+            store.db.query_row("SELECT r.outcome,r.finished_at,t.state,t.finished_at,
+                (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=r.run_id),
+                (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=r.run_id AND kind='prepared'),
+                (SELECT COUNT(*) FROM local_mcp_run_events WHERE run_id=r.run_id AND kind='completed')
+                FROM local_mcp_runs r JOIN local_mcp_tests t ON t.run_id=r.run_id
+                WHERE r.run_id='run'",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,
+                    r.get(4)?,r.get(5)?,r.get(6)?))).unwrap()
+        };
+        let initial = snapshot();
+        assert_eq!(initial,(None,None,"running".into(),None,1,1,0));
+        store.db.execute_batch("CREATE TEMP TRIGGER fail_finish_outcome
+            BEFORE UPDATE OF outcome ON local_mcp_runs
+            WHEN OLD.run_id='run' AND OLD.outcome IS NULL AND NEW.outcome='completed'
+            BEGIN SELECT RAISE(ABORT,'fixture outcome update failure'); END;").unwrap();
+        let err = finish(&store,"run",true,false).unwrap_err();
+        assert!(err.contains("fixture outcome update failure"));
+        assert_eq!(snapshot(),initial);
+        store.db.execute_batch("DROP TRIGGER temp.fail_finish_outcome;").unwrap();
+        finish(&store,"run",true,false).unwrap();
+        let completed = snapshot();
+        assert_eq!(completed.0.as_deref(),Some("completed"));
+        assert!(completed.1.is_some());
+        assert_eq!(completed.2,"uncertain");
+        assert!(completed.3.is_some());
+        assert_eq!((completed.4,completed.5,completed.6),(2,1,1));
+        finish(&store,"run",false,true).unwrap();
+        assert_eq!(snapshot(),completed);
     }
     #[test]
     fn run_receipt_separates_config_from_provider_ack_and_denies_other_client() {

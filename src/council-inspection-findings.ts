@@ -42,7 +42,11 @@ export function inspectRootFindings(
     && findingIds.get(f.id) === 1;
   const currentFindings = currentInputs.filter(f => validRootClaim(f, false));
   const historyFindings = historyInputs.filter(f => validRootClaim(f, true));
+  // Omitted legacy lists are allowed; an explicitly malformed collection is
+  // not an empty, trustworthy evidence projection.
+  const malformedCollections = Number(current !== undefined && !Array.isArray(current))
+    + Number(history !== undefined && !Array.isArray(history));
   const omittedFindingCount = currentInputs.length + historyInputs.length
-    - currentFindings.length - historyFindings.length;
+    - currentFindings.length - historyFindings.length + malformedCollections;
   return { currentFindings, historyFindings, omittedFindingCount };
 }

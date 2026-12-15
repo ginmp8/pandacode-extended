@@ -71,3 +71,25 @@ test('child claim validation rejects evidence provenance not emitted by native r
     assert.equal(validTaskFinding(invalid, 'child', 1000, false), false);
   }
 });
+
+test('explicit malformed finding collections cannot look like an empty verified projection', () => {
+  const current = claim('valid');
+  const history = claim('historical', 'task:800');
+  for (const malformed of [null, {}, 'not a list', 0, false]) {
+    assert.deepEqual(inspect(malformed, [history]), {
+      currentFindings: [], historyFindings: [history], omittedFindingCount: 1,
+    });
+    assert.deepEqual(inspect([current], malformed), {
+      currentFindings: [current], historyFindings: [], omittedFindingCount: 1,
+    });
+    assert.deepEqual(inspect(malformed, malformed), {
+      currentFindings: [], historyFindings: [], omittedFindingCount: 2,
+    });
+  }
+  assert.deepEqual(inspectRootFindings(undefined, undefined, 'task', 1000), {
+    currentFindings: [], historyFindings: [], omittedFindingCount: 0,
+  });
+  assert.deepEqual(inspect([], []), {
+    currentFindings: [], historyFindings: [], omittedFindingCount: 0,
+  });
+});

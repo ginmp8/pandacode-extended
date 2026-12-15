@@ -322,15 +322,35 @@ function workspaceImage(path: string): Promise<string> {
   return import('./bridge').then(bridge => bridge.call<string>('workspace_image', { sessionId, path }));
 }
 
+const SAFE_LINK = /^(?:https?:|mailto:)/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+function sanitizeAnchor(element: Element): void {
+  const rawHref = element.getAttribute('href') ?? element.getAttributeNS(XLINK_NS, 'href') ?? element.getAttribute('xlink:href');
+  for (const attribute of [...element.attributes]) {
+    const name = attribute.name.toLowerCase();
+    if (name === 'xlink:href' || (attribute.localName.toLowerCase() === 'href' && attribute.namespaceURI)) {
+      element.removeAttributeNode(attribute);
+    }
+  }
+  const href = rawHref?.trim() ?? '';
+  if (SAFE_LINK.test(href) && !/[\u0000-\u001f\u007f]/.test(href)) {
+    element.setAttribute('href', href);
+    element.setAttribute('target', '_blank');
+    element.setAttribute('rel', 'noopener noreferrer');
+  } else {
+    element.removeAttribute('href');
+    element.removeAttribute('target');
+    element.removeAttribute('rel');
+  }
+}
+
 async function md(text: string | undefined, cls = 'markdown gu-md'): Promise<HTMLElement | undefined> {
   if (!text) return undefined;
   const box = h('div', { class: cls });
   const { markdownHtml } = await import('./dom');
   box.innerHTML = await markdownHtml(text);
-  for (const anchor of box.querySelectorAll('a')) {
-    if (/^(?:https?:|mailto:)/i.test(anchor.getAttribute('href') ?? '')) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
-    else anchor.removeAttribute('href');
-  }
+  for (const anchor of box.querySelectorAll('a')) sanitizeAnchor(anchor);
   return box;
 }
 
@@ -526,27 +546,29 @@ function form(spec: Extract<View, { type: 'form' }>): HTMLElement {
 
 const CUSTOM_BASE = '*{max-width:100%}:host{overflow:auto}button{font-family:inherit;font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);color:inherit;background:var(--raised);border:0;border-radius:var(--radius-chip);padding:4px 10px;cursor:pointer}:host(.gu-tight) :is(button,input,select,textarea){border-radius:var(--radius-hair)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}[hidden]{display:none!important}';
 
+const TOP_LAYER_ATTRIBUTES = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
+
 /** Sanitizes a custom view's HTML: no scripts, handlers, frames, forms or remote resources. */
 async function cleanCustom(html: string): Promise<DocumentFragment> {
   const purify = (await import('dompurify')).default;
   const clean = purify.sanitize(html, {
     USE_PROFILES: { html: true, svg: true },
-    FORBID_TAGS: ['script', 'style', 'form', 'input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject'],
-    FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping'],
+    FORBID_TAGS: ['script', 'style', 'form', 'input', 'textarea', 'select', 'dialog', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject'],
+    FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping', 'poster', 'xml:base', ...TOP_LAYER_ATTRIBUTES],
     ALLOW_DATA_ATTR: true, RETURN_DOM_FRAGMENT: true,
   });
   for (const element of clean.querySelectorAll('*')) {
+    const tag = element.tagName.toLowerCase();
+    if (tag === 'dialog') { element.remove(); continue; }
     for (const attribute of [...element.attributes]) {
-      const name = attribute.name.toLowerCase(), value = attribute.value.trim();
-      if (name.startsWith('on')) element.removeAttribute(attribute.name);
-      else if (name === 'style') element.setAttribute('style', scrubCss(value));
-      else if ((name === 'href' || name === 'xlink:href') && element.tagName.toLowerCase() !== 'a' && !value.startsWith('#')) element.removeAttribute(attribute.name);
-      else if (name === 'src' && !/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(value)) element.removeAttribute(attribute.name);
+      const name = attribute.name.toLowerCase(), local = attribute.localName.toLowerCase(), value = attribute.value.trim();
+      if (name.startsWith('on') || name === 'xml:base' || TOP_LAYER_ATTRIBUTES.includes(local)) {
+        element.removeAttributeNode(attribute);
+      } else if (name === 'style') element.setAttribute('style', scrubCss(value));
+      else if (tag !== 'a' && (name === 'href' || name === 'xlink:href' || local === 'href') && !value.startsWith('#')) element.removeAttributeNode(attribute);
+      else if (name === 'src' && !/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(value)) element.removeAttributeNode(attribute);
     }
-    if (element instanceof HTMLAnchorElement) {
-      if (/^(?:https?:|mailto:)/i.test(element.getAttribute('href') ?? '')) { element.target = '_blank'; element.rel = 'noopener noreferrer'; }
-      else element.removeAttribute('href');
-    }
+    if (tag === 'a') sanitizeAnchor(element);
     if (element instanceof HTMLButtonElement) element.type = 'button';
   }
   return clean;

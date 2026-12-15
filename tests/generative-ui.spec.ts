@@ -134,6 +134,49 @@ test('buttons and forms fill the composer for the user to send', async ({ page }
   await expect(page.locator('#prompt')).toHaveValue('Deploy to prod, dry run yes.');
 });
 
+test('R48 custom views strip native top-layer elements and controls', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    html: '<button popovertarget="p" popovertargetaction="show" command="show-modal" commandfor="d">Open</button><div id="p" popover>Top</div><dialog id="d" open>Modal</dialog>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  const button = custom.getByRole('button', { name: 'Open' });
+  await expect(button).toBeVisible();
+  await expect(custom.locator('dialog, [popover], [popovertarget], [popovertargetaction], [command], [commandfor]')).toHaveCount(0);
+  await button.click();
+  await expect(custom.locator(':popover-open')).toHaveCount(0);
+});
+
+test('custom HTML and SVG links share a normalized navigation contract', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    html: '<a class="html-link" href="mailto:user@example.com">Mail</a>'
+      + '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+      + '<a class="relative" href="/local" target="_self"><text>Relative</text></a>'
+      + '<a class="phone" xlink:href="tel:123"><text>Phone</text></a>'
+      + '<a class="allowed" href="https://example.com/docs" xlink:href="tel:999"><text>Docs</text></a>'
+      + '</svg>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  await expect(custom.locator('.allowed')).toHaveCount(1);
+  const links = await custom.evaluate(host => {
+    const root = host.shadowRoot!;
+    return ['html-link', 'relative', 'phone', 'allowed'].map(name => {
+      const link = root.querySelector('.' + name);
+      return {
+        present: Boolean(link),
+        href: link?.getAttribute('href') ?? null,
+        xlink: link?.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? link?.getAttribute('xlink:href') ?? null,
+        target: link?.getAttribute('target') ?? null,
+        rel: link?.getAttribute('rel') ?? null,
+      };
+    });
+  });
+  const blocked = { present: true, href: null, xlink: null, target: null, rel: null };
+  const allowed = (href: string) => ({ present: true, href, xlink: null, target: '_blank', rel: 'noopener noreferrer' });
+  expect(links).toEqual([allowed('mailto:user@example.com'), blocked, blocked, allowed('https://example.com/docs')]);
+});
+
 test('custom views are sanitized, scoped and only fill the composer', async ({ page }) => {
   await render(page, 'Outside\n\n' + fence({
     type: 'custom', state: { picked: 'none' },

@@ -29,6 +29,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'DeepSeek edits and runs commands inside this project freely; it asks you before going outside it.'
     : provider === 'cline'
     ? 'Cline acts; reads and searches run, PandaCode asks before edits, commands and other tools.'
+    : provider === 'goose'
+    ? 'Goose asks before each tool call in Approve mode.'
     : provider === 'kilo'
     ? 'Kilo runs read-only tools; PandaCode asks before edits, commands and other tools.'
     : provider === 'muse'
@@ -105,6 +107,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only sandbox: DeepSeek cannot write files and proposes a plan; requests to escalate are declined.' }
     : provider === 'cline'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Cline’s Plan mode: it explores, fetches and proposes a plan; file edits are declined, commands still ask.' }
+    : provider === 'goose'
+    ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Goose can read and search. Edits, commands and other state-changing tools are declined.' }
     : provider === 'kilo'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Kilo investigates and plans; edits, commands and other state-changing tools are declined.' }
     : provider === 'muse'

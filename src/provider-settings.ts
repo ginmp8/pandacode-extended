@@ -69,7 +69,8 @@ function envDetails(provider: string): string {
 
 /** A plain card for a harness without setup copy of its own: executable location and environment variables. */
 function generatedCard(id: string, name: string): string {
-  return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
+  const setup = id === 'goose' ? '<p>Run <code>goose configure</code> in a terminal to choose a provider and set up its credentials. Refresh models after changing providers.</p>' : '';
+  return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${setup}${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
 }
 
 function keyForm(provider: KeyedProvider, label: string): string {

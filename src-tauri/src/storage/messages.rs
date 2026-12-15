@@ -548,7 +548,7 @@ fn handoff_from_provider(content: &str) -> Option<String> {
                 | "mimo" | "alibaba"
                 | "pi"
                 | "deepseek"
-                | "commandcode" | "cline" | "kilo"
+                | "commandcode" | "cline" | "kilo" | "goose"
                 | "omp"
                 | "github-copilot"
                 | "muse"

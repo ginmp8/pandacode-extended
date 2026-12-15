@@ -237,7 +237,7 @@ export const STANDARD_POLICY = {
   claude: 'prompts', glm: 'prompts', mimo: 'prompts', alibaba: 'prompts',
   grok: 'prompts', // "Grok asks before edits and commands, whatever its own config says."
   pi: 'prompts', omp: 'prompts', // "PandaCode asks before edits, commands and other non-read tools."
-  cline: 'prompts', kilo: 'prompts', // "PandaCode asks before edits, commands and other tools."
+  cline: 'prompts', kilo: 'prompts', goose: 'prompts', // "PandaCode asks before edits, commands and other tools."
   hermes: 'prompts', // "Asks you before terminal commands or dangerous actions."
   antigravity: 'prompts', // "asks you before edits, commands and other actions that need permission."
   'github-copilot': 'prompts', // "Allow All off. PandaCode asks before permission requests."

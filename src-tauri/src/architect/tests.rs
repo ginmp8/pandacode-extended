@@ -4308,6 +4308,19 @@ fn auto_team_preserves_native_provider_identity_in_worker_sessions() {
 }
 
 #[test]
+fn goose_worker_keeps_its_endpoint_qualified_model() {
+    let (state, sid) = auto_state();
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[
+        auto_assignment("inspect", json!({"provider":"goose","model":"anthropic/claude-sonnet-4"})),
+    ]})).unwrap();
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    let worker = store.session(&team.workers[0].session_id).unwrap();
+    assert_eq!(worker.provider, "goose");
+    assert_eq!(worker.model, "anthropic/claude-sonnet-4");
+}
+
+#[test]
 fn auto_team_rejects_ambiguous_or_unknown_models() {
     let (state, sid) = auto_state();
     let bad = |extra: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[auto_assignment("x", extra)]})).unwrap_err();

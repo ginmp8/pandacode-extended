@@ -507,7 +507,7 @@ test('secret hygiene: stale or hostile hidden fields and secrets on the draft ne
 });
 /* ---------- Launch approvals: the fail-closed prompting allowlist (approval-modes.ts) ---------- */
 
-const PROMPTING = ['alibaba', 'antigravity', 'claude', 'cline', 'github-copilot', 'glm', 'grok', 'hermes', 'kilo', 'mimo', 'omp', 'pi'];
+const PROMPTING = ['alibaba', 'antigravity', 'claude', 'cline', 'github-copilot', 'glm', 'goose', 'grok', 'hermes', 'kilo', 'mimo', 'omp', 'pi'];
 const FAIL_CLOSED = ['codex', 'commandcode', 'cursor', 'deepseek', 'devin', 'kimi', 'muse', 'opencode', 'zcode', 'future-agent'];
 const harnessRef = id => ({ id, name: id[0].toUpperCase() + id.slice(1) });
 const standardOf = id => approvalModes(id).find(mode => mode.id === 'ask').description;
@@ -528,6 +528,7 @@ const GENERIC = 'Use the harness’s normal rules. Ask you when approval is need
 const STANDARD_TRUTH = {
   claude: ['prompts', GENERIC], glm: ['prompts', GENERIC], mimo: ['prompts', GENERIC], alibaba: ['prompts', GENERIC], pi: ['prompts',
     `Pi${PI_TAIL}`], omp: ['prompts', `omp${PI_TAIL}`],
+  goose: ['prompts', 'Goose asks before each tool call in Approve mode.'],
   grok: ['prompts', 'Grok asks before edits and commands, whatever its own config says.'], kilo: ['prompts',
     'Kilo runs read-only tools; PandaCode asks before edits, commands and other tools.'],
   cline: ['prompts', 'Cline acts; reads and searches run, PandaCode asks before edits, commands and other tools.'],

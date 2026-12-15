@@ -726,6 +726,7 @@ fn all_approval_behaviors_persist_across_restart_and_harness_changes() {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
             "omp",
             "github-copilot",
             "muse",

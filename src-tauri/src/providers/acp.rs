@@ -74,6 +74,7 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         }
         "cline" => super::cline::configure(command, config),
         "kilo" => super::kilo::configure(command),
+        "goose" => super::goose::configure(command),
         "devin" => super::devin::configure(command),
         "cursor" => super::cursor::configure(command),
         "hermes" => super::hermes::configure(command, config),
@@ -339,6 +340,7 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "commandcode"
             | "cline"
             | "kilo"
+            | "goose"
             | "github-copilot"
             | "devin"
             | "hermes"
@@ -569,6 +571,13 @@ impl Protocol {
         self.mcp_server.iter().chain(&self.extra_mcp_servers).cloned().collect()
     }
     pub(super) fn acp(&mut self, value: Value) -> Result<Step, String> {
+        if self.config.provider == "goose" {
+            return self.goose_receive(value);
+        }
+        self.acp_dispatch(value)
+    }
+
+    pub(super) fn acp_dispatch(&mut self, value: Value) -> Result<Step, String> {
         let mut step = Step::default();
         let grok = self.config.provider == "grok";
         if self.acp_live_answered(&value, &mut step)? {
@@ -659,6 +668,7 @@ impl Protocol {
                         "commandcode" => super::commandcode::SIGN_IN.into(),
                         "cline" => super::cline::SIGN_IN.into(),
                         "kilo" => super::kilo::SIGN_IN.into(),
+                        "goose" => super::goose::SIGN_IN.into(),
                         "devin" => super::devin::SIGN_IN.into(),
                         "cursor" => super::cursor::SIGN_IN.into(),
                         other => format!("{other} requires authentication. Sign in using its own CLI or official extension, then retry."),
@@ -955,26 +965,25 @@ impl Protocol {
             }
             let deepseek = self.config.provider == "deepseek";
             let copilot = self.config.provider == "github-copilot";
-            let policy: Option<fn(&str, &str) -> Option<&'static str>> = match self.config.provider.as_str() {
-                "kilo" => Some(super::kilo::permission),
-                "cursor" => Some(super::cursor::permission),
+            let tool = &value["params"]["toolCall"];
+            let wanted = match self.config.provider.as_str() {
+                "kilo" => super::kilo::permission(&self.config.mode, field(tool, "kind")),
+                "cursor" => super::cursor::permission(&self.config.mode, field(tool, "kind")),
+                "goose" => self.goose_permission(&value["params"]),
                 _ => None,
             };
-            if let Some(policy) = policy {
-                let tool = &value["params"]["toolCall"];
-                if let Some(wanted) = policy(&self.config.mode, field(tool, "kind")) {
-                    let selected = options.and_then(|values| values.iter().find(|entry| entry["kind"] == wanted));
-                    let outcome = match selected {
-                        Some(selected) => json!({"outcome":"selected","optionId":selected["optionId"]}),
-                        None => json!({"outcome":"cancelled"}),
-                    };
-                    if wanted == "reject_once" {
-                        let title = model_text(tool["title"].as_str(), "a state-changing action", 200);
-                        step.events.push(self.event("status", format!("Plan mode declined: {title}"), None));
-                    }
-                    step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}));
-                    return Ok(step);
+            if let Some(wanted) = wanted {
+                let selected = options.and_then(|values| values.iter().find(|entry| entry["kind"] == wanted));
+                let outcome = match selected {
+                    Some(selected) => json!({"outcome":"selected","optionId":selected["optionId"]}),
+                    None => json!({"outcome":"cancelled"}),
+                };
+                if wanted == "reject_once" {
+                    let title = model_text(tool["title"].as_str(), "a state-changing action", 200);
+                    step.events.push(self.event("status", format!("Plan mode declined: {title}"), None));
                 }
+                step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":outcome}}));
+                return Ok(step);
             }
             if deepseek && self.config.mode == "plan" {
                 // dsh runs read-only here and asks only to escalate past it.
@@ -1268,6 +1277,14 @@ impl Protocol {
             .and_then(|model| model["_meta"]["totalContextTokens"].as_u64())
     }
     fn acp_mode(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.config.provider == "goose" {
+            // Only the config RPC returns a fresh mode snapshot. Never skip it,
+            // even when session/new or session/load already reports this mode.
+            let mode = super::goose::mode_id(&self.config.mode);
+            let option = super::goose::mode_option(&self.acp_config)?;
+            step.write.push(choice_request(&self.remote_id, 4, option, mode)?);
+            return Ok(());
+        }
         if matches!(self.config.provider.as_str(), "grok" | "deepseek") {
             // No session modes over ACP; plan mode lives in the permission policy.
             return self.acp_model(step);
@@ -2433,11 +2450,13 @@ mod tests {
             assert_eq!(command.as_std().get_args().count(), args.len(), "a refused launch is not prepared");
         }
         let explicit = if cfg!(windows) { r"C:\abs\path" } else { "/abs/path" };
+        let shared = if cfg!(windows) { r"C:\shared" } else { "/shared" };
+        let isolated = if cfg!(windows) { r"C:\isolated" } else { "/isolated" };
         let mut command = tokio::process::Command::new("/usr/local/bin/agy");
-        command.args(["--gemini-dir", explicit]).env("GEMINI_DIR", "/shared");
+        command.args(["--gemini-dir", explicit]).env("GEMINI_DIR", shared);
         super::antigravity_gemini_dir_isolated(
             &mut command,
-            &[("ANTIGRAVITY_GEMINI_DIR".into(), "/isolated".into())],
+            &[("ANTIGRAVITY_GEMINI_DIR".into(), isolated.into())],
             &["--gemini-dir".into(), explicit.into()],
         )
         .unwrap();
@@ -4604,6 +4623,18 @@ mod tests {
         let pos = args.iter().position(|arg| arg == "--gemini-dir").expect("pinned gemini dir");
         assert_eq!(args[pos + 1], PathBuf::from(custom_home).join(".gemini").to_string_lossy());
         assert_eq!(args.iter().filter(|arg| arg.starts_with("--gemini")).count(), 1);
+        // Windows folds both writes into one key. Require an explicit removal and no live value.
+        #[cfg(windows)]
+        {
+            let entries: Vec<_> = command
+                .as_std()
+                .get_envs()
+                .filter(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case("GEMINI_DIR"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(entries, [None], "GEMINI_DIR must be removed regardless of case");
+        }
+        #[cfg(not(windows))]
         for key in ["GEMINI_DIR", "gemini_dir"] {
             assert!(
                 command.as_std().get_envs().any(|(name, value)| name == key && value.is_none()),

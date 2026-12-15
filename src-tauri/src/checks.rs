@@ -344,6 +344,14 @@ fn report_for_plan_inner(root: &Path, plan: &Plan, source_before: Option<String>
     if snapshot_sources && before.is_none() {
         return json!({"checked": false, "reason": "council_task_stale: native check manifest is unavailable before execution."});
     }
+    // Plan selection and manifest inspection happen after the first snapshot.
+    // Fail before launch if that bounded source scope has already changed.
+    // The post-execution check still applies; this is not an immutable workspace.
+    if source_before.as_deref().is_some_and(|expected|
+        source_snapshot_sha256(root).as_deref() != Some(expected))
+    {
+        return json!({"checked": false, "reason": "council_task_stale: native check source scope changed before execution."});
+    }
     match run(root, plan) {
         Ok(mut report) => {
             if let (Some(a), Some(b)) = (before, manifest_sha256(root, plan)) {
@@ -456,6 +464,50 @@ mod tests {
     fn fake(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn native_task_check_rechecks_source_after_plan_selection_before_launch() {
+        let temp = Scratch::new("native-prelaunch-drift");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"exit 0"}}"#).unwrap();
+        let source = root.join("source.txt");
+        fs::write(&source, "original").unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        let marker = root.join("target/launched");
+        let runner = root.join("runner.sh");
+        fake(&runner, "printf launched > target/launched\nexit 0");
+        let plan = Plan { name: "npm test".into(), program: runner.to_string_lossy().into_owned(), args: vec![] };
+
+        let report = native_task_report(root, |_| {
+            fs::write(&source, "modified").unwrap();
+            Some(plan.clone())
+        });
+        assert!(!marker.exists(), "source drift must prevent the process from starting");
+        assert_eq!(report["checked"], false, "{report}");
+        assert!(report.get("hostObservation").is_none());
+        assert!(report["reason"].as_str().unwrap().contains("source"));
+
+        fs::write(&source, "original").unwrap();
+        let report = native_task_report(root, |_| {
+            std::os::unix::fs::symlink(&source, root.join("linked.txt")).unwrap();
+            Some(plan.clone())
+        });
+        assert!(!marker.exists(), "an unsupported source scope must prevent launch");
+        assert_eq!(report["checked"], false, "{report}");
+        assert!(report.get("hostObservation").is_none());
+        fs::remove_file(root.join("linked.txt")).unwrap();
+
+        let report = native_task_report(root, |_| Some(plan.clone()));
+        assert!(marker.exists());
+        assert_eq!(report["checked"], true, "{report}");
+        assert_eq!(report["hostObservation"]["passed"], true, "{report}");
+        assert_eq!(report["hostObservation"]["scope"], "bounded_source_snapshot_not_full_artifact_verification");
+        fs::remove_file(&marker).unwrap();
+        let report = report_for_plan(root, &plan);
+        assert!(marker.exists());
+        assert_eq!(report["checked"], true, "{report}");
+        assert_eq!(report["hostObservation"]["scope"], "manifest_only_not_artifact_verification");
     }
 
     #[test]

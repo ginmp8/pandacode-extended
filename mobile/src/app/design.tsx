@@ -57,7 +57,7 @@ export default function DesignScreen() {
   const preview = useLoad(supported ? loadPreview : null, key);
   const comments = useLoad(supported ? loadComments : null, key);
   const [pixels, setPixels] = useState<{ width: number; height: number } | null>(null);
-  const [draft, setDraft] = useState<{ shown: Point; at: Point } | null>(null);
+  const [draft, setDraft] = useState<{ at: Point } | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -72,6 +72,7 @@ export default function DesignScreen() {
   const zoom = !PINCH_ZOOM && zoomed ? TOGGLE_ZOOM : 1;
   const drawnWidth = shownWidth * zoom;
   const drawnHeight = shownHeight * zoom;
+  const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth) : null;
   const thread = threadOrder(comments.value?.comments ?? [], name);
 
   const refresh = async () => {
@@ -83,7 +84,7 @@ export default function DesignScreen() {
     if (!size || !canComment) return;
     haptic('light');
     setSelected(null);
-    setDraft({ shown, at: tapToArtboard(shown, size, drawnWidth) });
+    setDraft({ at: tapToArtboard(shown, size, drawnWidth) });
   };
   const saving = busy === 'new';
   const cancel = () => {
@@ -153,14 +154,14 @@ export default function DesignScreen() {
               const at = pinPoint(c.bbox, size, drawnWidth);
               return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} tone={c.status === 'open' ? colors.orange : colors.faint} /> : null;
             })}
-            {draft && <Pin at={draft.shown} number="+" tone={colors.info} selected />}
+            {draftPin && <Pin at={draftPin} number="+" tone={colors.info} selected />}
           </Pressable>
         </ScrollView>
       </InnerCard>
       {!PINCH_ZOOM && (
         <View style={styles.zoomBar}>
           <Button label={zoomed ? 'Fit' : `Zoom ${TOGGLE_ZOOM}×`} size="small" variant="raised" accessibilityState={{ selected: zoomed }}
-            onPress={() => { haptic('selection'); setDraft(null); setZoomed(z => !z); }} />
+            onPress={() => { haptic('selection'); setZoomed(z => !z); }} />
         </View>
       )}
     </Card>

@@ -262,6 +262,15 @@ test('selecting a comment centres its pin in the preview, kept inside the conten
   const view = { width: 300, height: 600 };
   // Unzoomed and fitting: nothing to scroll.
   assert.deepEqual(pinScrollOffset({ x: 280, y: 590 }, 1, view, view), { x: 0, y: 0 });
+  // Pinch-zoomed 2×: the pin's zoomed spot is centred.
+  assert.deepEqual(pinScrollOffset({ x: 200, y: 400 }, 2, view, view), { x: 250, y: 500 });
+  // Near the edges the offset stops at the content's bounds.
+  assert.deepEqual(pinScrollOffset({ x: 10, y: 10 }, 2, view, view), { x: 0, y: 0 });
+  assert.deepEqual(pinScrollOffset({ x: 299, y: 599 }, 2, view, view), { x: 300, y: 600 });
+  // Android's toggle draws larger content inside the same viewport; its two scroll axes use these offsets.
+  assert.deepEqual(pinScrollOffset({ x: 500, y: 900 }, 1, { width: 300, height: 400 }, { width: 600, height: 1200 }), { x: 300, y: 700 });
+  for (const bad of [0, NaN, Infinity]) assert.deepEqual(pinScrollOffset({ x: 200, y: 400 }, bad, view, view), { x: 0, y: 0 });
+});
 
 test('preview pins and the group picker select existing comments without opening a draft', () => {
   const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');

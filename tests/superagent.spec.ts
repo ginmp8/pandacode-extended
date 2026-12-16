@@ -7560,3 +7560,79 @@ for (const scenario of ['late-success', 'late-failure', 'failed-refresh'] as con
       'superagent_snapshot','superagent_source_thread_links'].includes(command))).toBe(true);
   });
 }
+
+for (const scenario of ['late-page', 'late-error', 'failed-refresh'] as const) {
+  test('superseded cross-Team review page stays retired: '+scenario, async ({page}) => {
+    await page.route('**/__superagent_review_race_fixture__', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_review_race_fixture__');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div'); host.id='sa-review-race'; document.body.appendChild(host);
+      let revision=3, holdNext=true, failure='';
+      let release:((rejectOld:boolean)=>void)|null=null;
+      const calls:string[]=[];
+      const mounted=mountSuperagent(host, async command => {
+        calls.push(command);
+        if(command===failure) throw Error('Native review refresh unavailable: '+command);
+        if(command==='bots_list') return [{id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false}] as never;
+        if(command==='superagent_list') return [{id:'race-team',name:'Race Team',
+          coordinatorBotId:'router',workerBotId:'worker',enabled:true,policyRevision:1}] as never;
+        if(command==='superagent_tickets') return [] as never;
+        if(command==='superagent_review_inbox') {
+          const rows=[{id:'review-ticket',orchestrationId:'race-team',
+            objective:'Review evidence at revision '+revision,state:'waiting_approval',
+            revision,updatedAt:1800000000000+revision}];
+          if(holdNext) {
+            holdNext=false;
+            await new Promise<void>((resolve,reject)=>{
+              release=rejectOld=>{release=null; if(rejectOld) reject(Error('Superseded review unavailable')); else resolve();};
+            });
+          }
+          return rows as never;
+        }
+        throw Error('Unexpected command: '+command);
+      });
+      (window as unknown as {saReviewRace:unknown}).saReviewRace={
+        held:()=>release!==null,release:(rejectOld:boolean)=>release?.(rejectOld),
+        refresh:async(command:string)=>{
+          revision++; failure=command;
+          try {await mounted.refresh();} finally {failure='';}
+        },calls:()=>calls,
+      };
+    });
+    type Controls={held:()=>boolean;release:(rejectOld:boolean)=>void;
+      refresh:(command:string)=>Promise<void>;calls:()=>string[]};
+    const host=page.locator('#sa-review-race');
+    const inbox=host.getByRole('region',{name:'Cross-Team native review inbox'});
+    const refresh=host.getByRole('button',{name:'Refresh review inbox'});
+    await host.getByRole('button',{name:'Review inbox',exact:true}).click();
+    await refresh.click();
+    try {
+      await expect.poll(()=>page.evaluate(()=>(window as unknown as {saReviewRace:Controls}).saReviewRace.held())).toBe(true);
+      await page.evaluate(command=>(window as unknown as {saReviewRace:Controls}).saReviewRace.refresh(command),
+        scenario==='failed-refresh'?'bots_list':'');
+      await expect(host).toHaveAttribute('aria-busy','true');
+    } finally {
+      await page.evaluate(rejectOld=>(window as unknown as {saReviewRace:Controls}).saReviewRace.release(rejectOld),
+        scenario!=='late-page');
+    }
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(inbox.getByRole('button',{name:'Open demand'})).toHaveCount(0);
+    await expect(inbox.locator('[data-sa-global-accept],[data-sa-global-reject]')).toHaveCount(0);
+    await expect(inbox).not.toContainText('Review evidence at revision 3');
+    if(scenario==='failed-refresh') {
+      await expect(host.getByRole('alert')).toContainText('Native review refresh unavailable: bots_list');
+      await page.evaluate(()=>(window as unknown as {saReviewRace:Controls}).saReviewRace.refresh(''));
+    } else {
+      await expect(host.getByRole('alert')).toHaveCount(0);
+    }
+    await refresh.click();
+    await expect(inbox).toContainText('Review evidence at revision '+(scenario==='failed-refresh'?5:4));
+    await expect(inbox.getByRole('button',{name:'Accept evidence'})).toBeVisible();
+    const calls=await page.evaluate(()=>(window as unknown as {saReviewRace:Controls}).saReviewRace.calls());
+    expect(calls.every(command=>['bots_list','superagent_list','superagent_tickets','superagent_review_inbox'].includes(command))).toBe(true);
+  });
+}

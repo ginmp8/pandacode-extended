@@ -4,7 +4,7 @@ import { botAvatarHtml } from './bot-avatars';
 import { requireNewTeamAck } from './superagent-team-ack';
 import { isLinkedActivityKey, requireLinkedActivityPage, requireLinkedActivityRows } from './superagent-linked-activity';
 import { isEffectReceipt } from './superagent-effect-receipts';
-import { isHumanAcceptanceRecheck } from './superagent-review-gate';
+import { isHumanAcceptanceRecheck, applyCurrentReviewObservation } from './superagent-review-gate';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -587,6 +587,14 @@ let demandArchived = false;
       throw new Error('Native review inbox returned invalid, overlapping or out-of-scope decisions; refresh before acting.');
     }
     return page;
+  };
+  // Native refresh retires the whole review inbox, including in-flight reads.
+  const observeReviewInbox = <T>(read: () => Promise<T>, apply: (value: T) => void): Promise<void> => {
+    const generation = nativeSnapshotGeneration, filter = reviewTeamFilter;
+    return applyCurrentReviewObservation(
+      () => generation === nativeSnapshotGeneration && filter === reviewTeamFilter,
+      read, apply,
+    );
   };
   // Require a native Team+bot match on EVERY page before exposing chat routes.
   // A reused bot ID cannot make another Team's assignments visible.
@@ -2624,10 +2632,12 @@ let demandArchived = false;
       reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
       render();
       void work(async () => {
-        reviewQueue = await fetchReviewPage(teamId);
-        reviewQueueHasMore = reviewQueue.length === 200;
-        reviewQueueLoaded = true;
-      });
+        await observeReviewInbox(() => fetchReviewPage(teamId), page => {
+          reviewQueue = page;
+          reviewQueueHasMore = page.length === 200;
+          reviewQueueLoaded = true;
+        });
+      }, false, true);
       return;
     }
     if (target instanceof HTMLSelectElement && target.hasAttribute('data-sa-demand-team-filter')) {
@@ -3234,24 +3244,25 @@ let demandArchived = false;
       if (!row || row.state !== 'waiting_approval' || busy ||
           (reviewTeamFilter && row.orchestrationId !== reviewTeamFilter)) return;
       void work(async () => {
-        const snapshot = await call<TicketDetails>('superagent_snapshot',
-          {ticketId:row.id, limit:1});
-        if (snapshot.ticket.id !== row.id ||
-            snapshot.ticket.orchestrationId !== row.orchestrationId ||
-            snapshot.ticket.revision !== row.revision ||
-            snapshot.ticket.state !== 'waiting_approval') {
-          throw new Error('Native review decision changed; refresh the inbox before accepting.');
-        }
-        if (!isHumanAcceptanceRecheck(snapshot.finalizationGate)) {
-          throw new Error('Native finalization gate blocks human acceptance; inspect the Demand.');
-        }
-        if (!snapshot.ticket.evidence?.trim()) {
-          throw new Error('Native Worker evidence is missing; human acceptance is unavailable.');
-        }
-        globalRejection = null;
-        globalAcceptance = {id:row.id, teamId:row.orchestrationId,
-          revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter};
-      });
+        await observeReviewInbox(() => call<TicketDetails>('superagent_snapshot',
+          {ticketId:row.id, limit:1}), snapshot => {
+          if (snapshot.ticket.id !== row.id ||
+              snapshot.ticket.orchestrationId !== row.orchestrationId ||
+              snapshot.ticket.revision !== row.revision ||
+              snapshot.ticket.state !== 'waiting_approval') {
+            throw new Error('Native review decision changed; refresh the inbox before accepting.');
+          }
+          if (!isHumanAcceptanceRecheck(snapshot.finalizationGate)) {
+            throw new Error('Native finalization gate blocks human acceptance; inspect the Demand.');
+          }
+          if (!snapshot.ticket.evidence?.trim()) {
+            throw new Error('Native Worker evidence is missing; human acceptance is unavailable.');
+          }
+          globalRejection = null;
+          globalAcceptance = {id:row.id, teamId:row.orchestrationId,
+            revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter};
+        });
+      }, false, true);
       return;
     }
     if (target.dataset.saGlobalReject) {
@@ -3260,28 +3271,31 @@ let demandArchived = false;
           (reviewTeamFilter && row.orchestrationId !== reviewTeamFilter)) return;
       void work(async () => {
         // Index rows are untrusted until an exact native Ticket snapshot agrees.
-        const snapshot = await call<TicketDetails>('superagent_snapshot',
-          {ticketId:row.id, limit:1});
-        if (snapshot.ticket.id !== row.id ||
-            snapshot.ticket.orchestrationId !== row.orchestrationId ||
-            snapshot.ticket.revision !== row.revision ||
-            snapshot.ticket.state !== row.state) {
-          throw new Error('Native review decision changed; refresh the inbox before rejecting.');
-        }
-        globalAcceptance = null;
-        globalRejection = {id:row.id, teamId:row.orchestrationId,
-          revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter, state:row.state};
-      });
+        await observeReviewInbox(() => call<TicketDetails>('superagent_snapshot',
+          {ticketId:row.id, limit:1}), snapshot => {
+          if (snapshot.ticket.id !== row.id ||
+              snapshot.ticket.orchestrationId !== row.orchestrationId ||
+              snapshot.ticket.revision !== row.revision ||
+              snapshot.ticket.state !== row.state) {
+            throw new Error('Native review decision changed; refresh the inbox before rejecting.');
+          }
+          globalAcceptance = null;
+          globalRejection = {id:row.id, teamId:row.orchestrationId,
+            revision:row.revision, evidence:snapshot.ticket.evidence, filter:reviewTeamFilter, state:row.state};
+        });
+      }, false, true);
       return;
     }
     if (target.hasAttribute('data-sa-load-review-inbox')) {
       void work(async () => {
         globalRejection = null; globalAcceptance = null;
         reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
-        reviewQueue = await fetchReviewPage(reviewTeamFilter);
-        reviewQueueHasMore = reviewQueue.length === 200;
-        reviewQueueLoaded = true;
-      });
+        await observeReviewInbox(() => fetchReviewPage(reviewTeamFilter), page => {
+          reviewQueue = page;
+          reviewQueueHasMore = page.length === 200;
+          reviewQueueLoaded = true;
+        });
+      }, false, true);
       return;
     }
     if (target.hasAttribute('data-sa-load-older-reviews')) {
@@ -3294,10 +3308,11 @@ let demandArchived = false;
         return;
       }
       void work(async () => {
-        const page = await fetchReviewPage(reviewTeamFilter, last);
-        reviewQueue = [...reviewQueue, ...page];
-        reviewQueueHasMore = page.length === 200;
-      });
+        await observeReviewInbox(() => fetchReviewPage(reviewTeamFilter, last), page => {
+          reviewQueue = [...reviewQueue, ...page];
+          reviewQueueHasMore = page.length === 200;
+        });
+      }, false, true);
       return;
     }
     if (target.hasAttribute('data-sa-load-all-demands')) {
@@ -3794,21 +3809,22 @@ let demandArchived = false;
       sourceIntegrity = null; selectedDemandWorkerId = ''; demandPreflight = null;
       render();
       void work(async () => {
-        const [teamTickets, pending] = await Promise.all([
+        await observeReviewInbox(() => Promise.all([
           call<Ticket[]>('superagent_tickets',{orchestrationId:teamId,limit:50}),
           fetchReviewPage(teamId),
-        ]);
-        if (selected !== teamId || workspaceView !== 'review' || reviewTeamFilter !== teamId) return;
-        if (!Array.isArray(teamTickets) || teamTickets.some(ticket =>
-            !ticket || ticket.orchestrationId !== teamId ||
-            typeof ticket.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(ticket.id))) {
-          throw new Error('Native Team Ticket list returned foreign or malformed records; review navigation denied.');
-        }
-        tickets = teamTickets;
-        reviewQueue = pending;
-        reviewQueueHasMore = pending.length === 200;
-        reviewQueueLoaded = true;
-      }).then(() => {
+        ]), ([teamTickets, pending]) => {
+          if (selected !== teamId || workspaceView !== 'review' || reviewTeamFilter !== teamId) return;
+          if (!Array.isArray(teamTickets) || teamTickets.some(ticket =>
+              !ticket || ticket.orchestrationId !== teamId ||
+              typeof ticket.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(ticket.id))) {
+            throw new Error('Native Team Ticket list returned foreign or malformed records; review navigation denied.');
+          }
+          tickets = teamTickets;
+          reviewQueue = pending;
+          reviewQueueHasMore = pending.length === 200;
+          reviewQueueLoaded = true;
+        });
+      }, false, true).then(() => {
         if (!error && selected === teamId && workspaceView === 'review') {
           host.querySelector<HTMLSelectElement>('[data-sa-review-team-filter]')
             ?.focus({preventScroll:true});
@@ -4662,10 +4678,11 @@ let demandArchived = false;
           // active approval button until the exact authoritative inbox is read.
           globalAcceptance = null;
           reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
-          const updated = await fetchReviewPage(reviewTeamFilter);
-          reviewQueue = updated;
-          reviewQueueHasMore = updated.length === 200;
-          reviewQueueLoaded = true;
+          await observeReviewInbox(() => fetchReviewPage(reviewTeamFilter), updated => {
+            reviewQueue = updated;
+            reviewQueueHasMore = updated.length === 200;
+            reviewQueueLoaded = true;
+          });
         }
       });
       return;
@@ -4724,10 +4741,11 @@ let demandArchived = false;
           // IPC error. Clear stale controls and re-read the native inbox.
           globalRejection = null;
           reviewQueue = []; reviewQueueLoaded = false; reviewQueueHasMore = false;
-          const updated = await fetchReviewPage(reviewTeamFilter);
-          reviewQueue = updated;
-          reviewQueueHasMore = updated.length === 200;
-          reviewQueueLoaded = true;
+          await observeReviewInbox(() => fetchReviewPage(reviewTeamFilter), updated => {
+            reviewQueue = updated;
+            reviewQueueHasMore = updated.length === 200;
+            reviewQueueLoaded = true;
+          });
         }
       });
       return;

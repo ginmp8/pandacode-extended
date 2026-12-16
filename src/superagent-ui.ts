@@ -4,6 +4,7 @@ import { botAvatarHtml } from './bot-avatars';
 import { requireNewTeamAck } from './superagent-team-ack';
 import { isLinkedActivityKey, requireLinkedActivityPage, requireLinkedActivityRows } from './superagent-linked-activity';
 import { isEffectReceipt } from './superagent-effect-receipts';
+import { isHumanAcceptanceRecheck } from './superagent-review-gate';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -3241,12 +3242,7 @@ let demandArchived = false;
             snapshot.ticket.state !== 'waiting_approval') {
           throw new Error('Native review decision changed; refresh the inbox before accepting.');
         }
-        if (snapshot.finalizationGate === 'council_required' ||
-            snapshot.finalizationGate === 'effects_unresolved' ||
-            snapshot.finalizationGate === 'assignment_inconsistent' ||
-            snapshot.finalizationGate === 'read_only_change_observed' ||
-            snapshot.finalizationGate === 'scoped_creation_unverified' ||
-            snapshot.finalizationGate === 'not_pending') {
+        if (!isHumanAcceptanceRecheck(snapshot.finalizationGate)) {
           throw new Error('Native finalization gate blocks human acceptance; inspect the Demand.');
         }
         if (!snapshot.ticket.evidence?.trim()) {
@@ -4642,12 +4638,7 @@ let demandArchived = false;
             fresh.ticket.evidence !== currentDecision.evidence) {
           throw new Error('Native review evidence changed before confirmation; refresh the inbox.');
         }
-        if (fresh.finalizationGate === 'council_required' ||
-            fresh.finalizationGate === 'effects_unresolved' ||
-            fresh.finalizationGate === 'assignment_inconsistent' ||
-            fresh.finalizationGate === 'read_only_change_observed' ||
-            fresh.finalizationGate === 'scoped_creation_unverified' ||
-            fresh.finalizationGate === 'not_pending') {
+        if (!isHumanAcceptanceRecheck(fresh.finalizationGate)) {
           throw new Error('Native finalization gate changed; acceptance denied.');
         }
         const pendingItems = (fresh.workItems ?? []).filter(item => item.state === 'planned').length;

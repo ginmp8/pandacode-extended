@@ -6164,7 +6164,8 @@ test('cross-Team native human acceptance rechecks evidence and Council/effect ga
     const host=document.createElement('div');
     host.id='sa-global-acceptance-test';
     document.body.appendChild(host);
-    type Mode='stale-first'|'stale-confirm'|'council-required'|'effects-unresolved'|'native-denied'|'valid'|'partial';
+    type Mode='stale-first'|'stale-confirm'|'council-required'|'effects-unresolved'|'native-denied'|'valid'|'partial'|
+      'missing-gate-first'|'unknown-gate-first'|'missing-gate-confirm'|'unknown-gate-confirm';
     type Trace={command:string;args?:Record<string,unknown>};
     const trace:Trace[]=[];
     let mode:Mode='stale-first', reads=0;
@@ -6199,13 +6200,16 @@ test('cross-Team native human acceptance rechecks evidence and Council/effect ga
         if(args?.ticketId!==decision.id)throw Error('Foreign Ticket read');
         reads++;
         const stale=mode==='stale-first'||(mode==='stale-confirm'&&reads>=2);
+        const gateMissing=mode==='missing-gate-first'||(mode==='missing-gate-confirm'&&reads>=2);
+        const gateUnknown=mode==='unknown-gate-first'||(mode==='unknown-gate-confirm'&&reads>=2);
         return {ticket:{...decision,revision:decision.revision+(stale?1:0)},
           mandate:{actor:'operator',authorizationId:'manual',policyRevision:3,
             projectId:'project',expiresAt:1800000000000,revoked:false,
             allowedTools:[],allowedSideEffects:false},
           assignments:[],activity:[],
-          finalizationGate:mode==='council-required'?'council_required':
-            mode==='effects-unresolved'?'effects_unresolved':'native_recheck_required',
+          ...(gateMissing ? {} : {finalizationGate:gateUnknown?'future_native_gate':
+            mode==='council-required'?'council_required':
+            mode==='effects-unresolved'?'effects_unresolved':'native_recheck_required'}),
           ...(mode==='partial' ? {workItems:[
             {id:'root',ticketId:decision.id,requestKey:'root',parentId:null,summary:'First item',
               state:'planned',createdAt:1000,cancelledAt:null,assignmentId:'root-attempt'},
@@ -6241,9 +6245,23 @@ test('cross-Team native human acceptance rechecks evidence and Council/effect ga
   await setMode('effects-unresolved');
   await inbox.getByRole('button',{name:'Accept evidence'}).click();
   await expect(host.getByRole('alert')).toContainText('Native finalization gate blocks');
+  const form=inbox.getByRole('form',{name:'Accept native Demand evidence'});
+  for (const mode of ['missing-gate-first','unknown-gate-first']) {
+    await setMode(mode);
+    await inbox.getByRole('button',{name:'Accept evidence'}).click();
+    await expect(host.getByRole('alert')).toContainText('Native finalization gate blocks');
+    await expect(form).toHaveCount(0);
+  }
+  for (const mode of ['missing-gate-confirm','unknown-gate-confirm']) {
+    await setMode(mode);
+    await inbox.getByRole('button',{name:'Accept evidence'}).click();
+    await form.getByRole('button',{name:'Review acceptance'}).click();
+    await host.getByRole('alertdialog').getByRole('button',{name:'Confirm'}).click();
+    await expect(host.getByRole('alert')).toContainText('Native finalization gate changed');
+    await form.getByRole('button',{name:'Cancel acceptance'}).click();
+  }
   await setMode('stale-confirm');
   await inbox.getByRole('button',{name:'Accept evidence'}).click();
-  const form=inbox.getByRole('form',{name:'Accept native Demand evidence'});
   await expect(form).toContainText('Performance');
   await expect(form).toContainText('Evidence <img src=x onerror=alert(1)> is inert');
   await expect(form.locator('img')).toHaveCount(0);

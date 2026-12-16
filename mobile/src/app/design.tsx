@@ -4,14 +4,18 @@
 // or Reopen (design.resolve). The desktop's Design canvas and the agent see the same comments.
 import { Image } from 'expo-image';
 import { Stack, useLocalSearchParams } from 'expo-router';
-import { useCallback, useState } from 'react';
-import { Alert, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
+import { useHeaderHeight } from 'expo-router/react-navigation';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import type { KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller';
+import { hasGlass } from '../ui/Glass.tsx';
+import { AccessibilityInfo, Alert, Modal, Platform, type NativeScrollEvent, type NativeSyntheticEvent, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { AccessNote } from '../ui/AccessNote.tsx';
 import { addComment, commentLimit, listComments, MAX_COMMENT_BYTES, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
 import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, Toggle, type } from '../ui/ds/index.ts';
-import { androidPreviewHeight, artboardTitle, nextZoom, OUTSIDE_PREVIEW, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
+import { androidPreviewHeight, artboardTitle, commentLabel, groupPins, pinGroupLabel, pinScrollOffset, nextZoom, OUTSIDE_PREVIEW, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
 import { pinLook, type PinKind } from '../ui/design/pins.ts';
 import { CommentRow } from '../ui/design/CommentRow.tsx';
 import { CardTitled, Failed, glyph, Loading, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
@@ -22,17 +26,32 @@ import { DISCARD_TITLE, useDiscardGuard } from '../ui/useDiscardGuard.ts';
 
 const DESIGN_ICON = glyph({ ios: 'paintbrush.pointed', android: 'brush' });
 const PIN_SIZE = 22;
+const PIN_TARGET = 44;
+const SELECTED_PIN_SIZE = 32;
+const SELECTED_PIN_BORDER = 3;
 const MAX_ZOOM = 4;
 const PINCH_ZOOM = Platform.OS === 'ios';
 const MAX_COMMENT = MAX_COMMENT_BYTES;
 
-function Pin({ at, number, kind, selected }: { at: Point; number: number | string; kind: PinKind; selected?: boolean }) {
+const pinSize = (selected?: boolean) => (selected ? SELECTED_PIN_SIZE : PIN_SIZE);
+
+/** A numbered disc on the preview. With `onPress` it is a button (its hit area grown to PIN_TARGET); without, taps pass through. */
+function Pin({ at, number, kind, zoom, selected, label, grouped, onPress }: { at: Point; number: number | string; kind: PinKind; zoom: number; selected?: boolean;  label?: string; grouped?: boolean; onPress?: () => void }) {
   const colors = useColors();
+  const size = pinSize(selected);
   const tone = pinLook(colors, kind, selected);
+  const frame = { left: at.x - size / 2, top: at.y - size / 2, width: size, height: size, borderRadius: size / 2 };
+  const layer = kind === 'draft' ? 4 : (kind === 'open' ? 2 : 0) + Number(!!selected);
+  // Native pinch scales the whole preview. Counter-scale the disc and its hit area together.
+  const look = [styles.pin, frame, grouped && styles.clusterPin, selected && styles.selectedPin,
+    { transform: [{ scale: 1 / zoom }], zIndex: layer, elevation: selected && kind !== 'resolved' ? 4 : 0, backgroundColor: tone.fill, borderColor: tone.ring, shadowColor: colors.tint }];
+  const digits = <Text numberOfLines={1} adjustsFontSizeToFit style={[type.caption, styles.pinText, { color: tone.text }]}>{grouped ? `${number}+` : number}</Text>;
+  if (!onPress) return <View pointerEvents="none" style={look}>{digits}</View>;
   return (
-    <View pointerEvents="none" style={[styles.pin, { left: at.x - PIN_SIZE / 2, top: at.y - PIN_SIZE / 2, backgroundColor: tone.fill, borderColor: tone.ring }]}>
-      <Text style={[type.caption, styles.pinText, { color: tone.text }]}>{number}</Text>
-    </View>
+    <Pressable onPress={onPress} hitSlop={Math.max(0, (PIN_TARGET - size) / 2)} style={look}
+      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: !!selected }} accessibilityHint={grouped ? 'Opens a list of comments at this spot' : 'Shows this comment in the list'}>
+      {digits}
+    </Pressable>
   );
 }
 
@@ -43,6 +62,21 @@ export default function DesignScreen() {
   const boardError = params.boardError?.trim();
   const t = { projectId: params.project || undefined, sessionId: params.session || undefined };
   const scroll = usePushedScroll();
+  const headerHeight = useHeaderHeight();
+  // Stay still until the OS answers, and follow changes while the screen remains open.
+  const [reduceMotion, setReduceMotion] = useState(true);
+  useEffect(() => {
+    let active = true;
+    let changed = false;
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', value => {
+      changed = true;
+      setReduceMotion(value);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then(value => {
+      if (active && !changed) setReduceMotion(value);
+    }).catch(() => {});
+    return () => { active = false; subscription.remove(); };
+  }, []);
   const colors = useColors();
   const { width, height: windowHeight } = useWindowDimensions();
   // The preview's shown width: measured, with the screen's margins as the first guess.
@@ -71,6 +105,21 @@ export default function DesignScreen() {
   const hideResolved = resolvedChoice?.key === resolvedKey ? resolvedChoice.hide : resolvedHidden(resolvedKey);
   const [refreshing, setRefreshing] = useState(false);
   const [stepZoom, setStepZoom] = useState(1);
+  const [pinPicker, setPinPicker] = useState<{ key: string; id: string } | null>(null);
+  const pageScroll = useRef<KeyboardAwareScrollViewRef>(null);
+  const previewScroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const horizontalPreviewScroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const listTop = useRef(0);
+  const listRef = useRef<ComponentRef<typeof View>>(null);
+  const rowRefs = useRef(new Map<string, ComponentRef<typeof View>>());
+  const previewTop = useRef(0);
+  const [pinch, setPinch] = useState({ view: key, scale: 1 });
+  const pinchZoom = PINCH_ZOOM && pinch.view === key ? pinch.scale : 1;
+  const trackPinch = PINCH_ZOOM ? (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const reported = e.nativeEvent.zoomScale;
+    const scale = typeof reported === 'number' && Number.isFinite(reported) && reported > 0 ? reported : 1;
+    setPinch(previous => previous.view === key && previous.scale === scale ? previous : { view: key, scale });
+  } : undefined;
   const release = useDiscardGuard(!!draft && !!text.trim(), { message: 'Your comment isn’t posted.' });
 
   const activePreview = preview.value;
@@ -85,11 +134,43 @@ export default function DesignScreen() {
   const drawnWidth = shownWidth * zoom;
   const drawnHeight = shownHeight * zoom;
   const viewportHeight = PINCH_ZOOM ? shownHeight : androidPreviewHeight(shownHeight, windowHeight);
-  const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth, PIN_SIZE / 2) : null;
-  const pinAt = (c: DesignComment) => size ? pinPoint(c.bbox, size, drawnWidth, PIN_SIZE / 2) : null;
+  const draftPin = draft && size ? pinPoint({ ...draft.at, width: 0, height: 0 }, size, drawnWidth, SELECTED_PIN_SIZE / 2 / pinchZoom) : null;
+  const pinAt = (c: DesignComment) => size ? pinPoint(c.bbox, size, drawnWidth, PIN_TARGET / 2 / pinchZoom) : null;
   const allThread = threadOrder(comments.value?.comments ?? [], name);
   const resolvedCount = allThread.filter(c => c.status === 'resolved').length;
   const thread = hideResolved ? allThread.filter(c => c.status === 'open') : allThread;
+  const pinOrder = groupPins(pinnedComments(thread), pinAt, selected, PIN_TARGET, pinchZoom);
+  const pickedGroup = pinPicker?.key === key ? pinOrder.find(group => group.comments[0].id === pinPicker.id && group.comments.length > 1) : undefined;
+  const closePinPicker = () => setPinPicker(null);
+  useEffect(() => { if (pinPicker && !pickedGroup) setPinPicker(null); }, [pinPicker, pickedGroup]);
+
+  /** Selects a comment from the list and brings its pin into view: the preview scrolls to it, then the page. */
+  const select = (comment: DesignComment) => {
+    const next = comment.id === selected ? null : comment.id;
+    setSelected(next);
+    const group = next ? pinOrder.find(group => group.comments.some(c => c.id === next)) : undefined;
+    const at = group?.at;
+    if (!at) return;
+    const inner = pinScrollOffset(at, pinchZoom, { width: shownWidth, height: viewportHeight }, { width: drawnWidth, height: drawnHeight });
+    if (!PINCH_ZOOM) {
+      previewScroll.current?.scrollTo({ y: inner.y, animated: !reduceMotion });
+      horizontalPreviewScroll.current?.scrollTo({ x: inner.x, animated: !reduceMotion });
+    } else if (pinchZoom > 1) previewScroll.current?.scrollTo({ ...inner, animated: !reduceMotion });
+    const pinOnPage = previewTop.current + at.y * pinchZoom - inner.y;
+    pageScroll.current?.scrollTo({ y: Math.max(0, Math.round(pinOnPage - windowHeight / 2)), animated: !reduceMotion });
+  };
+
+  /** A tapped pin selects its comment and scrolls the page to its row. */
+  const selectFromPin = (comment: DesignComment) => {
+    haptic('selection');
+    setSelected(comment.id);
+    const row = rowRefs.current.get(comment.id);
+    if (!row || !listRef.current) return;
+    row.measureLayout(listRef.current, (_x, y) => {
+      pageScroll.current?.scrollTo({ y: Math.max(0, Math.round(listTop.current + y - (hasGlass ? headerHeight : 0) - geometry.sectionGap)), animated: !reduceMotion });
+    });
+  };
+
   const toggleResolved = (hide: boolean) => {
     setResolvedHidden(resolvedKey, hide);
     setResolvedChoice({ key: resolvedKey, hide });
@@ -158,11 +239,12 @@ export default function DesignScreen() {
 
   const header = <><Stack.Screen options={{ ...PUSHED_HEADER, title: artboardTitle(name) }} /><HeaderActions /></>;
   const page = (children: React.ReactNode) => (
-    <PushedScroll scroll={scroll} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>{header}{children}</PushedScroll>
+    <PushedScroll scroll={scroll} scrollRef={pageScroll} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>{header}{children}</PushedScroll>
   );
   if (!supported) return page(<EmptyState icon={DESIGN_ICON} title={outdated(computer)} style={hub.empty} />);
 
   const previewContent = activePreview && (
+    <View>
     <Pressable onPress={e => tap({ x: e.nativeEvent.locationX, y: e.nativeEvent.locationY })} accessibilityRole="image"
       accessibilityLabel={`Preview of ${artboardTitle(name)}`} accessibilityHint="Tap a spot to comment on it">
       <Image source={{ uri: activePreview.uri }} style={{ width: drawnWidth, height: drawnHeight }} contentFit="contain"
@@ -170,24 +252,28 @@ export default function DesignScreen() {
             setPixels({ uri: activePreview.uri, width: e.source.width, height: e.source.height });
             rememberAspect(aspectScope, aspectBoard, e.source.height / e.source.width);
           }} />
-      {size && pinnedComments(thread).map(c => {
-        const at = pinAt(c);
-        return at ? <Pin key={c.id} at={at} number={c.number} selected={c.id === selected} kind={c.status} /> : null;
-      })}
-      {draftPin && <Pin at={draftPin} number="+" kind="draft" selected />}
     </Pressable>
+    {pinOrder.map(group => {
+      const c = group.comments[0];
+      const grouped = group.comments.length > 1;
+      return <Pin key={c.id} at={group.at} zoom={pinchZoom} number={grouped ? group.comments.length : c.number}
+        selected={group.selected} label={pinGroupLabel(group.comments)} grouped={grouped}
+        onPress={() => grouped ? setPinPicker({ key, id: c.id }) : selectFromPin(c)} kind={group.kind} />;
+    })}
+    {draftPin && <Pin at={draftPin} zoom={pinchZoom} number="+" kind="draft" selected />}
+    </View>
   );
   const previewCard = activePreview ? (
-    <Card>
+    <Card onLayout={e => { previewTop.current = e.nativeEvent.layout.y; }}>
       <InnerCard style={styles.previewCard} onLayout={e => setMeasured(Math.round(e.nativeEvent.layout.width))}>
         {PINCH_ZOOM ? (
-          <ScrollView maximumZoomScale={MAX_ZOOM} minimumZoomScale={1} pinchGestureEnabled bouncesZoom centerContent
+          <ScrollView key={key} ref={previewScroll} onScroll={trackPinch} onScrollEndDrag={trackPinch} scrollEventThrottle={16} maximumZoomScale={MAX_ZOOM} minimumZoomScale={1} pinchGestureEnabled bouncesZoom centerContent
             showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} style={{ height: viewportHeight }}>
             {previewContent}
           </ScrollView>
         ) : (
-          <ScrollView nestedScrollEnabled scrollEnabled={drawnHeight > viewportHeight} style={{ height: viewportHeight }}>
-            <ScrollView horizontal scrollEnabled={drawnWidth > shownWidth} style={{ height: drawnHeight }}>
+          <ScrollView ref={previewScroll} nestedScrollEnabled scrollEnabled={drawnHeight > viewportHeight} style={{ height: viewportHeight }}>
+            <ScrollView ref={horizontalPreviewScroll} horizontal scrollEnabled={drawnWidth > shownWidth} style={{ height: drawnHeight }}>
               {previewContent}
             </ScrollView>
           </ScrollView>
@@ -222,16 +308,20 @@ export default function DesignScreen() {
 
   const list = comments.value ? (
     thread.length || resolvedCount > 0 ? (
+      <View ref={listRef} collapsable={false} onLayout={e => { listTop.current = e.nativeEvent.layout.y; }}>
       <CardTitled title="Comments" footer={comments.value.truncated ? <Text style={[type.footnote, { color: colors.muted }]}>Showing the newest comments.</Text> : undefined}>
         {resolvedCount > 0 && <Row title="Hide resolved" subtitle={`${resolvedCount} resolved`}
           trailing={<Toggle value={hideResolved} onValueChange={toggleResolved} accessibilityLabel="Hide resolved comments" />} />}
         {thread.map(c => (
-          <CommentRow key={c.id} comment={c} subtitle={[size && !pinAt(c) ? OUTSIDE_PREVIEW : '', whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
+          <View key={c.id} collapsable={false} ref={row => { if (row) rowRefs.current.set(c.id, row); else rowRefs.current.delete(c.id); }}>
+          <CommentRow comment={c} subtitle={[size && !pinAt(c) ? OUTSIDE_PREVIEW : '', whereLabel(c), c.note].filter(Boolean).join(' · ')} selected={c.id === selected}
             pinned={c.status === 'open' && !!pinAt(c)}
-            onPress={() => setSelected(c.id === selected ? null : c.id)}
+            onPress={() => select(c)}
             status={canResolve ? { loading: busy === c.id, disabled: busy !== null, onPress: () => void toggle(c) } : undefined} />
+          </View>
         ))}
       </CardTitled>
+      </View>
     ) : <Text style={[type.footnote, styles.hint, { color: colors.muted }]}>{preview.value && canComment ? 'No comments yet. Tap the preview to add one.' : 'No comments yet.'}</Text>
   ) : comments.error ? <Failed title="Couldn’t load the comments" error={comments.error} retry={() => void comments.reload()} /> : null;
 
@@ -242,6 +332,19 @@ export default function DesignScreen() {
       {composer}
       <AccessNote device={device} methods={['design.comment', 'design.resolve']} />
       {list}
+      <Modal visible={!!pickedGroup} presentationStyle="pageSheet" animationType={reduceMotion ? 'none' : 'slide'} onRequestClose={closePinPicker}>
+        <SafeAreaView style={[styles.pinPicker, { backgroundColor: colors.background }]} accessibilityViewIsModal onAccessibilityEscape={closePinPicker}>
+          <ScrollView contentContainerStyle={styles.pinPickerContent}>
+            <CardTitled title="Comments at this spot">
+              {pickedGroup?.comments.map(c => (
+                <Row key={c.id} title={`Comment ${c.number}`} subtitle={c.text} accessibilityLabel={commentLabel(c)}
+                  onPress={() => { closePinPicker(); selectFromPin(c); }} />
+              ))}
+            </CardTitled>
+            <Button label="Close" variant="raised" onPress={closePinPicker} />
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </>,
   );
 }
@@ -250,6 +353,10 @@ const styles = StyleSheet.create({
   previewCard: { overflow: 'hidden', padding: 0 },
   pin: { position: 'absolute', width: PIN_SIZE, height: PIN_SIZE, borderRadius: PIN_SIZE / 2, borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
   pinText: { fontWeight: '700' },
+  clusterPin: { borderRadius: geometry.chipRadius },
+  pinPicker: { flex: 1 },
+  pinPickerContent: { padding: geometry.screenMargin, gap: geometry.sectionGap },
+  selectedPin: { borderWidth: SELECTED_PIN_BORDER, shadowOpacity: 0.45, shadowRadius: 6, shadowOffset: { width: 0, height: 0 } },
   input: { margin: geometry.cardPadding, minHeight: 72, paddingHorizontal: geometry.sectionGap, paddingVertical: geometry.sectionGap, borderRadius: geometry.innerRadius, borderCurve: 'continuous', borderWidth: geometry.hairline, textAlignVertical: 'top' },
   actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, padding: geometry.cardPadding },
   hint: { paddingHorizontal: geometry.rowInset },

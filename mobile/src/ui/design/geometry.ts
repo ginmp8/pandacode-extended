@@ -180,3 +180,57 @@ export function commentLimit(text: string): CommentLimit {
   }
   return { bytes, remaining, over: false, ...(remaining <= COMMENT_BYTES_HINT ? { hint: `${remaining} ${remaining === 1 ? 'byte' : 'bytes'} left` } : {}) };
 }
+
+type NumberedComment = ReturnType<typeof threadOrder>[number];
+type PinGroup = { at: Point; comments: NumberedComment[]; kind: DesignComment['status']; selected: boolean };
+
+/** Overlapping tap areas share a button. Coordinates are on the drawn preview before native pinch zoom. */
+export function groupPins(
+  thread: readonly NumberedComment[], pointOf: (comment: NumberedComment) => Point | null,
+  selected: string | null, tapTarget: number, pinchZoom = 1,
+): PinGroup[] {
+  const byNumber = (a: NumberedComment, b: NumberedComment) => a.number - b.number || a.id.localeCompare(b.id);
+  const remaining = new Set([...thread].sort(byNumber).flatMap(comment => {
+    const at = pointOf(comment);
+    return at ? [{ at, comment }] : [];
+  }));
+  const distance = tapTarget / pinchZoom;
+  const groups: PinGroup[] = [];
+  for (const first of remaining) {
+    remaining.delete(first);
+    // Follow chains of overlapping hit rectangles, keeping the lowest-numbered pin as the anchor.
+    const members = [first];
+    for (const { at } of members) {
+      for (const next of remaining) {
+        if (Math.abs(at.x - next.at.x) < distance && Math.abs(at.y - next.at.y) < distance) {
+          remaining.delete(next);
+          members.push(next);
+        }
+      }
+    }
+    const comments = members.map(member => member.comment).sort(byNumber);
+    groups.push({
+      at: first.at, comments,
+      kind: comments.some(c => c.status === 'open') ? 'open' : 'resolved',
+      selected: comments.some(c => c.id === selected),
+    });
+  }
+  // Draw resolved groups first and selection last within each status.
+  return groups.sort((a, b) =>
+    Number(a.kind === 'open') - Number(b.kind === 'open') || Number(a.selected) - Number(b.selected));
+}
+
+export const pinGroupLabel = (comments: readonly NumberedComment[]) =>
+  comments.length === 1 ? commentLabel(comments[0]) : `${comments.length} comments: ${comments.map(c => c.number).join(', ')}`;
+
+/**
+ * The preview's scroll offset that centres a pin, kept inside the content. `at` is the pin on the unzoomed
+ * drawn preview, `zoom` the pinch zoom (1 when the content is already drawn at its zoomed size), `view` the
+ * visible window and `content` the drawn content before pinch zoom.
+ */
+export function pinScrollOffset(at: Point, zoom: number, view: { width: number; height: number }, content: { width: number; height: number }): Point {
+  const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
+  const centre = (pin: number, window: number, length: number) =>
+    Math.round(Math.min(Math.max(pin * z - window / 2, 0), Math.max(length * z - window, 0)));
+  return { x: centre(at.x, view.width, content.width), y: centre(at.y, view.height, content.height) };
+}

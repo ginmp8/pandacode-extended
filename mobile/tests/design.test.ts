@@ -6,7 +6,7 @@ import type { DesignComment } from '../src/connect/api/design.ts';
 import type { Method } from '../src/connect/rpc.ts';
 import type { DemoHost } from '../src/demo-host.ts';
 import type { ConnectState } from '../src/store/index.ts';
-import { androidPreviewHeight, artboardSubtitle, artboardTitle, commentLimit, commentNumbers, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
+import { androidPreviewHeight, artboardSubtitle, artboardTitle, commentLimit, commentNumbers, nextZoom, pinPoint, pinScrollOffset, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
 
 const NOW = new Date(2026, 10, 9, 14, 0).getTime();
 // A 1024×2048 PNG rendered at 2 pixels per CSS pixel (a 512×1024 artboard), shown 256 points wide.
@@ -198,4 +198,75 @@ test('comment limit counts trimmed UTF-8 bytes and reports the remaining budget'
   assert.equal(commentLimit('a'.repeat(3600)).hint, '400 bytes left');
   assert.equal(commentLimit('a'.repeat(3999)).hint, '1 byte left');
   assert.match(commentLimit('a'.repeat(4001)).hint ?? '', /^1 byte over/);
+});
+
+test('overlapping pins group by their drawn point and open groups draw above resolved groups', async () => {
+  const { groupPins, pinGroupLabel } = await import('../src/ui/design/geometry.ts');
+  const list = threadOrder([
+    comment({ id: 'open', index: 89 }),
+    comment({ id: 'resolved', index: 99, status: 'resolved' }),
+    comment({ id: 'resolved-alone', status: 'resolved', bbox: { x: 200, y: 200, width: 16, height: 16 } }),
+    comment({ id: 'outside', bbox: { x: 600, y: 600, width: 16, height: 16 } }),
+  ], 'home.html');
+  const groups = groupPins(list, c => pinPoint(c.bbox, SIZE, SHOWN), 'resolved', 44);
+  assert.deepEqual(groups.map(g => g.comments.map(c => c.id)), [['resolved-alone'], ['open', 'resolved']]);
+  assert.equal(groups[0].kind, 'resolved');
+  assert.equal(groups[1].kind, 'open');
+  assert.equal(groups[1].selected, true);
+  assert.equal(pinGroupLabel(groups[1].comments), '2 comments: 90, 100');
+  assert.deepEqual(groupPins(list.filter(c => c.status === 'open'), c => pinPoint(c.bbox, SIZE, SHOWN), null, 44)
+    .map(g => g.comments.map(c => c.id)), [['open']]);
+});
+
+test('nearby pins cluster at the fitted preview size and separate when zoomed', async () => {
+  const { groupPins } = await import('../src/ui/design/geometry.ts');
+  const list = threadOrder([
+    comment({ id: 'first', index: 4 }),
+    comment({ id: 'second', index: 7, bbox: { x: 172, y: 272, width: 16, height: 16 } }),
+  ], 'home.html');
+  const members = (width: number, pinch = 1) =>
+    groupPins(list, c => pinPoint(c.bbox, SIZE, width), null, 44, pinch).map(g => g.comments.map(c => c.number));
+
+  assert.deepEqual(members(SHOWN), [[5, 8]], 'their 44-point tap areas overlap on the fitted preview');
+  assert.deepEqual(members(SHOWN * 1.1), [[5], [8]], '44 points of separation is enough');
+  assert.deepEqual(members(SHOWN * 2), [[5], [8]], 'Android draws a wider preview');
+  assert.deepEqual(members(SHOWN, 2), [[5], [8]], 'iOS scales the drawn preview');
+});
+
+test('a cluster names its count and comment numbers and uses a distinct count badge', async () => {
+  const { pinGroupLabel } = await import('../src/ui/design/geometry.ts');
+  const members = threadOrder([comment({ id: 'one', index: 0 }), comment({ id: 'three', index: 2 })], 'home.html');
+  assert.equal(pinGroupLabel(members), '2 comments: 1, 3');
+  assert.equal(pinGroupLabel(members.slice(0, 1)), 'Comment 1: Hi', 'single pins keep their comment label');
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  assert.match(source, /grouped && styles\.clusterPin/, 'clusters have their own badge shape');
+  assert.match(source, /\{grouped \? `\$\{number\}\+` : number\}/, 'a count never reads as a single comment number');
+});
+
+test('a chain of overlapping tap areas has a stable anchor and member order', async () => {
+  const { groupPins, pinGroupLabel } = await import('../src/ui/design/geometry.ts');
+  const list = threadOrder([
+    comment({ id: 'first', index: 4, status: 'resolved' }),
+    comment({ id: 'last', index: 7, bbox: { x: 252, y: 192, width: 16, height: 16 } }),
+    comment({ id: 'bridge', index: 9, bbox: { x: 172, y: 192, width: 16, height: 16 } }),
+  ], 'home.html');
+  const points = (c: DesignComment) => pinPoint(c.bbox, SIZE, SHOWN);
+  const groups = groupPins(list, points, null, 44);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].at, { x: 50, y: 100 });
+  assert.equal(pinGroupLabel(groups[0].comments), '3 comments: 5, 8, 10');
+  assert.deepEqual(groupPins([...list].reverse(), points, 'last', 44), [{ ...groups[0], selected: true }]);
+});
+
+test('selecting a comment centres its pin in the preview, kept inside the content', () => {
+  const view = { width: 300, height: 600 };
+  // Unzoomed and fitting: nothing to scroll.
+  assert.deepEqual(pinScrollOffset({ x: 280, y: 590 }, 1, view, view), { x: 0, y: 0 });
+
+test('preview pins and the group picker select existing comments without opening a draft', () => {
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  assert.match(source, /<\/Pressable>\s*\{pinOrder\.map/);
+  assert.match(source, /groupPins\(pinnedComments\(thread\), pinAt, selected, PIN_TARGET, pinchZoom\)/);
+  assert.match(source, /closePinPicker\(\); selectFromPin\(c\);/);
+  assert.match(source, /onPress=\{\(\) => select\(c\)\}/);
 });

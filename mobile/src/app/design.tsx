@@ -142,7 +142,8 @@ export default function DesignScreen() {
   const pinOrder = groupPins(pinnedComments(thread), pinAt, selected, PIN_TARGET, pinchZoom);
   const pickedGroup = pinPicker?.key === key ? pinOrder.find(group => group.comments[0].id === pinPicker.id && group.comments.length > 1) : undefined;
   const closePinPicker = () => setPinPicker(null);
-  useEffect(() => { if (pinPicker && !pickedGroup) setPinPicker(null); }, [pinPicker, pickedGroup]);
+  // Forget an invalidated group before committing the render, so it cannot reopen later.
+  if (pinPicker && !pickedGroup) setPinPicker(null);
 
   /** Selects a comment from the list and brings its pin into view: the preview scrolls to it, then the page. */
   const select = (comment: DesignComment) => {

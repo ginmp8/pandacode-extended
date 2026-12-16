@@ -5,6 +5,7 @@ import { requireNewTeamAck } from './superagent-team-ack';
 import { isLinkedActivityKey, requireLinkedActivityPage, requireLinkedActivityRows } from './superagent-linked-activity';
 import { isEffectReceipt } from './superagent-effect-receipts';
 import { isHumanAcceptanceRecheck, applyCurrentReviewObservation } from './superagent-review-gate';
+import { captureLocalTeamDraftFocus } from './superagent-draft-focus';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -1998,6 +1999,7 @@ let demandArchived = false;
     // A full workspace render must not silently close the expanded member editor.
     const memberEditor = host.querySelector<HTMLDetailsElement>('details.sa-new-members');
     if (memberEditor) draftMembersExpanded = memberEditor.open;
+    const restoreDraftFocus = captureLocalTeamDraftFocus(host);
     host.innerHTML = '<div class="sa-ui">' +
       '<p class="sa-intro">A Team is a reusable SuperAgent. All Run actions below use native Ticket and Mandate records; writes, automatic GitHub dispatch and Council verdicts are not yet supported.</p>' +
       (loading ? '<p role="status">Loading orchestrations…</p>' : '') +
@@ -2211,6 +2213,7 @@ let demandArchived = false;
       host.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = true; });
     }
     host.setAttribute('aria-busy', String(busy || loading));
+    restoreDraftFocus();
   }
   async function loadEffectReceiptPage(unresolvedOnly: boolean, cursor?: {createdAt:number; effectKey:string}): Promise<void> {
     const detail = ticketDetails;

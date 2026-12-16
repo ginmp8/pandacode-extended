@@ -7636,3 +7636,55 @@ for (const scenario of ['late-page', 'late-error', 'failed-refresh'] as const) {
     expect(calls.every(command=>['bots_list','superagent_list','superagent_tickets','superagent_review_inbox'].includes(command))).toBe(true);
   });
 }
+
+for (const scenario of [
+  {field:'Name', before:'', insert:'Issue Resolution', after:'Issue Resolution', start:0, end:0},
+  {field:'Name', before:'abcdef', insert:'XY', after:'abXYef', start:2, end:4},
+  {field:'Team purpose', before:'abcdef', insert:'XY', after:'abXYef', start:2, end:4},
+]) {
+  test('native Team hydration preserves keyboard target and selection: '+scenario.field+' '+scenario.before.length, async ({page}) => {
+    await page.route('**/__superagent_draft_focus_fixture__', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_draft_focus_fixture__');
+    await page.evaluate(async () => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div'); host.id='sa-draft-focus'; document.body.appendChild(host);
+      let release!:()=>void;
+      const pending=new Promise<void>(resolve=>{release=resolve;});
+      const calls:string[]=[];
+      (window as unknown as {saDraftFocus:unknown}).saDraftFocus={release,calls};
+      mountSuperagent(host, async command=>{
+        calls.push(command);
+        if(command==='bots_list') {
+          await pending;
+          return [{id:'router',name:'Router',paused:false},{id:'worker',name:'Worker',paused:false}] as never;
+        }
+        if(command==='superagent_list') return [] as never;
+        throw Error('Unexpected command: '+command);
+      });
+    });
+    const host=page.locator('#sa-draft-focus');
+    const field=host.getByRole('textbox',{name:scenario.field,exact:true});
+    const save=host.getByRole('button',{name:'Create disabled preset'});
+    await expect(host).toHaveAttribute('aria-busy','true');
+    await expect(save).toBeDisabled();
+    await field.fill(scenario.before);
+    await field.evaluate((element,range)=>{
+      (element as HTMLInputElement | HTMLTextAreaElement).setSelectionRange(range.start,range.end);
+    },{start:scenario.start,end:scenario.end});
+    await expect(field).toBeFocused();
+    await page.evaluate(()=>(window as unknown as {saDraftFocus:{release:()=>void}}).saDraftFocus.release());
+    await expect(host).toHaveAttribute('aria-busy','false');
+    // A physical keyboard event must reach the replacement local draft, not
+    // merely an assertion that its previously committed value survived.
+    await expect(field).toBeFocused();
+    await page.keyboard.insertText(scenario.insert);
+    await expect(field).toHaveValue(scenario.after);
+    await host.getByRole('combobox',{name:'Coordinator'}).selectOption({label:'Router'});
+    await expect(field).toHaveValue(scenario.after);
+    await expect(save).toBeDisabled();
+    const calls=await page.evaluate(()=>(window as unknown as {saDraftFocus:{calls:string[]}}).saDraftFocus.calls);
+    expect(calls.sort()).toEqual(['bots_list','superagent_list']);
+  });
+}

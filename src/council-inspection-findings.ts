@@ -9,6 +9,7 @@ export function validTaskFinding(
     || typeof f.workerId !== 'string' || !f.workerId
     || typeof f.cycleId !== 'string'
     || !Number.isSafeInteger(f.round) || f.round <= 0
+    || !Number.isSafeInteger(f.reportMessageId) || f.reportMessageId <= 0
     || !(['critical', 'high', 'medium', 'low', 'info'] as string[]).includes(f.severity)
     || typeof f.title !== 'string' || typeof f.category !== 'string'
     || typeof f.lens !== 'string' || typeof f.explanation !== 'string'
@@ -18,7 +19,7 @@ export function validTaskFinding(
   const prefix = sessionId + ':';
   if (!f.cycleId.startsWith(prefix)) return false;
   const suffix = f.cycleId.slice(prefix.length);
-  if (!/^\d+$/.test(suffix)) return false;
+  if (!/^[1-9]\d*$/.test(suffix)) return false;
   const since = Number(suffix);
   return Number.isSafeInteger(since) && since > 0
     && (history ? since <= cycleStartedAt : since === cycleStartedAt);

@@ -93,3 +93,24 @@ test('explicit malformed finding collections cannot look like an empty verified 
     currentFindings: [], historyFindings: [], omittedFindingCount: 0,
   });
 });
+
+test('native report message identity must be a positive safe integer', () => {
+  const good = claim('valid');
+  const invalidIds = [undefined, null, '22', 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1];
+  const malformed = invalidIds.map((reportMessageId, i) => ({ ...claim(`malformed-${i}`), reportMessageId }));
+  assert.deepEqual(inspect([good, ...malformed]), {
+    currentFindings: [good], historyFindings: [], omittedFindingCount: malformed.length,
+  });
+  for (const reportMessageId of invalidIds) {
+    assert.equal(validTaskFinding({ ...claim('child', 'child:1000'), reportMessageId }, 'child', 1000, false), false);
+  }
+});
+
+test('a noncanonical cycle spelling cannot impersonate a native cycle', () => {
+  const good = claim('valid');
+  const old = claim('old', 'task:800');
+  assert.deepEqual(inspect([good, claim('alias', 'task:01000')], [old, claim('old-alias', 'task:0800')]), {
+    currentFindings: [good], historyFindings: [old], omittedFindingCount: 2,
+  });
+  assert.equal(validTaskFinding(claim('child', 'child:01000'), 'child', 1000, false), false);
+});

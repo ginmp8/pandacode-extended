@@ -48,3 +48,25 @@ export function requireLinkedActivityRows<T extends LinkedActivityRow>(
   }
   return rows;
 }
+
+// Native pagination requests 50 rows and returns a continuation only when
+// limit + 1 matched. Missing/null is the terminal shape, not a falsy value.
+export function requireLinkedActivityPage<T extends LinkedActivityRow>(
+  page: { decisions: T[]; nextCursor?: { at: number; sourceId: string; deliveryId: string } | null } | null,
+  subjects: readonly string[], previous: readonly T[],
+): { rows: T[]; hasMore: boolean } {
+  if (!page || typeof page !== 'object' || Array.isArray(page)) {
+    throw new Error('Invalid native linked activity page; reload the inspector.');
+  }
+  const rows = requireLinkedActivityRows(page.decisions, subjects, previous);
+  const continuation = page.nextCursor;
+  if (continuation == null) return { rows, hasMore: false };
+  const end = rows[rows.length - 1];
+  if (typeof continuation !== 'object' || Array.isArray(continuation) ||
+      rows.length !== 50 || !end || continuation.at !== end.at ||
+      continuation.sourceId !== end.sourceId ||
+      continuation.deliveryId !== end.deliveryId) {
+    throw new Error('Native linked activity continuation is inconsistent.');
+  }
+  return { rows, hasMore: true };
+}

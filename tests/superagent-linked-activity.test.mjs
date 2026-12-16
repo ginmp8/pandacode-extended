@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { requireLinkedActivityRows, isLinkedActivityKey } from '../src/superagent-linked-activity.ts';
+import { requireLinkedActivityRows, requireLinkedActivityPage, isLinkedActivityKey } from '../src/superagent-linked-activity.ts';
 
 const subjects = ['issue:42'];
 const pullSubjects = ['pull:42'];
@@ -70,4 +70,42 @@ test('linked receipt permits legacy absent sidecars and valid native commit iden
   assert.deepEqual(requireLinkedActivityRows([review,check],pullSubjects),[review,check]);
   const legacy = {...row,subjectKey:'pull:42',eventKind:'check_run.completed'};
   assert.deepEqual(requireLinkedActivityRows([legacy],pullSubjects),[legacy]);
+});
+
+// Native events.rs reads limit + 1, truncates to 50, and emits nextCursor
+// only when another row exists. An absent cursor is the native terminal shape.
+const continuationRows = Array.from({length:50}, (_, i) => ({...row,
+  deliveryId:'older-'+String(50-i).padStart(2,'0'), at:row.at-i-1}));
+const cursorOf = ({at,sourceId,deliveryId}) => ({at,sourceId,deliveryId});
+
+test('linked continuation rejects malformed terminal cursors instead of reporting end of history', () => {
+  for (const nextCursor of [false, 0, '', true, 'cursor', [], {}]) {
+    assert.throws(() => requireLinkedActivityPage({decisions:[older],nextCursor},subjects,[row]),
+      /Native linked activity continuation is inconsistent/);
+  }
+});
+test('linked continuation rejects a short page claiming more native rows', () => {
+  assert.throws(() => requireLinkedActivityPage({decisions:[older],nextCursor:cursorOf(older)},subjects,[row]),
+    /Native linked activity continuation is inconsistent/);
+});
+test('linked continuation accepts exact full pages and native terminal shapes', () => {
+  const last = continuationRows.at(-1);
+  assert.deepEqual(requireLinkedActivityPage({decisions:continuationRows,nextCursor:cursorOf(last)},subjects,[row]),
+    {rows:continuationRows,hasMore:true});
+  for (const decisions of [[],[older],continuationRows]) {
+    for (const terminal of [{decisions}, {decisions,nextCursor:null}]) {
+      assert.deepEqual(requireLinkedActivityPage(terminal,subjects,[row]),{rows:decisions,hasMore:false});
+    }
+  }
+});
+test('linked continuation rejects mismatched cursor identity and foreign or repeated rows', () => {
+  const last = continuationRows.at(-1);
+  for (const nextCursor of [{...cursorOf(last),at:last.at-1}, {...cursorOf(last),sourceId:'other'},
+      {...cursorOf(last),deliveryId:'wrong'}]) {
+    assert.throws(() => requireLinkedActivityPage({decisions:continuationRows,nextCursor},subjects,[row]),
+      /Native linked activity continuation is inconsistent/);
+  }
+  for (const decisions of [[row],[{...older,subjectKey:'issue:43'}]]) {
+    assert.throws(() => requireLinkedActivityPage({decisions},subjects,[row]),/Invalid native linked activity page/);
+  }
 });

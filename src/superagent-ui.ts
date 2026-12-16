@@ -2,7 +2,7 @@ import './superagent.css';
 import { escape } from './dom';
 import { botAvatarHtml } from './bot-avatars';
 import { requireNewTeamAck } from './superagent-team-ack';
-import { isLinkedActivityKey, requireLinkedActivityRows } from './superagent-linked-activity';
+import { isLinkedActivityKey, requireLinkedActivityPage, requireLinkedActivityRows } from './superagent-linked-activity';
 import { isEffectReceipt } from './superagent-effect-receipts';
 
 // This interface only invokes native policy/authorization decisions. It cannot
@@ -3216,17 +3216,9 @@ let demandArchived = false;
           return null;
         });
         if (!observation.current()) return;
-        if (!page) throw new Error('Invalid native linked activity page; reload the inspector.');
-        const rows = requireLinkedActivityRows(page.decisions, observation.subjects, linkedDecisions);
-        const continuation = page.nextCursor;
-        const end = rows[rows.length-1];
-        if (continuation && (!end || continuation.at !== end.at ||
-            continuation.sourceId !== end.sourceId ||
-            continuation.deliveryId !== end.deliveryId)) {
-          throw new Error('Native linked activity continuation is inconsistent.');
-        }
+        const { rows, hasMore } = requireLinkedActivityPage(page, observation.subjects, linkedDecisions);
         linkedDecisions = [...linkedDecisions,...rows];
-        linkedDecisionsHasMore = Boolean(continuation);
+        linkedDecisionsHasMore = hasMore;
       }, false, true);
       return;
     }

@@ -6,11 +6,12 @@ mod deepseek;
 mod kimi;
 mod muse;
 mod pi;
+mod skill_switches;
 
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -47,6 +48,7 @@ pub struct Catalog {
 #[derive(Clone)]
 struct Cached {
     catalog: Option<Catalog>,
+    runtime: Option<Catalog>,
     updated: Instant,
     touched: Instant,
     revision: u64,
@@ -56,7 +58,13 @@ struct Cached {
 
 type Key = (String, PathBuf);
 fn catalog_key(provider: &str, cwd: &Path) -> Key {
-    (provider.into(), crate::providers::external_path(cwd))
+    (provider.into(), canonical_checkout(cwd))
+}
+
+// Resolve aliases before taking CACHE. Preserve the reported path when it cannot be resolved.
+fn canonical_checkout(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    crate::providers::external_path(&resolved)
 }
 #[derive(Default)]
 struct CommandCache {
@@ -120,11 +128,13 @@ impl CommandCache {
         let discovery = self.entries.get(&key)
             .map(|entry| Arc::clone(&entry.discovery))
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+        let runtime = self.entries.get_mut(&key).and_then(|entry| entry.runtime.take());
         let now = Instant::now();
         self.entries.insert(
             key,
             Cached {
                 catalog,
+                runtime,
                 updated: now,
                 touched: now,
                 revision,
@@ -164,7 +174,7 @@ impl CommandCache {
         self.purge(Instant::now());
         let mut catalog = self.entries.get_mut(key).and_then(|entry| {
             entry.touched = Instant::now();
-            entry.catalog.clone()
+            entry.catalog.as_ref().or(entry.runtime.as_ref()).cloned()
         }).unwrap_or_default();
         normalize(&mut catalog, &key.0);
         catalog
@@ -173,7 +183,27 @@ impl CommandCache {
     fn invalidate(&mut self, key: Key) {
         // Keep a revision marker: an already-running discovery must not refill
         // this slot using the skill paths that were just invalidated.
-        self.insert(key, None, HashSet::new());
+        self.insert(key.clone(), None, HashSet::new());
+        self.entries.get_mut(&key).unwrap().runtime = None;
+    }
+
+    /// Drops the scan behind every catalog of `checkout`, or of every checkout when a user-level
+    /// root changed. Entries stay as revision markers, so a discovery already running cannot
+    /// refill one with the skill list it read before the change.
+    fn forget(&mut self, checkout: Option<&Path>) {
+        self.forget_matching(|cached| checkout.is_none_or(|path| cached == path));
+    }
+
+    fn forget_matching(&mut self, matches: impl Fn(&Path) -> bool) {
+        let mut revision = self.revision;
+        for (key, entry) in &mut self.entries {
+            if matches(&key.1) {
+                revision = revision.wrapping_add(1);
+                entry.revision = revision;
+                entry.catalog = None;
+            }
+        }
+        self.revision = revision;
     }
 
     fn commit(&mut self, key: Key, revision: u64, discovered: Result<Catalog, String>) -> Commit {
@@ -189,14 +219,24 @@ impl CommandCache {
         }
         let terminal_names = previous.terminal_names.clone();
         let mut value = match discovered {
-            Ok(value) => value,
+            Ok(mut value) => {
+                if let Some(runtime) = &previous.runtime {
+                    let names: HashSet<_> = value.commands.iter().map(|cmd| cmd.name.as_str()).collect();
+                    let additional: Vec<_> = runtime.commands.iter()
+                        .filter(|cmd| !names.contains(cmd.name.as_str()))
+                        .cloned()
+                        .collect();
+                    value.commands.extend(additional);
+                }
+                value
+            }
             Err(error) => {
-                let mut value = previous.catalog.clone().unwrap_or_default();
+                let mut value = previous.catalog.as_ref().or(previous.runtime.as_ref()).cloned().unwrap_or_default();
                 // Only known protocol conditions get specific public warnings.
                 // Process output stays behind the generic message.
                 let warning = if key.0 == "kimi" && error == kimi::AUTH_REQUIRED {
                     kimi::AUTH_REQUIRED
-                } else if matches!(key.0.as_str(), "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes")
+                } else if matches!(key.0.as_str(), "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe")
                     && error.starts_with(crate::providers::acp::ACP_STARTUP_TIMEOUT)
                 {
                     crate::providers::acp::ACP_STARTUP_TIMEOUT
@@ -235,7 +275,7 @@ impl CommandCache {
             .get(&key)
             .map(|entry| entry.terminal_names.clone())
             .unwrap_or_default();
-        if matches!(key.0.as_str(), "claude" | "glm" | "mimo") {
+        if matches!(key.0.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
             if let Some(names) = explicit_terminals {
                 terminal_names = names
                     .iter()
@@ -270,7 +310,9 @@ impl CommandCache {
             apply_terminal_names(&mut value, &terminal_names);
         }
         normalize(&mut value, &key.0);
-        self.insert(key, Some(value), terminal_names);
+        self.insert(key.clone(), Some(value.clone()), terminal_names);
+        value.commands.retain(|command| !matches!(command.invocation, Invocation::Skill { .. }));
+        self.entries.get_mut(&key).unwrap().runtime = Some(value);
     }
 }
 
@@ -290,6 +332,12 @@ fn apply_terminal_names(catalog: &mut Catalog, terminal_names: &HashSet<String>)
 
 /// No polling or filesystem watchers: refresh only when a picker opens or the harness pushes metadata.
 pub async fn catalog(provider: &str, cwd: &Path, force: bool) -> Result<Catalog, String> {
+    let catalog = unfiltered(provider, cwd, force).await?;
+    skill_switches::for_path(provider, catalog, cwd).await
+}
+
+/// The harness's catalog before switched-off skills are hidden (`skill_switches`).
+async fn unfiltered(provider: &str, cwd: &Path, force: bool) -> Result<Catalog, String> {
     validate_provider(provider)?;
     let key = catalog_key(provider, cwd);
     let started = Instant::now();
@@ -317,17 +365,58 @@ pub async fn catalog(provider: &str, cwd: &Path, force: bool) -> Result<Catalog,
 
 /// Local actions and the latest known catalog are available without starting a
 /// harness. A stale snapshot is for completion; command dispatch still validates.
-pub fn snapshot(provider: &str, cwd: &Path) -> Result<Catalog, String> {
+pub async fn snapshot(provider: &str, cwd: &Path) -> Result<Catalog, String> {
+    let catalog = known_unfiltered(provider, cwd)?;
+    skill_switches::for_path(provider, catalog, cwd).await
+}
+
+/// The latest cached catalog before switched-off skills are hidden; never discovers.
+fn known_unfiltered(provider: &str, cwd: &Path) -> Result<Catalog, String> {
     validate_provider(provider)?;
-    CACHE.lock()
-        .map_err(|_| "Command discovery is unavailable.".into())
-        .map(|mut cache| cache.snapshot(&catalog_key(provider, cwd)))
+    let key = catalog_key(provider, cwd);
+    Ok(CACHE
+        .lock()
+        .map_err(|_| "Command discovery is unavailable.".to_string())?
+        .snapshot(&key))
 }
 
 pub(crate) fn invalidate_provider(provider: &str) {
     if let Ok(mut cache) = CACHE.lock() {
-        let keys: Vec<_> = cache.entries.keys().filter(|key| key.0 == provider).cloned().collect();
-        for key in keys { cache.invalidate(key); }
+        let keys: Vec<_> = cache
+            .entries
+            .keys()
+            .filter(|key| key.0 == provider)
+            .cloned()
+            .collect();
+        for key in keys {
+            cache.invalidate(key);
+        }
+    }
+}
+
+/// Skill folders changed under `checkout`, or in a user-level root when that is `None`: the next
+/// read of every harness's catalog for that scope scans the roots again. Add, Restore, Uninstall
+/// and Undo call this, so a skill appears at once instead of after `CACHE_AGE` — or after a
+/// project switch, which only worked because another checkout has its own cache key.
+pub(crate) fn skills_changed(checkout: Option<&Path>) {
+    let checkout = checkout.map(canonical_checkout);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.forget(checkout.as_deref());
+    }
+}
+
+/// Invalidates the restored checkouts. Shared agents roots may also feed nested Pi tasks.
+pub(crate) fn skills_changed_in(checkouts: &BTreeMap<PathBuf, bool>) {
+    if checkouts.is_empty() {
+        return;
+    }
+    let checkouts: Vec<_> = checkouts.iter()
+        .map(|(checkout, shared)| (canonical_checkout(checkout), *shared))
+        .collect();
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.forget_matching(|cached| checkouts.iter().any(|(root, shared)| {
+            cached == root || (*shared && cached.starts_with(root))
+        }));
     }
 }
 
@@ -341,15 +430,17 @@ fn validate_provider(provider: &str) -> Result<(), String> {
             | "opencode"
             | "antigravity"
             | "grok"
-            | "mimo"
+            | "mimo" | "alibaba"
             | "pi"
             | "deepseek"
-            | "commandcode" | "cline" | "kilo"
+            | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx"
             | "omp"
             | "github-copilot"
             | "muse"
             | "devin"
             | "hermes"
+            | "cursor"
+            | "vibe"
     ) {
         return Err("Unknown harness.".into());
     }
@@ -371,8 +462,8 @@ async fn discover_catalog(provider: &str, cwd: &Path, key: Key, started: Instant
         };
         let discovered = match provider {
             "claude" => claude::discover(cwd).await,
-            "glm" | "mimo" => claude::discover_for(provider, cwd).await,
-            "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" => {
+            "glm" | "mimo" | "alibaba" => claude::discover_for(provider, cwd).await,
+            "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 acp::discover(provider, cwd).await
             }
             "deepseek" => deepseek::discover(cwd),
@@ -399,20 +490,21 @@ async fn discover_catalog(provider: &str, cwd: &Path, key: Key, started: Instant
 
 /// Called only for command metadata frames from the parent provider session.
 pub fn observe_runtime(provider: &str, cwd: &Path, data: &Value) -> bool {
-    let key = catalog_key(provider, cwd);
     if provider == "codex" && data.get("method").and_then(Value::as_str) == Some("skills/changed") {
+        let key = catalog_key(provider, cwd);
         if let Ok(mut cache) = CACHE.lock() {
             cache.invalidate(key);
         }
         return true;
     }
     let value = match provider {
-        "claude" | "glm" | "mimo" => claude::parse_runtime(data),
-        "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" => acp::parse_runtime(provider, data),
+        "claude" | "glm" | "mimo" | "alibaba" => claude::parse_runtime(data),
+        "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => acp::parse_runtime(provider, data),
         "kimi" => kimi::parse_runtime(data),
         _ => None,
     };
     if let Some(value) = value {
+        let key = catalog_key(provider, cwd);
         if let Ok(mut cache) = CACHE.lock() {
             cache.observe(key, data, value);
         }
@@ -433,7 +525,7 @@ fn hashed_id(prefix: &str, name: &str, path: &str) -> String {
 }
 
 fn normalize(catalog: &mut Catalog, provider: &str) {
-    if matches!(provider, "glm" | "mimo") {
+    if matches!(provider, "glm" | "mimo" | "alibaba") {
         for command in &mut catalog.commands {
             if let Some(id) = command.id.strip_prefix("claude:") {
                 command.id = format!("{provider}:{id}");
@@ -655,8 +747,32 @@ pub async fn resolve(provider: &str, cwd: &Path, text: &str) -> Result<Resolutio
     if is_local_control(name) {
         return resolve_from_catalog(provider, text, &Catalog::default());
     }
-    let catalog = catalog(provider, cwd, false).await?;
-    resolve_from_catalog(provider, text, &catalog)
+    // A switched-off skill is hidden from the catalog; typing it says so instead of "Unknown".
+    let catalog = unfiltered(provider, cwd, false).await?;
+    skill_switches::resolve_at(provider, text, catalog, cwd).await
+}
+
+/// [`resolve`] against the latest known catalog only: never starts the harness, for callers
+/// (a phone below the task's mode) that may not launch discovery in the project.
+pub async fn resolve_known(provider: &str, cwd: &Path, text: &str) -> Result<Resolution, String> {
+    resolve_known_by(provider, cwd, text, |catalog| skill_switches::resolve_at(provider, text, catalog, cwd)).await
+}
+
+/// [`resolve_known`] with the switch check (`resolve_at`, which reads the user's settings)
+/// passed in, so a test can supply the switches.
+async fn resolve_known_by<F>(provider: &str, cwd: &Path, text: &str, switches: impl FnOnce(Catalog) -> F) -> Result<Resolution, String>
+where
+    F: std::future::Future<Output = Result<Resolution, String>>,
+{
+    let Some((name, _)) = split_command(text) else {
+        return Ok(plain_resolution(text));
+    };
+    if is_local_control(name) {
+        return resolve_from_catalog(provider, text, &Catalog::default());
+    }
+    // Unfiltered, so a switched-off skill gets the switched-off error, as in `resolve`.
+    let catalog = known_unfiltered(provider, cwd)?;
+    switches(catalog).await
 }
 
 /// A command may be removed after the picker cached it. Claude's fresh
@@ -985,6 +1101,72 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_change_forgets_that_checkouts_catalogs_and_their_running_discoveries() {
+        let mut cache = CommandCache::default();
+        let changed = ("claude".into(), PathBuf::from("changed-project"));
+        let also_changed = ("deepseek".into(), PathBuf::from("changed-project"));
+        let kept = ("claude".into(), PathBuf::from("other-project"));
+        for key in [&changed, &also_changed, &kept] {
+            cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        }
+        let revision = cache.entries[&changed].revision;
+        cache.forget(Some(Path::new("changed-project")));
+        for key in [&changed, &also_changed] {
+            assert!(cache.cached(key, None).is_none(), "{key:?}");
+        }
+        assert!(cache.cached(&kept, None).is_some());
+        assert!(matches!(
+            cache.commit(changed.clone(), revision, Ok(native_catalog(&["/stale"]))),
+            Commit::Invalidated
+        ));
+        assert!(
+            cache.cached(&changed, None).is_none(),
+            "a scan that began before the change must not refill the entry"
+        );
+    }
+
+    #[test]
+    fn skill_changes_preserve_cursor_commands_advertised_by_a_live_task() {
+        let mut cache = CommandCache::default();
+        let key = key("cursor");
+        let frame = json!({"method":"session/update","params":{"update":{
+            "sessionUpdate":"available_commands_update",
+            "availableCommands":[{"name":"review","description":"Review changes"}]
+        }}});
+        cache.observe(key.clone(), &frame, acp::parse_runtime("cursor", &frame).unwrap());
+        cache.forget(None);
+        assert!(cache.snapshot(&key).commands.iter().any(|cmd| cmd.id == "cursor:/review"));
+        let revision = cache.begin(&key);
+        let refreshed = ready(cache.commit(key, revision, Err(acp::NO_COMMANDS.into())));
+        assert!(refreshed.commands.iter().any(|cmd| cmd.id == "cursor:/review"));
+    }
+
+    #[test]
+    fn a_user_level_skill_change_forgets_every_checkouts_catalog() {
+        let mut cache = CommandCache::default();
+        let one = ("kimi".into(), PathBuf::from("one"));
+        let two = ("codex".into(), PathBuf::from("two"));
+        for key in [&one, &two] {
+            cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        }
+        cache.forget(None);
+        for key in [&one, &two] {
+            assert!(cache.cached(key, None).is_none(), "{key:?}");
+        }
+        assert_eq!(cache.entries.len(), 2, "revision markers stay");
+    }
+
+    #[test]
+    fn a_checkout_spelled_with_dot_segments_still_matches_its_catalog() {
+        let mut cache = CommandCache::default();
+        let dir = std::env::temp_dir();
+        let key = catalog_key("claude", &dir);
+        cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        cache.forget(Some(&canonical_checkout(&dir.join("."))));
+        assert!(cache.cached(&key, None).is_none());
+    }
+
+    #[test]
     fn failed_refresh_preserves_last_good_commands_without_leaking_errors() {
         let mut cache = CommandCache::default();
         let key = key("claude");
@@ -1102,12 +1284,68 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
     }
 
-    #[test]
-    fn snapshots_expose_local_controls_without_launching_a_harness() {
-        let catalog = snapshot("antigravity", Path::new("/snapshot-only-project")).unwrap();
+    /// A phone below the task's mode resolves against the cache: a switched-off skill there
+    /// gets the switched-off error (not "Unknown command"), and a stale entry is never
+    /// refreshed, so no harness is launched.
+    #[tokio::test]
+    async fn resolve_known_reports_switched_off_skills_without_launching_a_harness() {
+        let cwd = PathBuf::from(format!("/resolve-known-{}", uuid::Uuid::new_v4()));
+        let key = catalog_key("claude", &cwd);
+        let skill = SlashCommand {
+            id: "test:/release".into(),
+            name: "/release".into(),
+            description: "Release".into(),
+            argument_hint: None,
+            kind: "prompt".into(),
+            source: "skill".into(),
+            reason: None,
+            invocation: Invocation::Skill { name: "release".into(), path: cwd.join(".claude/skills/release/SKILL.md") },
+        };
+        let stale = Instant::now() - CACHE_AGE;
+        let revision = {
+            let mut cache = CACHE.lock().unwrap();
+            let revision = cache.insert(key.clone(), Some(Catalog { commands: vec![skill], warnings: vec![] }), HashSet::new());
+            cache.entries.get_mut(&key).unwrap().updated = stale;
+            revision
+        };
+        let disabled: std::collections::BTreeSet<String> = ["release".to_string()].into();
+        let error = resolve_known_by("claude", &cwd, "/release now", |catalog| async {
+            skill_switches::resolve_with("claude", "/release now", catalog, &disabled, Default::default)
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error, crate::skill_manager::off_error(&disabled, "release"));
+        let cache = CACHE.lock().unwrap();
+        let entry = &cache.entries[&key];
+        assert_eq!((entry.revision, entry.updated), (revision, stale), "no discovery ran");
+    }
+
+    #[tokio::test]
+    async fn snapshots_expose_local_controls_without_launching_a_harness() {
+        let catalog = snapshot("antigravity", Path::new("/snapshot-only-project"))
+            .await
+            .unwrap();
         assert_eq!(command(&catalog, "/model").source, "PandaCode");
         assert_eq!(command(&catalog, "/settings").kind, "action");
-        assert!(snapshot("unknown", Path::new("/snapshot-only-project")).is_err());
+        assert!(snapshot("unknown", Path::new("/snapshot-only-project"))
+            .await
+            .is_err());
+    }
+
+    /// The switch reads (settings, SQLite, SKILL.md) run on a blocking thread, never on the
+    /// async runtime's own thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn slash_skill_switch_reads_run_on_a_blocking_thread_not_the_async_runtime() {
+        let runtime = std::thread::current().id();
+        let cwd = Path::new("/snapshot-only-project");
+        let shown = snapshot("claude", cwd).await.unwrap();
+        assert!(skill_switches::resolve_at("claude", "/model", shown, cwd)
+            .await
+            .is_ok());
+        let readers = skill_switches::READERS.lock().unwrap().clone();
+        assert!(!readers.is_empty());
+        assert!(!readers.contains(&runtime));
     }
 
     #[test]

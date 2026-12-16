@@ -1,9 +1,56 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dupModelNames, limitTeamModels, TEAM_LIMIT, toggleTeamModel } from '../src/team-catalog.ts';
+import { dupModelNames, installedCatalog, limitTeamModels, setTeamRecency, TEAM_LIMIT, toggleTeamModel } from '../src/team-catalog.ts';
 
 const models = n => [{ id: 'default' }, ...Array.from({ length: n }, (_, i) => ({ id: `m${i}` }))];
 const ids = result => result.models.map(m => m.id);
+
+test('installed team catalogs discover every installed harness, zcode included', async () => {
+  const fallback = [{ id: 'default', name: 'Default' }];
+  const providers = [
+    { id: 'codex', name: 'Codex', installed: true, models: fallback },
+    { id: 'zcode', name: 'ZCode', installed: true, models: fallback },
+    { id: 'kimi', name: 'Kimi Code', installed: true, models: fallback },
+    { id: 'claude', name: 'Claude Code', installed: false, models: fallback },
+  ];
+  const discovered = [];
+  const result = await installedCatalog(providers, async id => {
+    discovered.push(id);
+    if (id === 'kimi') throw new Error('Discovery unavailable');
+    return [{ id: 'gpt-6-luna', name: 'GPT-6-Luna' }];
+  });
+  const expected = [['codex', 'gpt-6-luna'], ['zcode', 'gpt-6-luna'], ['kimi', 'default']];
+  assert.deepEqual(result.catalog.map(p => [p.provider, p.model]), expected);
+  assert.deepEqual(result.roster.map(p => [p.provider, p.model]), expected);
+  assert.deepEqual(discovered, ['codex', 'zcode', 'kimi']);
+});
+
+test('team discovery keeps advertised Devin Medium within the cap without recent usage', async t => {
+  const medium = 'swe-2-1-medium';
+  const providers = [{ id: 'devin', name: 'Devin', installed: true, models: [{ id: 'default', name: 'Default' }] }];
+  const advertised = [...models(12), { id: medium }, { id: 'swe-2-1-medium-lightning' }]
+    .map(({ id }) => ({ id, name: id }));
+  const recent = Array.from({ length: 12 }, (_, i) => `m${i}`);
+  setTeamRecency({ used: () => recent, unlimited: () => false });
+  t.after(() => setTeamRecency({ used: () => [], unlimited: () => false }));
+  const pool = async catalog => (await installedCatalog(providers, async () => catalog)).catalog.map(p => p.model);
+  assert.deepEqual(await pool(advertised), ['default', ...recent.slice(0, TEAM_LIMIT - 1), medium]);
+  assert.deepEqual(await pool(advertised.filter(m => m.id !== medium)), ['default', ...recent.slice(0, TEAM_LIMIT)]);
+  assert.deepEqual((await installedCatalog(providers, async () => { throw new Error('discovery unavailable'); })).catalog.map(p => p.model), ['default']);
+});
+
+test('the preferred team model can be turned off and restored without using an added slot', () => {
+  const model = 'swe-2-1-medium';
+  const catalog = [...models(12), { id: model }];
+  const limit = { recent: [], added: [], preferred: model };
+  const off = toggleTeamModel(catalog, limit, model, false);
+  assert.deepEqual(off, { added: [], excluded: [model] });
+  assert.deepEqual(ids(limitTeamModels(catalog, { ...limit, ...off })), ['default']);
+  assert.deepEqual(ids(limitTeamModels([{ id: model }], { ...limit, ...off })), []);
+  const on = toggleTeamModel(catalog, { ...limit, ...off }, model, true);
+  assert.deepEqual(on, { added: [], excluded: [] });
+  assert.deepEqual(ids(limitTeamModels(catalog, { ...limit, ...on })), ['default', model]);
+});
 
 test('a long catalog keeps default and its most recent models in the catalog', () => {
   const recent = ['gone', 'm3', 'm3', ...Array.from({ length: 15 }, (_, i) => `m${14 - i}`)];

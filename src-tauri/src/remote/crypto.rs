@@ -13,7 +13,7 @@ const NONCE: usize = 24;
 pub(crate) type Key = [u8; 32];
 
 pub(crate) fn generate() -> StaticSecret {
-    StaticSecret::random_from_rng(OsRng)
+    StaticSecret::random()
 }
 
 pub(crate) fn encode_secret(secret: &StaticSecret) -> String {
@@ -36,6 +36,24 @@ fn decode_public(text: &str) -> Option<[u8; 32]> {
 /// First 16 bytes (128 bits) of SHA-256 of the raw public key, hex.
 pub(crate) fn fingerprint(public: &str) -> String {
     decode_public(public).map(|raw| Sha256::digest(raw)[..16].iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default()
+}
+
+/// relay/selfhost/proof.ts `PROOF_CONTEXT`: the HKDF info prefix of a device-key proof.
+pub(crate) const PROOF_CONTEXT: &str = "pandaos-relay device-proof v1";
+
+/// Proof that this device holds `mine` for a PandaOS relay that already has its id (relay/selfhost/proof.ts):
+/// base64url(HKDF-SHA256(DH(mine, relay_key), info = "<PROOF_CONTEXT>|<relay_id>|<device_id>|<binding>")), 32 bytes.
+/// `relay_key` is the relay's `proofKey` (GET /v1/relay). None for a malformed or small-order key.
+pub(crate) fn device_proof(mine: &StaticSecret, relay_key: &str, relay_id: &str, device_id: &str, binding: &str) -> Option<String> {
+    let theirs = decode_public(relay_key)?;
+    let shared = mine.diffie_hellman(&PublicKey::from(theirs));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let mut proof = [0u8; 32];
+    let info = format!("{PROOF_CONTEXT}|{relay_id}|{device_id}|{binding}");
+    hkdf::Hkdf::<Sha256>::new(None, shared.as_bytes()).expand(info.as_bytes(), &mut proof).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(proof))
 }
 
 /// HKDF-SHA256 over the X25519 secret, salted with the sorted device ids.
@@ -145,6 +163,18 @@ mod tests {
         // A third device derives a different key.
         let c = generate();
         assert_ne!(pair_key(&c, "dev-c", &public_key(&b), "dev-b").unwrap(), ab);
+    }
+
+    // RFC 7748 keys and the existing v1 HKDF transcript, independently derived.
+    #[test]
+    fn legacy_pairing_keys_remain_wire_compatible() {
+        let a = decode_secret("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=").unwrap();
+        let b = decode_secret("XasIfmJKikt54X+Lg4AO5m87sSkmGLb9HC+LJ/+I4Os=").unwrap();
+        assert_eq!(public_key(&a), "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=");
+        assert_eq!(public_key(&b), "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=");
+        let ab = pair_key(&a, "dev-a", &public_key(&b), "dev-b").unwrap();
+        assert_eq!(STANDARD.encode(ab), "PQWbwK2m0laU/mAjwzuQH2yfNmiL92o2MlmhVZGGsuU=");
+        assert_eq!(pair_key(&b, "dev-b", &public_key(&a), "dev-a").unwrap(), ab);
     }
 
     #[test]

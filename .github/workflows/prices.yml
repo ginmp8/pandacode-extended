@@ -1,0 +1,89 @@
+name: Prices
+# Regenerate the bundled offline fallback using the upstream test and validate it.
+# Extended never creates a branch or PR from this job; retain a reviewable artifact instead.
+on:
+  schedule:
+    # Mondays 04:17 UTC, ahead of the working week.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  # One refresh at a time across every trigger, and never cancel a running one:
+  # it may be mid-push. A fixed group, because `github.ref` differs between the
+  # schedule (refs/heads/main) and a dispatch from another branch, which would
+  # let a manual run overlap a scheduled one.
+  group: prices
+  cancel-in-progress: false
+jobs:
+  refresh:
+    name: Refresh the bundled price snapshot
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    # A cold Tauri test build takes most of this; rust-cache makes later runs short.
+    timeout-minutes: 90
+    env:
+      PRICE_LIST: /tmp/model_prices_and_context_window.json
+      PRICE_URL: https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+      SNAPSHOT: src-tauri/src/usage_ledger/prices.json
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Node only runs the small JSON checks below, so no npm cache is needed.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+      - name: Install Linux native dependencies
+        # As in ci.yml: the Rust tests compile the Tauri crate, which needs the GTK/WebKit headers.
+        timeout-minutes: 10
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y libwebkit2gtk-4.1-dev libasound2-dev build-essential curl wget file libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf xvfb dbus-x11 xdg-utils libasound2-plugins
+      # No npm install or frontend build: the library test compiles in dev mode, where
+      # tauri-codegen does not embed `frontendDist`. Keeping them would only add a
+      # registry outage as a way for a price refresh to fail.
+      - name: Fetch LiteLLM's price list
+        run: |
+          curl -fsSL --retry 3 --max-time 120 -o "$PRICE_LIST" "$PRICE_URL"
+          # A truncated or error response would otherwise regenerate an empty snapshot.
+          node -e 'const fs = require("fs"); const prices = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (Object.keys(prices).length < 100) throw new Error("the price list looks truncated");' "$PRICE_LIST"
+      - name: Regenerate the snapshot
+        # The ignored test in pricing.rs/tests.rs owns the regeneration; this only feeds it
+        # the downloaded document. Require it to run: a renamed filter would otherwise match
+        # nothing and pass with an untouched snapshot.
+        run: |
+          UPDATE_PRICE_SNAPSHOT=1 PRICE_LIST_FILE="$PRICE_LIST" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib regenerate_price_snapshot -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/regenerate.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/regenerate.log"
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib usage_ledger
+      - name: Retain a changed snapshot for review
+        id: snapshot
+        run: |
+          changed=$(git diff --name-only)
+          if [ -z "$changed" ]; then
+            echo "The bundled price snapshot is unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$changed" != "$SNAPSHOT" ]; then
+            echo "::error::The refresh changed unexpected tracked files: $changed"
+            exit 1
+          fi
+          git diff --check -- "$SNAPSHOT"
+          git diff --binary -- "$SNAPSHOT" > "$RUNNER_TEMP/prices.patch"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "The regenerated and tested snapshot is attached for review; no Git ref or PR was changed." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.snapshot.outputs.changed == 'true'
+        with:
+          name: bundled-price-snapshot
+          path: |
+            ${{ env.SNAPSHOT }}
+            ${{ runner.temp }}/prices.patch
+          if-no-files-found: error

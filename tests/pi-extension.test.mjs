@@ -1,13 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import extension from '../src-tauri/src/providers/pi-extension.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import extension, { isSafePlanReadTool } from '../src-tauri/src/providers/pi-extension.mjs';
 
-async function permission(mode, toolName, approved = false) {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode });
+async function permission(mode, toolName, approved = false, { cwd, input } = {}) {
+  const bridge = cwd === undefined ? { mode } : { mode, cwd };
+  process.env.PANDACODE_PI_BRIDGE = JSON.stringify(bridge);
   let hook;
   let asked = false;
   await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
-  const result = await hook({ toolName, input: { command: 'echo hello' } }, { ui: { confirm: async () => { asked = true; return approved; } } });
+  const result = await hook(
+    { toolName, input: input ?? { command: 'echo hello' } },
+    { ui: { confirm: async () => { asked = true; return approved; } } },
+  );
   return { result, asked };
 }
 
@@ -20,14 +27,113 @@ test('Pi standard mode asks before writes and commands; declines block tools', a
   assert.deepEqual(await permission('ask', 'read'), { result: undefined, asked: false });
 });
 
+// On macOS, `os.tmpdir()` lives under `/private/var/folders`, which Plan mode blocks as a
+// system root (`/var`, `/private`), whereas `/tmp` (`/private/tmp`) is explicitly normalized.
+const TMP_BASE = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+
 test('Pi plan denies side effects, auto allows file edits, full allows commands', async () => {
-  for (const name of ['write', 'edit', 'bash', 'custom']) {
-    assert.deepEqual(await permission('plan', name), { result: { block: true, reason: 'This tool is unavailable in Plan mode.' }, asked: false });
+  const root = fs.mkdtempSync(path.join(TMP_BASE, 'pandacode-pi-ext-'));
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'app.js'), 'export const ok = true;\n');
+  try {
+    for (const name of ['write', 'edit', 'bash', 'custom']) {
+      assert.deepEqual(await permission('plan', name, false, { cwd }), { result: { block: true, reason: 'This tool is unavailable in Plan mode.' }, asked: false });
+    }
+    const safeReads = [
+      ['read', { path: 'src/app.js' }],
+      ['grep', { pattern: 'ok', path: 'src' }],
+      ['find', { pattern: '*.js', path: 'src' }],
+      ['ls', { path: 'src' }],
+    ];
+    for (const [name, input] of safeReads) {
+      assert.equal((await permission('plan', name, false, { cwd, input })).result, undefined, `plan ${name} in cwd`);
+    }
+    assert.equal((await permission('auto', 'edit')).asked, false);
+    assert.equal((await permission('auto', 'bash')).result.block, true);
+    assert.equal((await permission('full', 'bash')).asked, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
-  for (const name of ['read', 'grep', 'find', 'ls']) assert.equal((await permission('plan', name)).result, undefined);
-  assert.equal((await permission('auto', 'edit')).asked, false);
-  assert.equal((await permission('auto', 'bash')).result.block, true);
-  assert.equal((await permission('full', 'bash')).asked, false);
+});
+
+test('Pi plan blocks missing cwd, outside-cwd, symlink+.., sensitive files, evasive globs, and unknown flags', async () => {
+  const root = fs.mkdtempSync(path.join(TMP_BASE, 'pandacode-pi-plan-sec-'));
+  const cwd = path.join(root, 'project');
+  const outside = path.join(root, 'outside');
+  const outsideSub = path.join(outside, 'sub');
+  fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+  fs.mkdirSync(outsideSub, { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'app.js'), 'ok\n');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
+  fs.writeFileSync(path.join(outside, 'plain.txt'), 'plain\n');
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(outsideSub, path.join(cwd, 'link'));
+    fs.symlinkSync(path.join(outside, 'missing'), path.join(cwd, 'dangling'));
+  }
+  try {
+    // 1. Missing or invalid cwd blocks every read tool in Plan mode.
+    for (const [name, input] of [
+      ['read', { path: 'src/app.js' }],
+      ['grep', { pattern: 'ok', path: 'src' }],
+      ['find', { pattern: '*.js', path: 'src' }],
+      ['ls', { path: 'src' }],
+    ]) {
+      assert.equal((await permission('plan', name, false, { input })).result?.block, true, `missing cwd ${name}`);
+      assert.equal((await permission('plan', name, false, { cwd: '', input })).result?.block, true, `empty cwd ${name}`);
+    }
+
+    // 2. Outside-cwd paths are blocked across read/grep/find/ls.
+    for (const badPath of ['../outside/plain.txt', path.join(outside, 'plain.txt')]) {
+      assert.equal((await permission('plan', 'read', false, { cwd, input: { path: badPath } })).result?.block, true, `outside read ${badPath}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', path: badPath } })).result?.block, true, `outside grep ${badPath}`);
+      assert.equal((await permission('plan', 'find', false, { cwd, input: { path: badPath } })).result?.block, true, `outside find ${badPath}`);
+      assert.equal((await permission('plan', 'ls', false, { cwd, input: { path: badPath } })).result?.block, true, `outside ls ${badPath}`);
+    }
+
+    // 3. Symlink + `..` traversal and dangling symlinks are blocked.
+    if (process.platform !== 'win32') {
+      for (const badPath of ['link/../secret.txt', 'link/../plain.txt', 'link/../nonexistent.txt', 'dangling/../app.js']) {
+        assert.equal((await permission('plan', 'read', false, { cwd, input: { path: badPath } })).result?.block, true, `symlink read ${badPath}`);
+        assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', path: badPath } })).result?.block, true, `symlink grep ${badPath}`);
+      }
+    }
+
+    // 4. Sensitive files (`.env`, `prod.env`, `~/.ssh/id_rsa`) are blocked.
+    for (const secret of ['.env', 'src/.env', 'prod.env', '~/.ssh/id_rsa']) {
+      assert.equal((await permission('plan', 'read', false, { cwd, input: { path: secret } })).result?.block, true, `secret read ${secret}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', path: secret } })).result?.block, true, `secret grep ${secret}`);
+    }
+
+    // 5. Evasive character-class / brace / `?` globs are blocked.
+    for (const evasive of ['[.]env', '[.]git/config', '*.p[e]m', 'id_rs[a]*', '*credentia[l]*', '{.env,src}', '.?nv']) {
+      assert.equal((await permission('plan', 'find', false, { cwd, input: { pattern: evasive } })).result?.block, true, `find pattern ${evasive}`);
+      assert.equal((await permission('plan', 'ls', false, { cwd, input: { pattern: evasive } })).result?.block, true, `ls pattern ${evasive}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', glob: evasive } })).result?.block, true, `grep glob ${evasive}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', globs: [evasive] } })).result?.block, true, `grep globs ${evasive}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'x', include: [evasive] } })).result?.block, true, `grep include ${evasive}`);
+    }
+
+    // 6. Unknown boolean/numeric flags (e.g. `dot: true`) and restricted flags are blocked.
+    for (const flag of [
+      { dot: true },
+      { all: true },
+      { respectGitignore: false },
+      { gitignore: false },
+      { dereference: true },
+      { followRedirects: true },
+      { includeCredentials: true },
+      { unknownLimit: 50 },
+      { hidden: true },
+      { no_ignore: true },
+    ]) {
+      assert.equal((await permission('plan', 'read', false, { cwd, input: { path: 'src/app.js', ...flag } })).result?.block, true, `read flag ${JSON.stringify(flag)}`);
+      assert.equal((await permission('plan', 'grep', false, { cwd, input: { pattern: 'ok', path: 'src', ...flag } })).result?.block, true, `grep flag ${JSON.stringify(flag)}`);
+      assert.equal((await permission('plan', 'find', false, { cwd, input: { pattern: '*.js', path: 'src', ...flag } })).result?.block, true, `find flag ${JSON.stringify(flag)}`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('Pi blocks tools when permission UI fails', async () => {
@@ -104,4 +210,77 @@ test('Pi plan mode blocks app tools except read-only ones; other modes keep app 
   } finally {
     globalThis.fetch = fetch;
   }
+});
+
+test('Pi plan mode blocks Windows 8.3 short names resolving to sensitive files or outside cwd', () => {
+  const realMap = new Map([
+    ['c:\\users', 'C:\\Users'],
+    ['c:\\users\\me', 'C:\\Users\\Me'],
+    ['c:\\users\\me\\proje~1', 'C:\\Users\\Me\\project'],
+    ['c:\\users\\me\\project', 'C:\\Users\\Me\\project'],
+    ['c:\\users\\me\\project\\src', 'C:\\Users\\Me\\project\\src'],
+    ['c:\\users\\me\\project\\src\\app.js', 'C:\\Users\\Me\\project\\src\\app.js'],
+    ['c:\\users\\me\\project\\env~1', 'C:\\Users\\Me\\project\\.env'],
+    ['c:\\users\\me\\project\\git~1', 'C:\\Users\\Me\\project\\.git'],
+    ['c:\\users\\me\\project\\.git\\config', 'C:\\Users\\Me\\project\\.git\\config'],
+    ['c:\\users\\me\\project\\secret~1.jso', 'C:\\Users\\Me\\project\\secrets.json'],
+    ['c:\\users\\me\\project\\out~1', 'C:\\Users\\Me\\outside'],
+    ['c:\\users\\me\\outside\\plain.txt', 'C:\\Users\\Me\\outside\\plain.txt'],
+  ]);
+
+  const realpathSync = (p) => {
+    const mapped = realMap.get(p.toLowerCase());
+    if (!mapped) {
+      const err = new Error(`ENOENT: ${p}`);
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return mapped;
+  };
+  let nativeCalls = 0;
+  realpathSync.native = (p) => {
+    nativeCalls += 1;
+    return realpathSync(p);
+  };
+  const fsOps = {
+    lstatSync: (p) => {
+      if (!realMap.has(p.toLowerCase())) {
+        const err = new Error(`ENOENT: ${p}`);
+        err.code = 'ENOENT';
+        throw err;
+      }
+      // Windows 8.3 short names and some reparse points report isSymbolicLink() === false.
+      return { isSymbolicLink: () => false };
+    },
+    realpathSync,
+  };
+
+  const env = { platform: 'win32', fsOps };
+  const cwdShort = 'C:\\Users\\Me\\PROJE~1';
+  const home = 'C:\\Users\\Me';
+
+  // Safe file inside short-named cwd expands cleanly and is allowed.
+  assert.equal(isSafePlanReadTool('read', { path: 'src\\app.js' }, cwdShort, home, env), true);
+  assert.ok(nativeCalls > 0, 'win32 must use fs.realpathSync.native when available');
+
+  // 8.3 short names resolving to `.env`, `.git/config`, `secrets.json`, and outside cwd are blocked.
+  for (const bad of ['ENV~1', 'GIT~1/config', 'GIT~1\\config', 'GIT~1/nonexistent', 'SECRET~1.JSO', 'OUT~1/plain.txt']) {
+    assert.equal(isSafePlanReadTool('read', { path: bad }, cwdShort, home, env), false, `read ${bad}`);
+    assert.equal(isSafePlanReadTool('grep', { pattern: 'x', path: bad }, cwdShort, home, env), false, `grep ${bad}`);
+  }
+  assert.equal(isSafePlanReadTool('ls', { path: 'GIT~1' }, cwdShort, home, env), false);
+  assert.equal(isSafePlanReadTool('find', { pattern: '*.txt', path: 'OUT~1' }, cwdShort, home, env), false);
+});
+
+test('Pi plan refuses a case-only sibling on case-sensitive filesystems', () => {
+  if (process.platform !== 'linux') return;
+  const root = fs.mkdtempSync(path.join(TMP_BASE, 'pandacode-case-'));
+  try {
+    const cwd = path.join(root, 'project');
+    const sibling = path.join(root, 'Project');
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(path.join(sibling, 'plain.txt'), 'outside');
+    assert.equal(isSafePlanReadTool('read', { path: '../Project/plain.txt' }, cwd), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

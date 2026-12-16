@@ -1,5 +1,7 @@
+import { copyToClipboard } from './clipboard.ts';
 import './simulator.css';
 import { icon } from './dom';
+import { errorText } from './error-text';
 import { androidOnly, isWindows } from './platform';
 import type { Device3D, DeviceButton, DuoPose, DeviceShape, ScreenGesture } from './simulator-3d';
 import { chosenFinish, modelSpec, rememberFinish } from './simulator-models';
@@ -22,6 +24,7 @@ type ChoiceItem = { id: string; label: string; description?: string; icon?: stri
 export type SimulatorHost = {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   notify(text: string): void;
+  notifyError?(text: string): void;
   choose(anchor: HTMLElement, title: string, items: ChoiceItem[], onSelect: (id: string) => void): void;
   /** Native progress events, e.g. Android setup. */
   listen?(name: 'android-setup', callback: (event: AndroidSetup) => void): Promise<() => void>;
@@ -29,6 +32,7 @@ export type SimulatorHost = {
 export type AndroidSetup = { step: number; total: number; label: string; done: boolean; error: string | null };
 
 const KEYS: Record<string, string> = { Enter: 'return', Backspace: 'backspace', Tab: 'tab', Escape: 'escape', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Delete: 'delete' };
+const AXE_INSTALL = 'brew install cameroncooke/axe/axe';
 const TYPE_DELAY = 140, SCROLL_DELAY = 90, SETUP = 'android-setup', ADD_DUO = 'add-duo', DUO_TYPE = 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo';
 const POSES: { id: DuoPose; label: string; description: string }[] = [{ id: 'closed', label: 'Closed', description: 'Cover display' }, { id: 'book', label: 'Book', description: 'Inner display, half open' }, { id: 'open', label: 'Open', description: 'Inner display, flat' }];
 const poseName = (pose: DuoPose | null | undefined) => POSES.find(p => p.id === pose)?.label ?? 'Closed';
@@ -49,7 +53,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
   root.innerHTML = `<div class="sim-stage-wrap"><button type="button" class="sim-reset" data-sim="reset" aria-label="Face forward" title="Face forward">${icon('reset')}</button><div class="sim-stage" tabindex="0" role="application" aria-label="iOS Simulator. Click the screen to tap, drag on it to swipe, type to enter text. Drag around the device to turn it." aria-describedby="sim-hint" title="Drag to turn · Scroll to zoom · Click the screen to tap · Double-click to face forward"></div></div>
     <p class="sr-only" id="sim-hint">Drag around the device to turn it, scroll to zoom, click the screen to tap, double-click to face forward.</p>
     <p class="sim-status" role="status" hidden></p>
-    <div class="sim-axe" role="note" hidden><span>Touch and typing need <strong>AXe</strong>.</span><code></code><button type="button" class="secondary-button" data-sim="copy-axe">${icon('copy')}Copy</button></div>
+    <div class="sim-axe" role="note" hidden><span>Touch and typing need <strong>AXe</strong>.</span><code></code><button type="button" class="secondary-button" data-sim="install-axe" hidden>Install</button><button type="button" class="secondary-button" data-sim="copy-axe">${icon('copy')}Copy</button></div>
     <div class="sim-dock">
       <button type="button" class="sim-device" data-sim="device" aria-haspopup="menu" aria-label="Choose simulator">${icon('phone')}<span class="sim-device-name">Simulator</span><small class="sim-device-runtime"></small>${icon('down')}</button>
       <div class="sim-actions" role="toolbar" aria-label="Simulator controls">
@@ -68,12 +72,14 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
   const statusLine = root.querySelector<HTMLElement>('.sim-status')!;
   const button = (name: string) => root.querySelector<HTMLButtonElement>(`[data-sim="${name}"]`)!;
 
-  let status: SimStatus | undefined, device: Device3D | undefined, flat: HTMLImageElement | undefined, settingUp = false;
+  let status: SimStatus | undefined, device: Device3D | undefined, flat: HTMLImageElement | undefined, settingUp = false, installingAxe = false;
+  let axeInstallError = '';
   let visible = false, disposed = false, pumpGeneration = 0, seq = 0, busy = false, poseBusy = false, poseWanted: DuoPose | undefined, poseEpoch = 0, poll = 0, polling = false, appearance: 'light' | 'dark' = 'light', warnedAxe = false;
   let typed = '', typeTimer = 0, scroll = { dx: 0, dy: 0, at: { x: 0, y: 0 } }, scrollTimer = 0;
 
   const call = async (command: string, args?: Record<string, unknown>) => forPlatform(await host.call<SimStatus>(command, args));
   const current = (): SimDevice | undefined => status?.devices.find(d => d.udid === status?.selected);
+  const needsAxe = () => !androidOnly && Boolean(status?.available && !status.axe && status.devices.some(device => device.udid === status?.selected && device.platform !== 'android'));
   const booted = () => current()?.state === 'Booted';
   const shape = (): DeviceShape => {
     const screen = status?.screen, base = { homeButton: screen?.homeButton ?? false, family: current()?.family ?? 'phone', deviceType: current()?.deviceType ?? '' };
@@ -94,6 +100,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     device?.setLoading(true);
     if (flat) { flat.removeAttribute('src'); flat.alt = 'Loading display…'; }
   }
+  const fail = (text: string): void => (host.notifyError ?? host.notify)(text);
   function say(text: string): void { statusLine.textContent = text; statusLine.hidden = !text; }
 
   async function ensureView(): Promise<void> {
@@ -135,12 +142,16 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     button('finish').setAttribute('aria-label', `Device finish: ${look.name}`); button('finish').title = look.name;
     button('finish').disabled = !chosen;
     const axeNote = root.querySelector<HTMLElement>('.sim-axe')!;
-    axeNote.hidden = !status || !status.available || status.axe;
-    axeNote.querySelector('code')!.textContent = status?.axeInstall ?? '';
+    axeNote.hidden = !needsAxe();
+    axeNote.querySelector('code')!.textContent = AXE_INSTALL;
+    const installAxe = button('install-axe');
+    installAxe.hidden = axeNote.hidden;
+    installAxe.disabled = installingAxe;
+    installAxe.textContent = installingAxe ? 'Installing…' : 'Install';
     if (!status) return;
     if (!status.available) { say(androidOnly ? NO_SDK : status.error ?? 'Install Xcode to use the iOS Simulator.'); message(androidOnly ? 'Android SDK needed' : 'Xcode needed'); return; }
     if (!chosen) { say(androidOnly ? 'No Android emulators. Add one in Android Studio → Device Manager.' : 'No iOS simulators. Add one in Xcode → Window → Devices and Simulators.'); message(''); return; }
-    say('');
+    say(needsAxe() ? axeInstallError : '');
     device?.setShape(shape());
     if (chosen.duo && status.pose && device?.getPose() !== status.pose) device?.setPose(status.pose, false);
     if (busy) return;
@@ -161,7 +172,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
       await view;
       render();
       pump();
-    } catch (error) { say(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { say(errorText(error)); }
   }
 
   /* Frames: a long-poll loop while visible and running. */
@@ -185,7 +196,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
           }
         } catch (error) {
           if (generation !== pumpGeneration) return;
-          if (++failures >= 3) { message('Screen unavailable'); say(error instanceof Error ? error.message : String(error)); await sleep(2000); void refresh(); return; }
+          if (++failures >= 3) { message('Screen unavailable'); say(errorText(error)); await sleep(2000); void refresh(); return; }
           await sleep(500);
         }
       }
@@ -194,9 +205,9 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
 
   async function input(value: Input): Promise<void> {
     const udid = status?.selected; if (!udid || !booted()) return;
-    if (status && !status.axe && current()?.platform !== 'android') { if (!warnedAxe) { warnedAxe = true; host.notify(`Touch input needs AXe: ${status.axeInstall}`); } return; }
+    if (status && !status.axe && current()?.platform !== 'android') { if (!warnedAxe) { warnedAxe = true; fail(`Touch input needs AXe: ${status.axeInstall}`); } return; }
     try { await host.call<string>('simulator_input', { udid, input: value }); }
-    catch (error) { host.notify(error instanceof Error ? error.message : String(error)); }
+    catch (error) { fail(errorText(error)); }
   }
   async function send(gesture: ScreenGesture): Promise<void> {
     stage.focus({ preventScroll: true });
@@ -245,7 +256,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     try {
       status = await call('simulator_power', { udid: chosen.udid, on });
       seq = 0;
-    } catch (error) { host.notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { fail(errorText(error)); }
     finally { busy = false; render(); pump(); }
   }
   async function capture(): Promise<void> {
@@ -254,7 +265,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
       const png = await host.call<ArrayBuffer>('simulator_capture', { udid });
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]);
       host.notify('Simulator screenshot copied');
-    } catch (error) { host.notify(error instanceof Error ? error.message : String(error)); }
+    } catch (error) { fail(errorText(error)); }
   }
   function chooseDevice(anchor: HTMLElement): void {
     if (!status) return;
@@ -266,13 +277,13 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     host.choose(anchor, 'Devices', items, id => {
       if (id === SETUP) { void setupAndroid(); return; }
       if (id === ADD_DUO) { void addDuo(); return; }
-      void call('simulator_select', { udid: id }).then(next => { status = next; seq = 0; render(); pump(); }).catch(error => host.notify(String(error)));
+      void call('simulator_select', { udid: id }).then(next => { status = next; seq = 0; render(); pump(); }).catch(error => fail(errorText(error)));
     });
   }
   async function addDuo(): Promise<void> {
     say('Adding iPhone Duo…');
     try { status = await call('simulator_create_duo'); seq = 0; say(''); render(); pump(); }
-    catch (error) { say(''); host.notify(error instanceof Error ? error.message : String(error)); }
+    catch (error) { say(''); fail(errorText(error)); }
   }
   /** The hinge moves on click; the simulator follows in the background one fold at a
    * time, always to the newest pose asked for, and the new display shows a spinner until
@@ -297,7 +308,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
           if (poseWanted) continue;
           // The old display's newest frame replaces the spinner.
           if (status?.selected === udid) { status = { ...status, pose: held }; device?.setPose(held, true); seq = 0; }
-          host.notify(error instanceof Error ? error.message : String(error));
+          fail(errorText(error));
         }
       }
     } finally { poseBusy = false; poseWanted = undefined; render(); pump(); }
@@ -331,8 +342,22 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
       status = await call('simulator_select', { udid: `android:${avd}` });
       seq = 0; render(); pump();
     } catch (error) {
-      say(error instanceof Error ? error.message : String(error));
+      say(errorText(error));
     } finally { settingUp = false; stop?.(); }
+  }
+
+  /** One-click AXe: Homebrew installs the touch CLI, then the panel refreshes with the answer. */
+  async function installAxe(): Promise<void> {
+    if (installingAxe || !needsAxe()) return;
+    installingAxe = true;
+    axeInstallError = '';
+    render();
+    try {
+      const installed = await call('simulator_axe_install');
+      if (!disposed && status) status = { ...status, axe: installed.axe };
+      if (!installed.axe) axeInstallError = 'AXe is still unavailable after installation.';
+    } catch (error) { axeInstallError = errorText(error); }
+    finally { installingAxe = false; if (!disposed) render(); }
   }
 
   root.addEventListener('click', event => {
@@ -347,7 +372,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
       case 'appearance': {
         const udid = status?.selected; if (!udid) break;
         appearance = appearance === 'dark' ? 'light' : 'dark'; render();
-        void host.call('simulator_appearance', { udid, mode: appearance }).catch(error => host.notify(String(error)));
+        void host.call('simulator_appearance', { udid, mode: appearance }).catch(error => fail(errorText(error)));
         break;
       }
       case 'capture': void capture(); break;
@@ -365,7 +390,8 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
         });
         break;
       }
-      case 'copy-axe': void navigator.clipboard.writeText(status?.axeInstall ?? '').then(() => host.notify('Install command copied')); break;
+      case 'install-axe': void installAxe(); break;
+      case 'copy-axe': void copyToClipboard(AXE_INSTALL).then(() => host.notify('Install command copied'), error => host.notify(error instanceof Error ? error.message : String(error))); break;
     }
   });
   const themeWatch = new MutationObserver(() => device?.setDark(isDark()));

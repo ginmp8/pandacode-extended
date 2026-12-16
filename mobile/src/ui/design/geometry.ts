@@ -3,6 +3,7 @@
 // a tap maps to the artboard's CSS pixels (what a comment stores) and a comment's box maps back to
 // a pin. No React Native here, so tests/design.test.ts runs it in node.
 import type { Bbox, DesignComment } from '../../connect/api/design.ts';
+import { utf8Length } from '../../store/files.ts';
 
 export interface PreviewSize { width: number; height: number; scale: number }
 export interface Point { x: number; y: number }
@@ -163,3 +164,19 @@ export const nextZoom = (zoom: number) => ZOOM_STEPS[(ZOOM_STEPS.indexOf(zoom as
 
 /** Leave room for the Zoom button and page scrolling, even for a tall board at 1×. */
 export const androidPreviewHeight = (fittedHeight: number, windowHeight: number) => Math.min(fittedHeight, windowHeight / 2);
+
+/** The host accepts at most 4,000 UTF-8 bytes of trimmed comment text. */
+export const MAX_COMMENT_BYTES = 4000;
+/** The composer shows what is left once this few bytes remain. */
+const COMMENT_BYTES_HINT = 400;
+
+export interface CommentLimit { bytes: number; remaining: number; over: boolean; hint?: string }
+/** The trimmed comment against the computer's byte limit, with a hint near or past it. */
+export function commentLimit(text: string): CommentLimit {
+  const bytes = utf8Length(text.trim());
+  const remaining = MAX_COMMENT_BYTES - bytes;
+  if (remaining < 0) {
+    return { bytes, remaining, over: true, hint: `${-remaining} ${-remaining === 1 ? 'byte' : 'bytes'} over the ${MAX_COMMENT_BYTES}-byte limit. Emoji and many non-Latin letters count as several bytes each.` };
+  }
+  return { bytes, remaining, over: false, ...(remaining <= COMMENT_BYTES_HINT ? { hint: `${remaining} ${remaining === 1 ? 'byte' : 'bytes'} left` } : {}) };
+}

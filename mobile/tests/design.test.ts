@@ -6,7 +6,7 @@ import type { DesignComment } from '../src/connect/api/design.ts';
 import type { Method } from '../src/connect/rpc.ts';
 import type { DemoHost } from '../src/demo-host.ts';
 import type { ConnectState } from '../src/store/index.ts';
-import { androidPreviewHeight, artboardSubtitle, artboardTitle, commentNumbers, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
+import { androidPreviewHeight, artboardSubtitle, artboardTitle, commentLimit, commentNumbers, nextZoom, pinPoint, previewAspect, rememberAspect, rememberedAspect, tapToArtboard, threadOrder, whereLabel, ZOOM_STEPS } from '../src/ui/design/geometry.ts';
 
 const NOW = new Date(2026, 10, 9, 14, 0).getTime();
 // A 1024×2048 PNG rendered at 2 pixels per CSS pixel (a 512×1024 artboard), shown 256 points wide.
@@ -116,6 +116,7 @@ test('the demo answers every design method', async () => {
   const { comment: made } = await call('design.comment', { ...at, artboard: 'home', x: 40, y: 50, text: '  Bigger  ' });
   assert.deepEqual([made.artboard, made.text, made.status, made.bbox.x + made.bbox.width / 2], ['home.html', 'Bigger', 'open', 40]);
   await assert.rejects(call('design.comment', { ...at, artboard: 'home', x: 1, y: 1, text: ' ' }), /Write a comment/);
+  await assert.rejects(call('design.comment', { ...at, artboard: 'home', x: 1, y: 1, text: '界'.repeat(1334) }), /2 bytes over/);
   const home = (await call('design.comments', { ...at, artboard: 'home.html' })).comments;
   assert.ok(home.some((c: DesignComment) => c.id === made.id) && home.every((c: DesignComment) => c.artboard === 'home.html'));
   const all = (await call('design.comments', at)).comments as DesignComment[];
@@ -184,4 +185,17 @@ test('remembered board shapes are bounded and recent entries survive', () => {
   assert.equal(rememberedAspect(scope, '0'), 3);
   assert.equal(rememberedAspect(scope, '1'), undefined);
   assert.equal(rememberedAspect(scope, '200'), 4);
+});
+
+test('comment limit counts trimmed UTF-8 bytes and reports the remaining budget', () => {
+  assert.equal(commentLimit('  ' + 'a'.repeat(4000) + '  ').remaining, 0);
+  assert.equal(commentLimit('a'.repeat(4001)).over, true);
+  assert.equal(commentLimit('界'.repeat(1333)).remaining, 1);
+  assert.equal(commentLimit('界'.repeat(1334)).over, true);
+  assert.equal(commentLimit('😀'.repeat(1000)).remaining, 0);
+  assert.equal(commentLimit('😀'.repeat(1001)).remaining, -4);
+  assert.equal(commentLimit('a'.repeat(3599)).hint, undefined);
+  assert.equal(commentLimit('a'.repeat(3600)).hint, '400 bytes left');
+  assert.equal(commentLimit('a'.repeat(3999)).hint, '1 byte left');
+  assert.match(commentLimit('a'.repeat(4001)).hint ?? '', /^1 byte over/);
 });

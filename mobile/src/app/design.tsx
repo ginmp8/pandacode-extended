@@ -8,7 +8,7 @@ import { useCallback, useState } from 'react';
 import { Alert, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { AccessNote } from '../ui/AccessNote.tsx';
-import { addComment, listComments, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
+import { addComment, commentLimit, listComments, MAX_COMMENT_BYTES, previewArtboard, setCommentStatus, type DesignComment } from '../connect/api/design.ts';
 import { outdated } from '../connect/rpc.ts';
 import { Banner, Button, Card, EmptyState, geometry, haptic, InnerCard, Row, Toggle, type } from '../ui/ds/index.ts';
 import { androidPreviewHeight, artboardTitle, nextZoom, OUTSIDE_PREVIEW, pinPoint, pinnedComments, previewAspect, rememberAspect, rememberedAspect, resolvedHidden, setResolvedHidden, tapToArtboard, threadOrder, whereLabel, type Point, type PreviewSize } from '../ui/design/geometry.ts';
@@ -24,7 +24,7 @@ const DESIGN_ICON = glyph({ ios: 'paintbrush.pointed', android: 'brush' });
 const PIN_SIZE = 22;
 const MAX_ZOOM = 4;
 const PINCH_ZOOM = Platform.OS === 'ios';
-const MAX_COMMENT = 4000;
+const MAX_COMMENT = MAX_COMMENT_BYTES;
 
 function Pin({ at, number, kind, selected }: { at: Point; number: number | string; kind: PinKind; selected?: boolean }) {
   const colors = useColors();
@@ -123,7 +123,7 @@ export default function DesignScreen() {
   };
   const submit = async () => {
     const body = text.trim();
-    if (!draft || !body || busy) return;
+    if (!draft || !body || busy || commentLimit(body).over) return;
     setBusy('new');
     setError('');
     try {
@@ -206,14 +206,16 @@ export default function DesignScreen() {
     <Banner visible tone="warning" title="Artboard unreadable" body={boardError} />
   ) : <Loading rows={5} />;
 
+  const limit = commentLimit(text);
   const composer = draft && (
     <CardTitled title={`New comment at x ${draft.at.x}, y ${draft.at.y}`}>
       <TextInput value={text} onChangeText={setText} autoFocus multiline maxLength={MAX_COMMENT} placeholder="What should change here?"
         placeholderTextColor={colors.faint} accessibilityLabel="Comment" editable={busy !== 'new'}
         style={[type.body, styles.input, { color: colors.text, backgroundColor: colors.cardInner, borderColor: colors.borderInner }]} />
+      {limit.hint && <Text accessibilityLiveRegion="polite" style={[type.footnote, styles.hint, { color: limit.over ? colors.danger : colors.muted }]}>{limit.hint}</Text>}
       <View style={styles.actions}>
         <Button label="Cancel" variant="plain" disabled={saving} onPress={cancel} />
-        <Button label="Comment" variant="primary" loading={busy === 'new'} disabled={!text.trim()} onPress={() => void submit()} />
+        <Button label="Comment" variant="primary" loading={busy === 'new'} disabled={!text.trim() || limit.over} onPress={() => void submit()} />
       </View>
     </CardTitled>
   );

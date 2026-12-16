@@ -2,6 +2,7 @@
 // that every demo project and task shares, an SVG standing in for the computer's rendered PNG, and
 // a few comments. Changes live for the demo session only. See ./index.ts.
 import type { DesignComment } from '../connect/api/design.ts';
+import { commentLimit } from '../ui/design/geometry.ts';
 import type { DemoContext, DemoHandlers } from './index.ts';
 
 const MIN = 60_000;
@@ -87,6 +88,8 @@ export const handlers: DemoHandlers = {
     checkTarget(ctx, p);
     const text = String(p.text ?? '').trim();
     if (!text) throw new Error('Write a comment first.');
+    const limit = commentLimit(text);
+    if (limit.over) throw new Error(limit.hint);
     const now = ctx.host.now();
     const comment = pin(`demo-${now.toString(36)}`, artboard(p.artboard), Number(p.x), Number(p.y), text, now);
     byDevice = { ...byDevice, [ctx.deviceId]: [...comments(ctx), comment] };

@@ -6,6 +6,8 @@ import { registerMethods } from '../rpc.ts';
 import { assembleData, type DataPage } from '../../store/files.ts';
 import type { FileTarget } from './files.ts';
 
+export { commentLimit, MAX_COMMENT_BYTES } from '../../ui/design/geometry.ts';
+
 export const DESIGN_METHODS = registerMethods(['design.list', 'design.read', 'design.preview', 'design.comments', 'design.comment', 'design.resolve'] as const);
 
 export interface Artboard {

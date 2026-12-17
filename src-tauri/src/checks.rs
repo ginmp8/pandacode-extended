@@ -40,18 +40,44 @@ fn source_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
-// Revalidate the opened file after the path metadata check. On Unix, a final
-// symlink or FIFO substituted between inspection and open must not be followed
-// or block the host. This is not an immutable workspace or an ancestor fence.
-fn read_source_snapshot_file(path: &Path, original_size: u64, mode: u32) -> Option<Vec<u8>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+// Anchor Unix reads at an opened checkout and refuse links at every component
+// below it. This fences byte reads, not directory enumeration or concurrent edits.
+fn open_native_source_file(root: &Path, path: &Path) -> Option<std::fs::File> {
+    let relative = path.strip_prefix(root).ok()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::{AsRawFd, FromRawFd}}, path::Component};
+        let mut dir = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root).ok()?;
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else { return None; };
+            let name = CString::new(name.as_bytes()).ok()?;
+            let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            if components.peek().is_some() { flags |= libc::O_DIRECTORY; }
+            // SAFETY: dir owns a live descriptor, name is NUL-terminated,
+            // and these flags do not require a mode argument.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 { return None; }
+            // SAFETY: openat returned a new owned descriptor on success.
+            let opened = unsafe { std::fs::File::from_raw_fd(fd) };
+            if components.peek().is_none() { return Some(opened); }
+            dir = opened;
+        }
+        None
     }
-    let file = options.open(path).ok()?;
+    #[cfg(not(unix))]
+    {
+        if relative.as_os_str().is_empty() { return None; }
+        std::fs::OpenOptions::new().read(true).open(path).ok()
+    }
+}
+
+// Revalidate the opened file after the path metadata check. This is not an
+// immutable workspace or a fence against replacing directories by rename.
+fn read_source_snapshot_file(root: &Path, path: &Path, original_size: u64, mode: u32) -> Option<Vec<u8>> {
+    let file = open_native_source_file(root, path)?;
     let opened = file.metadata().ok()?;
     if !opened.is_file() || opened.len() != original_size
         || source_mode(&opened) != mode { return None; }
@@ -151,7 +177,7 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
         };
         // A file that grows after collection must not defeat the byte budget.
         if !metadata.is_file() || metadata.len() != original_size { return None; }
-        let data = read_source_snapshot_file(&entry.path, original_size, entry.mode)?;
+        let data = read_source_snapshot_file(root, &entry.path, original_size, entry.mode)?;
         sha.update(b"F");
         sha.update(original_size.to_le_bytes());
         sha.update(&data);
@@ -218,7 +244,7 @@ pub(crate) fn plan(root: &Path) -> Option<Plan> {
 }
 
 fn native_plan(root: &Path) -> Option<Plan> {
-    plan_with_package(root, native_manifest_bytes(&root.join("package.json"))
+    plan_with_package(root, native_manifest_bytes(root, &root.join("package.json"))
         .and_then(|bytes| String::from_utf8(bytes).ok()))
 }
 
@@ -246,17 +272,10 @@ fn plan_with_package(root: &Path, package: Option<String>) -> Option<Plan> {
 // become a FIFO, a link or an oversized file since that snapshot (including
 // during the check itself). Bound native manifest reads independently; on Unix
 // do not follow a replaced final symlink or block opening a replaced FIFO.
-fn native_manifest_bytes(path: &Path) -> Option<Vec<u8>> {
+fn native_manifest_bytes(root: &Path, path: &Path) -> Option<Vec<u8>> {
     let before = std::fs::symlink_metadata(path).ok()?;
     if !before.is_file() || before.len() > MAX_SOURCE_BYTES { return None; }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
+    let file = open_native_source_file(root, path)?;
     let opened = file.metadata().ok()?;
     if !opened.is_file() || opened.len() != before.len() { return None; }
     let mut bytes = Vec::new();
@@ -278,7 +297,7 @@ fn manifest_sha256(root: &Path, plan: &Plan, native_scope: bool) -> Option<Strin
         _ => return None,
     };
     let path = root.join(name);
-    let bytes = if native_scope { native_manifest_bytes(&path) } else { std::fs::read(path).ok() }?;
+    let bytes = if native_scope { native_manifest_bytes(root, &path) } else { std::fs::read(path).ok() }?;
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -543,6 +562,63 @@ mod tests {
     }
 
     #[test]
+    fn source_snapshot_read_rejects_replaced_ancestor_directory() {
+        let temp = Scratch::new("native-snapshot-replaced-ancestor");
+        let root = temp.path().join("checkout");
+        let source = root.join("src/nested/source.txt");
+        let external = temp.path().join("external");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(external.join("nested")).unwrap();
+        fs::write(&source, b"original").unwrap();
+        let outside = external.join("nested/source.txt");
+        fs::write(&outside, b"external").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        assert_eq!(read_source_snapshot_file(&root, &source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
+        fs::rename(root.join("src"), root.join("retired")).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("src")).unwrap();
+        assert!(read_source_snapshot_file(&root, &source, before.len(), source_mode(&before)).is_none(),
+            "a replaced ancestor must not expose bytes outside the checkout");
+    }
+    #[test]
+    fn source_snapshot_read_rejects_replaced_workspace_root() {
+        let temp = Scratch::new("native-snapshot-replaced-root");
+        let root = temp.path().join("checkout");
+        let source = root.join("source.txt");
+        let external = temp.path().join("external");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(&source, b"original").unwrap();
+        let outside = external.join("source.txt");
+        fs::write(&outside, b"external").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        fs::rename(&root, temp.path().join("retired")).unwrap();
+        std::os::unix::fs::symlink(&external, &root).unwrap();
+        assert!(read_source_snapshot_file(&root, &source, before.len(), source_mode(&before)).is_none(),
+            "a replaced checkout root must not expose bytes outside the checkout");
+    }
+    #[test]
+    fn native_manifest_read_rejects_replaced_workspace_root() {
+        let temp = Scratch::new("native-manifest-replaced-root");
+        let root = temp.path().join("checkout");
+        let external = temp.path().join("external");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        let manifest = root.join("package.json");
+        let bytes = br#"{"scripts":{"test":"exit 0"}}"#;
+        fs::write(&manifest, bytes).unwrap();
+        fs::write(external.join("package.json"), bytes).unwrap();
+        assert_eq!(native_manifest_bytes(&root, &manifest).as_deref(), Some(bytes.as_slice()));
+        fs::rename(&root, temp.path().join("retired")).unwrap();
+        std::os::unix::fs::symlink(&external, &root).unwrap();
+        assert!(native_manifest_bytes(&root, &manifest).is_none(),
+            "a replaced checkout root must not expose a foreign manifest");
+    }
+
+    #[test]
     fn source_snapshot_read_rejects_final_symlink_replacement() {
         let temp = Scratch::new("native-snapshot-replaced-symlink");
         let source = temp.path().join("source.txt");
@@ -552,7 +628,7 @@ mod tests {
         let before = fs::symlink_metadata(&source).unwrap();
         fs::rename(&source, &target).unwrap();
         std::os::unix::fs::symlink(&target, &source).unwrap();
-        assert!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).is_none(),
+        assert!(read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before)).is_none(),
             "a replaced final symlink must not attest its target's bytes");
     }
     #[test]
@@ -580,7 +656,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             });
-            let result = read_source_snapshot_file(&source, before.len(), source_mode(&before));
+            let result = read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before));
             drop(done);
             (result, rescue.join().unwrap())
         });
@@ -594,9 +670,9 @@ mod tests {
         fs::write(&source, b"original").unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
         let before = fs::symlink_metadata(&source).unwrap();
-        assert_eq!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
+        assert_eq!(read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
         fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(read_source_snapshot_file(&source, before.len(), source_mode(&before)).is_none());
+        assert!(read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before)).is_none());
     }
 
     #[test]
@@ -673,9 +749,9 @@ mod tests {
         assert!(plan(root).is_some(), "ordinary manifest selection stays compatible");
         fs::remove_file(&manifest).unwrap();
         fs::File::create(&manifest).unwrap().set_len(MAX_SOURCE_BYTES + 1).unwrap();
-        assert!(native_manifest_bytes(&manifest).is_none());
+        assert!(native_manifest_bytes(root, &manifest).is_none());
         fs::write(&manifest, bytes).unwrap();
-        assert_eq!(native_manifest_bytes(&manifest).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(native_manifest_bytes(root, &manifest).as_deref(), Some(bytes.as_slice()));
         assert_eq!(native_plan(root).unwrap().name, "npm test");
     }
 

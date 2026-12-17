@@ -4665,6 +4665,80 @@ test(loseAcknowledgement
 }
 
 
+for (const rejectRetiredPage of [false, true]) {
+  test('native effect receipt refresh retires a held ' + (rejectRetiredPage ? 'failure' : 'success'), async ({page}) => {
+    await page.goto('/?bots=sample');
+    await page.evaluate(async (rejectRetiredPage) => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');
+      host.id='sa-retired-effect-page-test'; document.body.appendChild(host);
+      let revision=7, reads=0, held=false;
+      let release:()=>void=()=>{};
+      const seen:string[]=[];
+      const ticket=()=>({id:'ticket',orchestrationId:'team',objective:'Inspect reconciliation',
+        state:'interrupted',revision,evidence:null});
+      const ui=mountSuperagent(host, async (command,args)=>{
+        seen.push(command);
+        if(command==='bots_list') return [
+          {id:'router',name:'Router',paused:false},{id:'worker',name:'Worker',paused:false}
+        ] as never;
+        if(command==='superagent_list') return [{id:'team',name:'Recovery Team',coordinatorBotId:'router',
+          workerBotId:'worker',enabled:true,policyRevision:2}] as never;
+        if(command==='superagent_tickets') return [ticket()] as never;
+        if(command==='superagent_source_thread_links') return [] as never;
+        if(command==='superagent_snapshot') return {ticket:ticket(),
+          mandate:{actor:'operator',authorizationId:'manual',policyRevision:2,projectId:'project',
+            expiresAt:1800000000000,revoked:true,allowedTools:[],allowedSideEffects:false},
+          assignments:[],activity:[]} as never;
+        if(command==='superagent_effect_receipts_page') {
+          if(args?.ticketId!=='ticket' || args.unresolvedOnly!==false) throw Error('Unexpected receipt query');
+          const capturedRevision=revision;
+          if(++reads===2) {
+            await new Promise<void>(resolve=>{release=resolve;held=true;});
+            if(rejectRetiredPage) throw Error('Retired receipt IPC failure');
+          }
+          return {ticketId:'ticket',ticketRevision:capturedRevision,
+            receipts:[{effectKey:'github:issue:'+capturedRevision,payloadSha256:'a'.repeat(64),
+              state:'pending',createdAt:1794400000200,updatedAt:1794400000300}],
+            nextCursor:null,filter:'all',totalUnresolved:1,pendingTotal:1,uncertainTotal:0,
+            potentiallyLiveUnresolvedTickets:1,requiresLiveHostVerification:true,
+            observationalOnly:true,requiresIndependentRemoteReconciliation:true,replayed:false} as never;
+        }
+        throw Error('Unexpected native command: '+command);
+      });
+      Object.assign(window,{saRetiredEffectHeld:()=>held,saReleaseRetiredEffect:()=>release(),
+        saRefreshRetiredEffect:async()=>{revision=8;await ui.refresh();},saRetiredEffectCalls:()=>seen});
+    },rejectRetiredPage);
+    type Controls={saRetiredEffectHeld:()=>boolean;saReleaseRetiredEffect:()=>void;
+      saRefreshRetiredEffect:()=>Promise<void>;saRetiredEffectCalls:()=>string[]};
+    const host=page.locator('#sa-retired-effect-page-test');
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    await host.getByRole('button',{name:'View evidence'}).click();
+    const region=host.getByRole('region',{name:'Native effect receipts'});
+    await region.getByRole('button',{name:'Inspect receipts'}).click();
+    await expect(region).toContainText('github:issue:7');
+    await expect(region.getByRole('button',{name:'Quarantine pending effect github:issue:7'})).toBeEnabled();
+    await region.getByRole('button',{name:'Inspect receipts'}).click();
+    await page.waitForFunction(()=>(window as unknown as Controls).saRetiredEffectHeld());
+    await page.evaluate(()=>(window as unknown as Controls).saRefreshRetiredEffect());
+    await expect(region).toContainText('Receipts not loaded.');
+    await expect(region).not.toContainText('github:issue:7');
+    await expect(region.locator('[data-sa-quarantine-effect]')).toHaveCount(0);
+    await page.evaluate(()=>(window as unknown as Controls).saReleaseRetiredEffect());
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(host).not.toContainText('Retired receipt IPC failure');
+    await expect(region).toContainText('Receipts not loaded.');
+    await region.getByRole('button',{name:'Inspect receipts'}).click();
+    await expect(region).toContainText('github:issue:8');
+    await expect(region).not.toContainText('github:issue:7');
+    await expect(region.getByRole('button',{name:'Quarantine pending effect github:issue:8'})).toBeEnabled();
+    const seen=await page.evaluate(()=>(window as unknown as Controls).saRetiredEffectCalls());
+    expect(seen.filter(command=>command==='superagent_effect_receipts_page')).toHaveLength(3);
+    expect(seen.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_source_thread_links','superagent_snapshot','superagent_effect_receipts_page'].includes(command))).toBe(true);
+  });
+}
+
 test('native cross-Team review inbox exposes pending states without synthetic Council approval', async ({page}) => {
   await page.goto('/?bots=sample');
   await page.evaluate(async () => {

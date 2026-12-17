@@ -2220,10 +2220,21 @@ let demandArchived = false;
     const ticketId = inspectedTicket;
     if (!detail || detail.ticket.id !== ticketId || detail.ticket.orchestrationId !== selected) return;
     effectReceipts = []; effectReceiptsLoaded = false; effectPage = null;
-    const page = await call<EffectReceiptPage>('superagent_effect_receipts_page', {
-      ticketId, unresolvedOnly, ...(cursor ? {beforeCreatedAt:cursor.createdAt, beforeKey:cursor.effectKey} : {}),
-    });
-    if (ticketDetails !== detail || inspectedTicket !== ticketId || selected !== detail.ticket.orchestrationId) return;
+    const generation = nativeSnapshotGeneration;
+    const isCurrent = () => generation === nativeSnapshotGeneration &&
+      ticketDetails === detail && inspectedTicket === ticketId && selected === detail.ticket.orchestrationId;
+    let page: EffectReceiptPage;
+    try {
+      page = await call<EffectReceiptPage>('superagent_effect_receipts_page', {
+        ticketId, unresolvedOnly, ...(cursor ? {beforeCreatedAt:cursor.createdAt, beforeKey:cursor.effectKey} : {}),
+      });
+    } catch (cause) {
+      if (!isCurrent()) throw new SupersededTicketObservation('Native effect receipt observation superseded by refresh.');
+      throw cause;
+    }
+    // A retired receipt read must not commit evidence or let its caller
+    // announce a stale observation after a newer Ticket refresh.
+    if (!isCurrent()) throw new SupersededTicketObservation('Native effect receipt observation superseded by refresh.');
     const validCount = (count:number) => Number.isSafeInteger(count) && count >= 0;
     if (!page || page.ticketId !== ticketId || page.ticketRevision !== detail.ticket.revision ||
         page.filter !== (unresolvedOnly ? 'unresolved' : 'all') || page.observationalOnly !== true ||
@@ -4225,14 +4236,14 @@ let demandArchived = false;
     if (target.hasAttribute('data-sa-load-effect-receipts') ||
         target.hasAttribute('data-sa-load-unresolved-effects')) {
       const unresolvedOnly = target.hasAttribute('data-sa-load-unresolved-effects');
-      void work(() => loadEffectReceiptPage(unresolvedOnly));
+      void work(() => loadEffectReceiptPage(unresolvedOnly), false, true);
       return;
     }
     if (target.hasAttribute('data-sa-older-effects')) {
       const page = effectPage;
       if (page?.nextCursor && page.ticketId === inspectedTicket) {
         const cursor = page.nextCursor;
-        void work(() => loadEffectReceiptPage(page.filter === 'unresolved', cursor));
+        void work(() => loadEffectReceiptPage(page.filter === 'unresolved', cursor), false, true);
       }
       return;
     }

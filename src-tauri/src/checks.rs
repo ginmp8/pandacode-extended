@@ -40,6 +40,20 @@ fn source_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+// An aliased inode can change through a path outside the observed source scope.
+// On Unix, require one link before and after reading. This is not an immutable
+// checkout; other platforms retain their existing regular-file checks.
+fn native_regular_file(metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_file() { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    { true }
+}
+
 // Anchor Unix reads at an opened checkout and refuse links at every component
 // below it. This fences byte reads, not directory enumeration or concurrent edits.
 fn open_native_source_file(root: &Path, path: &Path) -> Option<std::fs::File> {
@@ -79,12 +93,12 @@ fn open_native_source_file(root: &Path, path: &Path) -> Option<std::fs::File> {
 fn read_source_snapshot_file(root: &Path, path: &Path, original_size: u64, mode: u32) -> Option<Vec<u8>> {
     let file = open_native_source_file(root, path)?;
     let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() != original_size
+    if !native_regular_file(&opened) || opened.len() != original_size
         || source_mode(&opened) != mode { return None; }
     let mut data = Vec::new();
     (&file).take(original_size.checked_add(1)?).read_to_end(&mut data).ok()?;
     let after = file.metadata().ok()?;
-    if data.len() as u64 != original_size || after.len() != original_size
+    if !native_regular_file(&after) || data.len() as u64 != original_size || after.len() != original_size
         || source_mode(&after) != mode { return None; }
     Some(data)
 }
@@ -139,7 +153,7 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
                 )) { continue; }
                 snapshot.push(SourceEntry { path: path.clone(), size: None, mode: source_mode(&metadata) });
                 collect(&path, snapshot, entries_seen, file_count, bytes, depth + 1)?;
-            } else if metadata.is_file() {
+            } else if native_regular_file(&metadata) {
                 *bytes = bytes.checked_add(metadata.len())?;
                 *file_count = file_count.checked_add(1)?;
                 if *bytes > MAX_SOURCE_BYTES || *file_count > MAX_SOURCE_FILES {
@@ -147,7 +161,7 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
                 }
                 snapshot.push(SourceEntry { path, size: Some(metadata.len()), mode: source_mode(&metadata) });
             } else {
-                // Devices, sockets and other non-regular files cannot be evidence.
+                // Devices, sockets, aliased Unix files and other unsupported files cannot be evidence.
                 return None;
             }
         }
@@ -161,6 +175,9 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
     if file_count == 0 { return None; }
     let mut sha = Sha256::new();
     // Older observations remain historical, but cannot attest the expanded scope.
+    #[cfg(unix)]
+    sha.update(b"pandacode:bounded-source-snapshot:v5");
+    #[cfg(not(unix))]
     sha.update(b"pandacode:bounded-source-snapshot:v4");
     sha.update(source_mode(&root_metadata).to_le_bytes());
     for entry in snapshot {
@@ -176,7 +193,7 @@ pub(crate) fn source_snapshot_sha256(root: &Path) -> Option<String> {
             continue;
         };
         // A file that grows after collection must not defeat the byte budget.
-        if !metadata.is_file() || metadata.len() != original_size { return None; }
+        if !native_regular_file(&metadata) || metadata.len() != original_size { return None; }
         let data = read_source_snapshot_file(root, &entry.path, original_size, entry.mode)?;
         sha.update(b"F");
         sha.update(original_size.to_le_bytes());
@@ -274,14 +291,14 @@ fn plan_with_package(root: &Path, package: Option<String>) -> Option<Plan> {
 // do not follow a replaced final symlink or block opening a replaced FIFO.
 fn native_manifest_bytes(root: &Path, path: &Path) -> Option<Vec<u8>> {
     let before = std::fs::symlink_metadata(path).ok()?;
-    if !before.is_file() || before.len() > MAX_SOURCE_BYTES { return None; }
+    if !native_regular_file(&before) || before.len() > MAX_SOURCE_BYTES { return None; }
     let file = open_native_source_file(root, path)?;
     let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() != before.len() { return None; }
+    if !native_regular_file(&opened) || opened.len() != before.len() { return None; }
     let mut bytes = Vec::new();
     (&file).take(before.len().checked_add(1)?).read_to_end(&mut bytes).ok()?;
     let after = file.metadata().ok()?;
-    if bytes.len() as u64 != before.len() || after.len() != before.len() { return None; }
+    if !native_regular_file(&after) || bytes.len() as u64 != before.len() || after.len() != before.len() { return None; }
     Some(bytes)
 }
 
@@ -673,6 +690,79 @@ mod tests {
         assert_eq!(read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
         fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(read_source_snapshot_file(temp.path(), &source, before.len(), source_mode(&before)).is_none());
+    }
+
+    #[test]
+    fn native_source_snapshot_rejects_hardlinked_files() {
+        let temp = Scratch::new("native-snapshot-hardlink");
+        let root = temp.path().join("checkout");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.txt");
+        let outside = temp.path().join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        fs::copy(&outside, &source).unwrap();
+        let regular = source_snapshot_sha256(&root).expect("independent source is supported");
+        fs::remove_file(&source).unwrap();
+        fs::hard_link(&outside, &source).unwrap();
+        assert!(source_snapshot_sha256(&root).is_none(),
+            "identical bytes must not attest an inode with an unobserved alias");
+        fs::remove_file(&source).unwrap();
+        fs::copy(&outside, &source).unwrap();
+        assert_eq!(source_snapshot_sha256(&root).as_deref(), Some(regular.as_str()));
+    }
+
+    #[test]
+    fn native_source_read_rejects_hardlink_after_metadata_collection() {
+        let temp = Scratch::new("native-source-hardlink-after-collection");
+        let root = temp.path().join("checkout");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.txt");
+        let outside = temp.path().join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        fs::copy(&outside, &source).unwrap();
+        let before = fs::symlink_metadata(&source).unwrap();
+        assert_eq!(read_source_snapshot_file(&root, &source, before.len(), source_mode(&before)).as_deref(), Some(b"original".as_slice()));
+        fs::remove_file(&source).unwrap();
+        fs::hard_link(&outside, &source).unwrap();
+        assert!(read_source_snapshot_file(&root, &source, before.len(), source_mode(&before)).is_none(),
+            "a hardlink substituted after collection cannot be observed as an independent source");
+    }
+
+    #[test]
+    fn native_manifest_read_rejects_hardlinked_manifest() {
+        let temp = Scratch::new("native-manifest-hardlink");
+        let root = temp.path().join("checkout");
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("package.json");
+        let outside = temp.path().join("outside.json");
+        let bytes = br#"{"scripts":{"test":"exit 0"}}"#;
+        fs::write(&outside, bytes).unwrap();
+        fs::hard_link(&outside, &manifest).unwrap();
+        assert!(native_manifest_bytes(&root, &manifest).is_none(),
+            "native plan and receipt reads must reject aliased manifests");
+        fs::remove_file(&manifest).unwrap();
+        fs::copy(&outside, &manifest).unwrap();
+        assert_eq!(native_manifest_bytes(&root, &manifest).as_deref(), Some(bytes.as_slice()));
+    }
+
+    #[test]
+    fn native_source_snapshot_does_not_reuse_old_unix_digest_scope() {
+        let temp = Scratch::new("native-source-hardlink-version");
+        let root = temp.path();
+        let source = root.join("source.txt");
+        let bytes = b"original";
+        fs::write(&source, bytes).unwrap();
+        let mut old = Sha256::new();
+        old.update(b"pandacode:bounded-source-snapshot:v4");
+        old.update(source_mode(&fs::symlink_metadata(root).unwrap()).to_le_bytes());
+        old.update(("source.txt".len() as u64).to_le_bytes());
+        old.update(b"source.txt");
+        old.update(source_mode(&fs::symlink_metadata(&source).unwrap()).to_le_bytes());
+        old.update(b"F");
+        old.update((bytes.len() as u64).to_le_bytes());
+        old.update(bytes);
+        assert_ne!(source_snapshot_sha256(root).unwrap(), format!("{:x}", old.finalize()),
+            "older observations did not bind the strengthened source scope");
     }
 
     #[test]

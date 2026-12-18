@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as bridge from '../src/local-mcp-token-saver.ts';
+import { guidance } from '../src/token-saver.ts';
 
 function fixture(rtk = false) {
   const defaults = { packs: ['quiet-tools'], level: 'full' };
@@ -11,7 +12,7 @@ function fixture(rtk = false) {
     levels: ['lite', 'full', 'ultra'],
     read,
     update: (id, patch) => { threads.set(id, { ...read(id), ...patch }); },
-    guidance: (packs, level) => `${packs.join(',')}:${level}`,
+    guidance,
     available: () => ({ rtk }),
   };
   return { host, defaults, read };
@@ -30,9 +31,14 @@ test('each native launch receives complete effective guidance without consuming 
   const { host, read } = fixture();
   bridge.handleMcpTokenSaverRequest(host, 'token_saver.set', 'task', { packs: ['caveman', 'rtk'], level: 'ultra' });
   const before = structuredClone(read('task'));
+  const contexts = [];
   for (let i = 0; i < 3; i++) {
-    assert.equal(bridge.handleMcpTokenSaverRequest(host, 'token_saver.context', 'task', null), '\n\ncaveman:ultra\nPandaCode Caveman level: ultra');
+    contexts.push(bridge.handleMcpTokenSaverRequest(host, 'token_saver.context', 'task', null));
   }
+  assert.equal(contexts[0], contexts[1]);
+  assert.equal(contexts[1], contexts[2]);
+  assert.match(contexts[0], /Telegraphic\. Answer first, then reason, then next step\./);
+  assert.match(contexts[0], /PandaCode Caveman level: ultra$/);
   assert.deepEqual(read('task'), before);
   assert.deepEqual(bridge.handleMcpTokenSaverRequest(host, 'token_saver.get', 'task', null).activePacks, ['caveman']);
 });

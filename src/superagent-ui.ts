@@ -4183,11 +4183,18 @@ let demandArchived = false;
     if (target.dataset.saInspectRecovery) {
       const ticket = tickets.find(item=>item.id === target.dataset.saInspectRecovery);
       if (!ticket || ticket.orchestrationId !== selected || busy) return;
+      const generation = nativeSnapshotGeneration;
       recoveryInspection = null;
       void work(async () => {
+        // Recovery status can change without advancing the Ticket revision.
+        // A native refresh retires this observation, including its errors.
         const result = await call<RecoveryInspection>('superagent_recovery_status', {
           ticketId:ticket.id, orchestrationId:ticket.orchestrationId, expectedRevision:ticket.revision,
+        }).catch(cause => {
+          if (generation === nativeSnapshotGeneration) throw cause;
+          return null;
         });
+        if (generation !== nativeSnapshotGeneration) return;
         if (!result || result.ticketId !== ticket.id || result.orchestrationId !== selected ||
             result.orchestrationId !== ticket.orchestrationId || result.revision !== ticket.revision ||
             result.state !== ticket.state ||
@@ -4197,7 +4204,7 @@ let demandArchived = false;
           throw new Error('Native assignment recovery identity changed; refresh before acting.');
         }
         recoveryInspection = result;
-      });
+      }, false, true);
       return;
     }
     if (target.dataset.saQuarantineAssignment) {

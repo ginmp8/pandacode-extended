@@ -7435,6 +7435,79 @@ test('Desktop selected WorkItem retry is exact, confirmed, and cancellable throu
   await expect(action).toBeVisible();
 });
 
+
+for (const failedRefresh of [false,true]) for (const rejectRetiredRecovery of [false,true]) {
+  test('native recovery refresh retires a held ' + (rejectRetiredRecovery ? 'failure' : 'success') +
+    ' after a ' + (failedRefresh ? 'failed' : 'successful') + ' directory read', async ({page}) => {
+    await page.route('**/__superagent_recovery_refresh_fixture__', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><html><body></body></html>',
+    }));
+    await page.goto('/__superagent_recovery_refresh_fixture__');
+    await page.evaluate(async ({failedRefresh,rejectRetiredRecovery}) => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');
+      host.id='sa-retired-recovery-test'; document.body.appendChild(host);
+      let held=false, reads=0, refreshing=false;
+      let release:()=>void=()=>{};
+      const seen:string[]=[];
+      const row={id:'ticket',orchestrationId:'team',objective:'Recover orphan',
+        state:'running',revision:7,evidence:null};
+      const ui=mountSuperagent(host, async(command,args)=>{
+        seen.push(command);
+        if(command==='bots_list') return [{id:'router',name:'Router',paused:false},
+          {id:'worker',name:'Worker',paused:false}] as never;
+        if(command==='superagent_list') {
+          if(refreshing && failedRefresh) throw Error('New recovery directory read failed.');
+          return [{id:'team',name:'Recovery Team',coordinatorBotId:'router',
+            workerBotId:'worker',enabled:true,policyRevision:2}] as never;
+        }
+        if(command==='superagent_tickets') return [row] as never;
+        if(command==='superagent_recovery_status') {
+          if(args?.ticketId!=='ticket' || args?.orchestrationId!=='team' ||
+              args?.expectedRevision!==7) throw Error('Wrong recovery scope');
+          const first=++reads===1;
+          if(first) {
+            await new Promise<void>(resolve=>{release=resolve;held=true;});
+            if(rejectRetiredRecovery) throw Error('Retired recovery IPC failure.');
+          }
+          return {ticketId:'ticket',orchestrationId:'team',revision:7,state:'running',
+            action:first?'expired':null,
+            recovery:{observationalOnly:true,automaticReplayAllowed:false}} as never;
+        }
+        throw Error('Unexpected native command: '+command);
+      });
+      Object.assign(window,{saRecoveryHeld:()=>held,saReleaseRecovery:()=>release(),
+        saRefreshRecovery:async(fail:boolean)=>{refreshing=fail;try{await ui.refresh();}finally{refreshing=false;}},
+        saRecoveryCalls:()=>seen});
+    },{failedRefresh,rejectRetiredRecovery});
+    type Controls={saRecoveryHeld:()=>boolean;saReleaseRecovery:()=>void;
+      saRefreshRecovery:(fail:boolean)=>Promise<void>;saRecoveryCalls:()=>string[]};
+    const host=page.locator('#sa-retired-recovery-test');
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    const inspect=host.getByRole('button',{name:'Inspect assignment recovery'});
+    const region=host.getByRole('region',{name:'Native assignment recovery'});
+    await inspect.click();
+    await page.waitForFunction(()=>(window as unknown as Controls).saRecoveryHeld());
+    await page.evaluate(fail=>(window as unknown as Controls).saRefreshRecovery(fail),failedRefresh);
+    await page.evaluate(()=>(window as unknown as Controls).saReleaseRecovery());
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(region).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Quarantine native assignment fault'})).toHaveCount(0);
+    await expect(host).not.toContainText('Retired recovery IPC failure.');
+    if(failedRefresh) {
+      await expect(host.getByRole('alert')).toContainText('New recovery directory read failed.');
+      await page.evaluate(()=>(window as unknown as Controls).saRefreshRecovery(false));
+    }
+    await inspect.click();
+    await expect(region).toContainText('No supported native assignment quarantine');
+    await expect(host.getByRole('button',{name:'Quarantine native assignment fault'})).toHaveCount(0);
+    const seen=await page.evaluate(()=>(window as unknown as Controls).saRecoveryCalls());
+    expect(seen.filter(command=>command==='superagent_recovery_status')).toHaveLength(2);
+    expect(seen.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_recovery_status'].includes(command))).toBe(true);
+  });
+}
+
 for (const fault of ['inactive_orphan','revoked_authority'] as const) {
 test(`Desktop ${fault} recovery uses exact native revision and requires confirmation`, async ({page}) => {
   await page.route('**/__superagent_assignment_recovery_fixture__', route => route.fulfill({

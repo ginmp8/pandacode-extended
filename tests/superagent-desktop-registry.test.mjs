@@ -37,3 +37,13 @@ for (const name of ['superagent_archive_demand', 'superagent_restore_demand']) {
     assert.equal(web.includes(name), false, 'no web command exposure');
   });
 }
+
+test('attributed Council acceptance remains on the guarded main desktop surface', () => {
+  const name = 'superagent_accept_council';
+  const qualified = `superagent::${name},`;
+  const definition = read('src-tauri/src/superagent.rs');
+  assert.match(definition, /pub async fn superagent_accept_council\([\s\S]*?\{\s*require_main_window\(&window\)\?;/);
+  assert.equal(mainRegistry.split(qualified).length - 1, 1, 'main desktop registration');
+  assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+  assert.equal(web.includes(name), false, 'no web command exposure');
+});

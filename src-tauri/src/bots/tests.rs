@@ -402,102 +402,170 @@ fn missing_native_cycle_cannot_downgrade_opted_in_council_to_ordinary_delivery()
     assert_eq!(replies, 0);
 }
 
-#[test]
-fn migrated_council_opt_in_survives_loss_of_all_optional_delivery_metadata() {
-    let f = fixture();
-    let path = f.root.join("council-marker-v45.sqlite");
-    let store = Store::open(&path).unwrap();
-    let executor = create(&store, &input("Executor"), &f.root).unwrap();
-    let channel = shared_channels::create(
-        &store, "migration", std::slice::from_ref(&executor.id),
-    ).unwrap();
-    let request = crate::architect::CouncilConfig::default();
-    let admitted = || shared_channels::ChannelDeliveryAdmission {
-        created_at: crate::storage::now(),
-        depth: 0,
-    };
+fn historical_council_v47(
+    thread_only: bool,
+) -> crate::storage::historical_superagent_fixture::Fixture {
+    use sha2::{Digest, Sha256};
+    let fixture = crate::storage::historical_superagent_fixture::Fixture::new(47);
+    let db = fixture.connection();
 
-    let provision = |message_id: &str, delivery_id: &str, selected: bool| {
-        store.db.execute(
-            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
-             VALUES(?1,?2,'user','Work','in_progress',?3)",
-            params![message_id,channel.id,crate::storage::now()],
-        ).unwrap();
-        if selected {
-            store.db.execute(
-                "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
-                 VALUES(?1,?2,?3,?4)",
-                params![message_id,serde_json::to_string(&request).unwrap(),
-                    json!([executor.id]).to_string(),crate::storage::now()],
-            ).unwrap();
-        }
-        shared_channels::provision_channel_delivery(
-            &store,&channel.id,message_id,&executor.id,"Work",admitted(),delivery_id,
-        ).unwrap();
-        store.db.execute(
-            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
-            [delivery_id],
-        ).unwrap();
-        store.db.query_row(
-            "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
-            [delivery_id],|row|row.get::<_,String>(0),
-        ).unwrap()
-    };
-    let council_session = provision("council-post","council-delivery",true);
-    let ordinary_session = provision("ordinary-post","ordinary-delivery",false);
-    assert_ne!(ordinary_session, council_session);
-    store.db.execute_batch(
+    // The fixture asserts the v47 SuperAgent identity. Its common prefix also
+    // creates Council tables: match their definitions to the same v47 writer
+    // (6643edfd204c30ab1df7152adc8ddad394ad2643, bots.rs::upgrade_schema).
+    let mut tables = db.prepare(
+        "SELECT name,sql FROM sqlite_schema WHERE type='table' AND name IN (
+          'extended_channel_council_acceptances','extended_channel_council_deliveries',
+          'extended_channel_council_followups','extended_channel_council_requests')
+         ORDER BY name",
+    ).unwrap();
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    for table in tables.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap() {
+        let (name, sql) = table.unwrap();
+        let normalized = sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        hash.update(format!("{name}:{normalized}\n"));
+        count += 1;
+    }
+    assert_eq!(count, 4);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "52b84779c63c06153d5245b9d14b833cf545f90d56156c0c446080f96a5e514c",
+    );
+    drop(tables);
+
+    // These five objects come from today's common prefix, not from the
+    // pinned v47 writer. Remove them before seeding so triggers cannot
+    // create the evidence that the migration is supposed to backfill.
+    db.execute_batch(
         "DROP TRIGGER extended_channel_council_required_request_insert;
          DROP TRIGGER extended_channel_council_required_link_insert;
          DROP TRIGGER extended_channel_council_required_delivery_insert;
          DROP TABLE extended_channel_council_required_deliveries;
-         DROP TABLE extended_channel_council_required_posts;
-         DELETE FROM extended_channel_council_requests WHERE message_id='council-post';
-         DELETE FROM extended_channel_council_deliveries WHERE delivery_id='council-delivery';
-         PRAGMA user_version=45;",
-    ).unwrap(); // The exact isolated thread is the only remaining legacy evidence.
-    drop(store);
+         DROP TABLE extended_channel_council_required_posts;",
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Council fixture','/fixture');
+             INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('bot','Executor','project','codex','gpt-5','ask',1,1);
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                 VALUES('council-session','project','Council','codex','gpt-5','ask','idle',1,1),
+                       ('ordinary-session','project','Ordinary','codex','gpt-5','ask','idle',1,1);
+             INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+                 VALUES('channel','Migration','bot',1,1);
+             INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+                 VALUES('channel','bot',0);
+             INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES('council-post','channel','user','Council work','in_progress',1),
+                       ('ordinary-post','channel','user','Ordinary work','in_progress',1);
+             INSERT INTO bot_shared_channel_deliveries
+                 (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+                 VALUES('council-delivery','channel','council-post','bot','council-session','in_progress',0,1,1),
+                       ('ordinary-delivery','channel','ordinary-post','bot','ordinary-session','in_progress',0,1,1);",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES('council-post',?1,'[\"bot\"]',1)",
+        [serde_json::to_string(&crate::architect::CouncilConfig::default()).unwrap()],
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO extended_channel_council_deliveries
+             (delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at)
+         VALUES('council-delivery','channel','council-post','bot','cycle','Review','0',1);
+         INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
+         VALUES('bot','desktop','desktop','ordinary-session',0,1);",
+    ).unwrap();
+    if thread_only {
+        db.execute_batch(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
+             VALUES('bot','desktop','channel-council:council-delivery','council-session',0,1);
+             DELETE FROM extended_channel_council_requests WHERE message_id='council-post';
+             DELETE FROM extended_channel_council_deliveries WHERE delivery_id='council-delivery';",
+        ).unwrap();
+    }
+    assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
+    assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(db);
+    fixture
+}
 
-    let reopened = Store::open(&path).unwrap();
+fn assert_historical_council_markers(store: &Store, has_metadata: bool) {
     assert_eq!(
-        reopened.db.pragma_query_value(None,"user_version",|row|row.get::<_,i64>(0)).unwrap(),
+        store.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
         crate::storage::SCHEMA_VERSION,
     );
-    let marked: Vec<String> = {
-        let mut query = reopened.db.prepare(
-            "SELECT delivery_id FROM extended_channel_council_required_deliveries ORDER BY delivery_id",
-        ).unwrap();
-        query.query_map([],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
-    };
-    assert_eq!(marked, vec!["council-delivery"]);
-    reopened.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&council_session]).unwrap();
-    drop(reopened);
-    let reopened = Store::open(&path).unwrap();
-    assert!(matches!(channel_council_outcome(&reopened,&council_session).unwrap(),
-        ChannelCouncilOutcome::Denied(_)));
-    assert!(shared_channels::validate_delivery_reviewers(&reopened,&council_session,&[]).is_err());
-    assert!(shared_channels::bind_delivery_cycle(&reopened,&council_session,1234).is_err());
-    assert_eq!(channel_council_outcome(&reopened,&ordinary_session).unwrap(),ChannelCouncilOutcome::Ordinary);
-    assert!(shared_channels::council_callback_allowed(&reopened,"ordinary-delivery").unwrap());
-    assert!(!shared_channels::council_callback_allowed(&reopened,"council-delivery").unwrap());
+    for (sql, expected) in [
+        ("SELECT message_id FROM extended_channel_council_required_posts ORDER BY message_id", "council-post"),
+        ("SELECT delivery_id FROM extended_channel_council_required_deliveries ORDER BY delivery_id", "council-delivery"),
+    ] {
+        let mut query = store.db.prepare(sql).unwrap();
+        let ids = query.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(ids, [expected]);
+    }
+    for table in ["extended_channel_council_requests", "extended_channel_council_deliveries"] {
+        assert_eq!(
+            store.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(),
+            i64::from(has_metadata),
+        );
+    }
+    for sql in [
+        "SELECT count(*) FROM extended_channel_council_acceptances",
+        "SELECT count(*) FROM extended_channel_council_followups",
+        "SELECT count(*) FROM extended_channel_council_terminal_receipts",
+        "SELECT count(*) FROM sa_effect_receipts",
+        "SELECT count(*) FROM bot_shared_channel_messages WHERE kind='reply'",
+        "SELECT count(*) FROM pragma_foreign_key_check",
+    ] {
+        assert_eq!(store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 0, "{sql}");
+    }
+    assert_eq!(channel_council_outcome(store, "ordinary-session").unwrap(), ChannelCouncilOutcome::Ordinary);
+    assert!(shared_channels::council_callback_allowed(store, "ordinary-delivery").unwrap());
+}
+
+#[test]
+fn historical_v47_backfills_council_markers_from_request_and_delivery() {
+    let fixture = historical_council_v47(false);
+    // The Council delivery has no isolated thread. Only historical metadata can mark it.
+    for _ in 0..2 {
+        let store = Store::open(&fixture.path()).unwrap();
+        assert_historical_council_markers(&store, true);
+    }
+}
+
+#[test]
+fn migrated_council_opt_in_survives_loss_of_all_optional_delivery_metadata() {
+    let fixture = historical_council_v47(true);
+    let migrated = Store::open(&fixture.path()).unwrap();
+    assert_historical_council_markers(&migrated, false);
+    // Once backfilled, the marker must stay even if the last optional link disappears.
+    migrated.db.execute("DELETE FROM bot_threads WHERE session_id='council-session'", []).unwrap();
+    drop(migrated);
+
+    let reopened = Store::open(&fixture.path()).unwrap();
+    assert_historical_council_markers(&reopened, false);
+    assert!(matches!(
+        channel_council_outcome(&reopened, "council-session").unwrap(),
+        ChannelCouncilOutcome::Denied(_),
+    ));
+    assert!(shared_channels::validate_delivery_reviewers(&reopened, "council-session", &[]).is_err());
+    assert!(shared_channels::bind_delivery_cycle(&reopened, "council-session", 1234).is_err());
+    assert!(!shared_channels::council_callback_allowed(&reopened, "council-delivery").unwrap());
 
     shared_channels::reconcile_in_progress(&reopened).unwrap();
-    assert_eq!(shared_channels::message_status(&reopened,"council-post").unwrap(),"failed");
-    let replies: i64 = reopened.db.query_row(
-        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE kind='reply'",[],|row|row.get(0),
-    ).unwrap();
-    assert_eq!(replies, 0);
-    // Deleting a real work item cleans up its marker, not the post's opt-in;
-    // Continue/Reassign must not turn the original post into Council-off.
+    assert_eq!(shared_channels::message_status(&reopened, "council-post").unwrap(), "failed");
+    assert_historical_council_markers(&reopened, false);
+    // Deleting a real work item cleans up its marker, not the post's opt-in.
     reopened.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='council-delivery'", []).unwrap();
     let error = shared_channels::provision_channel_delivery(
-        &reopened, &channel.id, "council-post", &executor.id, "Work", admitted(), "retry",
+        &reopened, "channel", "council-post", "bot", "Work",
+        shared_channels::ChannelDeliveryAdmission { created_at: crate::storage::now(), depth: 0 },
+        "retry",
     ).unwrap_err();
     assert!(error.contains("original Council opt-in is absent"));
-    let marker_count: i64 = reopened.db.query_row(
-        "SELECT COUNT(*) FROM extended_channel_council_required_deliveries",[],|row|row.get(0),
-    ).unwrap();
-    assert_eq!(marker_count,0);
+    assert_eq!(
+        reopened.db.query_row("SELECT count(*) FROM extended_channel_council_required_deliveries", [], |row| row.get::<_, i64>(0)).unwrap(),
+        0,
+    );
 }
 
 #[test]

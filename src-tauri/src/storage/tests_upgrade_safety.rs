@@ -30,7 +30,7 @@ const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
     ("sa_approved_work_item_reservations", &["ticket_id", "review_sha256", "reserved_at"]),
     ("sa_approved_work_item_plans", &["ticket_id", "ticket_revision", "coordinator_assignment_id", "review_sha256", "plan_bytes", "item_count", "accepted_at"]),
     ("sa_coordinator_continuations", &["ticket_id", "coordinator_assignment_id", "worker_bot_id", "mandate_digest", "state", "queued_revision", "advice_digest", "expires_at", "worker_assignment_id"]),
-    ("sa_effect_receipts", &["ticket_id", "effect_key", "payload_sha256", "state", "created_at", "updated_at"]),
+    ("sa_effect_receipts", &["ticket_id", "effect_key", "payload_sha256", "state", "created_at", "updated_at", "uncertainty_reason", "readback_state", "remote_comment_id", "remote_comment_url", "remote_author_login"]),
     ("sa_source_thread_links", &["source_id", "subject_key", "ticket_id", "created_at"]),
     ("sa_event_decisions", &["source_id", "delivery_id", "repository", "actor", "event_kind", "subject_key", "sequence", "decision", "policy_revision", "at"]),
     ("sa_event_sources", &["id", "orchestration_id", "repository", "actor_filter", "event_kind", "mode", "policy_revision", "last_sequence", "created_at", "updated_at"]),
@@ -38,7 +38,7 @@ const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
     ("sa_audit", &["id", "ticket_id", "kind", "detail", "at"]),
     ("sa_mandates", &["ticket_id", "actor", "authorization_id", "policy_revision", "project_id", "expires_at", "revoked", "allowed_tools", "allowed_side_effects", "created_at"]),
     ("sa_assignments", &["id", "ticket_id", "bot_id", "session_id", "state", "attempt", "result", "created_at", "updated_at"]),
-    ("sa_tickets", &["id", "orchestration_id", "request_key", "objective", "actor", "source", "project_id", "worker_bot_id", "policy_revision", "state", "revision", "active_assignment_id", "original_admission_assignment_id", "evidence", "created_at", "updated_at"]),
+    ("sa_tickets", &["id", "orchestration_id", "request_key", "objective", "actor", "source", "project_id", "worker_bot_id", "policy_revision", "state", "revision", "active_assignment_id", "evidence", "created_at", "updated_at", "original_admission_assignment_id"]),
     ("sa_orchestrations", &["id", "name", "coordinator_bot_id", "worker_bot_id", "project_id", "enabled", "policy_revision", "created_at", "updated_at"]),
 ];
 

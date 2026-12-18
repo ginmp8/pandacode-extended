@@ -15,9 +15,6 @@ const KINDS: [&str; 4] = ["prompt", "slash", "check", "approval"];
 /// stream input, Codex uses `turn/steer`, Pi and omp use their own steer, Muse takes
 /// one on the wire, and OpenCode folds a second `session/prompt` into its running loop.
 const STEERING: [&str; 9] = ["claude", "glm", "mimo", "codex", "pi", "omp", "muse", "opencode", "devin"];
-const HARNESSES: [&str; 21] = [
-    "claude", "codex", "kimi", "glm", "opencode", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor",
-];
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +201,7 @@ fn rank(status: &str) -> u8 {
 /// `/`) the harness offers in this task, from `list_slash_commands`. A step never silently
 /// takes a weaker path: a missing command is `blocked`, unless the step carries fallback text.
 pub fn dry_run(recipe: &Recipe, provider: &str, slash: &[String]) -> Result<Vec<StepReport>, String> {
-    if !HARNESSES.contains(&provider) {
+    if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
         return Err("Unknown harness.".into());
     }
     validate(recipe)?;
@@ -399,9 +396,15 @@ mod tests {
     fn every_harness_the_app_supports_can_run_a_recipe() {
         let r = recipe(vec![step("prompt", Some("hi"), None, &[])]);
         for (provider, _) in crate::providers::PROVIDERS {
-            assert!(HARNESSES.contains(&provider), "{provider} is missing from the recipe harnesses");
-            assert!(dry_run(&r, provider, &[]).is_ok(), "{provider} cannot run a recipe");
+            let planned = plan(&r, provider, &[]).unwrap_or_else(|error| panic!("{provider} cannot run a recipe: {error}"));
+            assert_eq!(planned.messages, vec!["hi".to_string()], "{provider} must queue the recipe prompt");
         }
+    }
+
+    #[test]
+    fn unregistered_harness_still_cannot_plan_a_recipe() {
+        let r = recipe(vec![step("prompt", Some("hi"), None, &[])]);
+        assert_eq!(plan(&r, "unregistered-harness", &[]).unwrap_err(), "Unknown harness.");
     }
 
     #[test]

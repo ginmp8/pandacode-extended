@@ -25,7 +25,7 @@ const TEAM_STATUS_SAVE: &str =
     "INSERT INTO architect_team_status(session_id,status) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status";
 
 // These Extended SuperAgent tables postdate the v37 fixture. Their
-// dependency-ordered teardown and expected upgraded schemas are explicit.
+// expected upgraded schemas are explicit.
 const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
     ("sa_approved_work_item_reservations", &["ticket_id", "review_sha256", "reserved_at"]),
     ("sa_approved_work_item_plans", &["ticket_id", "ticket_revision", "coordinator_assignment_id", "review_sha256", "plan_bytes", "item_count", "accepted_at"]),
@@ -319,23 +319,6 @@ INSERT INTO message_attachments(message_id,session_id,id,kind,name,mime,width,he
           (1,'lead','reference','image','Desk.png','image/png',800,600,6,NULL,'moodboard','board','image');
 INSERT INTO remote_cursors(device,session,epoch,seq) VALUES('laptop','host-id','epoch',9);
 INSERT INTO task_usage_links(session_id,harness_id,created_at) VALUES('lead','resume-lead',148);
-INSERT INTO extended_bot_context(bot_id,fresh_each_message) VALUES('bot-1',1);
-INSERT INTO extended_bot_channel_history(bot_id,include_history) VALUES('bot-1',0);
-INSERT INTO extended_bot_channel_history_overrides(bot_id,channel_id,mode) VALUES('bot-1','shared','exclude');
-INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,origin_channel_id,origin_external_id,recipients,depth,route,idempotency_key,created_at)
-    VALUES('post','assignment','bot-1','lead','channel','visitor','["bot-2"]',1,'[]','fixture-channel-action',153);
-INSERT INTO extended_bot_channel_results(delivery_id,result,state,updated_at)
-    VALUES('delivery','Evidence preserved','sent',154);
-INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,route)
-    VALUES('bot-mail','delivery','[]');
-INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
-    VALUES('post','{"enabled":true}','["bot-2"]',155);
-INSERT INTO extended_channel_council_deliveries(delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at)
-    VALUES('delivery','shared','post','bot-2','fixture-cycle','Verify saved work','fixture-revision',156);
-INSERT INTO extended_channel_council_acceptances(delivery_id,cycle_id,council_since,dispatch_revision,changed_at,actor,reason,accepted_at)
-    VALUES('delivery','fixture-cycle',156,1,157,'local_user','Fixture acceptance',158);
-INSERT INTO extended_channel_council_followups(delivery_id,authorization_id,repository,revision,title,body,state,issue_url,updated_at)
-    VALUES('delivery','fixture-authorization','example/project','fixture-revision','Preserve evidence','Follow-up fixture','succeeded','https://example.test/issues/1',159);
 INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next_run_at,created_by,created_by_session,saved_remotely,created_at,updated_at)
     VALUES('timer','lead','Review later','Check the notes','interval',20,500,'user','worker',1,149,150);
 INSERT INTO task_schedule_runs(id,schedule_id,session_id,title,at,outcome,detail,sequence)
@@ -382,22 +365,7 @@ fn expect_stopped_subagent(before: &mut Snapshot, db: &Connection, worker: &str,
 
 #[test]
 fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
-    let (fixture, db) = TestDatabase::v37();
-    // Recreate the historical layout, rather than labeling modern
-    // SuperAgent and Council tables as historical user data.
-    // Drop cross-table triggers before the marker tables they refer to.
-    batch(&db,
-        "DROP TRIGGER extended_channel_council_required_request_insert;
-         DROP TRIGGER extended_channel_council_required_link_insert;
-         DROP TRIGGER extended_channel_council_required_delivery_insert;
-         DROP TABLE extended_channel_council_terminal_receipts;
-         DROP TABLE extended_channel_council_required_deliveries;
-         DROP TABLE extended_channel_council_required_posts;",
-    );
-    // Children precede parents.
-    for (table, _) in POST_V37_SUPERAGENT_TABLES {
-        batch(&db, &format!("DROP TABLE {table}"));
-    }
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, CORE_ROWS);
     batch(&db, OTHER_USER_ROWS);
     install_legacy_team_status(&db);
@@ -410,10 +378,31 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     assert_eq!(legacy_objects(&db).len(), 5);
     assert_eq!(scalar::<i64>(&db, "SELECT count(*) FROM architect_team_status"), 4);
     assert!(integrity_and_foreign_keys(&db).is_empty());
-    let mut before = snapshot(&db, false);
-    for (name, table) in &before {
-        assert!(!table.rows.is_empty(), "every historical table needs a fixture row: {name}");
+    let stock_tables = table_names(&db);
+    assert_eq!(
+        stock_tables.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "architect_library", "architect_messages", "architect_requests",
+            "architect_team_status", "architect_teams", "architect_workers",
+            "bot_activity", "bot_channels", "bot_memories",
+            "bot_messages", "bot_pairings", "bot_rules",
+            "bot_schedules", "bot_shared_channel_deliveries", "bot_shared_channel_members",
+            "bot_shared_channel_messages", "bot_shared_channels", "bot_tasks",
+            "bot_threads", "bots", "context_recovery",
+            "jev_assessments", "jev_project_rules", "machine_threads",
+            "message_attachments", "messages", "moodboard_images",
+            "moodboards", "projects", "queued_messages",
+            "remote_cursors", "scheduler_settings", "sessions",
+            "sqlite_sequence", "subagents", "task_links",
+            "task_schedule_runs", "task_schedules", "task_usage_links",
+            "turn_change_files", "turn_changes",
+        ],
+    );
+    for table in &stock_tables {
+        let count = scalar::<i64>(&db, &format!("SELECT count(*) FROM {}", ident(table)));
+        assert!(count > 0, "every historical table needs a fixture row: {table}");
     }
+    let mut before = snapshot(&db, false);
 
     // Spill large uncommitted records into the WAL, then release the writer. The physical
     // frames survive rollback on the still-open connection and must never become visible.
@@ -474,40 +463,40 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
         "content",
         r#"{"status":"interrupted","workers":[],"legacyPromptThroughId":0,"pendingTurn":null,"error":"PandaCode restarted. Resume explicitly to continue.","generation":1,"revision":1}"#,
     );
-    before.insert("task_model_runs".into(), TableSnapshot {
-        columns: ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"]
-            .into_iter().map(str::to_owned).collect(),
-        rows: Vec::new(),
-    });
-    for (table, expected_columns) in POST_V37_SUPERAGENT_TABLES {
-        assert!(before.insert((*table).into(), TableSnapshot {
-            columns: expected_columns.iter().map(|column| (*column).to_owned()).collect(),
-            rows: Vec::new(),
-        }).is_none(), "{table} existed before its migration");
+    // Compare the original columns without treating later schema as stock.
+    // The streaming check above also verifies rowids and sqlite_sequence.
+    for (table, expected) in before.iter().filter(|(name, _)| name.as_str() != "sqlite_sequence") {
+        assert_eq!(
+            read_rows(&store.db, table, &expected.columns), expected.rows,
+            "historical columns changed in {table}",
+        );
     }
-    // v48 receipts cannot be synthesized from a historical acceptance.
-    // v49 negative-authority markers, however, must be backfilled from
-    // the exact existing Council request and delivery in OTHER_USER_ROWS.
-    for (table, expected_columns, rows) in [
-        ("extended_channel_council_terminal_receipts",
-            &["delivery_id", "reply_message_id", "revision", "visible_sha256", "followup_sha256"][..],
-            Vec::<Vec<Value>>::new()),
-        ("extended_channel_council_required_posts", &["message_id"][..],
-            vec![vec![Value::Text("post".into())]]),
-        ("extended_channel_council_required_deliveries", &["delivery_id"][..],
-            vec![vec![Value::Text("delivery".into())]]),
+    // These are migration outputs, not historical Council or SuperAgent rows.
+    for (table, expected_columns) in POST_V37_SUPERAGENT_TABLES.iter().copied().chain([
+        ("task_model_runs", &["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"][..]),
+        ("extended_channel_council_terminal_receipts", &["delivery_id", "reply_message_id", "revision", "visible_sha256", "followup_sha256"][..]),
+        ("extended_channel_council_required_posts", &["message_id"][..]),
+        ("extended_channel_council_required_deliveries", &["delivery_id"][..]),
+    ]) {
+        assert!(!stock_tables.iter().any(|name| name == table), "{table} was already present");
+        let actual = columns(&store.db, table);
+        assert_eq!(actual.iter().map(String::as_str).collect::<Vec<_>>(), expected_columns, "{table} schema");
+        assert_eq!(scalar::<i64>(&store.db, &format!("SELECT count(*) FROM {}", ident(table))), 0);
+    }
+    for table in [
+        "extended_bot_context", "extended_bot_channel_history",
+        "extended_bot_channel_history_overrides", "extended_bot_channel_actions",
+        "extended_bot_channel_results", "extended_bot_direct_routes",
+        "extended_channel_council_requests", "extended_channel_council_deliveries",
+        "extended_channel_council_acceptances", "extended_channel_council_followups",
+        "bot_capability_preferences",
     ] {
-        assert!(before.insert(table.into(), TableSnapshot {
-            columns: expected_columns.iter().map(|column| (*column).to_owned()).collect(),
-            rows,
-        }).is_none(), "{table} existed before its migration");
+        assert!(!stock_tables.iter().any(|name| name == table), "{table} was already present");
+        assert!(!columns(&store.db, table).is_empty(), "{table} was not created");
+        if table.starts_with("extended_channel_council_") {
+            assert_eq!(scalar::<i64>(&store.db, &format!("SELECT count(*) FROM {}", ident(table))), 0);
+        }
     }
-    // Recovery initializes the new AUTOINCREMENT audit sequence even when
-    // neither INSERT ... SELECT matches a ticket. No audit rows are created.
-    before.get_mut("sqlite_sequence").unwrap().rows.push(vec![
-        Value::Text("sa_audit".into()), Value::Integer(0),
-    ]);
-    assert_eq!(snapshot(&store.db, false), before);
     let upgraded = snapshot(&store.db, true);
     drop(store);
     drop(db);

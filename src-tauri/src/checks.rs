@@ -44,14 +44,15 @@ fn source_mode(metadata: &std::fs::Metadata) -> u32 {
 // On Unix, require one link before and after reading. This is not an immutable
 // checkout; other platforms retain their existing regular-file checks.
 fn native_regular_file(metadata: &std::fs::Metadata) -> bool {
-    if !metadata.is_file() { return false; }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
+        metadata.is_file() && metadata.nlink() == 1
     }
     #[cfg(not(unix))]
-    { true }
+    {
+        metadata.is_file()
+    }
 }
 
 // Anchor Unix reads at an opened checkout and refuse links at every component

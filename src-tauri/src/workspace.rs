@@ -4690,6 +4690,72 @@ mod tests {
             .exists());
     }
 
+    struct LegacyWorktreeSession<'a> {
+        id: &'a str,
+        project_id: &'a str,
+        title: &'a str,
+        provider: &'a str,
+        model: &'a str,
+        mode: &'a str,
+        archived: bool,
+        resume_id: Option<&'a str>,
+        worktree_path: Option<&'a Path>,
+    }
+
+    fn legacy_worktree_database(path: &Path, version: i64) -> rusqlite::Connection {
+        assert!(matches!(version, 3 | 4));
+        let db = rusqlite::Connection::open(path).unwrap();
+        // v1–v3 are the frozen prefix from the writer cited by stock-v19.sql.
+        let audited = include_str!("storage/fixtures/stock-v19.sql");
+        let (v3, rest) = audited.split_once("-- v4\n").unwrap();
+        db.execute_batch(v3).unwrap();
+
+        if version == 4 {
+            // Partial v4 compatibility: the writer adds worktree_path below v4,
+            // then normalizes legacy worktrees below v5. This is not a v4 release snapshot.
+            let (v4_ddl, _) = rest.split_once("-- v5\n").unwrap();
+            db.execute_batch(v4_ddl).unwrap();
+            db.pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+            version,
+        );
+        db
+    }
+
+    fn insert_legacy_worktree_session(
+        db: &rusqlite::Connection,
+        version: i64,
+        seed: LegacyWorktreeSession<'_>,
+    ) {
+        if version == 3 {
+            assert!(seed.worktree_path.is_none());
+            db.execute(
+                "INSERT INTO sessions
+                 (id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,'idle',1,1,?7,?8)",
+                rusqlite::params![
+                    seed.id, seed.project_id, seed.title, seed.provider, seed.model,
+                    seed.mode, seed.archived, seed.resume_id,
+                ],
+            ).unwrap();
+        } else {
+            db.execute(
+                "INSERT INTO sessions
+                 (id,project_id,title,provider,model,mode,status,created_at,updated_at,
+                  archived,resume_id,worktree_path)
+                 VALUES(?1,?2,?3,?4,?5,?6,'idle',1,1,?7,?8,?9)",
+                rusqlite::params![
+                    seed.id, seed.project_id, seed.title, seed.provider, seed.model,
+                    seed.mode, seed.archived, seed.resume_id,
+                    seed.worktree_path.map(|path| path.to_str().unwrap()),
+                ],
+            ).unwrap();
+        }
+    }
+
     #[test]
     fn legacy_worktree_projects_migrate_without_losing_history_or_touching_files() {
         use crate::storage::Store;
@@ -4697,45 +4763,54 @@ mod tests {
         let first_path = create_worktree(&fixture.root, "kingcode/legacy-task".into()).unwrap();
         let empty_path = create_worktree(&fixture.root, "kingcode/empty-task".into()).unwrap();
         fs::write(first_path.join("unsaved.txt"), "keep uncommitted work").unwrap();
+
         let database = fixture.base.join("legacy.sqlite");
-        let (main, task, legacy_id);
+        let main_id = "main-project";
+        let legacy_id = "legacy-project";
+        let task_id = "legacy-task";
+
         {
-            let store = Store::open(&database).unwrap();
-            main = store.add_project(&fixture.root).unwrap();
-            let legacy = store.add_project(&first_path).unwrap();
-            legacy_id = legacy.id.clone();
-            store.add_project(&empty_path).unwrap();
-            task = store
-                .create_session(&legacy.id, "codex", "gpt-5.6-sol", "plan")
-                .unwrap();
-            store
-                .update(
-                    &task.id,
-                    Some("Keep this title".into()),
-                    Some(true),
-                    None,
-                    None,
-                )
-                .unwrap();
-            store
-                .message(&task.id, "user", "Keep this conversation")
-                .unwrap();
-            store.resume(&task.id, "keep-provider-resume").unwrap();
-            // Recreate the last released schema to exercise the real upgrade.
-            store
-                .db
-                .execute_batch(
-                    "DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
-                )
-                .unwrap();
+            let db = legacy_worktree_database(&database, 3);
+            for (id, name, path) in [
+                (main_id, "Main", fixture.root.as_path()),
+                (legacy_id, "Legacy", first_path.as_path()),
+                ("empty-project", "Empty", empty_path.as_path()),
+            ] {
+                db.execute(
+                    "INSERT INTO projects(id,name,path) VALUES(?1,?2,?3)",
+                    rusqlite::params![id, name, path.to_str().unwrap()],
+                ).unwrap();
+            }
+            insert_legacy_worktree_session(&db, 3, LegacyWorktreeSession {
+                id: task_id,
+                project_id: legacy_id,
+                title: "Keep this title",
+                provider: "codex",
+                model: "gpt-5.6-sol",
+                mode: "plan",
+                archived: true,
+                resume_id: Some("keep-provider-resume"),
+                worktree_path: None,
+            });
+            db.execute(
+                "INSERT INTO messages(session_id,role,content,created_at)
+                 VALUES(?1,'user','Keep this conversation',2)",
+                [task_id],
+            ).unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(),
+                0,
+            );
         }
+
         {
             let store = Store::open(&database).unwrap();
             assert_eq!(store.projects().unwrap().len(), 1);
-            assert_eq!(store.projects().unwrap()[0].id, main.id);
-            assert!(store.project(&legacy_id).is_err());
-            let migrated = store.session(&task.id).unwrap();
-            assert_eq!(migrated.project_id, main.id);
+            assert_eq!(store.projects().unwrap()[0].id, main_id);
+            assert!(store.project(legacy_id).is_err());
+
+            let migrated = store.session(task_id).unwrap();
+            assert_eq!(migrated.project_id, main_id);
             assert_eq!(migrated.worktree_path.as_deref(), first_path.to_str());
             assert_eq!(migrated.title, "Keep this title");
             // There is no archive: an archived task is settled when the store opens.
@@ -4744,30 +4819,26 @@ mod tests {
             assert_eq!(migrated.mode, "plan");
             assert_eq!(migrated.resume_id.as_deref(), Some("keep-provider-resume"));
             assert_eq!(
-                store.messages(&task.id, None).unwrap()[0].content,
+                store.messages(task_id, None).unwrap()[0].content,
                 "Keep this conversation"
             );
-            let empty = store
-                .sessions()
-                .unwrap()
-                .into_iter()
+
+            let empty = store.sessions().unwrap().into_iter()
                 .find(|session| session.worktree_path.as_deref() == empty_path.to_str())
                 .unwrap();
-            assert_eq!(empty.project_id, main.id);
+            assert_eq!(empty.project_id, main_id);
             assert!(store.messages(&empty.id, None).unwrap().is_empty());
             assert_eq!(
                 fs::read_to_string(first_path.join("unsaved.txt")).unwrap(),
                 "keep uncommitted work"
             );
-            assert_eq!(
-                git_status(&empty_path).unwrap().branch,
-                "kingcode/empty-task"
-            );
+            assert_eq!(git_status(&empty_path).unwrap().branch, "kingcode/empty-task");
         }
+
         let reopened = Store::open(&database).unwrap();
         assert_eq!(reopened.projects().unwrap().len(), 1);
         assert_eq!(reopened.sessions().unwrap().len(), 2);
-        assert_eq!(reopened.session(&task.id).unwrap().id, task.id);
+        assert_eq!(reopened.session(task_id).unwrap().id, task_id);
     }
 
     #[test]
@@ -4778,68 +4849,79 @@ mod tests {
                 let fixture = Fixture::new(true);
                 let new_path = create_worktree(&fixture.root, "kingcode/New".into()).unwrap();
                 let yo_path = create_worktree(&new_path, "kingcode/Yo".into()).unwrap();
+                // New is a linked checkout, never the repository's main root.
+                let mut registered = vec![fixture.root.clone(), yo_path.clone()];
+                if old_version == 3 {
+                    registered.push(new_path.clone());
+                }
+                assert_eq!(
+                    legacy_worktree_parent(&yo_path, &registered),
+                    Some(fixture.root.clone()),
+                );
                 fs::write(yo_path.join("draft.txt"), "preserve nested changes").unwrap();
                 let database = fixture.base.join("nested.sqlite");
-                let (main, new_task, yo_task);
+                let main_id = "main-project";
+                let new_task_id = "new-task";
+                let yo_task_id = "yo-task";
+
                 {
-                    let store = Store::open(&database).unwrap();
-                    main = store.add_project(&fixture.root).unwrap();
-                    let new_project = if old_version == 3 {
-                        store.add_project(&new_path).unwrap()
-                    } else {
-                        main.clone()
-                    };
-                    let yo_project = store.add_project(&yo_path).unwrap();
+                    let db = legacy_worktree_database(&database, old_version);
+                    db.execute(
+                        "INSERT INTO projects(id,name,path) VALUES(?1,'Main',?2)",
+                        rusqlite::params![main_id, fixture.root.to_str().unwrap()],
+                    ).unwrap();
+
                     if old_version == 3 {
-                        store
-                            .db
-                            .execute(
-                                "UPDATE projects SET name=?2 WHERE id=?1",
-                                [
-                                    new_project.id.as_str(),
-                                    if reverse_order { "Z-New" } else { "A-New" },
-                                ],
-                            )
-                            .unwrap();
-                    }
-                    store
-                        .db
-                        .execute(
-                            "UPDATE projects SET name=?2 WHERE id=?1",
-                            [
-                                yo_project.id.as_str(),
-                                if reverse_order { "A-Yo" } else { "Z-Yo" },
+                        db.execute(
+                            "INSERT INTO projects(id,name,path) VALUES(?1,?2,?3)",
+                            rusqlite::params![
+                                "new-project",
+                                if reverse_order { "Z-New" } else { "A-New" },
+                                new_path.to_str().unwrap(),
                             ],
-                        )
-                        .unwrap();
-                    new_task = store
-                        .create_session(&new_project.id, "codex", "default", "ask")
-                        .unwrap();
-                    yo_task = store
-                        .create_session(&yo_project.id, "claude", "sonnet", "plan")
-                        .unwrap();
-                    store
-                        .message(&yo_task.id, "user", "Keep nested history")
-                        .unwrap();
-                    store.resume(&yo_task.id, "nested-resume").unwrap();
-                    if old_version == 3 {
-                        store.db.execute_batch("DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
-                    } else {
-                        // Match an installed v4 build: New is already a task,
-                        // while its nested Yo checkout remains a project.
-                        store
-                            .db
-                            .execute(
-                                "UPDATE sessions SET worktree_path=?2 WHERE id=?1",
-                                [&new_task.id, new_path.to_str().unwrap()],
-                            )
-                            .unwrap();
-                        store
-                            .db
-                            .execute_batch("DROP INDEX IF EXISTS sessions_active_goal; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
-                            .unwrap();
-                        store.db.pragma_update(None, "user_version", 4).unwrap();
+                        ).unwrap();
                     }
+
+                    db.execute(
+                        "INSERT INTO projects(id,name,path) VALUES(?1,?2,?3)",
+                        rusqlite::params![
+                            "yo-project",
+                            if reverse_order { "A-Yo" } else { "Z-Yo" },
+                            yo_path.to_str().unwrap(),
+                        ],
+                    ).unwrap();
+
+                    insert_legacy_worktree_session(&db, old_version, LegacyWorktreeSession {
+                        id: new_task_id,
+                        project_id: if old_version == 3 { "new-project" } else { main_id },
+                        title: "New",
+                        provider: "codex",
+                        model: "default",
+                        mode: "ask",
+                        archived: false,
+                        resume_id: None,
+                        worktree_path: if old_version == 4 { Some(new_path.as_path()) } else { None },
+                    });
+                    insert_legacy_worktree_session(&db, old_version, LegacyWorktreeSession {
+                        id: yo_task_id,
+                        project_id: "yo-project",
+                        title: "Yo",
+                        provider: "claude",
+                        model: "sonnet",
+                        mode: "plan",
+                        archived: false,
+                        resume_id: Some("nested-resume"),
+                        worktree_path: None,
+                    });
+                    db.execute(
+                        "INSERT INTO messages(session_id,role,content,created_at)
+                         VALUES(?1,'user','Keep nested history',2)",
+                        [yo_task_id],
+                    ).unwrap();
+                    assert_eq!(
+                        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(),
+                        0,
+                    );
                 }
                 {
                     let store = Store::open(&database).unwrap();
@@ -4848,23 +4930,24 @@ mod tests {
                         1,
                         "v{old_version}, reverse={reverse_order}"
                     );
-                    assert_eq!(store.projects().unwrap()[0].id, main.id);
+                    assert_eq!(store.projects().unwrap()[0].id, main_id);
                     assert_eq!(store.sessions().unwrap().len(), 2);
-                    for (task, path) in [(&new_task, &new_path), (&yo_task, &yo_path)] {
-                        let migrated = store.session(&task.id).unwrap();
-                        assert_eq!(migrated.project_id, main.id);
+                    for (task_id, path, title) in [(new_task_id, &new_path, "New"), (yo_task_id, &yo_path, "Yo")] {
+                        let migrated = store.session(task_id).unwrap();
+                        assert_eq!(migrated.title, title);
+                        assert_eq!(migrated.project_id, main_id);
                         assert_eq!(migrated.worktree_path.as_deref(), path.to_str());
                         assert_eq!(
-                            store.workspace_root(&main.id, Some(&task.id)).unwrap(),
+                            store.workspace_root(&main_id, Some(task_id)).unwrap(),
                             *path
                         );
                     }
                     assert_eq!(
-                        store.session(&yo_task.id).unwrap().resume_id.as_deref(),
+                        store.session(yo_task_id).unwrap().resume_id.as_deref(),
                         Some("nested-resume")
                     );
                     assert_eq!(
-                        store.messages(&yo_task.id, None).unwrap()[0].content,
+                        store.messages(yo_task_id, None).unwrap()[0].content,
                         "Keep nested history"
                     );
                     assert_eq!(

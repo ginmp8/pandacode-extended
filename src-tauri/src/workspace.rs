@@ -4938,7 +4938,7 @@ mod tests {
                         assert_eq!(migrated.project_id, main_id);
                         assert_eq!(migrated.worktree_path.as_deref(), path.to_str());
                         assert_eq!(
-                            store.workspace_root(&main_id, Some(task_id)).unwrap(),
+                            store.workspace_root(main_id, Some(task_id)).unwrap(),
                             *path
                         );
                     }

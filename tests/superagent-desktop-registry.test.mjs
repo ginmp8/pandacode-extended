@@ -47,3 +47,14 @@ test('attributed Council acceptance remains on the guarded main desktop surface'
   assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
   assert.equal(web.includes(name), false, 'no web command exposure');
 });
+
+test('draft PR target verification stays read-only on the guarded desktop surface', () => {
+  const name = 'superagent_verify_draft_pull_request_target';
+  const qualified = `superagent::${name},`;
+  const definition = read('src-tauri/src/superagent.rs');
+  assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
+  assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*require_main_window\\(&window\\)\\?;`));
+  assert.equal(mainRegistry.split(qualified).length - 1, 1, 'main desktop registration');
+  assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+  assert.equal(web.includes(name), false, 'no web command exposure');
+});

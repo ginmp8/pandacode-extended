@@ -429,7 +429,7 @@ fn native_test_command(tool:&crate::providers::ToolActivity)->Option<(&str,&str)
 
 /// Git HEAD, index/worktree diff, status and untracked file bytes identify the
 /// actual tested source without requiring a WorkItem approval before testing.
-fn native_content_sha256(checkout:&Path)->Result<String> {
+pub(crate) fn native_content_sha256(checkout:&Path)->Result<String> {
     let (head,status,diff,_)=super::super::delivery::observe_git(checkout)?;
     let untracked=untracked_inputs_hash(checkout)?;
     let mut hash=Sha256::new();

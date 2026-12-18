@@ -1870,6 +1870,21 @@ fn worktree_entry(root: &Path, path: &Path) -> Result<Option<WorktreeEntry>, Str
     Ok(None)
 }
 
+/// A delivery target must be the registered project's actual attached worktree,
+/// not merely a directory supplied by a task or a branch with a matching name.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_task_worktree(main: &Path, root: &Path, branch: &str) -> Result<(), String> {
+    if root == main || worktree_branch_name(branch)? != branch ||
+        linked_worktree_common(root) != Some(main.join(".git").canonicalize().map_err(|_| "Project Git directory is unavailable.")?) {
+        return Err("workspace_changed: delivery requires a task-owned linked worktree.".into());
+    }
+    let entry = worktree_entry(main, root)?.ok_or("workspace_changed: worktree is no longer registered.")?;
+    if entry.prunable || entry.branch.as_deref() != Some(branch) || current_branch(root)? != branch || git_branches(main)?.default_branch == branch {
+        return Err("workspace_changed: delivery branch does not match the registered task worktree or is the default branch.".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeStatus {

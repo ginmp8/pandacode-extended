@@ -2346,8 +2346,24 @@ impl Protocol {
                     if self.remote_id.is_empty() {
                         return Err("Codex did not return a thread ID".into());
                     }
-                    step.events
-                        .push(self.event("session", self.remote_id.clone(), None));
+                    let result = &value["result"];
+                    let identifier = |value: &Value| {
+                        value.as_str().filter(|s| !s.is_empty() && s.len() <= 200
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b)))
+                            .map(str::to_owned)
+                    };
+                    let reported = json!({"nativeSettings": {
+                        "model": identifier(&result["model"]),
+                        "reasoningEffort": identifier(&result["reasoningEffort"]),
+                        "sandbox": identifier(&result["sandbox"]).or_else(|| identifier(&result["sandbox"]["type"])),
+                        "approvalPolicy": identifier(&result["approvalPolicy"])
+                    }});
+                    // Generic event metadata keeps only scalars. Attach only the
+                    // bounded settings parsed above, never the raw thread response.
+                    step.events.push(AgentEvent {
+                        data: Some(reported),
+                        ..self.event("session", self.remote_id.clone(), None)
+                    });
                     if let Some(model) = value["result"]["model"].as_str() {
                         self.active_model = model.into();
                     }
@@ -5984,6 +6000,9 @@ mod tests {
                 let turn = p
                     .receive(json!({"id":2,"result":{"thread":{"id":"same-thread"}}}))
                     .unwrap();
+                let settings = &turn.events[0].data.as_ref().unwrap()["nativeSettings"];
+                assert!(settings["sandbox"].is_null());
+                assert!(settings["approvalPolicy"].is_null());
                 let params = &turn.write[0]["params"];
                 assert_eq!(params["approvalPolicy"], policy);
                 assert_eq!(params["approvalsReviewer"], reviewer);
@@ -7017,4 +7036,33 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// Inert frames through the normal Codex protocol, without a process or transport.
+#[cfg(test)]
+pub(crate) fn fixture_codex_turn(config: RunConfig, reply: &str) -> Vec<AgentEvent> {
+    let mut protocol = Protocol::new(config);
+    let start = protocol.receive(json!({"id":1,"result":{}})).unwrap();
+    assert_eq!(start.write[1]["params"]["sandbox"], "danger-full-access");
+    let turn = protocol
+        .receive(json!({"id":2,"result":{"thread":{"id":"fixture"},
+        "sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"never"}}))
+        .unwrap();
+    assert_eq!(turn.write[0]["method"], "turn/start");
+    assert_eq!(
+        turn.write[0]["params"]["sandboxPolicy"]["type"],
+        "dangerFullAccess"
+    );
+    assert!(turn.write[0]["params"]["input"]
+        .to_string()
+        .contains("PandaCode Caveman level: ultra"));
+    let mut events = turn.events;
+    for frame in [
+        json!({"method":"turn/started","params":{"turn":{"id":"t"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":reply}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}),
+    ] {
+        events.extend(protocol.receive(frame).unwrap().events);
+    }
+    events
 }

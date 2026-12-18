@@ -13,6 +13,8 @@ pub struct Settings {
     pub cloud_credential_transfer: bool,
     pub agent_cloud_management: bool,
     pub external_mcp_servers: bool,
+    /// App-wide MCP is opt-in and only available through the local Windows pipe.
+    pub local_mcp_enabled: bool,
     /// Global pause. Per-bot and per-channel preferences are preserved.
     pub bots_paused: bool,
 }
@@ -43,6 +45,7 @@ fn update(key: &str, enabled: bool) -> crate::Result<(Settings, bool)> {
         "cloudCredentialTransfer" => next.cloud_credential_transfer = enabled,
         "agentCloudManagement" => next.agent_cloud_management = enabled,
         "externalMcpServers" => next.external_mcp_servers = enabled,
+        "localMcpEnabled" => next.local_mcp_enabled = enabled,
         "botsPaused" => next.bots_paused = enabled,
         _ => return Err("Unknown feature control.".into()),
     }
@@ -73,6 +76,26 @@ pub async fn feature_controls_set(
     // channels before the preceding pause has finished stopping them.
     let _turn = OPERATIONS.get_or_init(Default::default).lock().await;
     let (settings, changed) = update(&key, enabled)?;
+    if key == "localMcpEnabled" {
+        #[cfg(not(test))]
+        let transition = if enabled {
+            crate::local_mcp::service::set_enabled(&app, true)
+        } else {
+            crate::local_mcp::service::disable_and_stop(&app).await
+        };
+        #[cfg(not(test))]
+        if let Err(error) = transition {
+            if enabled && changed {
+                let _ = update("localMcpEnabled", !enabled);
+            } else if changed {
+                // The listener remains off even if a native task could not be stopped.
+                let _ = app.emit("feature-controls-changed", settings);
+            }
+            return Err(error);
+        }
+        #[cfg(test)]
+        let _ = (&app, enabled, changed);
+    }
     if changed && key == "botsPaused" {
         if enabled {
             crate::bots::pause_all(&app).await;
@@ -97,6 +120,7 @@ mod tests {
         assert!(!settings.cloud_credential_transfer);
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
+        assert!(!settings.local_mcp_enabled);
         assert!(!settings.bots_paused);
     }
 
@@ -107,6 +131,7 @@ mod tests {
         assert!(!settings.cloud_credential_transfer);
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
+        assert!(!settings.local_mcp_enabled);
         assert!(!settings.bots_paused);
     }
 }

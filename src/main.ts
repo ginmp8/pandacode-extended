@@ -7584,6 +7584,19 @@ async function boot(): Promise<void> {
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
   await subscribe('sessions-changed', () => run(reloadSessions()));
+  await subscribe('local-mcp-ui-request', event => run((async () => {
+    let response: { ok: true; value: unknown } | { ok: false; error: string };
+    try {
+      response = { ok: true, value: await tokenSaver.mcpRequest(event.operation, event.sessionId, event.settings) };
+    } catch (error) {
+      response = { ok: false, error: error instanceof Error ? error.message : 'Token Saver request failed.' };
+    }
+    await call<void>('local_mcp_ui_reply', { requestId: event.requestId, response });
+  })()));
+  await (subscribe as (name: string, callback: () => void) => Promise<() => void>)('local-mcp-projects-changed', () => run((async () => {
+    state.projects = await call<Project[]>('list_projects');
+    await reloadSessions();
+  })()));
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
   // An agent booted or asked to show a simulator: bring the panel forward.
   // An agent started or asked to show a VM: bring the panel forward.

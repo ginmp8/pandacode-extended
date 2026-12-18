@@ -658,3 +658,122 @@ test('Extended Feature controls remain accessible in redesigned Settings', async
     await expect(controls.getByRole('checkbox', { name, exact: true })).toBeVisible();
   }
 });
+
+test.describe('local MCP owner settings component', () => {
+  test.beforeEach(async ({ page }) => {
+    const { readFileSync } = await import('node:fs');
+    const ts = await import('typescript');
+    // Exercise the actual DOM component with disposable IPC, independent of
+    // Windows/Tauri availability and without enabling fake controls in the app.
+    const code = ts.transpileModule(
+      readFileSync(new URL('../src/local-mcp-client-settings.ts', import.meta.url), 'utf8'),
+      { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+    ).outputText;
+    await page.route('**/owner-mcp-fixture', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<main id="clients"></main><script type="module" src="/owner-mcp-fixture.js"></script>',
+    }));
+    await page.route('**/owner-mcp-fixture.js', route => route.fulfill({
+      contentType: 'text/javascript',
+      body: code + '\nwindow.mountLocalMcpClients = mountLocalMcpClients;',
+    }));
+    await page.goto('/owner-mcp-fixture');
+  });
+
+  const mount = async (page: Page, enabled: boolean, stopFails = false) => {
+    await page.evaluate(({ enabled, stopFails }) => {
+      const fixture = window as any;
+      const pending = { clientId: 'pending-id', identity: '<img src="broken">', state: 'pending',
+        projectScope: 'none', projectIds: [], capabilities: [] };
+      const revoked = { ...pending, clientId: 'revoked-id', identity: 'Closed client', state: 'revoked' };
+      const legacy = { ...pending, clientId: 'legacy-id', identity: 'Old client', state: 'legacy' };
+      const snapshot = { enabled, clients: [pending, revoked, legacy], projects: [{ id: 'p1', name: 'First project' }] };
+      fixture.ownerInvocations = [];
+      fixture.disposeClients = fixture.mountLocalMcpClients(document.querySelector('#clients'),
+        async (command: string, args?: { scope: Record<string, any>; capabilities: string[] }) => {
+          fixture.ownerInvocations.push([command, args ?? null]);
+          switch (command) {
+            case 'plugin:local-mcp-enrollment|list_clients': return snapshot;
+            case 'plugin:local-mcp-enrollment|grant_client':
+              Object.assign(pending, { state: 'granted', projectScope: args?.scope.projectScope,
+                projectIds: args?.scope.projectIds ?? [], capabilities: args?.capabilities ?? [] });
+              return snapshot;
+            case 'plugin:local-mcp-enrollment|revoke_client':
+              Object.assign(pending, { state: 'revoked', projectScope: 'none', projectIds: [], capabilities: [] });
+              if (stopFails) throw new Error('Credential revoked, but one task could not be stopped.');
+              return snapshot;
+            default: throw new Error('Unexpected owner command');
+          }
+        });
+    }, { enabled, stopFails });
+  };
+
+  test('requires explicit project scope and sends only selected supported actions', async ({ page }) => {
+    await mount(page, true);
+    await expect(page.getByRole('heading', { name: '<img src="broken">' })).toBeVisible();
+    await expect(page.locator('main img')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Grant permissions' })).toHaveCount(1);
+    await page.getByRole('button', { name: 'Grant permissions' }).click();
+    const scope = page.getByRole('combobox', { name: 'Project scope' });
+    const save = page.getByRole('button', { name: 'Save permissions' });
+    const register = page.getByRole('checkbox', { name: 'Create or register projects' });
+    await expect(scope).toBeFocused();
+    await expect(page.getByRole('checkbox', { name: 'Allow native Full Access tasks' })).not.toBeChecked();
+    await page.getByRole('checkbox', { name: 'Read project and task information' }).check();
+    await expect(save).toBeDisabled();
+    await scope.selectOption('all_projects');
+    await register.check();
+    await scope.selectOption('selected_projects');
+    await expect(register).toBeDisabled();
+    await expect(register).not.toBeChecked();
+    await expect(save).toBeDisabled();
+    await page.getByRole('checkbox', { name: 'First project' }).check();
+    await save.click();
+    await expect(page.getByText('Access granted')).toBeVisible();
+    expect(await page.evaluate(() => (window as any).ownerInvocations)).toEqual([
+      ['plugin:local-mcp-enrollment|list_clients', null],
+      ['plugin:local-mcp-enrollment|grant_client', {
+        clientId: 'pending-id', capabilities: ['read'],
+        scope: { projectScope: 'selected_projects', projectIds: ['p1'] },
+      }],
+    ]);
+    await page.getByRole('button', { name: 'Edit permissions' }).click();
+    await scope.selectOption('all_projects');
+    await page.getByRole('checkbox', { name: 'Allow native Full Access tasks' }).check();
+    await save.click();
+    expect(await page.evaluate(() => (window as any).ownerInvocations.at(-1)[1]))
+      .toEqual({ clientId: 'pending-id', capabilities: ['read', 'fullAccess'], scope: { projectScope: 'all_projects' } });
+  });
+
+  test('can revoke with MCP off and reconciles a partially successful response', async ({ page }) => {
+    await mount(page, false, true);
+    await expect(page.getByText('Local MCP is off.', { exact: false })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Grant permissions' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Revoke credential', exact: true }).click();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    expect(await page.evaluate(() => (window as any).ownerInvocations)).toHaveLength(1);
+    await page.getByRole('button', { name: 'Revoke credential', exact: true }).click();
+    await page.getByRole('button', { name: 'Confirm revocation' }).click();
+    await expect(page.getByRole('alert')).toContainText('one task could not be stopped');
+    await expect(page.getByText('Credential revoked', { exact: true })).toHaveCount(2);
+    await expect(page.getByRole('button', { name: 'Revoke credential', exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).ownerInvocations)).toEqual([
+      ['plugin:local-mcp-enrollment|list_clients', null],
+      ['plugin:local-mcp-enrollment|revoke_client', { clientId: 'pending-id' }],
+      ['plugin:local-mcp-enrollment|list_clients', null],
+    ]);
+  });
+
+  test('ignores a late read after settings closes', async ({ page }) => {
+    await page.evaluate(() => new Promise<void>(resolve => {
+      const host = document.querySelector('#clients');
+      const dispose = (window as any).mountLocalMcpClients(host, async () => {
+        await new Promise<void>(finish => setTimeout(finish, 0));
+        return { enabled: true, clients: [{ identity: 'Late client' }], projects: [] };
+      });
+      dispose();
+      setTimeout(resolve, 20);
+    }));
+    await expect(page.locator('#clients')).toBeEmpty();
+  });
+});

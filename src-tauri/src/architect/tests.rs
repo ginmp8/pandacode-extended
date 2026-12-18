@@ -922,6 +922,7 @@ fn fixture() -> (Store, TeamSnapshot) {
         updated_at: storage::now(),
         generation: 1,
         objective: "Build it".into(),
+        mcp_saver_context: None,
         reviewed_revision: 0,
         dispatch_revision: 0,
         pending_turn: None,
@@ -2467,6 +2468,30 @@ fn a_resumed_conversation_gets_the_team_rules_once_and_only_new_messages() {
 }
 
 #[test]
+fn mcp_saver_guidance_reaches_each_workers_native_run_config() {
+    let (state, sid) = state_fixture();
+    let guidance = "\n\nResponse style (PandaCode token saver): Telegraphic.";
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.mcp_saver_context = Some(guidance.into());
+        save(&store, &mut team).unwrap();
+        assert_eq!(load(&store, &sid).unwrap().unwrap().mcp_saver_context.as_deref(), Some(guidance));
+        assert!(event_payload(&team).mcp_saver_context.is_none());
+    }
+    let (first, _) = running_worker(&state, &sid, "parser", "src/parser");
+    let (second, _) = running_worker(&state, &sid, "renderer", "src/renderer");
+    for run in [&first, &second] {
+        assert!(run.config.prompt.contains(guidance));
+        assert_ne!(run.config.session_id, sid);
+    }
+    assert_ne!(first.config.session_id, second.config.session_id);
+    let (other, other_sid) = state_fixture();
+    let (other_run, _) = running_worker(&other, &other_sid, "other", "src");
+    assert!(!other_run.config.prompt.contains(guidance));
+}
+
+#[test]
 fn lead_guidance_joins_the_team_rules_and_is_reminded() {
     let (state, sid) = state_fixture();
     let store = state.store.lock().unwrap();
@@ -3082,7 +3107,7 @@ fn ranked_picks_say_their_tier() {
 fn sub_call(state: &AppState, sid: &str, caller: &str, name: &str, args: Value) -> Result<Value> {
     let team = load(&state.store.lock().unwrap(), sid)?.unwrap();
     let attempt = team.workers.iter().find(|w| w.id == caller).unwrap().attempt;
-    dispatch_as(state, sid, team.generation, Some((caller, attempt)), name, args, &AtomicBool::new(false), &routing::AutoRoutes::default(), None, false).map(|x| x.0)
+    dispatch_as(state, sid, team.generation, Some((caller, attempt)), name, args, &AtomicBool::new(false), &routing::AutoRoutes::default(), None, false, None).map(|x| x.0)
 }
 fn team_of(state: &AppState, sid: &str) -> TeamSnapshot {
     load(&state.store.lock().unwrap(), sid).unwrap().unwrap()
@@ -4933,4 +4958,48 @@ fn a_silent_workers_run_end_note_is_no_reply() {
     finish_silent(&state, &run);
     let worker = team_of(&state, &sid).workers[0].clone();
     assert_eq!((worker.status.as_str(), worker.nudged, worker.summary.as_str()), ("queued", true, ""), "asked to report");
+}
+
+#[test]
+fn external_worker_actions_use_native_queue_and_atomic_owned_receipts() {
+    let (state, sid) = state_fixture();
+    let (client, other, generation) = {
+        let mut store = state.store.lock().unwrap();
+        let (client, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Worker client", 1).unwrap();
+        let (other, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Other client", 2).unwrap();
+        for who in [&client, &other] {
+            store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [who]).unwrap();
+            for cap in ["teams", "submitTurns", "cancelTasks"] {
+                store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,?2)", params![who,cap]).unwrap();
+            }
+        }
+        let project = store.session(&sid).unwrap().project_id;
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,?3,0)", params![sid,client,project]).unwrap();
+        let generation = load(&store, &sid).unwrap().unwrap().generation;
+        (client, other, generation)
+    };
+    let execute = |who: &str, gen: u64, name: &str, key: &str, hash: &str, args: Value| {
+        let request = McpWorkerRequest { client_id: who, receipt_key: key, payload_hash: hash };
+        dispatch_as(&state, &sid, gen, None, name, args, &AtomicBool::new(false),
+            &routing::AutoRoutes::default(), None, false, Some(&request)).map(|r| r.0)
+    };
+    let add = json!({"assignments":[assignment("external-one","fast","src")]});
+    assert!(execute(&other, generation, "pandacode_dispatch_workers", "add-one", "hash-a", add.clone()).unwrap_err().starts_with("task_not_owned:"));
+    assert!(execute(&client, generation+1, "pandacode_dispatch_workers", "add-one", "hash-a", add.clone()).is_err());
+    let created = execute(&client, generation, "pandacode_dispatch_workers", "add-one", "hash-a", add.clone()).unwrap();
+    let id = created["workerIds"][0].as_str().unwrap();
+    assert_eq!(execute(&client, generation, "pandacode_dispatch_workers", "add-one", "hash-a", add.clone()).unwrap(), created);
+    assert!(execute(&client, generation, "pandacode_dispatch_workers", "add-one", "changed", add).unwrap_err().starts_with("idempotency_conflict:"));
+    assert_eq!(team_of(&state,&sid).workers.len(), 1);
+    let stop = json!({"workerId":id,"reason":"Cancel this queued worker"});
+    let result = execute(&client, generation, "pandacode_cancel_worker", "cancel-one", "hash-b", stop.clone()).unwrap();
+    assert_eq!(result["workerId"],id);
+    assert_eq!(result["status"],"cancelled");
+    assert_eq!(execute(&client,generation,"pandacode_cancel_worker","cancel-one","hash-b",stop.clone()).unwrap(), result);
+    assert!(team_of(&state,&sid).workers[0].abandoned);
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client]).unwrap();
+    }
+    assert!(execute(&client,generation,"pandacode_cancel_worker","cancel-one","hash-b",stop).unwrap_err().starts_with("client_not_granted:"));
 }

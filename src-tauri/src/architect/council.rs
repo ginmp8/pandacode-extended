@@ -182,13 +182,22 @@ pub struct CouncilStatus {
 /// The lead's setting on a task's team; takes effect at once. It starts a lead turn only when it ends
 /// the lead's question to the user (the team was asking and no longer is).
 pub(super) fn set(state: &AppState, session_id: &str, council: Option<CouncilConfig>) -> Result<TeamSnapshot> {
+    set_inner(state, session_id, council, None)
+}
+pub(super) fn set_inner(state: &AppState, session_id: &str, council: Option<CouncilConfig>, mcp_client: Option<&str>) -> Result<TeamSnapshot> {
     if let Some(config) = &council {
         config.validate()?;
     }
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     super::refuse_mirror(&store, session_id)?;
+    #[cfg(not(test))]
+    if let Some(client_id) = mcp_client { super::authorize_mcp_setup(&store, session_id, client_id)?; }
     let mut team = super::load(&store, session_id)?.ok_or("This task has no team.")?;
+    if mcp_client.is_some() && (agents.contains_key(session_id) || team.superagent_review.is_some()
+        || council.as_ref().is_some_and(|c| c.review_permissions.is_some() || c.post_acceptance_issue.is_some())) {
+        return Err("permission_denied: MCP cannot change an active or privileged Council.".into());
+    }
     super::bot_reviewers::allow_roster_change(&team, &council)?;
     if let Some(config) = &council {
         super::bot_reviewers::validate_roster(&store, session_id, config)?;

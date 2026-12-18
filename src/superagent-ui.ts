@@ -2419,8 +2419,19 @@ let demandArchived = false;
   async function loadVerifiedRoster(team: Config): Promise<void> {
     // A roster read is not an authorization grant. Reject a stale or
     // cross-Team native projection before exposing any selectable bot IDs.
+    const generation = nativeSnapshotGeneration;
     roleRoster = null; workerOrder = []; reviewerDraft = [];
-    const roster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
+    let roster: TeamRoster;
+    try {
+      roster = await call<TeamRoster>('superagent_roster',{orchestrationId:team.id});
+    } catch (cause) {
+      // A superseded roster read does not own the newer refresh's error.
+      if (generation !== nativeSnapshotGeneration) return;
+      throw cause;
+    }
+    // A same-Team, same-revision refresh can retire the pending observation.
+    // Do not restore its members (or reset a newer Worker selection).
+    if (generation !== nativeSnapshotGeneration) return;
     const members = roster && Array.isArray(roster.workerBotIds) &&
       Array.isArray(roster.reviewerBotIds)
       ? [roster.coordinatorBotId,...roster.workerBotIds,...roster.reviewerBotIds] : [];

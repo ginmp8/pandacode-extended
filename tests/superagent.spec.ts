@@ -819,6 +819,71 @@ test('native Worker roster rejects foreign and stale Team policies before exposi
   await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
 });
 
+for (const failedRefresh of [false,true]) for (const rejectRetiredRoster of [false,true]) {
+  test('native roster refresh retires a held ' + (rejectRetiredRoster ? 'failure' : 'success') +
+    ' after a ' + (failedRefresh ? 'failed' : 'successful') + ' directory read', async ({page}) => {
+    await page.goto('/?bots=sample');
+    await page.evaluate(async ({failedRefresh,rejectRetiredRoster}) => {
+      const {mountSuperagent}=await import('/src/superagent-ui.ts');
+      const host=document.createElement('div');
+      host.id='sa-retired-roster-test'; document.body.appendChild(host);
+      let held=false, reads=0, refreshing=false;
+      let release:()=>void=()=>{};
+      const seen:string[]=[];
+      const ui=mountSuperagent(host, async command=>{
+        seen.push(command);
+        if(command==='bots_list') return [
+          {id:'coordinator',name:'Coordinator',paused:false},
+          {id:'worker-a',name:'Worker A',paused:false},
+          {id:'worker-b',name:'Worker B',paused:false},
+        ] as never;
+        if(command==='superagent_list') {
+          if(refreshing && failedRefresh) throw Error('New directory read failed.');
+          return [{id:'team',name:'Team',coordinatorBotId:'coordinator',
+            workerBotId:'worker-a',workerCount:2,reviewerCount:0,
+            enabled:true,policyRevision:2}] as never;
+        }
+        if(command==='superagent_tickets') return [] as never;
+        if(command==='superagent_roster') {
+          if(++reads===1) {
+            await new Promise<void>(resolve=>{release=resolve;held=true;});
+            if(rejectRetiredRoster) throw Error('Retired roster IPC failure.');
+          }
+          return {orchestrationId:'team',policyRevision:2,coordinatorBotId:'coordinator',
+            workerBotIds:['worker-a','worker-b'],reviewerBotIds:[],maxWorkerAttempts:2,
+            purpose:'',strategy:'balanced',executionReady:false} as never;
+        }
+        throw Error('Unexpected native command: '+command);
+      });
+      Object.assign(window,{saRetiredRosterHeld:()=>held,saReleaseRetiredRoster:()=>release(),
+        saRefreshRetiredRoster:async()=>{refreshing=true;try{await ui.refresh();}finally{refreshing=false;}},
+        saRetiredRosterCalls:()=>seen});
+    },{failedRefresh,rejectRetiredRoster});
+    type Controls={saRetiredRosterHeld:()=>boolean;saReleaseRetiredRoster:()=>void;
+      saRefreshRetiredRoster:()=>Promise<void>;saRetiredRosterCalls:()=>string[]};
+    const host=page.locator('#sa-retired-roster-test');
+    await host.getByRole('button',{name:'Demands / Runs'}).click();
+    const load=host.getByRole('button',{name:'Load configured Workers'});
+    await load.click();
+    await page.waitForFunction(()=>(window as unknown as Controls).saRetiredRosterHeld());
+    await page.evaluate(()=>(window as unknown as Controls).saRefreshRetiredRoster());
+    await page.evaluate(()=>(window as unknown as Controls).saReleaseRetiredRoster());
+    await expect(host).toHaveAttribute('aria-busy','false');
+    await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toHaveCount(0);
+    await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
+    await expect(host).not.toContainText('Retired roster IPC failure.');
+    if(failedRefresh) await expect(host.getByRole('alert')).toContainText('New directory read failed.');
+    await load.click();
+    await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toBeVisible();
+    await expect(host.getByRole('combobox',{name:'Worker for this Demand'})).toHaveValue('');
+    await expect(host.getByRole('button',{name:'Dispatch manually'})).toBeDisabled();
+    const seen=await page.evaluate(()=>(window as unknown as Controls).saRetiredRosterCalls());
+    expect(seen.filter(command=>command==='superagent_roster')).toHaveLength(2);
+    expect(seen.every(command=>['bots_list','superagent_list','superagent_tickets',
+      'superagent_roster'].includes(command))).toBe(true);
+  });
+}
+
 test('native SuperAgent manual dispatch requires opt-in and supports explicit revocation',async ({page})=>{
   test.setTimeout(60_000);
   await page.goto('/?bots=sample');
